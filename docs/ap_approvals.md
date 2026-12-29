@@ -215,18 +215,24 @@ else `failed` with `AP_ROW_MISSING`.
 ## Notices to accounts
 
 Through `XB Accounts Notice Email` (the closed contract: docs/accounts_notice_email.md, AP approval notices). Each
-notice is one table-first email: a status word, one top line, one table **Supplier / Invoice / Dated / Status** (up to
-20 rows, then "And <n> more"), and a Next line that names the approval page (with its link) and the Sheet.
+notice is one table-first email: a status word, one top line, a table **Supplier / Invoice / Dated / Status** (up to
+20 rows, then "And <n> more"), and a Next line that names the approval page (with its link) and the Sheet. `AP_APPROVE` has
+a second table when a waiting row is marked "Do not approve".
 
 - `AP_APPROVE`, every day at 09:00 when rows are `WAITING` or `NO_SUPPLIER`: title "<n> invoices to approve", status
   TO DO, one row per waiting invoice with a `WAITING` badge, and (v2) one per `NO_SUPPLIER` bill with a `CHECK` badge
   and the line "No matching supplier: add a supplier-table row on the approval page" (or "...: the creditor is not in
-  AutoCount yet (ask accounts)"). The top line counts both ("3 waiting, 1 no supplier"). Ref `apapprove:<date>`, so
-  one per day.
+  AutoCount yet (ask accounts)"). The title counts both. Ref `apapprove:<date>`, so one per day.
+  - A waiting row with the mark `number_too_long` is not among those to approve. It stands in a second table, **Do not
+    approve** (up to 10 rows), that asks accounts to key it into AutoCount by hand, and the title counts it as "to key by
+    hand". The Next line then says "Tick Approve on the WAITING rows only", or, when nothing else waits, "Key them into
+    AutoCount by hand".
 - `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: title "Invoice posting, last 24
   hours", the counts as the top line, one row per answer: Posted (green, with the AutoCount number under the
-  supplier), Held (amber: "Tried again by itself (<reason codes>)", or "Tried again tonight by itself, no action needed
-  (ac2_login_refused)" when AutoCount refused the poster's login), Not posted (red: "Fix the cause, clear Approve
+  supplier), Held (amber: "Tried again by itself (<reason codes>)"; "Tried again tonight by itself, no action needed
+  (ac2_login_refused)" when AutoCount refused the poster's login; "Accounts key it into AutoCount by hand" for
+  `invoice_no_too_long`, and "... with a suffix on the number such as -R1" for `supplier_invoice_no_used_by_cancelled`,
+  which the poster can never post), Not posted (red: "Fix the cause, clear Approve
   and tick it again (<reason codes>)": AutoCount or its link refused it), Cancelled, Dry run ("Would post" or "Would
   hold"). Status TO DO when anything was posted, held or not posted, else INFO. Ref `apposted:<date>`.
 
@@ -250,7 +256,8 @@ those messages) lets a viewer pick one Sheet by its link; that choice is kept in
 and no invoice data: it reads the Sheet at view time through the viewer's own Google Sheets connector. It shows
 waiting rows first (supplier, invoice, dates, total, links) with **Approve** per row and
 **Approve all** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Approve all
-takes only the invoices on screen, and its button and confirmation say how many a filter hides. Before each
+takes only the invoices on screen, and its button and confirmation say how many a filter hides. It leaves out an invoice
+marked `number_too_long` (do not approve: accounts key it by hand) and does not count it. Before each
 write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
 total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
 history shows who approved. After writing it reads the Sheet back: if rows were sorted or moved during the write,
@@ -334,7 +341,7 @@ new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-
 | `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be used: Google did not give it this once (a passing error), or the file is damaged. Nothing was copied | nothing at first: the next run (15 minutes) reads it again. If the alert comes back, check the poster on the AutoCount server |
-| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied. On a bill's row it can also be a poster that does not read bills yet: it holds the approved file with `approval_shape_invalid` and, in versions before stock bills, names no approval (newer ones name it, so the row shows the reason) | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version (a bill needs the poster of step 2 under [v2: supplier bills](#v2-supplier-bills)); the alert repeats every run until the next answer arrives |
+| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, a file changed by hand, or a first approved file that the poster could not read twice in a row), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied. On a bill's row it can also be a poster that does not read bills yet: it holds the approved file with `approval_shape_invalid` and, in versions before stock bills, names no approval (newer ones name it, so the row shows the reason) | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version (a bill needs the poster of step 2 under [v2: supplier bills](#v2-supplier-bills)); the alert repeats every run until the next answer arrives |
 | `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
@@ -715,10 +722,24 @@ the first real consignment row. The order does not matter: an older page shows t
 
 **Undo:** `PUT` the backups, activate Add Row, and read back.
 
+### Update the daily emails: a bill that accounts key by hand
+
+The two daily emails no longer say "Tried again by itself" for a bill that accounts must key by hand, and a marked invoice
+stands in its own table. The email sender checks these words, so both workflows are updated **together, back to back and not
+around 09:00**. Before Daily Notices is switched on.
+
+| What | New `parameters`, nothing else |
+| --- | --- |
+| `XB Accounts Notice Email` (published) | `Validate Notice Request` |
+| Daily Notices (off) | `Build Daily Notices`; it comes with step 4.1 when that is still to be done |
+
+Check, back up, update and read back each as in steps 1 to 4 of Save Queue File above. **Undo:** `PUT` both backups, activate
+`XB Accounts Notice Email`, and read back.
+
 ### Publish the approval page with the codes that were sent
 
-The page in this repository shows **Sent with other codes** on a posted, approved or held bill whose note says so. The
-published page does not yet. This is one live step: take a copy of the published version, publish the built page to the same
+The page in this repository shows **Sent with other codes** on a posted, approved or held bill whose note says so, and its
+**Approve all** leaves out an invoice marked `number_too_long`. The published page does neither yet. This is one live step: take a copy of the published version, publish the built page to the same
 link ([the two pages](arap_pages.md)), and look at the Posted view. It needs no change of the Sheet or of a workflow.
 **Undo:** publish the copy of the older version again.
 
@@ -774,7 +795,7 @@ with fake rows: the pending and approved files against the poster's file contrac
 Python's), duplicate `row_id`, a stale tick, undo on a row that is not posted, a result file for an unknown or
 invalid row, moved columns, a row moved during the write, every result status, results matched to the approval or
 undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
-notices (one table each, rebuilt and compared by the real `XB Accounts Notice Email` validator, bad shapes refused,
+notices (their tables, rebuilt and compared by the real `XB Accounts Notice Email` validator, bad shapes refused,
 both parts rendered by the real Render Email) and the alerts through the real `XB Ops Alert Email`
 validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2: bill rows (no mapping gives `NO_SUPPLIER`, a
 tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes

@@ -167,6 +167,8 @@ td.act .under { max-width: 230px; }
   const FLAG_WORDS = { sums_off: 'Sums do not add up', gst_off: 'GST is not 9%', not_in_pdf: 'Not found in the PDF',
     scanned: 'Scanned bill', supplier_mismatch: 'Supplier name differs', date_odd: 'Odd date', total_jump: 'Total much higher than usual',
     number_too_long: 'Number over 30 characters: key by hand' };
+  // The mark of an invoice that nobody should approve (AP_FLAG_NUMBER_TOO_LONG in n8n-workflows/shared/xb_ap_approvals.js).
+  const DO_NOT_APPROVE_FLAG = 'number_too_long';
   const CODE_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,22}[\x21-\x7E])?$/;
   const LABEL_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,58}[\x21-\x7E])?$/;
   const MATCH_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,98}[\x21-\x7E])?$/;
@@ -503,8 +505,9 @@ td.act .under { max-width: 230px; }
     const tickedRows = rows.filter((r) => usable(r) && r.status === 'WAITING' && (r.approve || r.undo));
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
     const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
-    // Approve all takes only rows that can be approved as they stand (bills with good codes, and both tables read).
-    const approvable = waiting.filter((r) => !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
+    // Approve all takes only rows that can be approved as they stand (bills with good codes, and both tables read), and none
+    // that is marked "Do not approve".
+    const approvable = waiting.filter((r) => !r.flags.includes(DO_NOT_APPROVE_FLAG) && !tickUsedUp(r) && !billLocked(r) && !billProblems(r).length);
     return { noSup, waiting, tickedRows, posted, other, approvable };
   }
 
@@ -749,7 +752,7 @@ td.act .under { max-width: 230px; }
           : all ? empty('No waiting invoice matches the filters.') : empty('Nothing is waiting for approval. New bills appear here after the reader files them; consignment invoices after the check marks them MATCH.'),
         how(['A bill posts with the creditor, account and tax code shown on it. Change them here first if they are wrong.',
           'A red mark under To check is something the reader found odd on the bill. Consignment invoices were compared with our own sales report.',
-          'Approve all takes only the invoices on screen that can be approved as they stand. It lists them before anything is ticked.'])]);
+          'Approve all takes only the invoices on screen that can be approved as they stand, and leaves out one marked to key by hand. It lists them before anything is ticked.'])]);
   }
   // The sync writes "Undo refused (why): what to do" as the row's note, and takes the note away once Undo is cleared.
   function undoRefused(r) { return String(r.note || '').startsWith('Undo refused'); }

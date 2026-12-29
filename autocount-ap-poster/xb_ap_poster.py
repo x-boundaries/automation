@@ -2351,17 +2351,19 @@ class Poster:
 
     def _hold_invalid(self, row_id: str, refused: RefusedApproval) -> None:
         """A refused file answers the tick it names. It never takes away what is on record for a tick: a file cut short
-        for a moment (Drive still writes it) names none, and a final answer stays the answer of its tick."""
+        for a moment (Drive still writes it) names none, and a final answer stays the answer of its tick. A row without
+        any answer yet is held, for no tick, once its file could not be read twice in a row."""
         code = refused.code
         row = self.ledger.row(row_id)
         key = f"{row_id}@{refused.approved_at}" if refused.approved_at else None
-        if key is None and row.approval_key is not None:
+        if key is None:
             # One such run passes by itself; an alert comes when the next run cannot read the file either.
-            if row.unreadable:
-                self._attention(code)
-            else:
+            if not row.unreadable:
                 self.ledger.append("approval_unreadable", row_id=row_id, reason=code)
-            return
+                return
+            self._attention(code)
+            if row.approval_key is not None:
+                return
         if row.status in ("POSTING", "POSTED", "CANCELLING"):
             self.ledger.append("approval_ignored", row_id=row_id, reason=code)
             self._attention(code)
