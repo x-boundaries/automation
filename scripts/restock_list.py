@@ -39,8 +39,6 @@ import json
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
 import uuid
 from collections import defaultdict, namedtuple
 from datetime import date, datetime, time, timedelta, timezone
@@ -85,7 +83,6 @@ ITEM_HEADER = "ItemCode"
 LEVEL_HEADER_RE = re.compile(r"^Reorder Level: [\x21-\x7E][\x20-\x7E]{0,59}$")  # the reader refuses any other column
 PLACE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,19}$")
 MAX_LABEL = 30
-MAX_ANSWER_BYTES = 16 * 1024 * 1024
 READER_REASON_RE = re.compile(r"^LEVELS_[A-Z_]{1,40}$")
 CLOCK_MINUTES = 5  # how far two clocks may differ
 
@@ -232,22 +229,7 @@ def level_columns(settings):
 # The levels, through the n8n reader
 # --------------------------------------------------------------------------------------------- #
 
-def fetch(url, headers, body, timeout):
-    """POST once: no proxy, no redirect, no retry. (status, body); raises OSError when there is no answer."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), sw._RefuseRedirect())
-    request = urllib.request.Request(url, data=body, method="POST", headers=dict(headers))
-    try:
-        response = opener.open(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        response = exc
-    with response:
-        data = response.read(MAX_ANSWER_BYTES + 1)
-    if len(data) > MAX_ANSWER_BYTES:
-        raise OSError("answer too large")
-    return response.status, data
-
-
-def read_levels(settings, run_id, now, *, fetcher=fetch, cred_reader=sw.read_credential_secret):
+def read_levels(settings, run_id, now, *, fetcher=sw.fetch_answer, cred_reader=sw.read_credential_secret):
     """The filled rows of the level columns, or Hold. The answer must be the one to exactly this request."""
     part, hook = "levels", settings["levels"]
     headers = [header for _, header in level_columns(settings)]
@@ -963,7 +945,7 @@ class RestockRun:
     # What an email phase can end with and still leave nothing owed.
     SETTLED = ("not_due", "already_sent", "posted", "send_disabled", "held_this_week", "alert_posted")
 
-    def __init__(self, settings, now, *, fetcher=fetch, poster=sw.post_event, cred_reader=sw.read_credential_secret, run_id=None):
+    def __init__(self, settings, now, *, fetcher=sw.fetch_answer, poster=sw.post_event, cred_reader=sw.read_credential_secret, run_id=None):
         self.settings = settings
         self.now = now  # local Singapore time, no zone
         self.monday = monday_of(now.date())
