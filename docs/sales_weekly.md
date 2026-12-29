@@ -15,6 +15,7 @@ Four more weekly emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace*
 - **Weekly:** one real All channels email a week (`SALES_WEEKLY_ALL` is in the sender's `live_kinds`), from Mon 28 Dec 2026 on. The owner's mailbox stands in for every recipient until the owner names them. The four channel emails are off.
 - **Monthly:** live as a test (`SALES_MONTHLY_ALL` is not in `live_kinds`), so it goes to the operations inbox. The first scheduled one is on Mon 4 Jan 2027, for Dec 2026.
 - **Built, not live yet (part of the owner dashboards task):** the month's [targets](#the-targets) in both emails, and [Shopee and Lazada from SiteGiant](#shopee-and-lazada-from-sitegiant), as on the XB Performance Hub. Each has its own setting; without them both emails stay as they are. [Live steps](#targets-and-sitegiant-live-steps).
+- **Built, not live yet:** [the scoreboard](#the-scoreboard), the new look of the two All channels emails. [Live steps](#the-scoreboard-live-steps).
 - **When it did not run:** from step HJ1 of the [daily health check](daily_health_check.md#report-jobs-that-did-not-run) on (built, not live yet), the next 07:30 health email says so.
 
 ## What it does
@@ -39,7 +40,7 @@ Every check must pass, or no report is built for anyone that week ("held"):
 4. The feed's and every CSV's SHA-256 equal the manifest; each month the nightly job read has the manifest's row count and SubTotal sum, fees included (`tie_out`, channel `files`). This catches a half-synced Drive copy.
 5. Every marketplace line names Shopee or Lazada, so Shopee + Lazada = the feed's marketplace (`tie_out`, `marketplace`).
 6. For each of `mg_pos`, `jbm_pos`, `shopify`, `marketplace`, every week and month in the feed: the CSV's net sales (to the cent), documents and return documents equal the feed (`tie_out`, that channel).
-7. Every built report passes the tier 2 renderer check (`report_invalid`, channel `report`; a bug, so the run also exits 1). The task has no Node, so it runs a Python copy of the shared renderer's `xbReportProblem` (`n8n-workflows/shared/xb_email_render.js`); a test runs the real renderer over the same reports so the two cannot drift.
+7. Every built report passes the tier 2 renderer check (`report_invalid`, channel `report`; a bug, so the run also exits 1). The task has no Node, so it runs a Python copy of the shared renderer's `xbReportProblem` and `xbNoticeReportProblem` (`n8n-workflows/shared/xb_email_render.js`); a test runs the real renderer over the same reports so the two cannot drift.
 
 A held week posts **one** held event, and only from the final attempt (12:00 on the Monday after the week, or any later run), once per hold code per week. Earlier Monday runs just wait for late data. An unreadable state file is held as `unreadable` / `state` and is never overwritten.
 
@@ -97,7 +98,41 @@ Placeholders, set only in the local import copy or the n8n editor: `REPLACE_WITH
 
 All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject) or `S$12,341.50`, the sign in front (`-S$420.00`); table columns are headed `S$` or `Net (S$)`. Item names are folded to printable ASCII and cut to 60 characters. No cost or margin is read into any output; no document number, customer, outlet or location code appears. Shopify order names appear only in the Shopify email's refund table.
 
+### The scoreboard
+
+The weekly and the monthly All channels email show charts instead of tables. Everything is drawn from table cells: no picture, no web font, no script. The plain text part of the same email keeps every table and every figure ([All channels](#all-channels), [the monthly email](#the-monthly-email)). Both are worked out from the same amounts, so they cannot differ.
+
+From top to bottom:
+
+- **The total** on the navy band, its change and, with a target, a bar with `On target`, `Close` or `Behind` and the share of the target.
+- **Channels against target:** one bar a channel, from zero to 120% of its own target. The line on the bar is 100%.
+- **Where sales came from:** each channel's share in one bar.
+- **Last 8 weeks** (weekly: stores, online, wholesale) or **Month by month** and the **Top brands**, the largest five (monthly).
+- **One button** to the Hub, with the setting `hub_page`, then one short line. Facts that can change a reading, such as a revised figure, stand above the button.
+
+| Word | Share of the target |
+| --- | --- |
+| On target | 100% or more |
+| Close | 90% to 99.9% |
+| Behind | below 90% |
+
+How the open cases look:
+
+| Case | What the email shows |
+| --- | --- |
+| No channel has a target, or `targets` is off | The channels as bars by size, with their change. The band says which month has no target typed; with `targets` off it says nothing |
+| Only one month of the week has a target | No target for that week, and the month that has none is named. It is never counted as zero |
+| Some channels have none | Those get a box with `No target for <month>`, no bar and no word. The total then has no target |
+| Two channels with one target | One bar in both colours |
+| Returns only | An empty bar and `net returns`, no percent. No shares are written then, because they would not add up to 100% |
+| More than 120% | The bar is full; the figure says how much, up to `>999%` |
+| A target of S$0 | `Target is S$0`, no bar and no word |
+| Shopee or Lazada not complete yet | `not final` beside the name, and the last line says they can still change |
+| Targets that could not be read | As without targets, and one line says so |
+
 ### All channels
+
+The figures of the plain text part:
 
 - **KPI tiles:** All channels, Stores, Online, Online share.
 - **By channel:** MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale and **Total**, for the two weeks and the change. The week columns are headed with their dates, for example `14 - 20 Dec` and `7 - 13 Dec`, or `30 Nov - 6 Dec` across two months. With the setting `targets` on, **Week target** and **Of target** stand between the two weeks ([the targets](#the-targets)), and a line under the table says how the week target is worked out.
@@ -108,8 +143,8 @@ All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject
 All channels for one closed month, for example `All channels Dec 2026: S$12,341 net sales, +8.1%` (made-up figures). Subject: `[ Monthly Sales ] <title>`.
 
 - **KPI tiles:** as the weekly email, against the month before.
-- **By channel:** the weekly rows, for the month, the month before and the change. With the setting `targets` on, also **Month target** and **Of target** ([the targets](#the-targets)).
-- **Last 12 months** as Stores / Online / All, newest first, with a bar on All and a line saying where the month ranks. AutoCount 2 data begins in Aug 2026, so until the Jul 2027 report it is headed `Month by month since Aug 2026` and shows the months there are. Older AutoCount 1 sales have no channel and are never added in.
+- **By channel:** in the plain text part, as all tables below: the weekly rows, for the month, the month before and the change. With the setting `targets` on, also **Month target** and **Of target** ([the targets](#the-targets)).
+- **Last 12 months** as Stores / Online / All, newest first, with a line saying where the month ranks. AutoCount 2 data begins in Aug 2026, so until the Jul 2027 report it is headed `Month by month since Aug 2026` and shows the months there are. Older AutoCount 1 sales have no channel and are never added in.
 - **By brand:** the 20 largest brands of the month against the month before, the rest in one `Other brands` row with their number, `Not on an item (discounts)` when a document's discount belongs to no product, and **Total**, which equals the By channel total. The brand is the item's brand in AutoCount today, so a corrected brand also moves past months. Items with none are one row, `Brand missing in AutoCount`; AutoCount's Default Item reads `Product not matched in AutoCount` ([Brand](autocount2-automation/sales_margin_runbook.md#brand)). To fit a phone (360 px), this table is in whole dollars, a name in capitals with a word of 9 letters or more is shown in title case, and a change from 100% has no decimal, up to `>999%`.
 - **Also this month:** shown only when one applies: last month's figure changed by S$1.00 or more since its email, marketplace months still provisional, or documents changed in AutoCount after a month was final (those changes are not in the figures).
 
@@ -121,7 +156,7 @@ Staff type each month's targets on the Sales targets page of the XB Performance 
 - **Which row counts:** the page's own rules (`dashboards/hub/hub_targets.js`; a test runs both on the same made-up Sheet). The newest row of a month and channel counts, `none` means the target was taken away, and a row that is no target is skipped and its Sheet row number goes in the run record (`targets_bad_rows`).
 - **Names:** MG store = MG POS, JBM store = JBM POS, Wholesale and other = Other / wholesale.
 - **Month target:** as typed for that month.
-- **Week target:** each month's target shared evenly over its days: target x days of the week in that month / days of the month. A week across two months adds both parts. Example (made up): 3,100 for December and 6,200 for January give the week of 28 Dec to 3 Jan 4 x 100 + 3 x 200 = 1,000. A month in it without a target leaves the week at `-`.
+- **Week target:** each month's target shared evenly over its days: target x days of the week in that month / days of the month. A week across two months adds both parts. Example (made up): 3,100 for December and 6,200 for January give the week of 28 Dec to 3 Jan 4 x 100 + 3 x 200 = 1,000. A month in it without a target leaves the week at `-`, and a line names that month and its channels.
 - **Two channels with one target** (`MG store + Shopify`, `Shopee + Lazada`): a row of its own above the Total, with their sales added up. When a week's other month has a target for each of the two instead, that row adds those up.
 - **Total:** has a target only when every channel has one, its own or together with another. It then counts a together target instead of the two.
 - **Of target:** net sales / target, one decimal, worked out from the exact target and not from the rounded one shown. `-` when there is no target or it is 0.
@@ -225,6 +260,7 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 | `channel_emails` | Optional: `true` also sends the four channel emails; `false` or no key sends All channels only |
 | `monthly_from_day` | Optional, 2-14 (3): the monthly email goes on the first Monday from this day of the month |
 | `marketplace_from_sitegiant` | Optional: `true` counts Shopee and Lazada from SiteGiant; `false` or no key from AutoCount. Not with `channel_emails` on |
+| `hub_page` | Optional: the address of the XB Performance Hub on `https://claude.ai/`, without `?` or `#`, for the button of the two All channels emails. No key, no button. The real address stays in the local file |
 | `targets` | Optional block; no block, no targets. Exactly `webhook_url`, `auth_header_name`, `secret_credential_target` and `timeout_seconds`, with the same rules as in `send` |
 | `send` | `enabled` (false in the example; switched on at step W3); `webhook_url` must be `http://127.0.0.1:<port>/webhook/<path>` (or `localhost`); `auth_header_name`; `secret_credential_target` (a generic Windows credential, read with CredRead, never printed); `timeout_seconds` 5-30 |
 
@@ -271,12 +307,26 @@ n8n first, so it accepts the monthly event before the task can post one. Each st
 
 **Undo**, in reverse: move the task back to the old clone (first take `monthly_from_day` out of the settings file if someone added it; the old clone refuses it), then restore the send workflow, then the sender, from their backups. The state file works both ways. To stop only the monthly email, move the task back; the two workflows can stay as they are.
 
+### The scoreboard: live steps
+
+The two n8n workflows first, then the task. Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. One merge commit serves all of them, and also T1b and T2 below when those are still open.
+
+1. **B1, the sender:** update **XB Accounts Notice Email** (`accounts_notice_email.workflow.json`) with a backup, a drift check and a read-back, keeping `Notice Settings` as it is. It still takes every report without the drawing, so no email changes yet.
+2. **B2, the send workflow:** the same for **Sales Reports - Send** (`sales_weekly_send.workflow.json`).
+3. **B3, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). `check` prints the same kinds as before. The new look starts with the next email.
+4. **B4, the button:** after B3, back up the settings file and add `"hub_page": "https://claude.ai/<the Hub's page>"`, then `check-settings`. Open the address once as a reader would.
+5. **B5, the proof:** read the next Monday email on a phone, in Gmail and in Outlook. Compare the total and two channels with the Hub.
+
+**In the wrong order nothing half drawn goes out:** an older copy of either workflow refuses the whole email (`SALES_REPORT` or `NOTICE_REPORT_KEYS`), the task tries again until 12:00 and ends with an error, and the daily health email of Tuesday names "Weekly sales report". Update the two workflows, then start the late run through the task ([Failure and recovery](#failure-and-recovery)).
+
+**Undo:** take `hub_page` out of the settings file (an older clone refuses it), then move the task back. The two workflows can stay. Put them back only after the task.
+
 ### Targets and SiteGiant: live steps
 
 Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 and T1b change no email. T2 takes the table **Month to date by channel** out of the weekly email and **Against target** out of the monthly one, writes week dates as `21 - 27 Dec`, and turns **Month by month** in the weekly email, so that the newest month is on top; it does not need T1, T1b or T3.
 
 1. **T1, the reader:** make an import copy of `sales_targets_read.workflow.json` outside the clone, as its Setup note says: a new private webhook path and the ID of the targets Sheet. Import it inactive. In n8n, bind a new Header Auth credential on `Sales Targets Webhook` (name `X-XB-Sales-Targets`, a new secret, also saved as its own entry in Windows Credential Manager, compared by hash only) and the Google Sheets OAuth2 credential of an account that can open the Sheet on `Read Targets Sheet`. Read back (MCP off, both save-data settings `none`), publish and wait until the webhook answers.
-2. **T1b, the two senders, before T3:** a table with targets has 6 columns, and the senders refused more than 4 until this version. Update **XB Accounts Notice Email** (`accounts_notice_email.workflow.json`) and **Sales Reports - Send** (`sales_weekly_send.workflow.json`) from the same merge commit as T2, with a backup and a read-back. An old copy of either one refuses the whole email (`SALES_REPORT` or `NOTICE_REPORT_LIMIT`); it never sends a cut table. With `targets` on, that means no sales email on Monday: the task tries again until 12:00 and ends with an error. No alert comes that day; the daily health email of Tuesday 07:30 names "Weekly sales report". Nothing is lost: update the two workflows, then start the late run through the task ([Failure and recovery](#failure-and-recovery)). The four other workflows with the same check (`ops_alert_email`, `ac2_arap_weekly_summary`, `accounts_reminder`, `stock_issues_monthly_send`) send no table that wide and can wait for their next update.
+2. **T1b, the two senders, before T3:** a table with targets has 6 columns, and the senders refused more than 4 until this version. Update **XB Accounts Notice Email** (`accounts_notice_email.workflow.json`) and **Sales Reports - Send** (`sales_weekly_send.workflow.json`) from the same merge commit as T2, with a backup and a read-back. An old copy of either one refuses the whole email (`SALES_REPORT` or `NOTICE_REPORT_LIMIT`); it never sends a cut table. B1 and B2 above cover this step. With `targets` on, that means no sales email on Monday: the task tries again until 12:00 and ends with an error. No alert comes that day; the daily health email of Tuesday 07:30 names "Weekly sales report". Nothing is lost: update the two workflows, then start the late run through the task ([Failure and recovery](#failure-and-recovery)). The four other workflows with the same check (`ops_alert_email`, `ac2_arap_weekly_summary`, `accounts_reminder`, `stock_issues_monthly_send`) send no table that wide and can wait for their next update.
 3. **T2, the task:** move it to a pinned clone of the merge commit ("Moving the task to a new version" above). `check` prints the same kinds as before and no `sources`. Before T3 the clone must have `autocount_lines` in `scripts/marketplace_order_sales.py` (a later voucher comes off its items). The nightly sales job on the AutoCount VM needs the same merge commit ([sales extract runbook](autocount2-automation/sales_extract_runbook.md)): it gives an order the number of any of its documents, for the Hub and the emails alike. The two moves can go in either order.
 4. **T3, the settings:** back up the settings file (sha256), then add
 
@@ -314,7 +364,7 @@ Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'X
 
 ### The targets could not be read
 
-The email went out with `-` and said so. The reason is `sources.targets` in `sales_weekly_<week end>.json` (or the monthly file) in the record folder, and in what `check` prints:
+The email went out without targets and said so (`-` in the tables of the plain text part). The reason is `sources.targets` in `sales_weekly_<week end>.json` (or the monthly file) in the record folder, and in what `check` prints:
 
 | `sources.targets` | Cause | Fix |
 | --- | --- | --- |
