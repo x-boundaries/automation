@@ -1,6 +1,6 @@
 /* XB Performance Hub: Items and brands, for every sales channel (#292 rows 85 and 86).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js and hub_shopify.js. tests/test_hub_brands.py runs
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js, hub_shopify.js and hub_fees.js. tests/test_hub_brands.py runs
  * it with Node on made-up data. Pure: no network, no DOM, no clock.
  *
  * With SiteGiant's figures (XBHubMarketplace.shared), every channel comes from the one set of rows that Top sellers
@@ -25,10 +25,10 @@
  */
 (function (root, factory) {
   "use strict";
-  var node = typeof module === "object" && module.exports, api = node ? factory(require("./hub_metrics.js"), require("./hub_shopify.js")) : factory(root.XBHubMetrics, root.XBHubShopify);
+  var node = typeof module === "object" && module.exports, api = node ? factory(require("./hub_metrics.js"), require("./hub_shopify.js"), require("./hub_fees.js")) : factory(root.XBHubMetrics, root.XBHubShopify, root.XBHubFees);
   if (node) module.exports = api;
   else root.XBHubBrands = api;
-})(typeof self !== "undefined" ? self : this, function (HM, HS) {
+})(typeof self !== "undefined" ? self : this, function (HM, HS, FE) {
   "use strict";
   var ALL = "all", BOTH = "marketplace", ESALES = "esales";
   var NO_BRAND = "Brand missing in AutoCount", PLACEHOLDERS = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];     // AutoCount's own, and the weekly file's for a sale without an invoice yet
@@ -64,7 +64,10 @@
 
   // ---- One record for an item, a brand, a channel, an order or a total. null = this channel has no such figure.
   var FEES = ["commission", "payment", "programme", "shipping", "affiliate", "other"];
-  var DIFFERENCE = "shopify_difference", MAYBE = ["price", "returns", "discounts", DIFFERENCE].concat(FEES, ["fees"]), COUNTS = ["units", "net", "cost", "noCost", "back", "notBack"];
+  var DIFFERENCE = "shopify_difference", MAYBE = ["price", "returns", "discounts", DIFFERENCE].concat(FEES, ["fresh", "fees"]), COUNTS = ["units", "net", "cost", "noCost", "back", "notBack"];
+  // A fee as a column: [key, its name]. fresh = all fees of an order that SiteGiant has no payout of: AutoCount has them in one figure.
+  function feeColumn(k) { return [k, FE.KINDS[k].name]; }
+  var FEE_COLUMNS = FEES.concat(["fresh"]).map(feeColumn);
   function rec(more) {
     var t = { gift: false };
     COUNTS.forEach(function (k) { t[k] = 0; });
@@ -109,6 +112,7 @@
       if (of(HS.ORDER_FIELD)) { t.from = of(HS.ORDER_FIELD) - 1; t[DIFFERENCE] = m.sales; t.noCost = of(HS.NO_COST_FIELD) ? m.sales : 0; return t; }
       if (market && one) {
         ["price", "returns", "discounts"].concat(FEES, ["back"]).forEach(function (k) { t[k] = of(k); });
+        if (t.commission === null) { t.fresh = t.other; t.other = null; }     // the shared rows keep AutoCount's one figure under "other"
         t.notBack = of("not_back"); t.noCost = of("no_cost") ? m.sales : 0;
       } else {
         // The file keeps a return inside gross and discount; here it stands on its own. The tills have no discount lines.
@@ -332,8 +336,8 @@
   function monthOf(o) { return o.platform + " of " + HM.monthLabel(o.day.slice(0, 7)); }
   // What the margin leaves out: the sentence in bold, then the rest.
   function ads(f) {
-    return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders" + (f.shared ? "; Programme here is the fee on each order" : "") + ". Finance's net margin takes all of them off, so it is lower."]
-      : ["Before ads and campaign packages.", "Finance's net margin takes those off too, so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
+    return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders" + (f.shared ? ", so it is not in the " + FE.KINDS.programme.name.toLowerCase() : "") + ". All of these come off in " + FE.COST_FILE.margin + ", so it is lower."]
+      : ["Before ads and campaign packages.", "Those come off too in " + FE.COST_FILE.margin + ", so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
   }
   // How old SiteGiant's figures are, and the list of goods received back that goes with them. When that list is too old, the weekly tool says so.
   function age(f) {
@@ -407,7 +411,7 @@
     else out.brands_by_channel = v.parts.map(function (p) { return { channel: p.label, brands: p.brands.map(function (b) { return Object.assign({ brand: b.brand }, line(b)); }), total: line(p.total) }; });
     var said = rows.slice(0, cap).map(function (i) {
       var o = margins({ item_code: i.code, description: i.description, brand: i.brand, units: i.units, net_sale_sgd: sgd(i.net), cost_sgd: i.without ? NO : sgd(i.cost) }, i);
-      MAYBE.forEach(function (k) { if (k !== "fees" && i[k]) o[k + "_sgd"] = sgd(i[k]); });
+      MAYBE.forEach(function (k) { if (k !== "fees" && i[k]) o[(FE.KINDS[k] ? FE.KINDS[k].name.toLowerCase().replace(/ /g, "_") : k) + "_sgd"] = sgd(i[k]); });
       if (i.notBack) o.returned_not_seen_back_in_stock = i.notBack;
       if (partCost(i)) o.sales_without_cost_sgd = sgd(i.noCost);
       o.net_sale_by_channel_sgd = named(i.by);
@@ -457,8 +461,8 @@
       '<tr class="total"><td>All brands</td>' + ps.map(function (p) { return num(ui, p.total.net, money(p.total.net)); }).join("") + num(ui, t.total.net, money(t.total.net)) + "</tr></tbody></table></div></div>";
   }
   // Items: one row for each item, every step from price to margin. [key, title, kind, kept on a phone]
-  var COLUMNS = [["code", "Item", "item", 1], ["units", "Units", "units", 1], ["price", "Price"], ["returns", "Returns"], ["discounts", "Discounts"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale", "", 1], ["cost", "Cost"], ["margin", "Margin before fees", "pct"], ["commission", "Commission"], ["payment", "Payment"],
-    ["programme", "Programme"], ["shipping", "Shipping"], ["affiliate", "Affiliate"], ["other", "Other"], ["fees", "All fees"], ["profitAfterFees", "Profit", "", 1], ["marginAfterFees", "Margin after fees", "pct", 1]];
+  var COLUMNS = [["code", "Item", "item", 1], ["units", "Units", "units", 1], ["price", "Price"], ["returns", "Returns"], ["discounts", "Discounts"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale", "", 1], ["cost", "Cost"], ["margin", "Margin before fees", "pct"]]
+    .concat(FEE_COLUMNS, [["fees", "All fees"], ["profitAfterFees", "Profit", "", 1], ["marginAfterFees", "Margin after fees", "pct", 1]]);
   // A figure that no channel here has gets no column. Where nothing has fees, the margin after them is the one before.
   function itemColumns(v) {
     var market = v.parts.some(function (p) { return p.marketplace; });
@@ -486,8 +490,8 @@
   // A row across the whole table that stays in view when the table scrolls sideways. Excel leaves it out (class empty).
   function wide(n, html, cls) { return '<tr class="opened' + (cls || "") + '"><td colspan="' + n + '" class="empty"><div class="inrow">' + html + "</div></td></tr>"; }
   function table(key, title, cls) { return '<div class="scroll"><table class="in ' + (cls || "") + '" data-dressed data-noexport data-tkey="' + key + '"' + (title ? ' aria-label="' + title + '"' : "") + ">"; }
-  var STEPS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale", "", 1], ["commission", "Commission"], ["payment", "Payment"], ["programme", "Programme"], ["shipping", "Shipping"], ["affiliate", "Affiliate"], ["other", "Other"], ["fees", "All fees", "", 1],
-    ["cost", "Cost"], ["profitAfterFees", "Profit", "", 1], ["margin", "Margin before fees", "pct"], ["marginAfterFees", "Margin after fees", "pct", 1]];
+  var STEPS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale", "", 1]]
+    .concat(FEE_COLUMNS, [["fees", "All fees", "", 1], ["cost", "Cost"], ["profitAfterFees", "Profit", "", 1], ["margin", "Margin before fees", "pct"], ["marginAfterFees", "Margin after fees", "pct", 1]]);
   function minus(t, k) { return k === "cost" && t.cost ? Object.assign({}, t, { cost: -t.cost }) : t; }      // the cost is taken off here, as every other step
   function steps(cols, ui) {
     var list = STEPS.filter(function (s) { return cols.some(function (c) { return c.sum[s[0]] !== null || (s[0] === "cost" && c.sum.without); }); });
@@ -534,14 +538,14 @@
   /* fileParts(rows, shared, { codes: the items in the table, or null for all, from, to, keep, picked }) -> what goes into the
    * Excel file with a table of Top sellers or Items and brands: { notes: the lines under its total, orders: the orders behind
    * its items, one row for an item of an order (of a document, off Shopee and Lazada), as a table for XBHubTables.sheet, or null }. */
-  var ORDER_COLUMNS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale"], ["commission", "Commission"], ["payment", "Payment"], ["programme", "Programme"], ["shipping", "Shipping"], ["affiliate", "Affiliate"], ["other", "Other"],
-    ["fees", "All fees"], ["cost", "Cost"], ["profitAfterFees", "Profit"], ["marginAfterFees", "Margin after fees", "pct"]];
+  var ORDER_COLUMNS = [["units", "Units", "units"], ["price", "Price"], ["discounts", "Discounts"], ["returns", "Returns"], [DIFFERENCE, "Shopify difference"], ["net", "Net sale"]]
+    .concat(FEE_COLUMNS, [["fees", "All fees"], ["cost", "Cost"], ["profitAfterFees", "Profit"], ["marginAfterFees", "Margin after fees", "pct"]]);
   function fileParts(r, sh, o) {
     var want = null, notes = lines(facts(r, sh, o));
     if (o.codes) { want = {}; o.codes.forEach(function (c) { want[keyOf(c)] = 1; }); }
     var wanted = function (x) { return want ? want[x.key] === 1 : !(r.shared && placeholder(x)); }, list = behind(r).filter(function (x) { return x.day >= o.from && x.day <= o.to && o.keep(x) && wanted(x); });
     if (!list.length) return { notes: notes, orders: null };
-    var cols = ORDER_COLUMNS.filter(function (c) { return c[0] !== DIFFERENCE || list.some(function (x) { return x[DIFFERENCE] !== null; }); });
+    var cols = ORDER_COLUMNS.filter(function (c) { return (c[0] !== DIFFERENCE && c[0] !== "fresh") || list.some(function (x) { return x[c[0]] !== null; }); });
     var figures = function (t) { return cols.map(function (c) { var h = shown(t, c[0], c[2]); return h === NO_COST ? "No cost" : h; }); }, sum = finish(list.reduce(add, rec()), true);
     list = list.map(function (x) { return finish(Object.assign({}, x), true); }).sort(function (a, b) { return b.day - a.day; });
     return { notes: notes, orders: { name: "Orders", notes: gaps(r, o, wanted),
@@ -627,8 +631,7 @@
       line("Bundles and vouchers", of(function (g) { return g.discounts; }), many ? BUNDLE[o.split] || o.split : "SiteGiant");
       line("Returns", of(function (g) { return g.returns; }), !many ? "SiteGiant" : o.split === "item unknown" ? BUNDLE[o.split] : "The returned item");
       line("Net sale", of(net), "SiteGiant", "key");
-      line("Commission", fee("commission"), split); line("Payment", fee("payment"), split); line("Programme", fee("programme"), split);
-      line("Shipping", fee("shipping"), many ? "Per piece, our split" : "SiteGiant"); line("Affiliate", fee("affiliate"), many ? OURS : "SiteGiant"); line("Other", fee("other"), many ? OURS : "SiteGiant");
+      FEES.forEach(function (k) { line(FE.KINDS[k].name, fee(k), !many ? "SiteGiant" : k === "shipping" ? "Per piece, our split" : k === "affiliate" || k === "other" ? OURS : split); });
       line("Payout", of(function (g) { return net(g) - fees(g); }), o.notInPayout ? "SiteGiant's payout is " + HM.formatCents(o.payout) : "SiteGiant's payout", "key");
     }
     book("Without GST");

@@ -1,0 +1,12 @@
+[
+  ["year", "month", "channel", "cost", "amount", "final", "complete_to", "source", "note"],
+  ["2026", "9", "Shopee", "Shopee ads", "120.50", "yes", "2026-09-30", "cost file", ""],
+  ["2026", "9", "Shopee", "Shopee campaign packages", "0", "yes", "2026-09-30", "cost file", ""],
+  ["2026", "9", "Lazada", "Lazada's programme fee", "80.00", "yes", "2026-09-30", "cost file", ""],
+  ["", "", "", "", "", "", "", "", ""],
+  ["2026", "10", "Shopee", "Shopee ads", "90.00", "no", "2026-10-25", "cost file", "Made-up reason: one top-up is not matched yet."],
+  ["2026", "10", "Shopee", "Shopee campaign packages", "1,200.00", "yes", "2026-10-31", "cost file", ""],
+  ["2026", "10", "Lazada", "Lazada's programme fee", "45.00", "yes", "2026-10-31", "cost file", ""],
+  ["2026", "11", "Shopee", "Shopee ads", "10.00", "no", "", "cost file", "Made-up reason: the month still runs."],
+  ["2026", "11", "Shopee", "Shopee campaign packages", "0.00", "no", "", "cost file", "Made-up reason: the month still runs."]
+]
