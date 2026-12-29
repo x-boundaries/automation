@@ -30,7 +30,7 @@ COLS = """{ id: "m", label: "Sales by month", axis: C.money, items: "Jan Feb Mar
   none: i === 3 ? "No figure" : "", part: i === 11, segs: [{ v: (i === 6 ? -20 : 100 + i) * 100000, c: "shopee" }, { v: i === 6 ? 0 : 1000000, c: "lazada" }] })) }"""
 
 # Forty-seven months over two books: the names must not touch, the first year has no room for its name, one line stands between the books.
-LONG = """{ id: "l", label: "Every month", axis: C.money, items: Array.from({ length: 47 }, (_, i) => { const m = (i + 1) % 12; return { key: "k" + i, name: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m], under: m === 0 ? String(2023 + (i + 1) / 12) : "", cut: i === 42, tip: ["S$1"], figure: "S$1", segs: [{ v: i === 41 ? 200 : 100 + i, c: i < 42 ? "old" : "mg" }] }; }) }"""
+LONG = """{ id: "l", label: "Every month", axis: C.money, items: Array.from({ length: 47 }, (_, i) => { const m = (i + 1) % 12; return { key: "k" + i, name: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m], under: String(2023 + Math.floor((i + 1) / 12)), cut: i === 42, tip: ["S$1"], figure: "S$1", segs: [{ v: i === 41 ? 200 : 100 + i, c: i < 42 ? "old" : "mg" }] }; }) }"""
 
 
 def js(code):
@@ -136,6 +136,66 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
 </script>"""
 
 
+# Every newest month there can be, for periods from a half year to six years: twelve charts of each length, under each other.
+SPANS = (6, 12, 24, 47, 72)
+ENDS = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --surface: #fff; --ink: #111; --muted: #555; --line: #ddd; --line-strong: #888; --accent: #00f; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => {
+  const C = window.XBCharts, out = window.__xbt_result = { charts: [] }, view = document.getElementById("view"), names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
+  const ends = []; for (const long of __SPANS__) for (let e = 0; e < 12; e++) ends.push([long, 2026 * 12 + e]);
+  view.innerHTML = ends.map(([long, end]) => C.columns({ id: long + "-" + end, label: "x", axis: C.money, items: Array.from({ length: long }, (_, i) => { const at = end - long + 1 + i; return { key: String(at), name: names[at % 12], under: String(Math.floor(at / 12)), tip: ["S$1"], figure: "S$1", segs: [{ v: 100, c: "mg" }] }; }) })).join("");
+  const seen = (box, q) => [...box.querySelectorAll(q)].filter((e) => e.textContent && getComputedStyle(e).visibility === "visible" && e.getClientRects().length).map((e) => { const r = document.createRange(); r.selectNodeContents(e); const b = r.getBoundingClientRect(); return { month: +e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1], text: e.textContent, left: b.left, right: b.right }; });
+  out.charts = ends.map(([long, end]) => { const box = view.querySelector('[data-xbc="' + long + "-" + end + '"]'); return { long, end, names: seen(box, ".xbc-short"), years: seen(box, ".xbc-under") }; });
+  out.wide = document.documentElement.scrollWidth - innerWidth; window.__xbt_done = true;
+})();
+</script>"""
+
+
+class NamesAndYears(unittest.TestCase):
+    WIDTHS = (375, 768, 1024, 1280)
+
+    @classmethod
+    def setUpClass(cls):
+        page = ENDS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__SPANS__", json.dumps(SPANS))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cls.r = {w: run_chrome(page, tmp, [(str(w), w, 700)], str(w))[0]["result"] for w in cls.WIDTHS}
+
+    def charts(self):
+        for width, r in self.r.items():
+            self.assertEqual(len(r["charts"]), 12 * len(SPANS))
+            for c in r["charts"]:
+                yield "%d px, %d months to %d-%02d" % (width, c["long"], c["end"] // 12, c["end"] % 12 + 1), c
+
+    def test_a_year_stands_under_a_name_of_that_year_whichever_month_is_the_newest(self):
+        for say, c in self.charts():
+            shown = {n["month"] for n in c["names"]}
+            for y in c["years"]:
+                self.assertIn(y["month"], shown, say + ": " + y["text"] + " stands under no name")
+                self.assertEqual(y["text"], str(y["month"] // 12), say)
+
+    def test_every_name_can_be_read_with_its_year(self):
+        # A reader takes the year under the name, or else the one before it: that is the right one for every name that is shown.
+        for say, c in self.charts():
+            years = {y["month"]: y["text"] for y in c["years"]}
+            self.assertEqual(c["names"][-1]["month"], c["end"], say + ": the newest keeps its name")
+            for n in c["names"]:
+                before = [m for m in years if m <= n["month"]]
+                self.assertTrue(before, say + ": " + n["text"] + " has no year")
+                self.assertEqual(years[max(before)], str(n["month"] // 12), say + ": " + n["text"])
+
+    def test_no_name_and_no_year_touches_another(self):
+        for say, c in self.charts():
+            for what in ("names", "years"):
+                for a, b in zip(c[what], c[what][1:]):
+                    self.assertGreaterEqual(b["left"], a["right"] + 3, say + ": " + a["text"] + " and " + b["text"])
+            for y in c["years"]:
+                for n in c["names"]:
+                    if n["month"] != y["month"]:
+                        self.assertTrue(n["right"] + 1 <= y["left"] or n["left"] >= y["right"] + 1, say + ": " + y["text"] + " reaches under " + n["text"])
+        self.assertEqual({w: r["wide"] for w, r in self.r.items()}, {w: 0 for w in self.WIDTHS})
+
+
 class OnAPage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -227,7 +287,7 @@ class OnAPage(unittest.TestCase):
                     self.assertGreaterEqual(b["left"], a["right"] + 3, where + ": " + a["text"] + " and " + b["text"])
                 self.assertGreaterEqual(len(v[what]), least, where)
             self.assertEqual(v["names"][-1]["text"], "Dec", where + ": the newest keeps its name")
-            self.assertEqual([y["text"] for y in v["years"]], ["2024", "2025", "2026"], where)
+            self.assertEqual([y["text"] for y in v["years"]], ["2023", "2024", "2025", "2026"], where)
             self.assertAlmostEqual(v["cut"]["left"], v["before"]["right"], delta=2, msg=where + ": the line stands between the two")
             self.assertNotEqual(v["shades"][0], v["shades"][1], where)
             self.assertEqual(len({round(n["top"]) for n in v["names"]}), 1, where + ": the names stand on one line, with a year under them or not")

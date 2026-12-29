@@ -48,8 +48,8 @@ button.xbc-m { cursor: pointer; }
 .xbc-mark { border-left: 2px solid var(--ink); margin-left: -1px; } .xbc-mark.pace { border-left-style: dotted; }
 
 /* Bars that stand up. A column shows its figure when it is wide enough for it (a container query on the column itself). */
-.xbc-cols { position: relative; --high: 190px; --top: 22px; padding: var(--top) 8px 0 52px; }
-.xbc-grid { position: absolute; left: 52px; right: 8px; top: var(--top); height: var(--high); }
+.xbc-cols { position: relative; --high: 190px; --top: 22px; padding: var(--top) 14px 0 52px; }          /* 14px: half of a year under the newest bar */
+.xbc-grid { position: absolute; left: 52px; right: 14px; top: var(--top); height: var(--high); }
 .xbc-grid i { position: absolute; left: 0; right: 0; border-bottom: 1px solid var(--line); } .xbc-grid i.base { border-color: var(--line-strong); }
 .xbc-grid span { position: absolute; right: calc(100% + 8px); bottom: -.75em; line-height: 1.5; font-size: .76rem; color: var(--muted); white-space: nowrap; }
 .xbc-slots { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
@@ -62,13 +62,16 @@ button.xbc-m { cursor: pointer; }
 .xbc-plot .up + .up { border-bottom: 2px solid var(--surface); } .xbc-plot .down + .down { border-top: 2px solid var(--surface); }
 .xbc-cap { position: absolute; left: 50%; transform: translateX(-50%); margin-bottom: 3px; padding: 0 2px; background: var(--surface); font-size: .76rem; font-weight: 600; line-height: 1.3; white-space: nowrap; }
 .xbc-none + .xbc-cap { font-weight: 400; color: var(--muted); }
-.xbc-short, .xbc-under { display: flex; justify-content: center; padding: 5px 0 3px; font-size: .76rem; line-height: 1.4; color: var(--muted); white-space: nowrap; }
+.xbc-short, .xbc-under { visibility: hidden; display: flex; justify-content: center; padding: 5px 0 3px; font-size: .76rem; line-height: 1.4; color: var(--muted); white-space: nowrap; }
 .xbc-under { min-height: calc(1.4em + 3px); padding: 0 0 3px; font-weight: 600; }
 .xbc-cut { position: absolute; left: -1px; top: 0; height: var(--high); border-left: 2px solid var(--ink); }          /* the change from one book to the next */
 @container (max-width: 57px) { .xbc-cap:not(.keep) { display: none; } .xbc-col:last-child .xbc-cap { left: auto; right: 0; transform: none; } }
-@container (max-width: 29px) { .xbc-short.even { visibility: hidden; } }        /* every second name, so that the newest keeps its own */
-@container (max-width: 14px) { .xbc-short.four, .xbc-cap.near { visibility: hidden; } }
-@container (max-width: 7px) { .xbc-short.six { visibility: hidden; } }
+/* Every name, every second, fourth or twelfth: there are 34px for each that is shown, so two years beside each other never touch. */
+@container (width >= 34px) { .xbc-col .n1 { visibility: visible; } }
+@container (17px <= width < 34px) { .xbc-col .n2 { visibility: visible; } }
+@container (8.5px <= width < 17px) { .xbc-col .n4 { visibility: visible; } }
+@container (width < 8.5px) { .xbc-col .n12 { visibility: visible; } }
+@container (max-width: 14px) { .xbc-cap.near { visibility: hidden; } }
 
 .xbc-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .85rem; }
 .xbc-legend > span { display: inline-flex; align-items: center; gap: 7px; }

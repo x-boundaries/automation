@@ -34,6 +34,9 @@
 .sc-line input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--accent); outline-offset: -9px; }
 .sc-line input:focus-visible::-moz-range-thumb { outline: 2px solid var(--accent); outline-offset: -9px; }
 
+/* A tile is never narrower than its amount: the tiles share a row while they fit, and a long amount takes a row of its own. */
+.sc .sc-tiles { display: flex; flex-wrap: wrap; }
+.sc-tiles > .calm-kpi { flex: 1 1 130px; min-width: auto; max-width: 100%; }
 .sc-tiles .v.none { font-weight: 400; color: var(--muted); }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .sc-chip { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 4px 12px; border: 1px solid var(--line-strong); border-radius: 999px; background: transparent; color: var(--ink); font: inherit; font-size: .88rem; cursor: pointer; }

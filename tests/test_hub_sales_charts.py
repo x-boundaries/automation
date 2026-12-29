@@ -68,7 +68,9 @@ class Period(unittest.TestCase):
 
 PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --surface: #fff; --sunk: #eee; --ink: #111; --muted: #555; --line: #ddd; --line-strong: #888; --accent: #00f; --accent-soft: #eef; --navy: #003; --on-navy: #fff; --on-navy-muted: #ccd;
   --action: #333; --on-action: #fff; --ok: #060; --ok-soft: #dfd; --warn: #850; --warn-soft: #fec; --crit: #b00; --crit-soft: #fdd; --font-body: Arial, sans-serif; --radius: 10px; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; } button { font: inherit; } .scroll { overflow-x: auto; } td { white-space: nowrap; }
-.calm-kpis { display: grid; gap: 10px; } .calm-kpi { display: grid; }
+/* The tiles as the page has them. */
+.calm-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 10px; } .calm-kpi { border: 1px solid var(--line); padding: 10px 12px; display: grid; gap: 2px; align-content: start; min-width: 0; } .calm-kpi .v { font-size: 1.45rem; font-weight: 600; line-height: 1.2; white-space: nowrap; }
+@media (max-width: 640px) { .calm-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } } @media (max-width: 380px) { .calm-kpi .v { font-size: 1.25rem; } }
 __CSS__</style><div id="view"></div><script>__JS__</script><script>
 (async () => {
   const HM = window.XBHubMetrics, out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 20)), errors = [], F = __DATA__;
@@ -87,14 +89,22 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const table = (id) => all('[data-tkey="sales-' + id + '"] tr').map((r) => [...r.cells].filter((c) => c.getClientRects().length).map((c) => c.textContent.replace(/\\s+/g, " ").trim()));
     const tiles = () => Object.fromEntries(all("[data-sc-tile]").map((t) => [t.getAttribute("data-sc-tile"), [...t.children].map((c) => c.textContent.replace(/\\s+/g, " ").trim())])), tips = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-said > *")].map((e) => e.textContent)]));
     const bars = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-bar")].map((b) => [b.style.getPropertyValue("--c").trim(), b.className.includes("part"), Math.round(box(b).height * 10) / 10])]));
+    const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; if (l.value !== ym) throw new Error("the list of the " + end + " month does not offer " + ym); l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
     const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all(".note").map(text);
     S.mount(view);
     const truth = (ym, keys) => { const p = HM.monthPeriod(model, ym); return HM.totals(model, p.from, p.to, keys || HM.groupOptions(model)).sales; };
-    out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money(feed.months.find((m) => m.month === ym).platforms[p].sales)])),
+    out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money((feed.months.find((m) => m.month === ym) || { platforms: { [p]: { sales: 0 } } }).platforms[p].sales)])),
       tiles: Object.fromEntries(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles.map((t) => [t.key, t.cents])), after: HM.formatPct(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles[3].pctOfSales) }]));
 
-    show("home"); out.first = { lines: lines(), say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
-      line: view.querySelector('[data-xbc-key="sales-home|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
+__STEPS__
+  } catch (e) { out.error = String(e.stack || e); }
+  out.errors = errors; window.__xbt_done = true;
+})();
+</script>"""
+
+
+STEPS = r"""    show("home"); out.first = { lines: lines(), say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), how: text($("details")) + " " + $("details").textContent, own: $("table").hasAttribute("data-own-period"), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
+      line: view.querySelector('[data-xbc-key="sales-home|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
     out.sizes = { handles: all("[data-sc-end]").map((h) => box(h).height), buttons: all(".sc-chip, [data-sc-last], [data-xbc-view]").map((b) => box(b).height), thumbs: (() => { const l = box($(".sc-line")), h = all("[data-sc-end]"); return h.map((e) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max, l.top + 22); return x && x.getAttribute("data-sc-end"); }); })() };
     // The table and the chart hold the same, and both follow a channel that is pressed.
     await press('[data-xbc-view="sales-home|table"]'); out.asTable = { table: table("home"), charts: all(".sc-charts").length, seen: getComputedStyle($(".scroll td")).visibility }; await press('[data-xbc-view="sales-home|chart"]');
@@ -105,7 +115,6 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     await press('[data-xbc-key="sales-home|2026-07"]'); out.oldMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.noMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.closed = all("[data-sc-month]").length;
     // The period: buttons, lists and handles are one thing, on every chart, and it stays.
     await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("home"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes() };
-    const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
     await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { lines: lines(), say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
     const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("home").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
     out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
@@ -118,18 +127,68 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     s.platform = "Lazada"; show("market"); out.lazada = { table: table("market"), chips: all(".sc-chip").length }; s.platform = "all";
     s.compare = false; out.alone = ["home", "summary", "trend", "market", "stores", "history"].map((id) => { show(id); return tiles().month.length; }); s.compare = true;
     s.channels = ["mg", "jbm"]; show("summary"); out.shops = { name: text($(".sc-head span")), table: table("summary"), tips: tips("sales-summary") }; s.channels = ["shopify"]; show("summary"); out.shopify = { table: table("summary"), tips: tips("sales-summary"), chips: all(".sc-chip").length }; s.channels = [];
+    s.compare = false; show("trend"); out.noCompare = table("trend")[0]; s.compare = true; s.channels = ["mg"]; show("home"); out.filtered = { name: text($(".sc-head span")), table: table("home") }; s.channels = [];
     show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores");
     show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
     // The old book is still on its way, then failed, then in.
     s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
     // Only one month: its bar still stands.
     await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-home"), tiles: tiles() };
-    await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines();
-    feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };
-  } catch (e) { out.error = String(e.stack || e); }
-  out.errors = errors; window.__xbt_done = true;
-})();
-</script>"""
+    await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); await pick("to", "2026-08"); out.endOfBook = [all(".xbc-legend span").map(text), all(".xbc-cut").length]; await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines();
+    feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };"""
+
+# The second book: it starts late, in a month the old book has too, has a month whole and one that runs, large amounts and a loss.
+SECOND = r"""    const keys = () => all(".xbc-legend span").map(text), cuts = () => all(".xbc-cut").map((e) => e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1]);
+    const tight = () => all(".calm-kpi .v, .xbc-val, .xbc-cap").filter((e) => e.getClientRects().length).map((e) => { const q = document.createRange(); q.selectNodeContents(e); const t = q.getBoundingClientRect(), k = e.closest(".calm-kpi"), o = k ? box(k) : { left: 0, right: innerWidth }; return [e.textContent, Math.round(t.left - o.left), Math.round(o.right - t.right)]; });
+    // Every month there is, with large amounts and a loss.
+    show("home"); await press('[data-sc-last="all"]'); out.all = { say: say(), tiles: tiles(), tight: tight(), wide: document.documentElement.scrollWidth - innerWidth, cuts: cuts(), keys: keys(), row: table("home").find((r) => r[0].includes("Oct 2026")),
+      years: all(".xbc-under").filter((e) => e.textContent && getComputedStyle(e).visibility === "visible").map((e) => [e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1], e.textContent]), names: all(".xbc-short").filter((e) => getComputedStyle(e).visibility === "visible").map((e) => e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1]) };
+    // A reason is the one of the channel that stands alone, whatever has become of the old book.
+    out.why = {}; await pick("from", "2024-02");
+    for (const state of ["in", "loading", "failed"]) {
+      s.old = state === "in" ? old : null; s.oldState = state;
+      for (const c of ["", "mg", "shopify", "shopee", "other"]) { S.refresh(); if (c) await press('[data-sc-only="home|' + c + '"]'); const t = tips("sales-home"); out.why[state + " " + c] = { gap: t["2025-03"], held: t["2025-04"], notes: notes() }; if (c) await press('[data-sc-only="home|' + c + '"]'); }
+      s.channels = ["mg", "shopify"]; show("summary"); out.why[state + " mg+shopify"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() };
+      s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() }; s.channels = []; show("home");
+    }
+    s.old = old; s.oldState = "in"; show("history"); out.history = { row: table("history").find((r) => r[0].includes("Oct 2026")), cuts: cuts() };
+    // The handles in the middle of the line: one is pushed over the other and stops there; the line between them moves with it.
+    show("home"); await pick("from", "2024-01"); await pick("to", "2025-01"); const move = (end, v) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const l = $(".sc-line").style, on = box($(".sc-ticks .on")), all_ = box($(".sc-ticks")); return [+h.value, say(), Math.round((on.left - all_.left) / all_.width * 46), Math.round((on.right - all_.left) / all_.width * 46)]; };
+    out.push = [move("to", 30), move("from", 40), move("from", 5), move("to", 2)];
+    S.refresh(); await pick("to", "2025-03"); await pick("from", "2025-02"); out.inside = { cuts: cuts(), keys: keys() };
+    // What a month is compared with.
+    show("trend", "market", "stores"); await pick("to", "2026-11"); await pick("from", "2026-11"); const month = (id) => view.querySelector('[data-sales="' + id + '"] [data-sc-tile="month"]').lastElementChild.textContent.replace(/\s+/g, " ").trim();
+    out.against = { market: month("market"), stores: month("stores") }; await press('[data-sc-only="trend|jbm"]'); out.noSales = { table: table("trend"), tips: tips("sales-margin")["2026-11"], bars: bars("sales-margin")["2026-11"], keys: [...view.querySelectorAll('[data-sales="trend"] .xbc-legend span')].map(text) }; await press('[data-sc-only="trend|jbm"]');
+    show("home"); await pick("from", "2026-10"); await pick("to", "2026-10"); out.against.first = month("home"); await pick("to", "2026-12"); show("market"); out.market = [tips("sales-market")["2026-12"], month("market")]; s.platform = "Lazada"; show("market"); out.market.push(tips("sales-market")["2026-12"][2]); s.platform = "all";"""
+HUGE = 1667189611                                         # cents: S$16,671,896.11
+
+
+def second_book():
+    days = dict(MAIN["item_days"], data_from="2026-10-12", data_to="2026-12-10", as_of_local="2026-12-10T19:00:00", unallocated=[])
+    sale = lambda day, channel, cents: [day, channel, 0, 1, cents, 0, cents, 100, 0, 0, 0, 0, 0 if channel == 4 else None]  # noqa: E731
+    days["rows"] = [sale(1, 0, 3000), sale(1, 1, 5000), sale(1, 2, 700), sale(1, 3, 900), sale(1, 4, 400), sale(25, 0, 6000), sale(25, 1, 8000), sale(25, 2, 1000), sale(25, 4, 500), sale(52, 2, 435), sale(52, 4, -HUGE)]
+    figure = lambda dollars: {"orders": 1, "sales": dollars, "discounts": 0, "cost": 0.5, "profit_before_fees": dollars - 0.5, "fees": 0, "profit_after_fees": dollars - 0.5}  # noqa: E731
+    wait = {p: {"state": "provisional", "reason": "x", "reasons": ["x"]} for p in ("Shopee", "Lazada")}
+    feed = {"schema": "xb.ac2.sales_margin_feed", "version": 1, "as_of_local": "x", "data_from": "2026-10-12", "platforms": ["Shopee", "Lazada"], "months": [
+        {"month": m, "label": m, "status": wait, "platforms": {p: figure(v) for p, v in two.items()}, "whole": dict(figure(sum(two.values())), cost=0.5 * len(two), profit_before_fees=sum(two.values()) - 0.5 * len(two), profit_after_fees=sum(two.values()) - 0.5 * len(two), orders=len(two)),
+         "fee_items": [], "discount_items": [], "held_orders": {}, "unallocated": {}, "brands": [], "items": []} for m, two in (("2026-10", {"Shopee": 20, "Lazada": 10}), ("2026-11", {"Shopee": 40, "Lazada": 20}))]}
+    months = [m for m in ("%d-%02d" % (y, k) for y in range(2023, 2027) for k in range(1, 13)) if "2023-02" <= m <= "2026-10" and m != "2025-03"]
+    ones, sales = [1] * len(months), [HUGE / 100] * len(months)
+    years = [{"year": y, "months": n, "sold": n, "subtotal": round(n * HUGE) / 100, "cost": 0} for y, n in ((y, sum(m[:4] == y for m in months)) for y in ("2023", "2024", "2025", "2026"))]
+    old = dict(old_book(), months=months, gaps=["2025-03"], partial_months=[], first_month=months[0], last_month=months[-1], ac2_from_month="2026-11", columns={"item": [0] * len(months), "month": list(range(len(months))), "sold": ones, "subtotal": sales, "cost": [0] * len(months)}, month_subtotal=sales, month_cost=[0] * len(months), month_units=ones, year_totals=years)
+    stores = {"views": STORES["views"], "months": [{"month": m, "views": {n: {"sales": v, "units": 1} for n, v in row.items()}} for m, row in (("2026-10", {"mg_pos": 7, "shopify": 50, "marketplace": 30}), ("2026-11", {"mg_pos": 10, "shopify": 80, "marketplace": 60}), ("2026-12", {"mg_pos": 4.35, "shopify": 0, "marketplace": 0}))]}
+    return {"days": days, "feed": feed, "old": old, "stores": stores}
+
+
+def pages(steps, data, sizes):
+    read = lambda *p: "\n".join(x.read_text(encoding="utf-8") for x in p)  # noqa: E731
+    page = PAGE.replace("__CSS__", read(SHARED / "xb_look.css", SHARED / "xb_charts.css", HUB / "hub_sales_charts.css")).replace("__JS__", read(HUB / "hub_metrics.js", SHARED / "xb_columns.js", SHARED / "xb_charts.js", MODULE)).replace("__STEPS__", steps).replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        got = {name: run_chrome(page, tmp, [(name, width, 800)], name)[0]["result"] for name, width in sizes}
+    for where, r in got.items():
+        if r.get("error") or r.get("errors"):
+            raise AssertionError(where + ": " + str(r.get("error") or r["errors"]))
+    return got
 
 
 class OnAPage(unittest.TestCase):
@@ -137,14 +196,7 @@ class OnAPage(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        read = lambda *p: "\n".join(x.read_text(encoding="utf-8") for x in p)  # noqa: E731
-        data = json.dumps({"days": MAIN["item_days"], "feed": MAIN["feed"], "old": old_book(), "stores": STORES}).replace("</", "<\\/")
-        page = PAGE.replace("__CSS__", read(SHARED / "xb_look.css", SHARED / "xb_charts.css", HUB / "hub_sales_charts.css")).replace("__JS__", read(HUB / "hub_metrics.js", SHARED / "xb_columns.js", SHARED / "xb_charts.js", MODULE)).replace("__DATA__", data)
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            cls.r = {name: run_chrome(page, tmp, [(name, width, 800)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375))}
-        for where, r in cls.r.items():
-            if r.get("error") or r.get("errors"):
-                raise AssertionError(where + ": " + str(r.get("error") or r["errors"]))
+        cls.r = pages(STEPS, {"days": MAIN["item_days"], "feed": MAIN["feed"], "old": old_book(), "stores": STORES}, (("computer", 1280), ("phone", 375)))
         cls.c = cls.r["computer"]
 
     @staticmethod
@@ -337,6 +389,90 @@ class OnAPage(unittest.TestCase):
             self.assertEqual(r["sizes"]["thumbs"], ["from", "to"], where + ": each handle takes its own press")
         self.assertGreaterEqual(min(self.r["phone"]["sizes"]["buttons"]), 44)
         self.assertEqual((self.c["first"]["cut"], self.c["first"]["line"]), (1, 1), "one line, right after the last month of the old book")
+
+    def test_what_the_page_says_reaches_the_note_the_file_and_the_store(self):
+        f = self.c["first"]
+        self.assertIn("Jul 2026 is only partly in the old book.", f["notes"])
+        self.assertIn("A note of the page.", f["how"], "the page's own notes stand under How")
+        self.assertTrue(f["own"], "the Excel file is named after the chart's period, not after the page's month")
+        self.assertEqual(self.c["stores"]["tiles"]["month"][2].split(" against ")[1], "S$100.00, 1 to 10 Oct 2026")
+
+    def test_home_stays_on_all_channels_when_another_page_has_one_picked(self):
+        self.assertEqual(self.c["filtered"], {"name": "All channels \u00b7 S$ without GST", "table": self.c["in"]})
+
+    def test_no_comparison_takes_the_month_before_out_of_the_table_of_trend(self):
+        self.assertEqual(self.c["noCompare"], [h for h in self.c["trend"]["table"][0] if h not in ("Month before", "Change")])
+
+    def test_the_line_after_the_old_book_is_named_when_it_is_drawn(self):
+        self.assertEqual(self.c["endOfBook"], [["Shops only, old book", "The old book ends here", "Only partly in the old book", "No figure"], 1])
+
+
+class AnotherBook(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.r = pages(SECOND, second_book(), (("computer", 1280), ("laptop", 1024), ("tablet", 768), ("phone", 375), ("small phone", 320)))
+        cls.c = cls.r["computer"]
+
+    def test_a_tile_holds_an_amount_of_any_length(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["all"]["wide"], 0, where)
+            self.assertEqual([r["all"]["tiles"][k][1] for k in ("month", "period", "old")], ["-S$16,671,891.76", "-S$16,671,636.76", "S$716,891,532.73"], where)
+            for text, left, right in r["all"]["tight"]:
+                self.assertTrue(left >= 8 and right >= 8 if "." in text else right >= 0, where + ": " + text + " has " + str((left, right)) + " px beside it")
+
+    def test_every_year_stands_under_a_month_of_that_year(self):
+        for where, r in self.r.items():
+            self.assertEqual([y for _, y in r["all"]["years"]], ["2023", "2024", "2025", "2026"], where)
+            for month, year in r["all"]["years"]:
+                self.assertEqual(month[:4], year, where)
+                self.assertIn(month, r["all"]["names"], where)
+
+    def test_a_reason_is_the_one_of_the_channel_it_stands_at(self):
+        w = self.c["why"]
+        together, online, wholesale = "The old book has the MG and JBM shops together only.", "Online sales before Oct 2026 are not in the Hub.", "Wholesale sales before Oct 2026 are not in the Hub."
+        gap, states = "The old book has no report for this month.", {"loading": "The old book is still loading.", "failed": "The old book could not be loaded."}
+        for state in ("in", "loading", "failed"):
+            for channel, why in (("shopify", online), ("shopee", online), ("other", wholesale)):
+                got = w[state + " " + channel]
+                self.assertEqual((got["gap"][2], got["held"][2]), (why, why), state + ", " + channel)
+            for channel in ("mg", "mg+shopify"):
+                got = w[state + " " + channel]
+                self.assertEqual((got["gap"][2], got["held"][2]), (gap if state == "in" else together, together), state + ", " + channel)
+            for channel in ("mg", "shopify", "shopee", "other", "mg+shopify"):
+                self.assertFalse(any("old book" in n for n in w[state + " " + channel]["notes"]), state + ", " + channel + ": no note on a book it is never in")
+            for channel in ("", "mg+jbm"):
+                got = w[state + " " + channel]
+                self.assertEqual(got["gap"][2], gap if state == "in" else states[state], state + ", " + channel)
+                self.assertTrue(any("old book" in n for n in got["notes"]), state + ", " + channel)
+
+    def test_the_line_between_the_books_stands_where_the_old_book_ends(self):
+        self.assertEqual((self.c["all"]["cuts"], "The old book ends here" in self.c["all"]["keys"]), (["2026-10"], True))
+        self.assertEqual(self.c["inside"], {"cuts": [], "keys": ["Shops only, old book", "No figure"]}, "a gap in the old book is not its end")
+
+    def test_a_month_in_both_books_is_the_old_books_on_history_only(self):
+        self.assertEqual(self.c["history"], {"row": ["Oct 2026", "-", "-", "-", "S$16,671,896.11"], "cuts": ["2026-11"]})
+        self.assertEqual((self.c["all"]["row"][0], self.c["all"]["row"][-2:]), ("12 to 31 Oct 2026", ["S$100.00", "-"]))
+
+    def test_a_handle_stops_at_the_other_one_and_the_line_between_them_moves(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["push"], [[30, "Jan 24 - Aug 25, 20 months", 11, 30], [30, "Aug 25, 1 month", 30, 30], [5, "Jul 23 - Aug 25, 26 months", 5, 30], [5, "Jul 23, 1 month", 5, 5]], where)
+
+    def test_a_whole_month_is_not_compared_with_one_that_starts_late_or_is_in_the_old_book(self):
+        self.assertEqual(self.c["against"]["market"], "The month before starts late, so not compared")
+        self.assertEqual(self.c["against"]["first"], "The month before is in the old book, so not compared")
+
+    def test_a_month_without_net_sales_has_no_margin(self):
+        n = self.c["noSales"]
+        self.assertEqual((n["table"][1][1], n["table"][1][7]), ("S$0.00", "n/a"))
+        self.assertEqual((n["tips"], n["bars"]), (["No figure", "JBM store, Nov 2026", "There are no net sales to measure it by.", "This is not zero."], []))
+        self.assertEqual(n["keys"], ["No figure"], "the dashed box of the margin is in the legend, though the month has its net sales")
+
+    def test_a_month_without_marketplace_sales_names_the_ones_that_are_shown(self):
+        both, tile, alone = self.c["market"]
+        self.assertEqual((both[2], tile), ("There are no Shopee or Lazada sales in this month yet.",) * 2)
+        self.assertEqual(alone, "There are no Lazada sales in this month yet.")
 
 
 class File(unittest.TestCase):

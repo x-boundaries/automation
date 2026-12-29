@@ -106,18 +106,23 @@
       if (id === "market") {
         var m = d.market.months.filter(function (x) { return x.month === ym; })[0];
         if (m && shown.every(function (x) { return m.platforms[x.name]; })) return put(function (x) { return dollars(m.platforms[x.name].sales); });
-        return none(p ? "There are no Shopee or Lazada sales in this month yet." : ym < d.model.months[0] ? before(d, shown) : "The Hub does not have this month.");
+        return none(p ? "There are no " + shown.map(function (x) { return x.name; }).join(" or ") + " sales in this month yet." : ym < d.model.months[0] ? before(d, shown) : "The Hub does not have this month.");
       }
       // History keeps the rule of its own table: a month of the old book is the old book's.
       if (p && !(id === "history" && i >= 0)) return put(function (x) { return x.platform ? platforms(d, ym)[x.platform] : HM.totals(d.model, p.from, p.to, x.groups).sales; });
-      var both = ["mg", "jbm"].every(function (k) { return shown.some(function (x) { return x.key === k; }); });
-      if (i >= 0 && both) { r.kind = "old"; r.label = HM.monthLabel(ym); r.partial = d.old.partial.indexOf(ym) >= 0; r.late = false; r.total = d.old.monthSales[i]; return r; }
-      if (i >= 0) return none(shown.some(function (x) { return x.key === "mg" || x.key === "jbm"; }) ? "The old book has the MG and JBM shops together only." : before(d, shown));
+      if (i >= 0 && inOld(shown) === "yes") { r.kind = "old"; r.label = HM.monthLabel(ym); r.partial = d.old.partial.indexOf(ym) >= 0; r.late = false; r.total = d.old.monthSales[i]; return r; }
+      // The channel first: what has become of the old book is no reason for one that was never in it.
+      if (ym < d.model.months[0] && inOld(shown) === "no") return none(before(d, shown));
       if (d.old && d.old.gaps.indexOf(ym) >= 0) return none("The old book has no report for this month.");
+      if (ym < d.model.months[0] && inOld(shown) === "together" && (i >= 0 || !d.old)) return none("The old book has the MG and JBM shops together only.");
       if (ym < d.model.months[0] && d.oldState === "loading") return none("The old book is still loading.");
       if (ym < d.model.months[0] && d.oldState === "failed") return none("The old book could not be loaded.");
       return none("The Hub does not have this month.");
     }
+    // Whether the old book has a figure for these parts: "yes" with both shops among them, "together" with one of the two, else "no".
+    function inOld(shown) { var n = shown.filter(function (x) { return x.key === "mg" || x.key === "jbm"; }).length; return n === 2 ? "yes" : n ? "together" : "no"; }
+    // The last month the old book has in a chart: on History all of its own, elsewhere those before the Hub's first month.
+    function oldEnd(id, d) { return d.old ? d.old.months.filter(function (ym) { return id === "history" || ym < d.model.months[0]; }).pop() || "" : ""; }
     // The old book has neither online nor wholesale sales.
     function before(d, shown) {
       var other = shown.some(function (x) { return x.key === "other"; }), online = shown.some(function (x) { return x.key !== "mg" && x.key !== "jbm" && x.key !== "other"; });
@@ -161,6 +166,7 @@
     function change(v, r) {
       var said = function (then, ch, label) { return env.arrow(ch) + ' <span class="muted">against ' + env.money(then) + ", " + esc(env.dates(label)) + "</span>"; };
       if (r.kind === "none" || !env.compare() && v.id !== "home" && v.id !== "history") return "";   // these two have no "No comparison" to pick
+      var b = month(v.id, v.d, add(r.month, -1), v.shown);
       // The same days of the month before are known for a channel, not for Shopee or Lazada alone.
       if (r.kind === "new" && sales(v.id) && v.shown.filter(function (x) { return x.platform; }).length !== 1) {
         var ns = tiles(v, r.month).tiles[0];
@@ -169,11 +175,11 @@
         var c = HM.storeCompare(v.d.storesModel, v.d.stores.views, r.month), s = c && c.rows.filter(function (x) { return x.name === v.pick; })[0];
         if (s && s.then !== null) return said(s.then, s.change, c.before);
       } else {
-        var b = month(v.id, v.d, add(r.month, -1), v.shown);
         if (r.partial) return esc(r.kind === "old" ? "Only partly in the old book, so not compared" : "Still running, so not compared with a whole month");
         if (b.kind === r.kind && !b.partial && !b.late) return said(b.total, b.total > 0 ? (r.total - b.total) / b.total : null, b.label);
       }
-      return esc("No month before it to compare with");
+      if (b.kind === "old" && r.kind === "new") return esc("The month before is in the old book, so not compared");
+      return esc(b.late ? "The month before starts late, so not compared" : b.partial ? "The month before is only partly in the old book, so not compared" : "No month before it to compare with");
     }
     function tilesHtml(v) {
       var r = v.rows[v.rows.length - 1], run = v.now.filter(function (x) { return x.partial || x.late; });
@@ -228,10 +234,10 @@
     // ---- The charts. A mark opens its month; what its tip says is in the table too.
     function said(v, r) { return (r.kind === "old" ? OLD_NAME : v.name) + ", " + r.label + (r.partial ? r.kind === "old" ? ", only partly in the old book" : ", still running" : ""); }
     function columns(v, id, label, axis, f) {
-      var n = v.rows.length, jan = v.rows.findIndex(function (r, i) { return i && r.month.slice(5) === "01"; }), change = v.old.length ? v.old[v.old.length - 1].month : "";
+      var end = v.old.length ? oldEnd(v.id, v.d) : "";
       return XC.columns({ id: id, label: label, axis: axis, items: v.rows.map(function (r, i) {
         var x = f(r);
-        return { key: r.month, name: SHORT[+r.month.slice(5) - 1], under: r.month.slice(5) === "01" || (!i && (jan < 0 || jan > n * 0.15)) ? r.month.slice(0, 4) : "", cut: !!change && i > 0 && v.rows[i - 1].month === change && r.month > change,
+        return { key: r.month, name: SHORT[+r.month.slice(5) - 1], under: r.month.slice(0, 4), cut: i > 0 && v.rows[i - 1].month === end,
           part: r.partial, open: open[v.id] === r.month, tip: x.tip, none: x.none, segs: x.segs, figure: x.figure };
       }) });
     }
@@ -256,20 +262,21 @@
         return { tip: tip.concat(v.shown.length > 1 ? v.shown.map(function (x) { return x.name + " " + env.money(r.values[x.key]); }) : []), figure: XC.money(r.total), segs: v.shown.map(function (x) { return { v: r.values[x.key], c: x.colour }; }) };
       });
     }
+    function noMargin(r) { return r.kind !== "new" || r.tile.margin_after_fees.pctOfSales === null; }
     function marginChart(v) {
       return columns(v, "sales-margin", "Margin after fees, % of net sales", function (n) { return Math.round(n * 100) + "%"; }, function (r) {
         var m = r.kind === "new" ? r.tile.margin_after_fees : null;
-        if (!m || m.pctOfSales === null) return { none: "No figure", tip: ["No figure", v.name + ", " + r.label, m ? "There are no net sales to measure it by." : r.kind === "old" ? "The margin of the old book is on the History page." : r.why, NOT_ZERO] };
+        if (noMargin(r)) return { none: "No figure", tip: ["No figure", v.name + ", " + r.label, m ? "There are no net sales to measure it by." : r.kind === "old" ? "The margin of the old book is on the History page." : r.why, NOT_ZERO] };
         return { tip: [HM.formatPct(m.pctOfSales), "Margin after fees, " + said(v, r), env.money(m.cents) + " of " + env.money(r.total)], figure: HM.formatPct(m.pctOfSales, 1), segs: [{ v: m.pctOfSales, c: v.shown.length === 1 ? v.shown[0].colour : "rest" }] };
       });
     }
     function legend(v) {
       var run = v.now.filter(function (r) { return r.partial; })[0], items = [];
       if (v.old.length) items.push({ c: "old", text: OLD_NAME });
-      if (v.old.length && v.now.length) items.push({ look: "line", text: "The old book ends here" });
+      if (v.old.length && v.p.to > oldEnd(v.id, v.d)) items.push({ look: "line", text: "The old book ends here" });
       if (run) items.push({ look: "part", c: "rest", text: run.label + ", still running" });
       if (v.old.some(function (r) { return r.partial; })) items.push({ look: "part", c: "old", text: "Only partly in the old book" });
-      if (v.rows.some(function (r) { return r.kind === "none"; })) items.push({ look: "none", text: "No figure" });
+      if (v.rows.some(function (r) { return r.kind === "none" || v.id === "trend" && noMargin(r); })) items.push({ look: "none", text: "No figure" });
       return items.length ? XC.legend(items) : "";
     }
     // The month that was pressed: its channels beside each other.
@@ -288,7 +295,7 @@
       if (v.p.from < first && online) out.push(before(v.d, v.shown));
       if (part.length) out.push(part.map(function (r) { return r.label; }).join(", ") + (part.length > 1 ? " are" : " is") + " only partly in the old book.");
       run.forEach(function (r) { out.push(HM.monthLabel(r.month) + " still runs: it counts " + r.label + "."); });
-      if (sales(v.id) && v.p.from < first && v.d.oldState !== "in") out.push(v.d.oldState === "loading" ? "The old book is still loading: its months show by themselves when it is in." : "The old book could not be loaded. " + (v.d.oldNote || ""));
+      if (sales(v.id) && inOld(v.shown) === "yes" && v.p.from < first && v.d.oldState !== "in") out.push(v.d.oldState === "loading" ? "The old book is still loading: its months show by themselves when it is in." : "The old book could not be loaded. " + (v.d.oldNote || ""));
       return out;
     }
     function how(v) {
