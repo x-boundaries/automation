@@ -230,6 +230,7 @@ class OnAPage(unittest.TestCase):
             self.assertEqual([y["text"] for y in v["years"]], ["2024", "2025", "2026"], where)
             self.assertAlmostEqual(v["cut"]["left"], v["before"]["right"], delta=2, msg=where + ": the line stands between the two")
             self.assertNotEqual(v["shades"][0], v["shades"][1], where)
+            self.assertEqual(len({round(n["top"]) for n in v["names"]}), 1, where + ": the names stand on one line, with a year under them or not")
 
     def test_the_keyboard_goes_from_mark_to_mark_and_keeps_its_place(self):
         for where, r in self.r.items():

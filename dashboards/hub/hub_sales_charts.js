@@ -10,7 +10,8 @@
  *   together, nothing else. They have their own colour, column and total, and are never added to nor compared with the other months.
  *   A month without a figure says so with its reason, and every total says how many months it holds.
  * make(env) -> { html(id), mount(root), refresh(), period }. env: { HM, XC, esc, how(notes), money(cents), arrow(change), dates(text), hold(draw), storage(),
- *   data() -> { model, feed (parseMarginFeed), market (the feed's own shape), stores, old (parseAc1Money or null), oldState: "in" | "loading" |
+ *   data() -> { model, feed (parseMarginFeed), market (the feed's own shape), stores and storesModel (the store
+ *   rows, and the model they agree with), old (parseAc1Money or null), oldState: "in" | "loading" |
  *   "failed", oldNote }, channels(), platform(), month(), compare(), notes(id, months, channels), more() -> { button, cls } }.
  * Tests: tests/test_hub_sales_charts.py.
  */
@@ -105,19 +106,23 @@
       if (id === "market") {
         var m = d.market.months.filter(function (x) { return x.month === ym; })[0];
         if (m && shown.every(function (x) { return m.platforms[x.name]; })) return put(function (x) { return dollars(m.platforms[x.name].sales); });
-        return none(p ? "There are no Shopee or Lazada sales in this month yet." : ym < d.model.months[0] ? before(d) : "The Hub does not have this month.");
+        return none(p ? "There are no Shopee or Lazada sales in this month yet." : ym < d.model.months[0] ? before(d, shown) : "The Hub does not have this month.");
       }
       // History keeps the rule of its own table: a month of the old book is the old book's.
       if (p && !(id === "history" && i >= 0)) return put(function (x) { return x.platform ? platforms(d, ym)[x.platform] : HM.totals(d.model, p.from, p.to, x.groups).sales; });
       var both = ["mg", "jbm"].every(function (k) { return shown.some(function (x) { return x.key === k; }); });
       if (i >= 0 && both) { r.kind = "old"; r.label = HM.monthLabel(ym); r.partial = d.old.partial.indexOf(ym) >= 0; r.late = false; r.total = d.old.monthSales[i]; return r; }
-      if (i >= 0) return none(shown.some(function (x) { return x.key === "mg" || x.key === "jbm"; }) ? "The old book has the MG and JBM shops together only." : before(d));
+      if (i >= 0) return none(shown.some(function (x) { return x.key === "mg" || x.key === "jbm"; }) ? "The old book has the MG and JBM shops together only." : before(d, shown));
       if (d.old && d.old.gaps.indexOf(ym) >= 0) return none("The old book has no report for this month.");
       if (ym < d.model.months[0] && d.oldState === "loading") return none("The old book is still loading.");
-      if (ym < d.model.months[0] && d.oldState === "failed") return none("The old book could not be loaded. " + (d.oldNote || ""));
+      if (ym < d.model.months[0] && d.oldState === "failed") return none("The old book could not be loaded.");
       return none("The Hub does not have this month.");
     }
-    function before(d) { return "Online sales before " + HM.monthLabel(d.model.months[0]) + " are not in the Hub."; }
+    // The old book has neither online nor wholesale sales.
+    function before(d, shown) {
+      var other = shown.some(function (x) { return x.key === "other"; }), online = shown.some(function (x) { return x.key !== "mg" && x.key !== "jbm" && x.key !== "other"; });
+      return (online ? other ? "Online and wholesale" : "Online" : "Wholesale") + " sales before " + HM.monthLabel(d.model.months[0]) + " are not in the Hub.";
+    }
 
     // ---- One chart with its period: what every piece below draws from.
     function look(id) {
@@ -136,14 +141,16 @@
     function tiles(v, ym) { return HM.homeTiles(v.d.model, v.d.feed, { month: ym, channels: v.groups }); }
 
     // ---- The period control
+    // Where the two handles stand on the line of n steps, and the middle between them: each one takes the presses of its own side.
+    function stand(a, b, n) { return "--a:" + a / (n || 1) * 100 + "%;--b:" + b / (n || 1) * 100 + "%;--m:" + (a + b) / 2 / (n || 1); }
     function control(p) {
       var d = env.data(), all = list(d.old && d.oldState === "in" && d.old.firstMonth < d.model.months[0] ? d.old.firstMonth : p.from < d.model.months[0] ? p.from : d.model.months[0], endOf(d)), n = all.length - 1, a = all.indexOf(p.from), b = all.indexOf(p.to);
       var part = function (i) { return n ? +(i / n * 100).toFixed(2) + "%" : "0%"; };
-      var handle = function (k, i, label) { return '<input type="range" min="0" max="' + n + '" step="1" value="' + i + '" data-sc-end="' + k + '" aria-label="' + label + '" aria-valuetext="' + HM.monthLabel(all[i]) + '"' + (k === "from" && a === b && a > 0 ? ' class="top"' : "") + (n ? "" : " disabled") + ">"; };
+      var handle = function (k, i, label) { return '<input type="range" min="0" max="' + n + '" step="1" value="' + i + '" data-sc-end="' + k + '" aria-label="' + label + '" aria-valuetext="' + HM.monthLabel(all[i]) + '"' + (n ? "" : " disabled") + ">"; };
       var select = function (k, now, label, may) { return '<label class="ctl">' + label + '<select data-sc-list="' + k + '">' + all.filter(may).reverse().map(function (ym) { return '<option value="' + ym + '"' + (ym === now ? " selected" : "") + ">" + HM.monthLabel(ym) + "</option>"; }).join("") + "</select></label>"; };
       return '<div class="sc-period" role="group" aria-label="Period of the sales charts" data-sc-first="' + all[0] + '"><div class="sc-top"><p class="sc-words" role="status"><b data-sc-words>' + words(p) + "</b> <span data-sc-count>" + count(b - a + 1) + "</span></p>" +
         '<div class="seg" role="group" aria-label="Last months">' + CHOICES.map(function (c) { return '<button type="button" data-sc-last="' + c[0] + '" title="' + c[2] + '" aria-pressed="' + (p.last === c[0]) + '">' + c[1] + "</button>"; }).join("") + "</div></div>" +
-        '<div class="sc-line" style="--a:' + part(a) + ";--b:" + part(b) + '"><span class="sc-ticks" aria-hidden="true"><i class="on"></i>' + all.map(function (ym, i) { return '<i style="left:' + part(i) + '"' + (ym.slice(5) === "01" ? ' class="year"' : "") + "></i>"; }).join("") + "</span>" + handle("from", a, "First month") + handle("to", b, "Last month") + "</div>" +
+        '<div class="sc-line" style="' + stand(a, b, n) + '"><span class="sc-ticks" aria-hidden="true"><i class="on"></i>' + all.map(function (ym, i) { return '<i style="left:' + part(i) + '"' + (ym.slice(5) === "01" ? ' class="year"' : "") + "></i>"; }).join("") + "</span>" + handle("from", a, "First month") + handle("to", b, "Last month") + "</div>" +
         '<div class="sc-lists">' + select("from", p.from, "First month", function (ym) { return ym <= p.to; }) + select("to", p.to, "Last month", function (ym) { return ym >= p.from; }) + "</div></div>";
     }
     function endOf(d) { var last = d.model.months[d.model.months.length - 1]; return d.old && d.old.lastMonth > last ? d.old.lastMonth : last; }
@@ -153,13 +160,13 @@
     // The change of a month: the pages' own for the picked channels, else two whole months of the same book.
     function change(v, r) {
       var said = function (then, ch, label) { return env.arrow(ch) + ' <span class="muted">against ' + env.money(then) + ", " + esc(env.dates(label)) + "</span>"; };
-      if (r.kind === "none") return "";
+      if (r.kind === "none" || !env.compare() && v.id !== "home" && v.id !== "history") return "";   // these two have no "No comparison" to pick
       // The same days of the month before are known for a channel, not for Shopee or Lazada alone.
       if (r.kind === "new" && sales(v.id) && v.shown.filter(function (x) { return x.platform; }).length !== 1) {
         var ns = tiles(v, r.month).tiles[0];
         if (ns.prior) return said(ns.prior.thenCents, ns.change, ns.prior.label);
       } else if (r.kind === "new" && v.id === "stores") {
-        var c = HM.storeCompare(v.d.model, v.d.stores.views, r.month), s = c && c.rows.filter(function (x) { return x.name === v.pick; })[0];
+        var c = HM.storeCompare(v.d.storesModel, v.d.stores.views, r.month), s = c && c.rows.filter(function (x) { return x.name === v.pick; })[0];
         if (s && s.then !== null) return said(s.then, s.change, c.before);
       } else {
         var b = month(v.id, v.d, add(r.month, -1), v.shown);
@@ -263,8 +270,9 @@
     function title(v) { return { home: "Net sales by month", summary: "Net sales by month", trend: "Net sales and margin by month", market: "Shopee and Lazada sales by month", stores: "Store sales by month", history: "MG and JBM by month, both books" }[v.id]; }
     function notes(v) {
       var first = v.d.model.months[0], online = sales(v.id) && v.shown.some(function (x) { return x.key !== "mg" && x.key !== "jbm"; }), run = v.now.filter(function (r) { return r.partial; }), part = v.old.filter(function (r) { return r.partial; }), out = [];
+      if (v.id === "trend") out.push("Platform fees are marketplace fees only: other channels' fees are not in AutoCount.");
       if (v.old.length) out.push("The months up to " + HM.monthLabel(v.old[v.old.length - 1].month) + " come from the old book: the MG and JBM shops only, without GST. They are never added to the later months, nor compared with them.");
-      if (v.p.from < first && online) out.push(before(v.d));
+      if (v.p.from < first && online) out.push(before(v.d, v.shown));
       if (part.length) out.push(part.map(function (r) { return r.label; }).join(", ") + (part.length > 1 ? " are" : " is") + " only partly in the old book.");
       run.forEach(function (r) { out.push(HM.monthLabel(r.month) + " still runs: it counts " + r.label + "."); });
       if (sales(v.id) && v.p.from < first && v.d.oldState !== "in") out.push(v.d.oldState === "loading" ? "The old book is still loading: its months show by themselves when it is in." : "The old book could not be loaded. " + (v.d.oldNote || ""));
@@ -281,7 +289,7 @@
     }
 
     function html(id) {
-      var v = look(id), key = "sales-" + id, chart = XC.view(key) === "chart", bar = (id === "trend" ? env.more().button : "") + XC.viewSwitch(key);
+      var v = look(id), key = "sales-" + id, chart = XC.view(key) === "chart", bar = (id === "trend" && !chart ? env.more().button : "") + XC.viewSwitch(key);
       if (!v.all.length) return "";
       if (id === "trend") v.now.forEach(function (r) { r.home = tiles(v, r.month); r.tile = {}; r.home.tiles.forEach(function (t) { r.tile[t.key] = t; }); });
       return '<div class="sc" data-sales="' + id + '"><div class="sc-head"><h2>' + esc(title(v)) + '</h2><span class="small muted">' + esc(v.name) + " \u00b7 S$ without GST</span></div>" + (id === "market" ? '<p class="sc-same">' + esc(words(v.p) + ", the period picked above.") + "</p>" : control(v.p)) +
@@ -309,12 +317,12 @@
       root.addEventListener("input", function (e) {
         var h = near(e, "[data-sc-end]");
         if (!h) return;
-        var box = h.closest(".sc-period"), v = ends(box), n = +h.max || 1;
+        var box = h.closest(".sc-period"), v = ends(box);
         if (v[0] > v[1]) { h.value = h.getAttribute("data-sc-end") === "from" ? v[1] : v[0]; v = ends(box); }
         var p = { from: add(box.getAttribute("data-sc-first"), v[0]), to: add(box.getAttribute("data-sc-first"), v[1]) };
         h.setAttribute("aria-valuetext", HM.monthLabel(h.getAttribute("data-sc-end") === "from" ? p.from : p.to));
         box.querySelector("[data-sc-words]").textContent = words(p); box.querySelector("[data-sc-count]").textContent = count(v[1] - v[0] + 1);
-        box.querySelector(".sc-line").style.cssText = "--a:" + v[0] / n * 100 + "%;--b:" + v[1] / n * 100 + "%";
+        box.querySelector(".sc-line").style.cssText = stand(v[0], v[1], +h.max);
       });
       root.addEventListener("change", function (e) {
         var h = near(e, "[data-sc-end]"), s = near(e, "[data-sc-list]"), p = per.get();

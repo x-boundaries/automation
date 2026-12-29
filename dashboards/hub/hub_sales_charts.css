@@ -22,7 +22,10 @@
 .sc-ticks i { position: absolute; top: 4px; height: 5px; border-left: 1px solid var(--line-strong); } .sc-ticks i.year { height: 11px; }
 .sc-ticks i.on { top: -4px; left: var(--a); right: calc(100% - var(--b)); height: 6px; border: 0; background: var(--accent); }
 .sc-line input { position: absolute; inset: 0; width: 100%; height: 44px; margin: 0; padding: 0; border: 0; background: transparent; appearance: none; -webkit-appearance: none; pointer-events: none; }
-.sc-line input.top { z-index: 1; }
+/* Each handle has its own side of the middle between the two, so a finger never takes the wrong one, however close they stand. */
+.sc-line { --mid: calc(22px + (100% - 44px) * var(--m)); }
+.sc-line [data-sc-end="from"] { clip-path: inset(0 calc(100% - var(--mid)) 0 0); }
+.sc-line [data-sc-end="to"] { clip-path: inset(0 0 0 var(--mid)); }
 .sc-line input::-webkit-slider-runnable-track { height: 44px; background: transparent; }
 .sc-line input::-moz-range-track { height: 44px; background: transparent; }
 .sc-line input::-webkit-slider-thumb { -webkit-appearance: none; box-sizing: border-box; width: 44px; height: 44px; border: 12px solid transparent; border-radius: 50%; background: var(--accent) content-box; background-clip: padding-box; pointer-events: auto; cursor: grab; }

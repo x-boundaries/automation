@@ -79,7 +79,7 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const model = HM.parseItemDays(F.days), feed = HM.parseMarginFeed(F.feed), old = HM.parseAc1Money(F.old), s = { channels: [], platform: "all", compare: true, old, oldState: "in", held: 0 };
     const esc = (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), money = (c) => (c < 0 ? "-" : "") + "S$" + HM.formatCents(Math.abs(c));
     const S = window.XBHubSalesCharts.make({ HM, XC: window.XBCharts, esc, money, how: (n) => '<details><summary>How</summary>' + esc(n.join(" ")) + "</details>", arrow: (c) => c === null ? "no %" : (c > 0 ? "up " : "down ") + HM.formatPct(Math.abs(c)),
-      dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
+      dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, storesModel: model, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
       month: () => "2026-11", compare: () => s.compare, notes: () => ["A note of the page."], more: () => ({ button: '<button type="button">More columns</button>', cls: " more-on" }) });
     const show = (...ids) => { view.innerHTML = ids.map((id) => '<section>' + S.html(id) + "</section>").join(""); }, box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
     const $ = (q) => { const e = view.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, all = (q) => [...view.querySelectorAll(q)], text = (e) => e.innerText.replace(/\\s+/g, " ").trim(), press = async (q) => { $(q).click(); await tick(); };
@@ -108,12 +108,15 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
     await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
     const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("home").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
-    out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; out.top = $('[data-sc-end="from"]').className;
+    out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
+    out.grab = [grab()]; await pick("from", "2026-10"); $(".sc-line").scrollIntoView({ block: "center" }); out.grab.push(grab()); await pick("from", "2026-11");
     show("trend", "market"); out.other = { say: say(), same: text($(".sc-same")), controls: all(".sc-period").length };
     await press('[data-sc-last="6"]'); out.trend = { table: table("trend"), tips: tips("sales-margin"), bars: bars("sales-margin"), sales: bars("sales-trend"), axes: all('[data-sales="trend"] .xbc-grid').map((g) => [...g.children].map(text)), status: all('[data-tkey="sales-trend"] .pill').map((e) => e.textContent), scroll: $('[data-tkey="sales-trend"]').parentElement.className };
+    out.more = [all('[data-sales="trend"] .tbar button').map(text)]; await press('[data-xbc-view="sales-trend|table"]'); out.more.push(all('[data-sales="trend"] .tbar button').map(text)); await press('[data-xbc-view="sales-trend|chart"]');
     out.market = { table: table("market"), tiles: [...view.querySelectorAll('[data-sales="market"] [data-sc-tile]')].map(text), tips: tips("sales-market") };
     await press('[data-sc-only="trend|esales"]'); out.trendOne = { table: table("trend"), bars: bars("sales-trend"), other: table("market").length }; await press('[data-sc-only="trend|esales"]');
     s.platform = "Lazada"; show("market"); out.lazada = { table: table("market"), chips: all(".sc-chip").length }; s.platform = "all";
+    s.compare = false; out.alone = ["home", "summary", "trend", "market", "stores", "history"].map((id) => { show(id); return tiles().month.length; }); s.compare = true;
     s.channels = ["mg", "jbm"]; show("summary"); out.shops = { name: text($(".sc-head span")), table: table("summary"), tips: tips("sales-summary") }; s.channels = ["shopify"]; show("summary"); out.shopify = { table: table("summary"), tips: tips("sales-summary"), chips: all(".sc-chip").length }; s.channels = [];
     show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores");
     show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
@@ -181,7 +184,8 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(f["tiles"]["old"], ["Jun 26 - Nov 26, shops only, old book", "S$900.00", "2 of 6 months. Never added to the others."])
         self.assertEqual(f["tiles"]["period"], ["Jun 26 - Nov 26, All channels", f["table"][7][7], "2 of 6 months have a figure", "Counts 1 to 10 Nov 2026"])
         self.assertTrue(any("the MG and JBM shops only, without GST" in n for n in f["notes"]))
-        self.assertIn("Online sales before Oct 2026 are not in the Hub.", f["notes"])
+        self.assertIn("Online and wholesale sales before Oct 2026 are not in the Hub.", f["notes"])
+        self.assertEqual(self.c["only other"]["tips"]["2026-06"][2], "Wholesale sales before Oct 2026 are not in the Hub.")
         self.assertEqual(self.c["oldMonth"], "Jul 2026, shops only, old book S$300.00 in the MG and JBM shops together. The old book does not have them apart.")
 
     def test_a_running_month_is_striped_and_says_its_last_day(self):
@@ -243,9 +247,12 @@ class OnAPage(unittest.TestCase):
     def test_the_handles_say_the_month_while_they_move_and_never_pass_each_other(self):
         moving, last, say, rows = self.c["slide"]
         self.assertEqual(moving, ["Feb 26 - Nov 26, 10 months", 11, "Nov 2026", 6], "the charts wait until it is let go")
-        self.assertEqual(last[:3], ["Nov 26 - Nov 26, 1 month", 11, "Nov 2026"] if last[0].startswith("Nov 26 -") else ["Nov 26, 1 month", 11, "Nov 2026"])
+        self.assertEqual(last[:3], ["Nov 26, 1 month", 11, "Nov 2026"])
         self.assertEqual((say, rows), ("Nov 26, 1 month", 3))
-        self.assertEqual(self.c["top"], "top", "with both on the last month the first one can still be taken back")
+
+    def test_handles_close_together_each_take_their_own_press(self):
+        for where, r in self.r.items():
+            self.assertEqual(r["grab"], [["from", "to"]] * 2, where + ": both on one month, and one month apart")
 
     def test_one_period_for_every_chart(self):
         for r in self.r.values():
@@ -264,6 +271,7 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(self.cents(t["table"][7][1]), self.cents(t["table"][1][1]) + self.cents(t["table"][2][1]))
         self.assertTrue(t["status"] and all("provisional" in x for x in t["status"]))
         self.assertEqual(t["scroll"], "scroll cx more-on xbc-away")
+        self.assertEqual(self.c["more"], [["Chart", "Table"], ["More columns", "Chart", "Table"]], "the button for more columns stands only over the table")
         one = self.c["trendOne"]
         self.assertEqual([c for c, _, _ in one["bars"]["2026-10"]], ["var(--xbc-shopee)", "var(--xbc-lazada)"])
         self.assertEqual([one["table"][1][1], one["table"][2][1]], [self.c["truth"][m]["groups"]["esales"] for m in ("2026-11", "2026-10")])
@@ -288,6 +296,9 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(h[0], s["table"][0])
         self.assertEqual([r[1:] for r in h[1:]], [r[1:] for r in s["table"][1:]])
 
+    def test_no_comparison_on_the_pages_with_that_filter(self):
+        self.assertEqual(self.c["alone"], [3, 2, 2, 2, 2, 3], "Home and History have no such filter")
+
     def test_one_store_at_a_time_without_a_new_total(self):
         self.assertEqual(self.c["stores"]["pressed"], ["MG store (till)"])
         self.assertEqual([r[:2] for r in self.c["stores"]["table"][:3]], [["Month", "Sales"], ["1 to 10 Nov 2026", "S$1.00"], ["Oct 2026", "S$10.50"]])
@@ -297,7 +308,8 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(self.c["loading"]["tips"]["2026-06"][2], "The old book is still loading.")
         self.assertTrue(any("show by themselves" in n for n in self.c["loading"]["notes"]))
         self.assertNotIn("old", self.c["loading"]["tiles"])
-        self.assertEqual(self.c["failed"]["tips"]["2026-06"][2], "The old book could not be loaded. Reference: MADE-UP.")
+        self.assertEqual(self.c["failed"]["tips"]["2026-06"][2], "The old book could not be loaded.")
+        self.assertIn("The old book could not be loaded. Reference: MADE-UP.", self.c["failed"]["notes"])
         self.assertEqual(self.c["in"], self.c["first"]["table"])
 
     def test_one_month_alone_still_has_its_bar(self):
