@@ -320,7 +320,8 @@ class SameNumberTests(WholeRunCase):
         self.addCleanup(setattr, self.bills, "pdfs", pdfs)
         self.bills.pdfs = {path: pdf for path, pdf in pdfs.items() if path != "/v1/invoices/TOKEN9/pdf"}
         (shot,) = self.bills.play(["year", 2027], ["new emails", "first", "corrected"])
-        self.assertEqual(["first"], shot["from"])
+        self.assertEqual(["first", "corrected"], shot["from"], "the filed bill, and a note in the review folder")
+        self.assertIn("SIMBA Needs Review/Needs review - ", shot["files"][1])
         self.assertIn("INBOX", shot["labels"]["corrected"])
         self.assertIn(self.bills.review, shot["labels"]["corrected"])
         self.assertEqual(["needs_review_" + self.bills.tail("corrected")[-3:]], [alert["key"] for alert in shot["alerts"]])
@@ -354,7 +355,8 @@ def second_emails() -> Intake:
     """SIMBA: one bill, and other emails with its invoice number that cannot be filed by themselves."""
     first = INTAKES[0]
     emails = Intake(first.system, first.export, first.daily, first.settings, first.source, first.review, first.waiting, first.label_step)
-    same, corrected, gone = (simba.TRACKER.replace("SYNTHETICTOKEN123", token) for token in ("TOKEN1", "TOKEN9", "TOKEN8"))
+    same, corrected, gone, stranger, unsafe = (simba.TRACKER.replace("SYNTHETICTOKEN123", token)
+                                               for token in ("TOKEN1", "TOKEN9", "TOKEN8", "TOKEN7", "TOKEN6"))
     bill = {"invoice": "S0000000101", "issued": "01-Jan-2027"}
     pdf = b"%PDF-1.7\n" + simba.pdf_text("S0000000101").encode() + b"%%EOF\n"
     for key, mail in {
@@ -378,15 +380,26 @@ def second_emails() -> Intake:
             {"mimeType": "image/png", "filename": "", "body": {"size": 9, "data": "iVBORw0"}}, 11)),
         "forward, calendar text": with_part(simba.forwarded(link=same, **bill), {
             "mimeType": "text/calendar", "filename": "", "body": {"size": 9, "data": "QkVHSU4"}}),
+        # Row 35: nothing is wrong with these emails of SIMBA itself, only with the PDF behind the link.
+        "SIMBA's own, same PDF": simba.direct(link=same, **bill),
+        "SIMBA's own, corrected": simba.direct(link=corrected, **bill),
+        "SIMBA's own, another account": simba.direct(link=stranger, **bill),
+        "SIMBA's own, link is dead": simba.direct(link=gone, **bill),
+        "SIMBA's own, unsafe PDF": simba.direct(link=unsafe, **bill),
     }.items():
         emails.add(key, mail, "/v1/invoices/TOKEN1/pdf", pdf)
-    emails.pdfs["/v1/invoices/TOKEN9/pdf"] = base64.b64encode(pdf + b"corrected").decode("ascii")
+    for token, content in {"TOKEN9": pdf + b"corrected", "TOKEN6": pdf + b"<< /S /JavaScript >>",
+                           "TOKEN7": b"%PDF-1.7\n" + simba.pdf_text("S0000000101", "ZZ0000000003").encode() + b"%%EOF\n"}.items():
+        emails.pdfs[f"/v1/invoices/{token}/pdf"] = base64.b64encode(content).decode("ascii")
     return emails
 
 
+FILED_ALREADY = "A bill with this invoice number is filed already, from another email. Compare the two first."
+
+
 class NotFiledByItselfTests(WholeRunCase):
-    """Row 24: an email with the number of a bill filed from another email, which cannot be filed by itself, is archived
-    only when its PDF is that same bill. Anything else goes to review with an alert."""
+    """Rows 24 and 35: an email with the number of a bill filed from another email, which cannot be filed by itself (or whose
+    PDF fails its check), is archived only when its PDF is that same bill. Anything else goes to review with an alert."""
     emails = second_emails()
     MADE = ["year", 2027]
 
@@ -402,6 +415,7 @@ class NotFiledByItselfTests(WholeRunCase):
         self.assertTrue(alert["accepted"], alert)
         self.assertEqual("needs_review_" + self.emails.tail(key)[-3:], alert["key"])
         self.assertIn(reason, next(line for line in alert["lines"] if line.startswith("Reason: ")))
+        self.assertEqual(reason.startswith("PDF_"), FILED_ALREADY in alert["lines"], alert["lines"])
         if stored:
             self.assertIn("Drive: review copy stored in the review folder", alert["lines"])
             self.assertEqual(["bill", key], shot["from"])
@@ -440,6 +454,29 @@ class NotFiledByItselfTests(WholeRunCase):
                 self.in_review(again, key, reason, None)
                 self.assertEqual(shot["files"], again["files"])
 
+    def test_a_filed_bill_sent_again_with_a_bad_pdf_goes_to_review_as_a_forward_does(self) -> None:
+        # Row 35: SIMBA sends a filed bill again and the PDF fails its check. A PDF that is safe to keep is kept, because its
+        # link may stop working, and the alert and the note say that the bill is filed already.
+        for key, problem, compared, stored in (
+                ("SIMBA's own, another account", "PDF_ACCOUNT_NOT_OURS", "PDF_DIFFERS_FROM_FILED", ".pdf"),
+                ("SIMBA's own, link is dead", "PDF_NOT_AVAILABLE", "PDF_NOT_COMPARED", ".txt"),
+                ("SIMBA's own, unsafe PDF", "PDF_ACTIVE_CONTENT", "PDF_NOT_COMPARED", ".txt")):
+            with self.subTest(key):
+                shot, again = self.after_the_bill(key, key)
+                self.in_review(shot, key, f"{problem}, {compared}", stored)
+                self.in_review(again, key, f"{problem}, {compared}", None)
+                self.assertEqual(shot["files"], again["files"])
+
+    def test_a_filed_bill_sent_again_that_cannot_be_read(self) -> None:
+        # The very same PDF is a copy whatever its text says; another one is kept for a person.
+        cannot_read = ["no PDF can be read", True]
+        _, same = self.emails.play(self.MADE, ["new emails", "bill"], cannot_read, ["new emails", "SIMBA's own, same PDF"])
+        self.quiet(same)
+        self.assertEqual((["bill"], []), (same["from"], same["alerts"]))
+        self.done(self.emails, same, "SIMBA's own, same PDF")
+        _, other = self.emails.play(self.MADE, ["new emails", "bill"], cannot_read, ["new emails", "SIMBA's own, corrected"])
+        self.in_review(other, "SIMBA's own, corrected", "PDF_TEXT_UNREADABLE, PDF_DIFFERS_FROM_FILED", ".pdf")
+
     def test_a_download_that_fails_once_never_archives_the_email(self) -> None:
         (_, shot) = self.emails.play(self.MADE, ["new emails", "bill"], ["fault", {"step": "Download Invoice PDF"}],
                                      ["new emails", "forward, same PDF"])
@@ -448,7 +485,7 @@ class NotFiledByItselfTests(WholeRunCase):
     def test_a_code_step_that_cannot_run_never_archives_another_pdf(self) -> None:
         nodes = json.loads((EXPORTS / self.emails.export).read_text(encoding="utf-8"))["nodes"]
         code = {node["name"] for node in nodes if node["type"] == "n8n-nodes-base.code"}
-        for key in ("forward, corrected", "forward, PDF attached"):
+        for key in ("forward, corrected", "forward, PDF attached", "SIMBA's own, another account"):
             (shot,) = self.after_the_bill(key)
             steps = sorted(set(shot["steps"]) & code)
             self.assertIn("Prepare Drive File", steps)
