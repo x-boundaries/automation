@@ -57,7 +57,7 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `approve` | **person** | tick box: "I checked this bill against the order and what we received" |
 | `approved_check` | **page** | the `check_id` the person saw when ticking |
 | `use_receipts` | **person** | receipt numbers, when the check cannot tell which ones belong to the bill (`GR-000001, GR-000002`; `gr 000001` with a space is fine too) |
-| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
+| `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back: the next check looks at the row again, and only the one after it sends an approved bill to the poster. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
 | `undo` | **person** | tick box: cancel the invoice that the poster made. It works only while `posting` says `POSTED` |
 | `posting`, `posting_note` | workflow | what became of the bill at the poster, and the next step. Empty while `post_approved` is `off` |
 | `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked writes `unticked after <that time> (<row_id>)`: only then can a new tick send the bill again. `left to staff`: `posting` says `BY HAND`. Never change it |
@@ -146,7 +146,7 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 | `BY HAND` | the automation does not post this bill, `posting_note` says why. It stays so while `approve` is ticked, also when the reason goes away | staff key it in AutoCount, unless the row is set aside |
 | `WAITS` | something must be put right in AutoCount first: the goods are not received, the GST on the receipt is wrong, or another open row bills the same receipt | the person who keys receipts |
 | `SENT` | at the poster, no answer yet | nobody |
-| `NOT SENT`, `NOT TAKEN BACK` | the file could not be saved. The next check tries again. `NOT TAKEN BACK`: until then the bill can still be posted | nobody, unless it stays |
+| `NOT SENT`, `NOT TAKEN BACK` | the file could not be saved. The next check tries again. `NOT SENT` also stands for one hour in an approved row that was put back after `set_aside`. `NOT TAKEN BACK`: until then the bill can still be posted | nobody, unless it stays |
 | `DRY RUN` | the poster runs on trial: it says whether it would post, and writes nothing | staff key it, as today |
 | `HELD`: the supplier is not set up or not switched on in the poster, or the bill is dated before the supplier's start date | the poster would post it by itself only if that changes. A bill from before the start date never posts | staff key it, as today |
 | `HELD` for another reason | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
@@ -175,10 +175,18 @@ changes (the check at :50), then tick again. A bill that was stopped does not go
 a quick untick and tick of `approve` between two checks. The proof is the mark in `sent_at`, which names the approval that ended: without
 it a bill that was stopped is not sent again, also when the cell was emptied or Google refused to write the row.
 
+**Before anyone moves or deletes a queue file of a stock bill** (`sb-....json` in `approved/`, `undo/` or `results/`):
+
+1. Untick `approve` and wait for `WITHDRAWN` (the check at :50). A row that says `POSTED`, `CANCELLED`, `WAITS`, `BY HAND` with `left to staff`
+   in `sent_at`, or nothing, keeps its word: there wait until one check has run.
+2. Wait until the poster's own queue folder has the changed file too. Then move or delete, and leave `approve` unticked.
+
+With two files of one name (`SB_QUEUE_TWICE`) the row cannot say `WITHDRAWN`: see [When it stops](#when-it-stops).
+
 **When its file in `approved/` was deleted or moved,** the row goes by its own cells. While it says `SENT`, `HELD`, `DRY RUN` or `NOT SENT`,
 nobody stopped the bill, and the next check sends it once more. With any other word beside a filled `sent_at`, it asks for a new tick.
 
-**Do not empty or type over `posting` and `sent_at`.** The check cannot always write them again:
+**Do not empty or type over `posting` and `sent_at`.** Live steps 10 and L3 protect them. The check cannot always write them again:
 
 - `BY HAND` stands in both cells (`left to staff` in `sent_at`), so emptying one of them sends nothing. Once **both** are empty and the reason
   is gone, nothing remembers that the bill was left to staff: with `approve` still ticked the next check **sends the bill**. The same goes
@@ -378,8 +386,23 @@ Nothing here is done yet. Each step needs the owner's OK. Real names, prices and
 9. **Alert:** set a wrong purchase folder id and run the check. One alert email comes with `SB_AC_FILE_FIND`, the rows stay
    as they were. Put the right id back.
 10. **Go live:** make the two tabs in the real Sheet, with the same headings and the three tick boxes (`approve`, `set_aside`,
-    `undo`), fill `folder_id`, set the real Sheet, inbox and start date, empty the
-    folder for readings, publish both workflows. Look at the first real row together with the approver.
+    `undo`). In `Stock bills` [protect the columns of the workflow](#protect-the-columns-of-the-workflow). Fill `folder_id`, set the
+    real Sheet, inbox and start date, empty the folder for readings, publish both workflows. Look at the first real row together with
+    the approver.
+
+### Protect the columns of the workflow
+
+In the tab `Stock bills`, as `AP approvals` has it (Data, Protect sheets and ranges). `posting` and `sent_at` remember that a bill was
+stopped: once a person empties them, it can be sent again.
+
+- Leave the five columns of people and of the page open: `approve`, `approved_check`, `use_receipts`, `set_aside`, `undo`.
+- Protect row 1 and, as whole columns, **all other headings of the workflow (29)**, so that only digital@ can edit them. Choose "Restrict who can
+  edit this range", not "Show a warning".
+- The workflows write as digital@, so they go on as before. Check that the Google login in both workflows is digital@.
+- Staff can no longer sort the tab: they use a filter view (Data, Filter views).
+- Where this page says to put back or type a value in one of these columns, or to delete a copied row, do it as digital@.
+- *Read back:* the protected ranges, each with digital@ as its only editor. Another account that may edit the Sheet can tick `approve`, and
+  is refused in `posting`.
 
 ### Live steps of the hand-over
 
@@ -390,11 +413,14 @@ The numbers go on from the poster's own list ([L1, L2 and L4](../autocount-ap-po
 1. When the tab `Stock bills` was made before this change: keep a copy of the Sheet, then add the headings `undo`, `posting`,
    `posting_note` and `sent_at` at the right end, and make `undo` a tick box. Do this **before** both workflows are updated:
    without the headings they stop with `SB_SHEET_COLUMNS`. Older copies ignore extra columns.
+   Then [protect the columns of the workflow](#protect-the-columns-of-the-workflow), also when step 10 did it before: `posting`,
+   `posting_note` and `sent_at` are new.
 2. Back up both live workflows, then update both from the merged exports (they share the code). Keep `post_approved` `off`. Fill in
    the three folder ids (`approved_folder_id`, `undo_folder_id`, `results_folder_id`: the folders that AP Approvals uses), the
    Google login on the ten HTTP steps, and the id of AP Approvals - Save Queue File in the step Save Queue File.
-3. *Proof:* one run by hand ends well; every row as before, the new cells empty, no new file in `approved/`.
-4. *Undo:* put the two downloads back. The four columns can stay.
+3. *Proof:* one run by hand ends well and writes a new `checked_at` into the protected column; every row as before, the new cells empty, no
+   new file in `approved/`.
+4. *Undo:* put the two downloads back. The four columns and the protection can stay.
 
 **L3b, trial of the files** (trial Sheet and three empty trial folders, never the poster's own)
 
@@ -483,7 +509,7 @@ that new bills are not found, the other that the rows keep their last result.
 | `SB_QUEUE_LIST` | Google Drive gave no complete list of the poster's folders. No row was updated. Look again after an hour |
 | `SB_QUEUE_READ` | a file of the poster's folders could not be read. When Google gave no answer at all, no row was updated in that run. That row waits, or says that its answer could not be read. A tick that goes away is still passed on when only the answer is damaged. A row that is set aside stays open until its files can be read. When it stays, look at the poster's runs |
 | `SB_QUEUE_SAVE` | a file for the poster could not be saved. The row says `NOT SENT` or `NOT TAKEN BACK`. The next check tries again. See the runs of AP Approvals - Save Queue File |
-| `SB_QUEUE_TWICE` | two files with the same name lie in one of the poster's folders. The row is left alone until one is gone: keep the newest |
+| `SB_QUEUE_TWICE` | two files with the same name lie in one of the poster's folders. The row is left alone until one is gone: move only the older one out, never both. To stop the bill, do that first, then untick `approve` and wait for `WITHDRAWN` |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
 
 ## Offline checks
