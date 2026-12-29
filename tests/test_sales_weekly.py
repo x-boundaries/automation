@@ -18,9 +18,11 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -30,15 +32,22 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
+for folder in (ROOT, SCRIPTS):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
 
+import marketplace_order_sales as mos  # noqa: E402
 import sales_weekly as sw  # noqa: E402
+from tests.test_hub_brands import MadeUp, ex_gst  # noqa: E402
+from tests.test_marketplace_order_sales import hub  # noqa: E402
 
 BUILDER = SCRIPTS / "sales_margin_build.py"
 BUILDER_SETTINGS = ROOT / "config" / "sales_margin.example.json"
 EXAMPLE = ROOT / "config" / "sales_weekly.example.json"
 INSTALLER = SCRIPTS / "install_sales_weekly_task.ps1"
+TARGET_ROWS = json.loads((ROOT / "tests" / "fixtures" / "sales_targets.fake.fixture").read_text(encoding="utf-8"))
+TARGETS = {"webhook_url": "http://127.0.0.1:5678/webhook/sales-targets-test-0001", "auth_header_name": "X-Fake-Targets",
+           "secret_credential_target": "xb-fake-targets", "timeout_seconds": 20}
 
 AS_OF = "2026-12-07T02:40:00"
 NOW = datetime(2026, 12, 7, 9, 0)
@@ -237,7 +246,7 @@ class S2Folders:
         self.sales = self.root / "s2" / "sales"
         self.record = self.root / "record"
 
-    def settings(self, channel_emails=None, monthly_from_day=14, **send):
+    def settings(self, channel_emails=None, monthly_from_day=14, targets=None, sitegiant=None, **send):
         """The parsed settings. None leaves an optional key out, as the live file does. The weekly tests run on
         Monday 7 Dec, so by default the monthly email waits for the 14th; MonthlyRunTests leave the key out."""
         s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
@@ -252,6 +261,10 @@ class S2Folders:
             raw["channel_emails"] = channel_emails
         if monthly_from_day is not None:
             raw["monthly_from_day"] = monthly_from_day
+        if targets is not None:
+            raw["targets"] = targets
+        if sitegiant is not None:
+            raw["marketplace_from_sitegiant"] = sitegiant
         return sw.parse_settings(raw)
 
     def load(self, name):
@@ -330,10 +343,12 @@ def fake_cred(target):
 
 
 class Base(unittest.TestCase):
+    MADE_UP = Fake
+
     @classmethod
     def setUpClass(cls):
         cls.build_dir = Path(tempfile.mkdtemp())
-        cls.rows = Fake().build()
+        cls.rows = cls.MADE_UP().build()
         by_month = defaultdict(list)
         for r in cls.rows:
             by_month[r["doc_date"][:7]].append(r)
@@ -557,9 +572,25 @@ class FiguresTests(Base):
     def test_month_table_marks_the_part_month(self):
         report = self.notices()[sw.KIND_MG]["report"]
         months = section(report, "Month by month since Oct 2026")
-        self.assertEqual([r["cells"][0] for r in months["rows"]], ["Oct 2026", "Nov 2026", "Dec (to 6th)"])
-        self.assertEqual(months["rows"][-1]["style"], "muted")
-        self.assertEqual(months["rows"][-1]["cells"][3], "part month")
+        self.assertEqual([r["cells"][0] for r in months["rows"]], ["Dec (to 6th)", "Nov 2026", "Oct 2026"])
+        self.assertEqual(months["rows"][0]["style"], "muted")
+        self.assertEqual(months["rows"][0]["cells"][3], "part month")
+        # A month is still compared with the one before it, now the row below.
+        nov, octo = (Decimal(r["cells"][1].replace(",", "")) for r in months["rows"][1:])
+        self.assertEqual([r["cells"][3] for r in months["rows"][1:]], [sw.change_cell(nov, octo), "-"])
+
+    def test_every_week_and_month_table_has_the_newest_on_top(self):
+        reports = {kind: notice["report"] for kind, notice in self.notices().items()}
+        brands = sw.read_brand_months(self.f.settings(), self.snapshot(), ("2026-10", "2026-11"))
+        reports[sw.KIND_MONTHLY] = sw.build_monthly_notice(self.snapshot(), "2026-11", brands, None)[0]["report"]
+        self.assertEqual(len(reports), 6)
+        for kind, report in reports.items():
+            with self.subTest(kind=kind):
+                tables = {s["columns"][0]["label"]: [r["cells"][0] for r in s["rows"]] for s in report["sections"] if s.get("columns")}
+                months = ["Nov 2026", "Oct 2026"]
+                self.assertEqual(tables["Month"], months if kind == sw.KIND_MONTHLY else ["Dec (to 6th)", *months])
+                if kind != sw.KIND_MONTHLY:
+                    self.assertEqual(tables["Week to"], ["6 Dec", "29 Nov", "22 Nov", "15 Nov", "8 Nov", "1 Nov", "25 Oct", "18 Oct"])
 
     def test_trend_is_eight_weeks_newest_first(self):
         trend = section(self.notices()[sw.KIND_MG]["report"], "Last 8 weeks")
@@ -1044,6 +1075,140 @@ class OneEmailTests(Base):
         self.assertEqual(self.job().check()[0]["outcome"], "send")
 
 
+def answer_rows(rows):
+    """The rows of a made-up Sheet as the n8n reader answers them: sheet row number, then the five columns read."""
+    return [[n, *(cell or None for cell in (row + [""] * 5)[:5])] for n, row in enumerate(rows[1:], 2) if any(row[:5])]
+
+
+class Sheet:
+    """The n8n reader of the targets Sheet: answers with `rows` (made-up rows below the titles), or as `replies` say."""
+
+    def __init__(self, rows=(), replies=()):
+        self.rows, self.replies, self.calls = [TARGET_ROWS["rows"][0], *rows], list(replies), []
+
+    def __call__(self, url, headers, body, timeout):
+        self.calls.append({"url": url, "headers": dict(headers), "body": json.loads(body), "timeout": timeout})
+        reply = self.replies.pop(0) if self.replies else {}
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, tuple):
+            return reply
+        answer = {"ok": True, "schema": "xb.sales_targets.v1", "run_id": self.calls[-1]["body"]["run_id"],
+                  "read_at": "2026-12-07T01:00:05.000Z", "rows": answer_rows(self.rows)}
+        return 200, json.dumps(dict(answer, **reply)).encode("ascii")
+
+
+def typed(month, **targets):
+    """Sheet rows of one month; MG_store="100" is the channel "MG store"."""
+    return [[month[:4], str(int(month[5:])), channel.replace("_plus_", " + ").replace("_", " "), value, "none", "u-one", "", ""]
+            for channel, value in targets.items()]
+
+
+class TargetRowsTests(unittest.TestCase):
+    """The rows of the targets Sheet, read by the page's own rules (dashboards/hub/hub_targets.js)."""
+
+    def test_the_shared_made_up_sheet(self):
+        book = sw.TargetBook(answer_rows(TARGET_ROWS["rows"]))
+        months = {key[:7] for key in TARGET_ROWS["targets_cents"]}
+        got = {"%s|%s" % (month, c): int(book.of(month, c) * 100) for month in months for c in sw.TARGET_CHANNELS
+               if book.of(month, c) is not None}
+        self.assertEqual(got, TARGET_ROWS["targets_cents"])
+        self.assertEqual(book.bad_rows, TARGET_ROWS["bad_rows"])
+        totals = {month: book.total(month) for month in TARGET_ROWS["month_totals_cents"]}
+        self.assertEqual({k: v if v is None else int(v * 100) for k, v in totals.items()}, TARGET_ROWS["month_totals_cents"])
+
+    def test_odd_rows_mean_the_same_as_on_the_page(self):
+        cells = ["", "none", "None", "0", "0.00", "250,000.50", " 1,200.00 ", "1,00", "1.234", "-5", "S$5", "5-", "1e3",
+                 "10000000", "10000000.01", "007", "12 000", "#REF!", ".5"]
+        rows = [["2027", "3", "Shopee", a, b, "", "", ""] for a in cells for b in ("none", "40000.00", "abc", "")]
+        rows += [[y, m_, c, "7", "none", "", "", ""] for y in ("2025", "2026", "2099", "2100", "27", " 2027", "2027.0")
+                 for m_ in ("0", "1", "01", "12", "13", "1 ") for c in ("Shopee", "shopee", "Other")]
+        rows += [[], [""] * 8, ["2027"], ["2027", "4", "Lazada", "9"]]
+        books = [[TARGET_ROWS["rows"][0], *rows[:n]] for n in range(1, len(rows) + 1)]
+        code = ("const T = require(process.argv[1]); process.stdout.write(JSON.stringify(JSON.parse(require('fs').readFileSync(0, 'utf8'))"
+                ".map((rows) => { const b = T.read(rows); return [Object.fromEntries(Object.keys(b.now).map((k) => [k, b.now[k].cents])), b.bad]; })));")
+        done = subprocess.run(["node", "-e", code, str(ROOT / "dashboards" / "hub" / "hub_targets.js")], input=json.dumps(books),
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-1500:])
+        for sheet, (now, bad) in zip(books, json.loads(done.stdout)):
+            book = sw.TargetBook(answer_rows(sheet))
+            keys = {k.partition("|")[::2] for k in now}
+            self.assertEqual({k: None if book.of(*k) is None else int(book.of(*k) * 100) for k in keys},
+                             {k.partition("|")[::2]: v for k, v in now.items()}, sheet[-1])
+            self.assertEqual(book.bad_rows, bad, sheet[-1])
+
+
+class ReadTargetsTests(unittest.TestCase):
+    """The call to the n8n reader: a fault is a word in the answer, never an error and never a held email."""
+
+    RUN_ID = "sw-20261207T090000-abcdef"
+
+    def read(self, sheet, cred=fake_cred):
+        return sw.read_targets(TARGETS, self.RUN_ID, NOW, fetcher=sheet, cred_reader=cred, wait=lambda s: None)
+
+    def test_one_call_with_the_secret_and_a_closed_question(self):
+        sheet = Sheet(typed("2026-12", Shopee="4000.00"))
+        book = self.read(sheet)
+        self.assertEqual((book.problem, book.of("2026-12", "Shopee"), book.of("2026-12", "Lazada")), (None, Decimal("4000.00"), None))
+        (call,) = sheet.calls
+        self.assertEqual((call["url"], call["timeout"]), (TARGETS["webhook_url"], 20))
+        self.assertEqual(call["headers"]["X-Fake-Targets"], "fake-secret-value")
+        self.assertEqual(call["body"], {"schema": "xb.sales_targets.request.v1", "run_id": self.RUN_ID})
+
+    def test_a_second_try_and_no_third(self):
+        rows = typed("2026-12", Shopee="1")
+        for first in (OSError("refused"), (502, b'{"ok":false,"reason":"TARGETS_GOOGLE_REFUSED"}'), (200, b"not json")):
+            sheet = Sheet(rows, [first])
+            self.assertEqual((self.read(sheet).problem, len(sheet.calls)), (None, 2))
+        sheet = Sheet(rows, [OSError("refused")] * 3)
+        self.assertEqual((self.read(sheet).problem, len(sheet.calls)), ("no_answer", 2))
+
+    def test_every_fault_is_a_closed_word_and_no_target(self):
+        def no_secret(target):
+            raise sw.CredentialUnavailable()
+
+        good = typed("2026-12", Shopee="1")
+        for reply, problem in (
+                (OSError("refused"), "no_answer"), (ValueError("odd"), "unexpected"),
+                ((404, b""), "status_404"), ((302, b""), "status_302"), ((500, b"<html>"), "status_500"),
+                ((502, b'{"ok":false,"reason":"TARGETS_GOOGLE_REFUSED"}'), "TARGETS_GOOGLE_REFUSED"),
+                ((422, b'{"ok":false,"reason":"TARGETS_HEADERS"}'), "TARGETS_HEADERS"),
+                ((422, b'{"ok":false,"reason":"some private text"}'), "status_422"),
+                ((200, b"[]"), "wrong_answer"), ((200, b"\xff"), "wrong_answer"),
+                ({"schema": "xb.other"}, "wrong_answer"), ({"ok": False}, "wrong_answer"), ({"more": 1}, "wrong_answer"),
+                ({"run_id": "sw-20261207T090000-000000"}, "wrong_answer"),
+                ({"rows": None}, "wrong_answer"), ({"rows": [[2, "2026"]]}, "wrong_answer"),
+                ({"rows": [[2, 2026, 12, "Shopee", 5, "none"]]}, "wrong_answer"),
+                ({"rows": [[3, "2026", "12", "Shopee", "5", "none"]] * 2}, "wrong_answer"),
+                ({"read_at": "2026-12-07T00:00:05.000Z"}, "old_answer"), ({"read_at": "soon"}, "old_answer"), ({"read_at": None}, "old_answer")):
+            with self.subTest(reply=reply):
+                book = self.read(Sheet(good, [reply, reply]))
+                self.assertEqual((book.problem, book.of("2026-12", "Shopee"), book.total("2026-12")), (problem, None, None))
+        sheet = Sheet(good)
+        self.assertEqual((self.read(sheet, no_secret).problem, sheet.calls), ("secret_unavailable", []))
+
+    def test_an_answer_that_is_no_http_is_a_fault_like_any_other(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def answer():
+            for _ in range(sw.TARGET_TRIES):
+                with listener.accept()[0] as call:
+                    call.recv(65536)
+                    call.sendall(b"not http at all\r\n\r\n")
+
+        server = threading.Thread(target=answer, daemon=True)
+        server.start()
+        hook = dict(TARGETS, webhook_url="http://127.0.0.1:%d/webhook/fake" % listener.getsockname()[1], timeout_seconds=5)
+        book = sw.read_targets(hook, self.RUN_ID, NOW, cred_reader=fake_cred, wait=lambda s: None)
+        server.join(5)
+        self.assertEqual((server.is_alive(), book.problem, book.total("2026-12")), (False, "no_answer", None))
+
+    def test_an_empty_sheet_is_no_fault(self):
+        book = self.read(Sheet())
+        self.assertEqual((book.problem, book.total("2026-12")), (None, None))
+
+
 class AllChannelsLayoutTests(Base):
     """INT-AUT292-009/010: the week columns show their dates, then a month-to-date table with a target column."""
 
@@ -1051,7 +1216,7 @@ class AllChannelsLayoutTests(Base):
              ("other", ""))
     LABELS = ["MG POS", "JBM POS", "Shopify", "Shopee", "Lazada", "Other / wholesale", "Total"]
 
-    def report(self, week_end, days, month_status=None):
+    def report(self, week_end, days, month_status=None, extras=sw.NO_EXTRAS):
         """The All channels report for one sale of `amount` per channel on each day given as {day: amount}."""
         lines = {c: [] for c in sw.CHANNELS}
         for day, amount in days.items():
@@ -1060,7 +1225,7 @@ class AllChannelsLayoutTests(Base):
                                               "product", Decimal(1), Decimal(amount)))
         snap = sw.Snapshot(datetime.combine(week_end + timedelta(days=1), datetime.min.time()).replace(hour=2, minute=40),
                            week_end, date(2026, 8, 1), lines, [], month_status or {})
-        ((kind, notice, _),) = sw.build_notices(snap, (ADJ,), {})
+        ((kind, notice, _),) = sw.build_notices(snap, (ADJ,), {}, extras=extras)
         self.assertEqual((kind, sw.notice_problem(notice)), (sw.KIND_ALL, ""))
         return notice["report"]
 
@@ -1188,7 +1353,7 @@ class MonthlyReportTests(Base):
         self.assertEqual(sw.notice_problem(notice), "")
         return notice, net
 
-    def made_up(self, month, sales, brands=None, data_from=date(2026, 8, 1), status=None, changed=None):
+    def made_up(self, month, sales, brands=None, data_from=date(2026, 8, 1), status=None, changed=None, extras=sw.NO_EXTRAS):
         """The report for {YYYY-MM: amount per channel}, one sale on the month's last day."""
         lines = {c: [] for c in sw.CHANNELS}
         for m_, amount in sales.items():
@@ -1200,7 +1365,7 @@ class MonthlyReportTests(Base):
         snap = sw.Snapshot(datetime(now.year, now.month, now.day, 2, 40), sw.last_sunday(now), data_from, lines, [],
                            status or {}, tuple(sales), changed or {})
         brands = brands or {m_: {"ZZ": Decimal(a) * 6} for m_, a in sales.items()}
-        notice, _ = sw.build_monthly_notice(snap, month, brands, None)
+        notice, _ = sw.build_monthly_notice(snap, month, brands, None, extras)
         self.assertEqual(sw.notice_problem(notice), "")
         return notice["report"]
 
@@ -1583,6 +1748,376 @@ class MonthlyRunTests(Base):
         self.assertEqual([c["event"]["event"] for c in poster.calls], ["sales_monthly"])
 
 
+class TargetColumnsTests(unittest.TestCase):
+    """Target and Of target in the weekly and the monthly email (#292 row 184)."""
+
+    CELLS, report = AllChannelsLayoutTests.CELLS, AllChannelsLayoutTests.report
+
+    def book(self, month="2026-12", **targets):
+        return sw.Extras(targets=sw.TargetBook(answer_rows([TARGET_ROWS["rows"][0], *typed(month, **targets)])))
+
+    def weekly(self, extras, heading="Month to date"):
+        """1,000.00 of sales per channel to 6 Dec."""
+        return section(self.report(date(2026, 12, 6), {date(2026, 12, 6): "1000.00"}, extras=extras), heading)
+
+    def test_each_channel_has_its_target_and_its_share_of_it(self):
+        table = self.weekly(self.book(MG_store="4000.00", JBM_store="1500.50", Shopify="0", Shopee="333.00", Lazada="none",
+                                      Wholesale_and_other="8000"))
+        self.assertEqual([r["cells"] for r in table["rows"]], [
+            ["MG POS", "1,000.00", "4,000", "25.0%"], ["JBM POS", "1,000.00", "1,500.50", "66.6%"],
+            ["Shopify", "1,000.00", "0", "-"], ["Shopee", "1,000.00", "333", "300.3%"], ["Lazada", "1,000.00", "-", "-"],
+            ["Other / wholesale", "1,000.00", "8,000", "12.5%"], ["Total", "6,000.00", "-", "-"]])   # Lazada has none: no total
+        self.assertEqual(table["intro"], "6 of 31 days of December are over (19%).")
+
+    def test_a_target_of_two_channels_together_has_a_row_of_its_own(self):
+        table = self.weekly(self.book(MG_store_plus_Shopify="4000.00", JBM_store="1000.00", Shopee="1.00", Lazada="1.00",
+                                      Shopee_plus_Lazada="8000.00", Wholesale_and_other="7000.00"))
+        self.assertEqual([(r["cells"], r.get("style")) for r in table["rows"][-3:]], [
+            (["MG POS + Shopify", "2,000.00", "4,000", "50.0%"], "muted"),
+            (["Shopee + Lazada", "2,000.00", "8,000", "25.0%"], "muted"),
+            (["Total", "6,000.00", "20,000", "30.0%"], "total")])   # 4,000 + 1,000 + 8,000 + 7,000: the parts are not added again
+        self.assertEqual([r["cells"][2] for r in table["rows"][:3]], ["-", "1,000", "-"])
+
+    def test_nothing_typed_for_the_month_leaves_the_table_as_it_was(self):
+        plain = self.weekly(sw.NO_EXTRAS)
+        self.assertEqual(self.weekly(self.book("2027-01", Shopee="5")), plain)
+        self.assertEqual(self.weekly(self.book(Shopee="none")), plain)
+        self.assertNotIn("intro", plain)
+
+    def test_a_sheet_that_could_not_be_read_is_said_once_and_shows_no_target(self):
+        extras = sw.Extras(targets=sw.TargetBook(problem="no_answer"))
+        self.assertEqual(self.weekly(extras), self.weekly(sw.NO_EXTRAS))
+        line = 'The sales targets could not be read this time, so the target columns show "-".'
+        self.assertEqual([r["cells"][0] for r in self.weekly(extras, sw.ALSO)["rows"]], [line])
+        monthly = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "9.00", "2026-12": "10.00"}, extras=extras)
+        self.assertEqual([r["cells"][0] for r in section(monthly, "Also this month")["rows"]], [line])
+
+    def test_the_monthly_email_has_the_targets_of_its_month(self):
+        report = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "9.00", "2026-12": "1000.00"}, extras=self.book(Shopee="4000.00"))
+        table = section(report, "Against target")
+        self.assertEqual(row(table, "Shopee")["cells"], ["Shopee", "1,000.00", "4,000", "25.0%"])
+        self.assertEqual({tuple(r["cells"][2:]) for r in table["rows"] if r["cells"][0] != "Shopee"}, {("-", "-")})
+        self.assertNotIn("intro", table)   # the month is over
+
+
+class SiteGiantTests(Base):
+    """Shopee and Lazada from SiteGiant's per-order figures, as on the Hub (#292 row 197), through whole runs."""
+
+    MARKET = {"Shopee": "FAKE-DEBTOR-SHOPEE", "Lazada": "FAKE-DEBTOR-LAZADA"}
+
+    def orders(self):
+        """AutoCount's marketplace orders: {(platform, number): [day of its first document, net sale, item code]}."""
+        out = {}
+        for r in self.rows:
+            platform = next((p for p, debtor in self.MARKET.items() if debtor == r["debtor_code"]), None)
+            if platform and not r["item_code"].startswith("ZF"):
+                o = out.setdefault((platform, r["mp_order_id"]), [r["doc_date"], Decimal(0), r["item_code"]])
+                o[1] += Decimal(r["subtotal"])
+        return out
+
+    def write_file(self, orders, read_on="2026-12-06", **over):
+        """The weekly SiteGiant file with these orders {(platform, number): (day, cents with GST, item code)}."""
+        listed = [(platform, number, day, [[code, 1, 0, 0, gst, 0, 0, 0, 0, 0, 0, 0, 0, None]])
+                  for (platform, number), (day, gst, code) in orders.items()]
+        maker = MadeUp.__new__(MadeUp)
+        maker.lost = (None, "", "", 0)
+        data = maker.file(listed)
+        data["sitegiant"]["reports_read_on"] = read_on
+        self.net = dict(data, **over)
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+
+    def held(self, until="2026-12-03"):
+        """A file with every order from November to `until`, each about 10.00 more than in AutoCount and in whole dollars
+        without GST, so that no cent is left over from rounding."""
+        self.site = {k: (day, (int(net) + 10) * 109, code) for k, (day, net, code) in self.orders().items()
+                     if "2026-11-01" <= day <= until}
+        self.write_file(self.site)
+
+    def expect(self, platform, first, last):
+        """By hand: SiteGiant's order where the file has it, else AutoCount's, on the order's own day."""
+        total = Decimal(0)
+        for (p, number), (day, net, _) in self.orders().items():
+            if p == platform and first.isoformat() <= day <= last.isoformat():
+                total += Decimal(self.site[p, number][1]) / 109 if (p, number) in self.site else net
+        return total
+
+    def run_job(self, now=NOW, sheet=None, **kw):
+        kw.setdefault("sitegiant", True)
+        kw.setdefault("monthly_from_day", None)
+        poster = FakePoster()
+        job = sw.SalesWeeklyRun(self.f.settings(**kw), now, poster=poster, cred_reader=fake_cred, targets_fetcher=sheet or Sheet())
+        self.code, self.summary = job.run()
+        return [c["event"]["notices"][0]["report"] if c["event"]["notices"] else c["event"] for c in poster.calls]
+
+    def test_both_emails_take_each_order_once_on_its_own_day(self):
+        self.held()
+        weekly, monthly = self.run_job()
+        self.assertEqual(self.summary["sent"], ["SALES_WEEKLY_ALL"])
+        month = section(weekly, "Month to date")
+        by_channel, nov = section(weekly, "By channel"), section(monthly, "By channel")
+        for p in self.MARKET:
+            first, end = date(2026, 11, 1), date(2026, 11, 30)
+            self.assertEqual(row(by_channel, p)["cells"][1:3], [m(self.expect(p, WEEK_START, WEEK_END)),
+                                                               m(self.expect(p, WEEK_START - timedelta(days=7), PRIOR_END))])
+            self.assertEqual(row(month, p)["cells"][1], m(self.expect(p, date(2026, 12, 1), WEEK_END)))
+            self.assertEqual(row(nov, p)["cells"][1:3], [m(self.expect(p, first, end)), m(self.expect(p, date(2026, 10, 1), date(2026, 10, 31)))])
+        # The others are AutoCount's, and every table's total holds the same sales.
+        shop = self.expected(debtor="FAKE-DEBTOR-SHOPIFY")
+        self.assertEqual(row(by_channel, "Shopify")["cells"][1], m(shop))
+        total = row(by_channel, "Total")["cells"][1]
+        self.assertEqual(section(weekly, "Last 8 weeks")["rows"][0]["cells"][3], total)
+        self.assertEqual(sum(Decimal(r["cells"][2].replace(",", "")) for r in section(weekly, "Share of sales")["rows"]),
+                         Decimal(total.replace(",", "")))
+        self.assertIn("S$" + total, weekly["headline"])
+        self.assertEqual(row(section(weekly, "Month by month"), "Nov 2026")["cells"][3], row(nov, "Total")["cells"][1])
+        brands = section(monthly, "By brand")["rows"][-1]["cells"]
+        self.assertEqual(brands[1:3], [whole(c) for c in row(nov, "Total")["cells"][1:3]])
+
+    def test_the_emails_say_where_the_figures_come_from(self):
+        self.held()
+        weekly, monthly = self.run_job()
+        self.assertEqual(weekly["period"], "Week to Sun 6 Dec 2026 - S$ ex-GST - AutoCount, Shopee and Lazada from SiteGiant - "
+                                           "compared with the week to 29 Nov")
+        self.assertEqual(monthly["period"], "Nov 2026 - S$ ex-GST - AutoCount, Shopee and Lazada from SiteGiant - compared with Oct 2026")
+        for report in (weekly, monthly):
+            self.assertEqual(report["notes"], ["Ex-GST, all channels; Shopee and Lazada from SiteGiant, read on 6 Dec, the rest from "
+                                               "AutoCount, as read at 02:40 on Mon 7 Dec. Definitions: sales_weekly.md"])
+        late = sum(1 for (p, n), (day, _, _) in self.orders().items() if "2026-12-03" < day <= "2026-12-06")
+        self.assertGreater(late, 1)
+        bullets = [r["cells"][0] for r in section(weekly, sw.ALSO)["rows"]]
+        self.assertEqual(bullets[1:], [
+            "Not final yet and may change: Lazada Nov 2026, Shopee Nov 2026, Lazada Dec 2026, Shopee Dec 2026.",
+            "Not in SiteGiant's file of 6 Dec yet, so from AutoCount: %d orders of Dec 2026, all of Oct 2026." % late])
+        self.assertEqual([r["cells"][0] for r in section(monthly, "Also this month")["rows"]][-1],
+                         "Not in SiteGiant's file of 6 Dec yet, so from AutoCount: all of Oct 2026.")
+
+    def test_a_month_is_final_once_sitegiant_says_so(self):
+        self.held()
+        month = next(x for x in self.net["months"] if (x["month"], x["platform"]) == ("2026-11", "Lazada"))
+        month["open"], month["figure"][1], month["days"][0][2] = 0, "Confirmed", "Confirmed"
+        for order in month["orders"]:
+            order[3], order[5] = "Confirmed", ""
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+        weekly, monthly = self.run_job()   # in AutoCount's own word Lazada's November can still change
+        self.assertIn("Not final yet and may change: Shopee Nov 2026, Lazada Dec 2026, Shopee Dec 2026.",
+                      [r["cells"][0] for r in section(weekly, sw.ALSO)["rows"]])
+        self.assertIn("Not final yet and may change: Shopee Nov 2026.", [r["cells"][0] for r in section(monthly, "Also this month")["rows"]])
+
+    def test_no_line_when_the_file_holds_every_order(self):
+        self.site = {k: (day, round(net * 109), code) for k, (day, net, code) in self.orders().items()}
+        self.write_file(self.site)
+        weekly, _ = self.run_job()
+        self.assertNotIn("from AutoCount", json.dumps(section(weekly, sw.ALSO)))
+
+    def test_an_old_file_is_used_and_named(self):
+        self.held(until="2026-11-20")
+        for read_on, late in (("2026-11-29", False), ("2026-11-28", True)):
+            self.write_file(self.site, read_on=read_on)
+            weekly, _ = self.run_job()
+            shutil.rmtree(self.f.record)
+            line = section(weekly, sw.ALSO)["rows"][-1]["cells"][0]
+            text = ("SiteGiant's file of 28 Nov is late. Not in it, so from AutoCount: " if late else
+                    "Not in SiteGiant's file of 29 Nov yet, so from AutoCount: ")
+            self.assertTrue(line.startswith(text + "all of Dec 2026, "), line)
+            self.assertEqual(row(section(weekly, "By channel"), "Shopee")["cells"][1], m(self.expect("Shopee", WEEK_START, WEEK_END)))
+
+    def test_without_a_usable_file_the_emails_go_on_autocounts_figures_and_say_so(self):
+        plain = self.run_job(sitegiant=None)
+        shutil.rmtree(self.f.record)
+        self.held()
+        spoilt = copy.deepcopy(self.net)
+        spoilt["sitegiant"]["months"][0]["totals"]["net_sale"] += 1
+        before = {k: v for k, v in self.net.items() if k != "sitegiant"}
+        for text, problem in ((None, "missing"), ("{", "refused"), ("[" * 100000, "refused"), ("[]", "refused"),
+                              (json.dumps(spoilt), "refused"), (json.dumps(before), "absent")):
+            with self.subTest(problem=problem, text=(text or "")[:30]):
+                path = self.f.finance / mos.FILE
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text, encoding="utf-8")
+                reports = self.run_job()
+                shutil.rmtree(self.f.record)
+                self.assertEqual(self.summary["sources"], {"shopee_lazada": problem})
+                for got, was in zip(reports, plain):
+                    also = got["sections"][-1]["rows"].pop()["cells"][0]
+                    self.assertEqual(also, "SiteGiant's figures could not be read this time, so Shopee and Lazada are from AutoCount.")
+                    self.assertEqual(got, was)
+
+    def test_the_setting_off_never_opens_the_file(self):
+        self.held()
+        before = self.run_job(sitegiant=False)
+        self.assertNotIn("sources", self.summary)
+        shutil.rmtree(self.f.record)
+        (self.f.finance / mos.FILE).unlink()
+        self.assertEqual(self.run_job(sitegiant=None), before)
+
+    def test_a_revised_week_does_not_blame_autocount_alone(self):
+        self.held()
+        self.f.record.mkdir(parents=True)
+        state = {"schema": sw.STATE_SCHEMA, "weeks": {"2026-11-29": {"held_posted": [], "sent": {sw.KIND_ALL: {"at": "x", "net": "1.00"}}}}}
+        (self.f.record / sw.STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+        weekly, _ = self.run_job()
+        self.assertRegex(section(weekly, sw.ALSO)["rows"][0]["cells"][0],
+                         r"^Last week's figure was revised from S\$1\.00 to S\$[\d,.]+ after newer AutoCount or SiteGiant figures\.$")
+
+    def test_brands_follow_the_items_sold_on_shopee_and_lazada(self):
+        def name_brands(data):
+            code, brand = (data["item_fields"].index(f) for f in ("code", "brand"))
+            for item in data["items"]:
+                item[brand] = "BRAND " + item[code][-3:]
+        self.f.edit_item_days(name_brands)
+        plain = {r["cells"][0]: r["cells"][1] for r in section(self.run_job(sitegiant=None)[1], "By brand")["rows"]}
+        shutil.rmtree(self.f.record)
+        ((key, (_, net, code)),) = list({k: v for k, v in self.orders().items() if v[0][:7] == "2026-11" and v[1] > 0}.items())[:1]
+        orders = {k: (day, round(n * 109), c) for k, (day, n, c) in self.orders().items() if day[:7] == "2026-11"}
+        orders[key] = (orders[key][0], 500 * 109, " not in autocount yet ")
+        self.site = orders
+        self.write_file(orders)
+        brands = {r["cells"][0]: r["cells"][1] for r in section(self.run_job()[1], "By brand")["rows"]}
+        self.assertEqual(brands["Brand missing in AutoCount"], "500")
+        name = "BRAND " + code[-3:]
+        amount = {k: Decimal(v.replace(",", "")) for k, v in plain.items()}
+        now = {k: Decimal(v.replace(",", "")) for k, v in brands.items()}
+        # The other brands keep their sales, but for the vouchers SiteGiant takes off the item itself.
+        self.assertLess(abs(now[name] - (amount[name] - net)), 60)
+        self.assertLessEqual(abs(now["Total"] - amount["Total"] - 500 + net), 1)
+
+    def test_the_target_share_uses_the_same_sales(self):
+        self.held()
+        sheet = Sheet(typed("2026-12", Shopee="1000.00") + typed("2026-11", Shopee="2000.00"))
+        weekly, monthly = self.run_job(targets=TARGETS, sheet=sheet)
+        self.assertEqual(len(sheet.calls), 1)   # one read for both emails
+        for table, first, last, target in ((section(weekly, "Month to date"), date(2026, 12, 1), WEEK_END, 1000),
+                                           (section(monthly, "Against target"), date(2026, 11, 1), date(2026, 11, 30), 2000)):
+            net = self.expect("Shopee", first, last)
+            self.assertEqual(row(table, "Shopee")["cells"], ["Shopee", m(net), "{:,}".format(target), "%.1f%%" % (net * 100 / target)])
+        self.assertEqual(self.summary["sources"], {"shopee_lazada": "sitegiant", "targets": "read"})
+        record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["sources"], self.summary["sources"])
+
+
+class AwkwardOrders(Fake):
+    """The made-up shop and seven orders with a document that lacks the marketplace number, comes early or comes late."""
+
+    ORDERS = (  # AutoCount's order number, marketplace number, day, amount; a fee has no goods
+        ("900001", "IN-FILE", date(2026, 11, 10), 100), ("900001", "", date(2026, 11, 14), -40),
+        ("900002", "NOT-IN-FILE", date(2026, 11, 10), 80), ("900002", "", date(2026, 11, 16), -30),
+        ("900003", "FEE-FIRST", date(2026, 11, 11), "fee"), ("900003", "FEE-FIRST", date(2026, 11, 13), 50),
+        ("900004", "", date(2026, 11, 17), 70), ("900004", "IN-FILE-TOO", date(2026, 11, 18), -20),
+        ("900005", "NEXT-MONTH", date(2026, 11, 25), 90), ("900005", "", date(2026, 12, 3), -10),
+        ("900006", "BACK-TODAY", date(2026, 12, 5), 60), ("900006", "BACK-TODAY", date(2026, 12, 7), -60),
+        ("900007", "SOLD-TODAY", date(2026, 12, 7), 45))
+
+    def build(self):
+        super().build()
+        for order, number, day, amount in self.ORDERS:
+            kind = "CN" if amount != "fee" and amount < 0 else "IV"
+            at = {"location": "FAKE-LOC-MKT", "order_id": order, "mp_order_id": number}
+            if amount == "fee":
+                self.add(kind, self.doc(kind), day, "FAKE-DEBTOR-SHOPEE", "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1, "-3.00", **at)
+            else:
+                self.add(kind, self.doc(kind), day, "FAKE-DEBTOR-SHOPEE", "ZP001", "ZZ_000001_Fake Item 1", "FAKE-STOCK",
+                         -1 if kind == "CN" else 1, "%d.00" % amount, cost="5.00", **at)
+        # A Lazada order with nothing but a fee: AutoCount knows an order of November that SiteGiant's file lacks.
+        self.add("IV", self.doc("IV"), date(2026, 11, 20), "FAKE-DEBTOR-LAZADA", "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1,
+                 "-1.00", location="FAKE-LOC-MKT", order_id="900008", mp_order_id="FEE-ONLY")
+        return self.rows
+
+
+class SameOrdersAsTheHubTests(Base):
+    """One order, one key: the email groups and dates AutoCount's documents as the feed and the Hub do. The nightly builder
+    makes the files; the Hub's own code reads the same ones (#292 row 197, review finding L1)."""
+
+    MADE_UP = AwkwardOrders
+
+    def setUp(self):
+        super().setUp()
+        maker = SiteGiantTests()
+        maker.f, maker.rows = self.f, self.rows
+        site = {k: (day, round(net * 109), code) for k, (day, net, code) in maker.orders().items()
+                if day[:7] == "2026-11" and k[1][:6] == "FAKEMP"}
+        site["Shopee", "IN-FILE"] = ("2026-11-10", 100 * 109, "ZP001")
+        site["Shopee", "IN-FILE-TOO"] = ("2026-11-17", 70 * 109, "ZP001")
+        maker.write_file(site)
+        self.net = maker.net
+        for month in self.net["months"]:   # so that only an order from AutoCount can keep November open
+            month["open"], month["figure"][1], month["days"][0][2] = 0, "Confirmed", "Confirmed"
+            for order in month["orders"]:
+                order[3], order[5] = "Confirmed", ""
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+        self.snap = self.snapshot()
+        self.market, problem = sw.read_market(self.f.settings(sitegiant=True), self.snap)
+        self.assertIsNone(problem)
+
+    def test_each_awkward_order_counts_once_on_the_day_of_its_first_document(self):
+        ours = {"IN-FILE", "NOT-IN-FILE", "FEE-FIRST", "IN-FILE-TOO", "NEXT-MONTH", "BACK-TODAY", "SOLD-TODAY"}
+        got = {(o.number, o.source, o.day.isoformat(), sum(cents for _, cents in o.items) // 100)
+               for o in self.market.orders if o.number in ours or o.number.startswith("9000")}
+        self.assertEqual(got, {
+            ("IN-FILE", mos.SITEGIANT, "2026-11-10", 100),        # its credit note without the number is not taken off again
+            ("NOT-IN-FILE", mos.AUTOCOUNT, "2026-11-10", 50),     # and here it comes off on the day of the order
+            ("FEE-FIRST", mos.AUTOCOUNT, "2026-11-11", 50),
+            ("IN-FILE-TOO", mos.SITEGIANT, "2026-11-17", 70),
+            ("900004", mos.AUTOCOUNT, "2026-11-17", 50),          # the first document has no number, so the Hub does not join them either
+            ("NEXT-MONTH", mos.AUTOCOUNT, "2026-11-25", 90),
+            ("900005", mos.AUTOCOUNT, "2026-12-03", -10),         # nor across months
+            ("BACK-TODAY", mos.AUTOCOUNT, "2026-12-05", 60)})     # 7 Dec is not over: its documents wait
+
+    def test_every_day_and_every_months_word_is_the_hubs(self):
+        feed = json.loads((self.f.finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        days = json.loads(gzip.decompress((self.f.finance / "sales_item_days.json.gz").read_bytes()))
+        (theirs,) = hub({"days": days, "feed": feed, "net": self.net, "states": True, "cut": True})
+        self.assertEqual((theirs["on"], theirs["loose"]), (True, {k: 0 for k in theirs["loose"]}))
+        by_day = defaultdict(int)
+        for key, cents in theirs["nets"].items():
+            by_day[tuple(key.split("|")[:2])] += cents
+        for platform in mos.PLATFORMS:
+            for n in range((WEEK_END - DATA_FROM).days + 1):
+                day = DATA_FROM + timedelta(days=n)
+                self.assertEqual(self.market.net(platform, day, day), by_day[platform, day.isoformat()], (platform, day))
+        self.assertEqual({month: self.market.states(month, word) for month, word in self.snap.month_status.items()}, theirs["state"])
+
+
+class TargetRunTests(Base):
+    """The targets in a scheduled run: read once, only for an email that goes out, and never in its way."""
+
+    def job(self, sheet, now=NOW, **kw):
+        self.poster = FakePoster()
+        return sw.SalesWeeklyRun(self.f.settings(targets=TARGETS, **kw), now, poster=self.poster, cred_reader=fake_cred, targets_fetcher=sheet)
+
+    def test_a_sheet_that_cannot_be_read_never_holds_an_email(self):
+        for replies, word in (([OSError("refused")] * 2, "no_answer"), ([(404, b"")] * 2, "status_404"), ([ValueError("odd")] * 2, "unexpected")):
+            with self.subTest(word=word):
+                sheet = Sheet(replies=replies)
+                code, summary = self.job(sheet).run()
+                self.assertEqual((code, summary["sent"], summary["sources"]), (0, ["SALES_WEEKLY_ALL"], {"targets": word}))
+                (call,) = self.poster.calls
+                self.assertIn("The sales targets could not be read", json.dumps(call["event"]))
+                shutil.rmtree(self.f.record)
+
+    def test_rows_that_are_no_target_are_named_in_the_record_only(self):
+        sheet = Sheet(typed("2026-12", Shopee="5") + [["2026", "13", "Shopee", "5", "none", "", "", ""]])
+        self.job(sheet).run()
+        record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["sources"], {"targets": "read", "targets_bad_rows": [3]})
+        self.assertNotIn("bad_rows", json.dumps(self.poster.calls[0]["event"]))
+
+    def test_the_sheet_is_not_read_when_no_email_is_due(self):
+        sheet = Sheet()
+        self.job(sheet).run()
+        self.job(sheet, now=datetime(2026, 12, 7, 10, 0)).run()
+        self.assertEqual(len(sheet.calls), 1)
+        shutil.rmtree(self.f.record)
+        (self.f.finance / sw.STATUS_FILE).unlink()
+        self.assertEqual(self.job(sheet).run()[1]["outcome"], "held")
+        self.assertEqual(len(sheet.calls), 1)
+
+    def test_a_dry_run_reads_the_targets_too_and_says_so(self):
+        summary, event = self.job(Sheet(typed("2026-12", Shopee="5"))).check()
+        self.assertEqual((summary["sources"], self.poster.calls), ({"targets": "read"}, []))
+        self.assertEqual(row(section(event["notices"][0]["report"], "Month to date"), "Shopee")["cells"][2], "5")
+
+
 class RunTests(Base):
     """T6, T7, T8, C5: sending, retries, holds, restated weeks, a run by hand. With the channel emails on,
     so a run has several notices to order, retry and mark."""
@@ -1875,6 +2410,23 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.code(self.raw(monthly_from_day=bad)), "settings_monthly_from_day_invalid")
 
+    def test_targets_and_sitegiant_are_optional_and_off_until_they_are_set(self):
+        plain = sw.parse_settings(self.raw())
+        self.assertEqual((plain["targets"], plain["marketplace_from_sitegiant"]), (None, False))
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.assertIs(example["marketplace_from_sitegiant"], False)
+        self.assertNotIn("targets", example)   # shown in docs/sales_weekly.md: a copied block would call a reader that is not there
+        both = sw.parse_settings(self.raw(targets=TARGETS, marketplace_from_sitegiant=True))
+        self.assertEqual((both["targets"], both["marketplace_from_sitegiant"]), (TARGETS, True))
+        for over, code in (({"targets": None}, "settings_targets_keys"), ({"targets": dict(TARGETS, enabled=True)}, "settings_targets_keys"),
+                           ({"targets": dict(TARGETS, webhook_url="https://n8n.example.com/webhook/sales-targets-0001")}, "settings_send_url_invalid"),
+                           ({"targets": dict(TARGETS, webhook_url="http://127.0.0.1:5678/webhook/REPLACE_WITH_PATH")}, "settings_send_url_invalid"),
+                           ({"targets": dict(TARGETS, timeout_seconds=31)}, "settings_send_timeout_invalid"),
+                           ({"marketplace_from_sitegiant": 1}, "settings_marketplace_from_sitegiant_invalid"),
+                           ({"marketplace_from_sitegiant": True, "channel_emails": True}, "settings_marketplace_from_sitegiant_with_channel_emails")):
+            with self.subTest(code=code):
+                self.assertEqual(self.code(self.raw(**over)), code)
+
     def test_record_dir_inside_the_repository_is_refused(self):
         # G2 round 1 L4: the record holds the full reports.
         self.assertEqual(self.code(self.raw(record_dir=str(ROOT / ".tmp" / "sales-record"))),
@@ -2163,6 +2715,14 @@ class RendererParityTests(Base):
         brands = sw.read_brand_months(self.f.settings(), snap, ("2026-10", NOV))
         notice, _ = sw.build_monthly_notice(snap, NOV, brands, Decimal("1.00"))
         self.assertEqual(self.js_problems([notice["report"]]), [""])
+
+    def test_both_emails_with_targets_and_sitegiant_pass_the_real_renderer(self):
+        case = SiteGiantTests()
+        case.f, case.rows = self.f, self.rows
+        case.held()
+        sheet = Sheet(typed("2026-12", MG_store_plus_Shopify="99,999.50", Shopee="1") + typed("2026-11", Shopee_plus_Lazada="99999"))
+        reports = case.run_job(targets=TARGETS, sheet=sheet)
+        self.assertEqual((len(reports), self.js_problems(reports)), (2, ["", ""]))
 
     def test_broken_reports_are_refused_by_both(self):
         base = self.notices()[sw.KIND_SHOPIFY]["report"]
