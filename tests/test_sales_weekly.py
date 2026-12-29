@@ -1943,6 +1943,26 @@ class SiteGiantTests(Base):
                     self.assertEqual(also, "SiteGiant's figures could not be read this time, so Shopee and Lazada are from AutoCount.")
                     self.assertEqual(got, was)
 
+    def test_orders_in_the_feed_that_miss_the_sales_lines_are_not_used(self):
+        plain = self.run_job(sitegiant=None)
+        self.held()
+        feed = self.f.load(sw.FEED_FILE)
+
+        def less(orders):
+            orders[0]["documents"][0]["products"][0][3] -= 1
+
+        def odd(orders):
+            orders[0]["documents"][0]["date"] = None
+        for break_it in (less, odd, list.clear):
+            with self.subTest(break_it.__name__):
+                spoilt = copy.deepcopy(feed)
+                break_it(spoilt["months"][1]["orders"])
+                self.f.save(sw.FEED_FILE, spoilt)
+                shutil.rmtree(self.f.record)
+                reports = self.run_job()
+                self.assertEqual(self.summary["sources"], {"shopee_lazada": "refused"})
+                self.assertEqual([r["sections"][0] for r in reports], [r["sections"][0] for r in plain])
+
     def test_the_setting_off_never_opens_the_file(self):
         self.held()
         before = self.run_job(sitegiant=False)
@@ -1997,7 +2017,8 @@ class SiteGiantTests(Base):
 
 
 class AwkwardOrders(Fake):
-    """The made-up shop and seven orders with a document that lacks the marketplace number, comes early or comes late."""
+    """The made-up shop and orders with a document that lacks the marketplace number, comes early, comes late or has nothing
+    but a voucher. A credit note's number (CN-) sorts before its invoice's (IV-), so on one day it is the first document."""
 
     ORDERS = (  # AutoCount's order number, marketplace number, day, amount; a fee has no goods
         ("900001", "IN-FILE", date(2026, 11, 10), 100), ("900001", "", date(2026, 11, 14), -40),
@@ -2006,7 +2027,23 @@ class AwkwardOrders(Fake):
         ("900004", "", date(2026, 11, 17), 70), ("900004", "IN-FILE-TOO", date(2026, 11, 18), -20),
         ("900005", "NEXT-MONTH", date(2026, 11, 25), 90), ("900005", "", date(2026, 12, 3), -10),
         ("900006", "BACK-TODAY", date(2026, 12, 5), 60), ("900006", "BACK-TODAY", date(2026, 12, 7), -60),
-        ("900007", "SOLD-TODAY", date(2026, 12, 7), 45))
+        ("900007", "SOLD-TODAY", date(2026, 12, 7), 45),
+        ("900009", "SAME-DAY", date(2026, 11, 12), 100), ("900009", "", date(2026, 11, 12), -40),
+        ("900010", "SAME-DAY-TOO", date(2026, 11, 12), 80), ("900010", "", date(2026, 11, 12), -30))
+    MKT, MG = "FAKE-LOC-MKT", "FAKE-LOC-MG"   # two stock locations; the nightly sales file lists the first one's lines first
+    TENT, MAT = ("ZP101", "VV_Fake Tent", "FAKE-STOCK"), ("ZP102", "WW_Fake Mat", "FAKE-STOCK")
+    VOUCHER = ("ZV001", "Voucher From Seller", "FAKE-VOUCHER-GROUP")
+    SPLIT = (  # AutoCount's order number, marketplace number, day, [(item, amount, stock location)]
+        ("900011", "TWO-PLACES", date(2026, 11, 13), [(TENT, 70, MG), (MAT, 50, MKT)]),
+        ("900011", "", date(2026, 11, 13), [(MAT, -50, MKT)]),
+        ("900012", "TWO-PLACES-TOO", date(2026, 11, 13), [(TENT, 30, MG), (MAT, 20, MKT)]),
+        ("900012", "", date(2026, 11, 13), [(MAT, -20, MKT)]),
+        ("900013", "VOUCHER-LATER", date(2026, 11, 10), [(TENT, 600, MKT), (MAT, 400, MG)]),
+        ("900013", "VOUCHER-LATER", date(2026, 11, 14), [(VOUCHER, -50, MKT)]),
+        ("900014", "VOUCHER-NEXT-MONTH", date(2026, 11, 28), [(TENT, 90, MKT)]),
+        ("900014", "VOUCHER-NEXT-MONTH", date(2026, 12, 2), [(VOUCHER, -9, MKT)]),
+        ("900015", "VOUCHER-TODAY", date(2026, 12, 5), [(TENT, 65, MKT)]),
+        ("900015", "VOUCHER-TODAY", date(2026, 12, 7), [(VOUCHER, -4, MKT)]))
 
     def build(self):
         super().build()
@@ -2018,6 +2055,13 @@ class AwkwardOrders(Fake):
             else:
                 self.add(kind, self.doc(kind), day, "FAKE-DEBTOR-SHOPEE", "ZP001", "ZZ_000001_Fake Item 1", "FAKE-STOCK",
                          -1 if kind == "CN" else 1, "%d.00" % amount, cost="5.00", **at)
+        for order, number, day, lines in self.SPLIT:
+            goods = [amount for (_, _, group), amount, _ in lines if group == "FAKE-STOCK"]
+            kind = "CN" if goods and sum(goods) < 0 else "IV"
+            doc = self.doc(kind)
+            for (item, desc, group), amount, place in lines:
+                self.add(kind, doc, day, "FAKE-DEBTOR-SHOPEE", item, desc, group, -1 if kind == "CN" else 1, "%d.00" % amount,
+                         location=place, order_id=order, mp_order_id=number)
         # A Lazada order with nothing but a fee: AutoCount knows an order of November that SiteGiant's file lacks.
         self.add("IV", self.doc("IV"), date(2026, 11, 20), "FAKE-DEBTOR-LAZADA", "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1,
                  "-1.00", location="FAKE-LOC-MKT", order_id="900008", mp_order_id="FEE-ONLY")
@@ -2025,8 +2069,8 @@ class AwkwardOrders(Fake):
 
 
 class SameOrdersAsTheHubTests(Base):
-    """One order, one key: the email groups and dates AutoCount's documents as the feed and the Hub do. The nightly builder
-    makes the files; the Hub's own code reads the same ones (#292 row 197, review finding L1)."""
+    """The email counts AutoCount's documents as the Hub does: by order, by day and by item. The nightly builder makes the
+    files; the Hub's own code reads the same ones (#292 rows 197, 211 and 212)."""
 
     MADE_UP = AwkwardOrders
 
@@ -2038,6 +2082,8 @@ class SameOrdersAsTheHubTests(Base):
                 if day[:7] == "2026-11" and k[1][:6] == "FAKEMP"}
         site["Shopee", "IN-FILE"] = ("2026-11-10", 100 * 109, "ZP001")
         site["Shopee", "IN-FILE-TOO"] = ("2026-11-17", 70 * 109, "ZP001")
+        site["Shopee", "SAME-DAY"] = ("2026-11-12", 100 * 109, "ZP001")
+        site["Shopee", "TWO-PLACES"] = ("2026-11-13", 120 * 109, "ZP101")
         maker.write_file(site)
         self.net = maker.net
         for month in self.net["months"]:   # so that only an order from AutoCount can keep November open
@@ -2050,7 +2096,7 @@ class SameOrdersAsTheHubTests(Base):
         self.assertIsNone(problem)
 
     def test_each_awkward_order_counts_once_on_the_day_of_its_first_document(self):
-        ours = {"IN-FILE", "NOT-IN-FILE", "FEE-FIRST", "IN-FILE-TOO", "NEXT-MONTH", "BACK-TODAY", "SOLD-TODAY"}
+        ours = {number for _, number, *_ in AwkwardOrders.ORDERS + AwkwardOrders.SPLIT}
         got = {(o.number, o.source, o.day.isoformat(), sum(cents for _, cents in o.items) // 100)
                for o in self.market.orders if o.number in ours or o.number.startswith("9000")}
         self.assertEqual(got, {
@@ -2058,19 +2104,47 @@ class SameOrdersAsTheHubTests(Base):
             ("NOT-IN-FILE", mos.AUTOCOUNT, "2026-11-10", 50),     # and here it comes off on the day of the order
             ("FEE-FIRST", mos.AUTOCOUNT, "2026-11-11", 50),
             ("IN-FILE-TOO", mos.SITEGIANT, "2026-11-17", 70),
-            ("900004", mos.AUTOCOUNT, "2026-11-17", 50),          # the first document has no number, so the Hub does not join them either
             ("NEXT-MONTH", mos.AUTOCOUNT, "2026-11-25", 90),
-            ("900005", mos.AUTOCOUNT, "2026-12-03", -10),         # nor across months
-            ("BACK-TODAY", mos.AUTOCOUNT, "2026-12-05", 60)})     # 7 Dec is not over: its documents wait
+            ("900005", mos.AUTOCOUNT, "2026-12-03", -10),         # without the number a later month's note counts on its own
+            ("BACK-TODAY", mos.AUTOCOUNT, "2026-12-05", 60),      # 7 Dec is not over: its documents wait
+            ("SAME-DAY", mos.SITEGIANT, "2026-11-12", 100),       # the credit note is the first document and has no number
+            ("SAME-DAY-TOO", mos.AUTOCOUNT, "2026-11-12", 50),
+            ("TWO-PLACES", mos.SITEGIANT, "2026-11-13", 120),
+            ("TWO-PLACES-TOO", mos.AUTOCOUNT, "2026-11-13", 30),
+            ("VOUCHER-LATER", mos.AUTOCOUNT, "2026-11-10", 950),
+            ("VOUCHER-NEXT-MONTH", mos.AUTOCOUNT, "2026-11-28", 81),
+            ("VOUCHER-TODAY", mos.AUTOCOUNT, "2026-12-05", 65)})
+
+    def test_a_later_voucher_comes_off_the_orders_items(self):
+        items = {o.number: sorted((code, cents) for code, cents in o.items if code) for o in self.market.orders if o.source == mos.AUTOCOUNT}
+        self.assertEqual(items["VOUCHER-LATER"], [("ZP101", 57000), ("ZP102", 38000)])
+        self.assertEqual(items["VOUCHER-NEXT-MONTH"], [("ZP101", 8100)])
+        self.assertNotIn(None, self.market.by_item(*sw.month_bounds("2026-11")))
+
+    def test_the_monthly_email_takes_a_later_voucher_off_the_brand(self):
+        poster = FakePoster()
+        settings = self.f.settings(sitegiant=True, monthly_from_day=None)
+        sw.SalesWeeklyRun(settings, NOW, poster=poster, cred_reader=fake_cred, targets_fetcher=Sheet()).run()
+        table = section(poster.calls[1]["event"]["notices"][0]["report"], "By brand")
+        # Tents: 120 SiteGiant's, 30, 600 and 90 with 30 and 9 of vouchers off. Mats: 20 - 20, and 400 with 20 off.
+        self.assertEqual([row(table, b)["cells"][1] for b in ("VV", "WW")], ["801", "380"])
+        self.assertNotIn("Not on an item (discounts)", [r["cells"][0] for r in table["rows"]])
 
     def test_every_day_and_every_months_word_is_the_hubs(self):
         feed = json.loads((self.f.finance / "sales_margin_feed.json").read_text(encoding="utf-8"))
         days = json.loads(gzip.decompress((self.f.finance / "sales_item_days.json.gz").read_bytes()))
         (theirs,) = hub({"days": days, "feed": feed, "net": self.net, "states": True, "cut": True})
-        self.assertEqual((theirs["on"], theirs["loose"]), (True, {k: 0 for k in theirs["loose"]}))
-        by_day = defaultdict(int)
+        self.assertEqual((theirs["on"], theirs["loose"]), (True, {"Shopee|2026-11": 0, "Lazada|2026-11": 0, "Shopee|2026-12": 400}))
+        by_day, by_item = defaultdict(int), defaultdict(int)
         for key, cents in theirs["nets"].items():
-            by_day[tuple(key.split("|")[:2])] += cents
+            platform, day, code = key.split("|")
+            by_day[platform, day] += cents
+            by_item[day[:7], code] += cents
+        # The voucher of 7 Dec is off the item already and its document waits, so the Hub has 4.00 on no item until then.
+        by_day["Shopee", "2026-12-05"] += 400
+        by_item["2026-12", None] = 400
+        for month in ("2026-10", "2026-11", "2026-12"):
+            self.assertEqual(self.market.by_item(*sw.month_bounds(month)), {code: v for (ym, code), v in by_item.items() if ym == month})
         for platform in mos.PLATFORMS:
             for n in range((WEEK_END - DATA_FROM).days + 1):
                 day = DATA_FROM + timedelta(days=n)
