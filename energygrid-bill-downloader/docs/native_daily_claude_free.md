@@ -292,8 +292,9 @@ The daily runner keeps that contract true:
 
 - It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when no notification needs
   the owner's eye.
-- It **withholds** the report when the run itself failed (refused acquire, unexpected error, deadline), or for one of
-  these reasons at the end of the run:
+- It **withholds** the report when the run itself failed (refused acquire, unexpected error, deadline), when its next
+  step was refused (`EG_DAILY_CORE_REFUSED`: another command of the bill program was busy, or the state file could not be
+  written; the last entry in `steps` names it), or for one of these reasons at the end of the run:
 
   | Reason | What it means |
   |---|---|
@@ -644,6 +645,7 @@ The backup of section 11.1 is older: it brings back the plain email.
   (section 5 names the exceptions).
 - A stuck upload no longer hides the other bill type's, and the owner hears of it once, after the check instead of before
   it ([an upload that waits](#an-upload-that-waits)).
+- A run that is refused its next step leads to the 14:00 email the same day, whatever the reason (section 5).
 
 All of it is one install, beside the copy in use (`83a0762`). It needs the owner's OK. Steps 2 and 4 and the
 undo need an administrator window; the owner accepts the Windows prompt. Never do it from 11:00 SGT until the run of the day

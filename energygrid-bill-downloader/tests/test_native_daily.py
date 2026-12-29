@@ -21,7 +21,7 @@ from energygrid_bill_downloader import n8n_loopback as loopback
 from energygrid_bill_downloader import native_bridge as bridge
 from energygrid_bill_downloader import native_daily as daily
 from energygrid_bill_downloader import native_notify as notify
-from energygrid_bill_downloader.errors import ConfigError
+from energygrid_bill_downloader.errors import ConfigError, OfflineV4Error
 from energygrid_bill_downloader.native_bridge import NativeRefusal
 from energygrid_bill_downloader.state import StateV4Store
 
@@ -255,6 +255,8 @@ class GoogleVerificationTests(DailyBase):
         self.assertEqual(["PENDING", "PENDING"], self.drive_states())
         steps = self.run_json(result, "daily.json")["steps"]
         self.assertIn("EG_NATIVE_SYNC_FOLDER_UNAVAILABLE", [s.get("support_ref") for s in steps])
+        # Not a refusal of the run: it reports, and the monitor tells the owner that both bills still wait.
+        self.assertEqual((daily.SUBMIT, "PENDING"), (result["monitor_report"], result["status_outcome"]))
 
     def test_crash_between_attestation_and_receipt_never_verifies_without_attestation(self) -> None:
         original = StateV4Store.record_receipt
@@ -427,6 +429,40 @@ class WaitingUploadTests(DailyBase):
         self.assertEqual((daily.WITHHELD, ["EG_DAILY_CORE_REFUSED"]), (result["monitor_report"], result["withheld_reasons"]))
         result, steps = self.day()
         self.assertEqual((daily.SUBMIT, 2, 2), (result["monitor_report"], len(steps), len(self.n8n.failures())))
+
+    def test_a_run_that_cannot_write_the_state_file_at_its_next_step_holds_its_report_back(self) -> None:
+        """Row #244:65: something stands where the state file's journal goes, for that one step only."""
+        self.without_sha.update((self.EB_NAME, self.TN_NAME))
+        self.day()
+        journal = self.db.with_name(self.db.name + "-journal")
+        real = bridge.next_step
+
+        def while_the_state_file_cannot_be_written(state, cfg, **kwargs):
+            journal.mkdir()
+            try:
+                return real(state, cfg, **kwargs)
+            finally:
+                journal.rmdir()
+        with mock.patch.object(bridge, "next_step", while_the_state_file_cannot_be_written):
+            result, steps = self.day()
+        self.assertEqual(([], []), (steps, self.n8n.sent), "no look and no email on this day")
+        self.assertEqual([("next", "STATE_INCONSISTENT")],
+                         [(s["step"], s["outcome"]) for s in self.run_json(result, "daily.json")["steps"]])
+        self.assertEqual((daily.WITHHELD, ["EG_DAILY_CORE_REFUSED"], bridge.EXIT_HOLD),
+                         (result["monitor_report"], result["withheld_reasons"], result["exit_code"]))
+        result, steps = self.day()
+        self.assertEqual((daily.SUBMIT, 2, 2), (result["monitor_report"], len(steps), len(self.n8n.failures())))
+
+    def test_every_refusal_of_the_next_step_holds_the_report_back_whatever_its_name(self) -> None:
+        """Row #244:65: the exit code decides, so a refusal that nobody thought of is not a good day either."""
+        for status in ("STATE_INCONSISTENT", "RUN_IN_PROGRESS", "REFUSED", "A_NEW_NAME"):
+            for exit_code in (bridge.EXIT_RETRY, bridge.EXIT_HOLD, bridge.EXIT_REFUSED):
+                with self.subTest(status=status, exit_code=exit_code):
+                    refusal = OfflineV4Error("EG_V4_STATE_REFUSED", status=status, exit_code=exit_code)
+                    with mock.patch.object(bridge, "next_step", side_effect=refusal):
+                        result = self.run_daily()
+                    self.assertEqual((daily.WITHHELD, ["EG_DAILY_CORE_REFUSED"]),
+                                     (result["monitor_report"], result["withheld_reasons"]))
 
 
 class TurnOrderTests(DailyBase):
