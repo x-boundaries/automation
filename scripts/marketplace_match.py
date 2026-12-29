@@ -1346,7 +1346,7 @@ def read_arguments(argv=None):
     sitegiant.add_argument("--shopee-coins", metavar="FILE",
                            help=f"CSV file with the columns {','.join(COINS_COLUMNS)}, for the orders the last try named; later runs remember them")
     sitegiant.add_argument("--shopee-files", nargs="+", default=[], metavar="FILE",
-                           help="Shopee's own income workbooks and balance reports, an extra check; only the newest are needed, later runs remember the rest")
+                           help="Shopee's own income workbooks and balance reports, with the month's statement (PDF) when there is one, an extra check; only the newest are needed, later runs remember the rest")
     sitegiant.add_argument("--sales-feed", metavar="FILE",
                            help="AutoCount's margin feed of the same night as the sales files (sales_margin_feed.json.gz): adds the margin per item")
     sitegiant.add_argument("--stock-receives", metavar="FILE",
