@@ -29,6 +29,9 @@ ROWS = """{ id: "t", label: "Sales against target", max: 1.2, axis: [{ at: 1, te
 COLS = """{ id: "m", label: "Sales by month", axis: C.money, items: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ").map((n, i) => ({ key: n, name: n, tip: [i === 3 ? "No figure" : "S$" + i, n + " 2027"], figure: "S$" + (100 + i) + "k",
   none: i === 3 ? "No figure" : "", part: i === 11, segs: [{ v: (i === 6 ? -20 : 100 + i) * 100000, c: "shopee" }, { v: i === 6 ? 0 : 1000000, c: "lazada" }] })) }"""
 
+# Forty-seven months over two books: the names must not touch, the first year has no room for its name, one line stands between the books.
+LONG = """{ id: "l", label: "Every month", axis: C.money, items: Array.from({ length: 47 }, (_, i) => { const m = (i + 1) % 12; return { key: "k" + i, name: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m], under: String(2023 + Math.floor((i + 1) / 12)), cut: i === 42, tip: ["S$1"], figure: "S$1", segs: [{ v: i === 41 ? 200 : 100 + i, c: i < 42 ? "old" : "mg" }] }; }) }"""
+
 
 def js(code):
     p = subprocess.run(["node", "-e", DRIVER, str(JS)], input=json.dumps({"code": code}), capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -69,6 +72,12 @@ class WhatIsDrawn(unittest.TestCase):
         html = js("return C.rows({ id: 'x', label: 'x', axis: [{ at: 1, text: 'Target' }, { at: 0, text: '0%' }, { at: .5, text: '50%' }], items: [{ key: 'a', name: 'a', segs: [{ v: 5, c: 'mg' }], tip: ['1'] }] });")
         self.assertEqual(re.findall(r">(Target|0%|50%)<", html), ["Target", "0%"])
 
+    def test_the_line_between_two_books_and_the_name_of_the_year_are_drawn_where_asked(self):
+        html = js("return C.columns({ id: 'x', label: 'x', axis: String, items: [{ key: 'a', name: 'Dec', segs: [{ v: 1, c: 'old' }], figure: '1', tip: ['1'] }, { key: 'b', name: 'Jan', under: '<2027>', cut: true, segs: [{ v: 1, c: 'mg' }], figure: '1', tip: ['1'] }] });")
+        a, b = html.split('data-xbc-key="x|b"')
+        self.assertNotIn("xbc-cut", a)
+        self.assertEqual((b.count("xbc-cut"), b.count("&lt;2027&gt;")), (1, 1))
+
     def test_without_a_place_to_keep_it_the_chart_shows_first(self):
         self.assertEqual(js("return [C.view('x'), C.away('x')];"), ["chart", " xbc-away"])
 
@@ -82,8 +91,8 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
   addEventListener("error", (e) => errors.push(e.message));
   while (innerWidth + "px" !== frameElement.style.width) await tick();
   let picks = [], kinds = [];
-  const rows = __ROWS__, cols = __COLS__;
-  const draw = () => { const key = document.activeElement.getAttribute("data-xbc-key"); view.innerHTML = C.viewSwitch("t") + '<div class="scroll' + C.away("t") + '"><table><tr><td>1,000</td></tr></table></div>' + (C.view("t") === "chart" ? C.rows(rows) + C.columns(cols) + C.legend([{ c: "mg", text: "One" }, { look: "line", text: "Target" }, { look: "part", c: "rest", text: "Still running" }, { look: "none", text: "No figure" }]) : "");
+  const rows = __ROWS__, cols = __COLS__, long = __LONG__;
+  const draw = () => { const key = document.activeElement.getAttribute("data-xbc-key"); view.innerHTML = C.viewSwitch("t") + '<div class="scroll' + C.away("t") + '"><table><tr><td>1,000</td></tr></table></div>' + (C.view("t") === "chart" ? C.rows(rows) + C.columns(cols) + C.columns(long) + C.legend([{ c: "mg", text: "One" }, { look: "line", text: "Target" }, { look: "part", c: "rest", text: "Still running" }, { look: "none", text: "No figure" }]) : "");
     const again = key && [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === key); if (again) again.focus({ preventScroll: true }); };
   draw(); C.listen(view, "t", { pick: (k) => { picks.push(k); rows.items.forEach((i) => { if (i.open !== undefined) i.open = i.key === k && !i.open; }); draw(); }, view: (v) => { kinds.push(v); draw(); } });
   const $ = (q) => { const e = document.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, mark = (k) => [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === k), box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -97,7 +106,9 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
       high: Math.min(...[...view.querySelectorAll("button.xbc-row, .seg button")].map((e) => e.getBoundingClientRect().height)) };
     const colBars = (k) => [...mark("m|" + k).querySelectorAll(".xbc-bar")].map(box), base = colBars("Jan")[0].bottom;
     out.cols = { base, plot: box(mark("m|Jul").querySelector(".xbc-plot")), jan: colBars("Jan"), dec: colBars("Dec"), jul: colBars("Jul"), apr: { bars: colBars("Apr").length, none: getComputedStyle(mark("m|Apr").querySelector(".xbc-none")).borderTopStyle, high: box(mark("m|Apr").querySelector(".xbc-none")).height }, striped: getComputedStyle(mark("m|Dec").querySelector(".xbc-bar")).backgroundImage.includes("repeating"),
-      names: [...view.querySelectorAll(".xbc-short")].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return box(r); }), caps: [...view.querySelectorAll(".xbc-cap")].filter((e) => e.getClientRects().length).map((e) => [e.textContent, box(e)]) };
+      names: [...view.querySelectorAll('[data-xbc="m"] .xbc-short')].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return box(r); }), caps: [...view.querySelectorAll('[data-xbc="m"] .xbc-cap')].filter((e) => e.getClientRects().length).map((e) => [e.textContent, box(e)]) };
+    const named = (q) => [...view.querySelectorAll('[data-xbc="l"] ' + q)].filter((e) => e.textContent && getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return Object.assign({ text: e.textContent }, box(r)); });
+    out.long = { names: named(".xbc-short"), years: named(".xbc-under"), caps: named(".xbc-cap").filter((e) => e.width), cut: box(view.querySelector(".xbc-cut")), before: box(mark("l|k41")), after: box(mark("l|k42")), shades: ["k41", "k42"].map((k) => getComputedStyle(mark("l|" + k).querySelector(".xbc-bar")).backgroundColor) };
     out.wide = [document.documentElement.scrollWidth - innerWidth, view.scrollWidth - view.clientWidth];
     const away = $(".xbc-away"); out.away = { cell: away.querySelector("td").getClientRects().length, seen: getComputedStyle(away.querySelector("td")).visibility, high: away.getBoundingClientRect().height };
     // Mouse: the tip starts with the figure, stays on the screen, and goes with the pointer.
@@ -111,6 +122,13 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
     out.named = mark("t|b").getAttribute("aria-label"); out.img = [mark("m|Apr").getAttribute("role"), mark("m|Apr").getAttribute("aria-label")];
     // A screen that moves under a tip of the keyboard keeps it with its mark.
     mark("t|a").focus(); key("ArrowDown"); const was = box($(".xbc-tip")).top; scrollBy(0, 40); await tick(); await tick(); out.scrolled = tip() && Math.round(was - box($(".xbc-tip")).top);
+    // Row 221: the tip of a tap stays whole on the screen and off the Chart and Table buttons: the first bar right under them, a bar half over the
+    // top of the screen, and one at its foot.
+    out.tips = [];
+    for (const [what, k, to] of [["under the buttons", "t|a", 120], ["half above", "t|b", -30], ["at the foot", "t|e", innerHeight - 40], ["a tall column", "m|Jan", 60], ["a column half above", "m|Jan", -120]]) {
+      document.activeElement.blur(); scrollBy(0, box(mark(k)).top - to); await tick(); point(mark(k), "pointerdown", "touch"); mark(k).click(); await tick();
+      out.tips.push([what, box($(".xbc-tip")), [...view.querySelectorAll(".seg button")].map(box), innerHeight, $(".xbc-tip").hidden]);
+    }
     [...view.querySelectorAll(".seg button")][1].click(); out.table = { kinds, view: C.view("t"), charts: view.querySelectorAll("[data-xbc-key]").length, away: view.querySelectorAll(".xbc-away").length, tip: tip(), pressed: [...view.querySelectorAll(".seg button")].map((b) => b.getAttribute("aria-pressed")) };
   } catch (e) { out.error = String(e.stack || e); }
   out.errors = errors; window.__xbt_done = true;
@@ -118,10 +136,70 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
 </script>"""
 
 
+# Every newest month there can be, for periods from a half year to six years: twelve charts of each length, under each other.
+SPANS = (6, 12, 24, 47, 72)
+ENDS = """<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --surface: #fff; --ink: #111; --muted: #555; --line: #ddd; --line-strong: #888; --accent: #00f; } * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.55 Arial, sans-serif; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => {
+  const C = window.XBCharts, out = window.__xbt_result = { charts: [] }, view = document.getElementById("view"), names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+  while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
+  const ends = []; for (const long of __SPANS__) for (let e = 0; e < 12; e++) ends.push([long, 2026 * 12 + e]);
+  view.innerHTML = ends.map(([long, end]) => C.columns({ id: long + "-" + end, label: "x", axis: C.money, items: Array.from({ length: long }, (_, i) => { const at = end - long + 1 + i; return { key: String(at), name: names[at % 12], under: String(Math.floor(at / 12)), tip: ["S$1"], figure: "S$1", segs: [{ v: 100, c: "mg" }] }; }) })).join("");
+  const seen = (box, q) => [...box.querySelectorAll(q)].filter((e) => e.textContent && getComputedStyle(e).visibility === "visible" && e.getClientRects().length).map((e) => { const r = document.createRange(); r.selectNodeContents(e); const b = r.getBoundingClientRect(); return { month: +e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1], text: e.textContent, left: b.left, right: b.right }; });
+  out.charts = ends.map(([long, end]) => { const box = view.querySelector('[data-xbc="' + long + "-" + end + '"]'); return { long, end, names: seen(box, ".xbc-short"), years: seen(box, ".xbc-under") }; });
+  out.wide = document.documentElement.scrollWidth - innerWidth; window.__xbt_done = true;
+})();
+</script>"""
+
+
+class NamesAndYears(unittest.TestCase):
+    WIDTHS = (375, 768, 1024, 1280)
+
+    @classmethod
+    def setUpClass(cls):
+        page = ENDS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__SPANS__", json.dumps(SPANS))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cls.r = {w: run_chrome(page, tmp, [(str(w), w, 700)], str(w))[0]["result"] for w in cls.WIDTHS}
+
+    def charts(self):
+        for width, r in self.r.items():
+            self.assertEqual(len(r["charts"]), 12 * len(SPANS))
+            for c in r["charts"]:
+                yield "%d px, %d months to %d-%02d" % (width, c["long"], c["end"] // 12, c["end"] % 12 + 1), c
+
+    def test_a_year_stands_under_a_name_of_that_year_whichever_month_is_the_newest(self):
+        for say, c in self.charts():
+            shown = {n["month"] for n in c["names"]}
+            for y in c["years"]:
+                self.assertIn(y["month"], shown, say + ": " + y["text"] + " stands under no name")
+                self.assertEqual(y["text"], str(y["month"] // 12), say)
+
+    def test_every_name_can_be_read_with_its_year(self):
+        # A reader takes the year under the name, or else the one before it: that is the right one for every name that is shown.
+        for say, c in self.charts():
+            years = {y["month"]: y["text"] for y in c["years"]}
+            self.assertEqual(c["names"][-1]["month"], c["end"], say + ": the newest keeps its name")
+            for n in c["names"]:
+                before = [m for m in years if m <= n["month"]]
+                self.assertTrue(before, say + ": " + n["text"] + " has no year")
+                self.assertEqual(years[max(before)], str(n["month"] // 12), say + ": " + n["text"])
+
+    def test_no_name_and_no_year_touches_another(self):
+        for say, c in self.charts():
+            for what in ("names", "years"):
+                for a, b in zip(c[what], c[what][1:]):
+                    self.assertGreaterEqual(b["left"], a["right"] + 3, say + ": " + a["text"] + " and " + b["text"])
+            for y in c["years"]:
+                for n in c["names"]:
+                    if n["month"] != y["month"]:
+                        self.assertTrue(n["right"] + 1 <= y["left"] or n["left"] >= y["right"] + 1, say + ": " + y["text"] + " reaches under " + n["text"])
+        self.assertEqual({w: r["wide"] for w, r in self.r.items()}, {w: 0 for w in self.WIDTHS})
+
+
 class OnAPage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        page = PAGE.replace("__CSS__", (SHARED / "xb_look.css").read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__ROWS__", ROWS).replace("__COLS__", COLS)
+        page = PAGE.replace("__CSS__", (SHARED / "xb_look.css").read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__ROWS__", ROWS).replace("__COLS__", COLS).replace("__LONG__", LONG)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             # One at a time: two frames in one window take the focus from each other.
             cls.r = {name: run_chrome(page, tmp, [(name, width, 700)], name)[0]["result"] for name, width in (("computer", 1280), ("phone", 375), ("phone-dark", 375))}
@@ -189,6 +267,30 @@ class OnAPage(unittest.TestCase):
             self.assertEqual(r["focusTip"], running, where)
             self.assertIsNone(r["escape"], where)
             self.assertEqual(r["scrolled"], 40, where)
+
+    def test_the_tip_of_a_tap_is_whole_on_the_screen_and_off_the_buttons(self):
+        for where, r in self.r.items():
+            for what, tip, buttons, high, hidden in r["tips"]:
+                say = where + ", " + what
+                self.assertFalse(hidden, say)
+                self.assertGreaterEqual(tip["top"], 0, say)
+                self.assertLessEqual(tip["bottom"], high, say)
+                self.assertTrue(tip["left"] >= 0 and tip["right"] <= (1280 if where == "computer" else 375), say)
+                for b in buttons:
+                    self.assertFalse(tip["left"] < b["right"] and tip["right"] > b["left"] and tip["top"] < b["bottom"] and tip["bottom"] > b["top"], say + ": over a button")
+
+    def test_forty_seven_months_keep_their_names_apart_and_the_books_are_parted(self):
+        for where, r in self.r.items():
+            v = r["long"]
+            for what, least in (("names", 3), ("years", 3), ("caps", 1)):
+                for a, b in zip(v[what], v[what][1:]):
+                    self.assertGreaterEqual(b["left"], a["right"] + 3, where + ": " + a["text"] + " and " + b["text"])
+                self.assertGreaterEqual(len(v[what]), least, where)
+            self.assertEqual(v["names"][-1]["text"], "Dec", where + ": the newest keeps its name")
+            self.assertEqual([y["text"] for y in v["years"]], ["2023", "2024", "2025", "2026"], where)
+            self.assertAlmostEqual(v["cut"]["left"], v["before"]["right"], delta=2, msg=where + ": the line stands between the two")
+            self.assertNotEqual(v["shades"][0], v["shades"][1], where)
+            self.assertEqual(len({round(n["top"]) for n in v["names"]}), 1, where + ": the names stand on one line, with a year under them or not")
 
     def test_the_keyboard_goes_from_mark_to_mark_and_keeps_its_place(self):
         for where, r in self.r.items():
