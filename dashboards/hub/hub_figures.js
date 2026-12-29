@@ -182,9 +182,9 @@
    * A file that is not there, or cannot be used, is not on schedule either (#292 row 133). One without SiteGiant's part is no
    * file to wait for, and the pages say that in their own line. */
   function weeklyFile(f) {
-    var day = f.sg.readOn, name = "SiteGiant's weekly figures";
-    if (!f.sg.on) return f.sg.why === "absent" ? [] : [{ name: name, asOf: null, staleAfterMinutes: HM.DEFAULTS.late.weekly }];
-    return [{ name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
+    var day = f.sg.readOn, key = "weekly", name = "SiteGiant's weekly figures";
+    if (!f.sg.on) return f.sg.why === "absent" ? [] : [{ key: key, name: name, asOf: null, staleAfterMinutes: HM.DEFAULTS.late.weekly }];
+    return [{ key: key, name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
   }
 
   return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile };

@@ -621,7 +621,7 @@ class ReportTests(HubCase):
     def test_supplied_marketing_is_labelled_and_adds_up(self):
         r = self.main_call("report", month="2026-10", opts={"supplied": self.fx["supplied_2026"]})
         mk = r["marketing"]
-        self.assertEqual(mk["label"], "made-up figures")
+        self.assertEqual(mk["from"], "made-up figures")
         self.assertEqual(mk["spend"], [9000, 4500, 13500])
         self.assertEqual(mk["profitAfterMarketing"], [16000, 4500, 20500])
         self.assertEqual(results(mk["how"])[:3], ["160.00", "45.00", "205.00"])

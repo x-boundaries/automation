@@ -1,14 +1,13 @@
 /* XB Performance Hub: what we spend on Shopee and Lazada ads and campaigns, per month and channel (#292 row 218, INT-AUT292-055).
  *
- * SiteGiant and AutoCount do not have these costs. They come from the monthly marketplace cost file and are kept as rows in one private Google Sheet,
- * whose ID is in the page's private settings. No figure is in this file or anywhere on GitHub.
+ * SiteGiant and AutoCount do not have these costs. Each comes from the monthly marketplace cost file or from the platform's own monthly file, and is
+ * kept as a row in one private Google Sheet, whose ID is in the page's private settings. No figure is in this file or anywhere on GitHub.
  *
  * read(rows) -> the book { "2026-09": { "Shopee": { "Shopee ads": { cents, final, completeTo, source, note } } } }. HEADER says what is
  *   in a row. One row that is not right refuses all of them, so half of a month never looks like the whole: throws { code:
  *   "marketing_rows", rows: [row numbers in the Sheet], message } or, for another first row, { code: "sheet_layout" }.
- * toSupplied(book) -> what the Marketplace report takes as supplied.marketing: { label, months: { ym: { channel: [part] } } }. A part:
- *   { id, name, says, cents (null: not in yet), final, completeTo, note }. This is the one place to change when the figures come
- *   from Shopee and Lazada themselves: another reader that gives the same answer, with its own label (the source, as in "from ...").
+ * toSupplied(book) -> what the Marketplace report takes as supplied.marketing: { months: { ym: { channel: [part] } } }. A part:
+ *   { id, name, says, from (its source in words, "" when not in yet), cents (null: not in yet), final, completeTo, note }. A month may mix sources.
  * waiting(text) -> the same while the figures are not there: loading, or refused.
  * monthsHtml(supplied, months, month, esc) -> the months as bars, newest first, with what is not final and what is not in yet.
  * Pure: no network, no DOM, no clock. Pairs with hub_marketing.css. Tests: tests/test_hub_fees_marketing.py.
@@ -24,9 +23,10 @@
   var PARTS = {
     Shopee: [["Shopee ads", "What ads on Shopee cost us. Money topped up counts only once it is used."],
       ["Shopee campaign packages", "Fixed packages that we bought for Shopee's sale campaigns."]],
-    Lazada: [["Lazada's programme fee", "What Lazada charges us for its seller programme, by the vouchers used, apart from the orders. Its voucher pays for our Lazada ads, so they are in here."]]
+    Lazada: [["Lazada's programme fee", "What Lazada charged us that month for its seller programme. Its voucher pays for our Lazada ads, so nothing is counted twice, also when some of it is not used yet."]]
   };
-  var SOURCES = { "cost file": FE.COST_FILE.name };
+  // What to type in the column source -> how the page names it.
+  var SOURCES = { "cost file": function () { return FE.COST_FILE.name; }, "monthly file": function (channel) { return channel + "'s own monthly file"; } };
   var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" "), FIRST_YEAR = 2026, LAST_YEAR = 2099, MAX = 10000000 * 100, NOTE = 200, SHOWN = 6;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -68,21 +68,19 @@
   }
 
   function toSupplied(book) {
-    var months = {}, sources = [];
+    var months = {};
     Object.keys(book).forEach(function (ym) {
       months[ym] = {};
       Object.keys(PARTS).forEach(function (channel) {
         months[ym][channel] = PARTS[channel].map(function (p) {
           var v = (book[ym][channel] || {})[p[0]];
-          if (v && sources.indexOf(v.source) < 0) sources.push(v.source);
-          return { id: p[0], name: p[0], says: p[1], cents: v ? v.cents : null, final: !!v && v.final, completeTo: v ? v.completeTo : "", note: v ? v.note : "" };
+          return { id: p[0], name: p[0], says: p[1], from: v ? SOURCES[v.source](channel) : "", cents: v ? v.cents : null, final: !!v && v.final, completeTo: v ? v.completeTo : "", note: v ? v.note : "" };
         });
       });
     });
-    if (!sources.length) sources = Object.keys(SOURCES);     // a Sheet without rows: a month is missing from there
-    return { label: sources.map(function (s) { return SOURCES[s]; }).join(" and "), months: months };
+    return { months: months };
   }
-  function waiting(words) { return { label: "", months: {}, waiting: words }; }
+  function waiting(words) { return { months: {}, waiting: words }; }
 
   function money(c) { return "S$" + (c / 100).toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
   function monthsHtml(supplied, months, month, esc) {

@@ -4,7 +4,7 @@
  * tests/test_hub_picks.py run it with Node on made-up data. Pure: no DOM, no network, no clock. The alerts themselves and every
  * limit behind them are in hub_metrics.js (homeAlerts, DEFAULTS).
  *
- *   files(at)               -> the files HM.homeAlerts looks at, each with the age at which it is late. at = { feed, itemDays,
+ *   files(at)               -> the files HM.homeAlerts looks at, each with its key and the age at which it is late. at = { feed, itemDays,
  *                              orders, index, state, purchasing, consignment: the time in each file or its night's list, with or
  *                              without an offset (Singapore's then); null: it should be there and could not be read; undefined:
  *                              nobody waits for it, for example a file that is not switched on; weekly: hub_figures.weeklyFile() }
@@ -29,7 +29,7 @@
   function files(at) {
     return NIGHT.filter(function (f) { return at[f[0]] !== undefined; }).map(function (f) {
       var t = at[f[0]];
-      return { name: f[1], asOf: !t ? null : /([+-]\d\d:\d\d|Z)$/.test(t) ? t : t + "+08:00", staleAfterMinutes: HM.DEFAULTS.late[f[2] || "nightly"] };
+      return { key: f[0], name: f[1], asOf: !t ? null : /([+-]\d\d:\d\d|Z)$/.test(t) ? t : t + "+08:00", staleAfterMinutes: HM.DEFAULTS.late[f[2] || "nightly"] };
     }).concat(at.weekly || []);
   }
   function consignmentAt(c) {

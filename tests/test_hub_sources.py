@@ -1,0 +1,292 @@
+"""Where the Hub's figures come from, and how they are checked (dashboards/hub/hub_sources.js, #292 row 217).
+
+Every figure a page shows must have its row there, and what a row says about its check comes from the files that were read, never
+from a typed-in claim. Node runs the real modules on made-up files; headless Chrome looks at the drawn page. No network.
+"""
+
+import copy
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+import tests.test_hub_figures as figures  # noqa: E402
+from tests.test_xb_dash_top import run_chrome  # noqa: E402
+
+SHOP, LAZ = "Shopee", "Lazada"
+COSTS = json.loads((ROOT / "tests/fixtures/marketing_costs.fake.fixture").read_text(encoding="utf-8"))
+NOW = "2026-11-11T09:00:00+08:00"
+# Titles in the Hub's tables that are no figure: what a row is, or how it is marked.
+NO_FIGURE = {"Brand", "Category", "Item", "Platform", "#", "Step", "Why", "In AutoCount", "Look at", "Checks", "Best size", "Best colour", "Order"}
+VIEWS = ["home", "report", "sales summary", "sales trend", "sales top", "sales items", "sales net", "sales orders", "sales stores", "sales issues", "sales history", "sales targets",
+         "buying speed", "buying seasons", "buying stock", "buying forecast", "consign"]
+NODE = r"""
+const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js');
+const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HF = hub('hub_figures'), HH = hub('hub_home'), MK = hub('hub_marketing'), SR = hub('hub_sources');
+let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process.stdout.write(JSON.stringify(JSON.parse(s).map((j) => {
+  try {
+    if (j.fn === 'static') return { figures: SR.FIGURES, lanes: SR.LANES, views: SR.VIEWS };
+    if (j.fn === 'links') return SR.linksHtml(j.view);
+    const cut = FD.cut(j.feed, j.days), net = j.net ? HN.parse(j.net) : null, model = HM.parseItemDays(cut.days);
+    const f = HF.of({ days: cut.days, raw: cut.feed, model, feed: HM.parseMarginFeed(cut.feed), read: j.net ? HN.items(j.net, net) : { block: null, why: 'missing', detail: '' }, index: null, shopify: Object.assign({ raw: null, why: 'missing', today: j.now.slice(0, 10) }, j.shopify) });
+    if (j.fn === 'names') {
+      const rep = HM.reportTables(HM.monthlyReport(f.feed, '2026-10', { model: f.model, supplied: { marketing: MK.toSupplied(MK.read(j.costs)) } }));
+      const W = hub('hub_words'), by = (k) => rep.tables.filter((t) => t.key === k)[0], out = { columns: Object.keys(W.common), report: [], tiles: HM.homeTiles(f.model, f.feed, { month: '2026-10', channels: [] }).tiles.map((t) => t.label) };
+      Object.keys(W.tables).forEach((k) => { out.columns = out.columns.concat(Object.keys(W.tables[k].cols || {})); });
+      ['summary', 'expenses', 'marketing'].forEach((k) => by(k).rows.forEach((r) => out.report.push(r.label)));
+      ['brands', 'items'].forEach((k) => { out.report = out.report.concat(by(k).columns.slice(1)); });
+      return out;
+    }
+    const feed = Object.assign({}, f.feed, { months: f.feed.months.map((m) => Object.assign({}, m, j.moved && j.moved.indexOf(m.month) >= 0 ? { costMoved: { documents: 1 } } : {})) });
+    const costs = j.costs ? MK.toSupplied(MK.read(j.costs)) : j.costsWait ? MK.waiting(j.costsWait) : null;
+    const p = { now: j.now, sg: f.sg, shopify: f.shopify, feed, shopeeTo: net ? net.shopeeTo : null, costs, files: HH.files(Object.assign({ weekly: HF.weeklyFile(f), shopify: f.shopify.madeAt || null }, j.at)),
+      payments: j.payments || null, exports: j.exports || null, loads: Object.assign({ ac1Money: 'in', targets: 'in', netSales: 'in', state: 'in', purchasing: 'in', consignment: 'in', orderLines: 'in' }, j.loads) };
+    return { states: SR.states(p), months: SR.months(p), html: j.html ? SR.html(p, j) : '' };
+  } catch (e) { return { error: String(e.stack) }; }
+}))));
+"""
+
+
+def node(*calls):
+    p = subprocess.run(["node", "-e", NODE, str(ROOT / "dashboards").replace("\\", "/")], input=json.dumps(calls), capture_output=True, text=True, encoding="utf-8", timeout=90)
+    if p.returncode:
+        raise AssertionError("node failed: " + p.stderr[-2500:])
+    out = json.loads(p.stdout)
+    for got in out:
+        if isinstance(got, dict) and "error" in got:
+            raise AssertionError(got["error"])
+    return out
+
+
+def plain(h):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h)).replace("&#39;", "'").strip()
+
+
+class Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.files = figures.Files()
+        cls.feed = dict(cls.files.feed, months=cls.files.get(*[{"fn": "raw", "month": m} for m in figures.MONTHS]))      # with every figure of the nightly file
+        cls.static = node({"fn": "static"})[0]
+        cls.rows = {f["id"]: f for f in cls.static["figures"]}
+        night = "2026-11-11T03:00:00"
+        cls.at = {"feed": night, "itemDays": night, "orders": night, "index": "2026-11-11T08:00:00", "state": night, "purchasing": night, "consignment": night}
+
+    def job(self, **more):
+        fx = more.pop("files", self.files)
+        return dict({"fn": "page", "days": fx.days, "feed": self.feed, "net": fx.net, "now": NOW, "at": self.at, "costs": COSTS}, **more)
+
+    def page(self, **more):
+        return node(self.job(**more))[0]
+
+    def shopify_list(self, to="2026-11-10", night="2026-11-11T03:00:00"):
+        """The morning's list when everything agrees with Shopify."""
+        return {"raw": {"schema": "xb.shopify_differences.v1", "made_at": "2026-11-11T05:45:00+08:00", "autocount_as_of": night, "data_from": "2026-08-01", "checked_to": to, "line_fields": ["day", "item_code", "units", "net_sale", "cost"], "orders": [], "months": {}}}
+
+
+class EveryFigureHasItsRow(Case):
+    def test_each_title_and_line_of_the_pages_is_named_in_a_row(self):
+        named = {n for f in self.static["figures"] for n in f["names"]}
+        got = node(dict(self.job(), fn="names"))[0]
+        self.assertGreater(len(got["columns"]), 60)
+        shown = [n for n in got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]] if n not in NO_FIGURE]
+        self.assertEqual(sorted({n for n in shown if n not in named}), [], "a figure on a page has no row on the sources page")
+        self.assertEqual(sorted(named & NO_FIGURE), [])
+
+    def test_no_row_names_a_figure_that_no_page_has(self):
+        got = node(dict(self.job(), fn="names"))[0]
+        shown = set(got["columns"] + got["report"] + [re.sub(r" \(ex-GST\)$", "", t) for t in got["tiles"]])
+        self.assertEqual(sorted({n for f in self.static["figures"] for n in f["names"]} - shown), [])
+
+    def test_each_row_answers_every_question(self):
+        self.assertEqual(len(self.rows), len(self.static["figures"]), "no id twice")
+        for f in self.static["figures"]:
+            for k in ("name", "what", "from", "gst", "age", "against", "open", "fails"):
+                self.assertTrue(f[k].strip(), (f["id"], k))
+                self.assertTrue(f[k].isascii() and not re.search(r"(?i)finance|\bfeed\b|sha256|json", f[k]), (f["id"], k, f[k]))
+
+    def test_each_page_leads_to_rows_that_are_there(self):
+        self.assertEqual(sorted(self.static["views"]), sorted(VIEWS))
+        for view, ids in self.static["views"].items():
+            self.assertTrue(ids and set(ids) <= set(self.rows), view)
+            links = node({"fn": "links", "view": view})[0]
+            self.assertEqual(re.findall(r'href="#how-([a-z]+)"', links), ids, view)
+            self.assertEqual(re.findall(r'data-how="([a-z]+)"', links), ids, view)
+        self.assertEqual({i for ids in self.static["views"].values() for i in ids}, set(self.rows), "a row no page leads to")
+        self.assertEqual(node({"fn": "links", "view": "how"})[0], "", "the page itself has no link to itself")
+
+    def test_the_picture_holds_every_row_once(self):
+        held = [i for lane in self.static["lanes"] for i in lane["rows"]]
+        self.assertEqual(sorted(held), sorted(self.rows))
+
+    def test_the_words_give_the_limits_the_code_uses(self):
+        """An age or a tolerance is not typed a second time: another limit in the code shows here."""
+        text = json.dumps(self.static["figures"])
+        for limit in ("26.5 hours", "3 hours", "9 days"):
+            self.assertIn("Late after " + limit, text)
+        self.assertIn("more than 3 days old", self.rows["shopify"]["fails"])
+
+
+class TheStateFollowsTheFiles(Case):
+    def test_shopee_and_lazada_by_month(self):
+        fx = figures.Files()
+        fx.confirm("2026-09", SHOP)
+        got = self.page(files=fx)
+        self.assertEqual([c["name"] for c in got["months"]["columns"]], ["Stores, wholesale and Metro", SHOP, LAZ, "Shopify"])
+        by = {m["label"]: dict(zip([c["name"] for c in got["months"]["columns"]], m["cells"])) for m in got["months"]["rows"]}
+        self.assertEqual(list(by), ["Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026"], "newest first")
+        self.assertEqual((by["Sep 2026"][SHOP]["level"], by["Sep 2026"][SHOP]["word"]), ("ok", "Confirmed"))
+        self.assertEqual((by["Sep 2026"][LAZ]["level"], by["Sep 2026"][LAZ]["word"]), ("info", "25 of 25 orders open"))
+        self.assertEqual((by["Aug 2026"][SHOP]["level"], by["Aug 2026"][SHOP]["word"]), ("idle", "Not compared"))
+        self.assertEqual(by["Aug 2026"]["Stores, wholesale and Metro"]["word"], "Adds up")
+        s = got["states"]["market"]
+        self.assertEqual((s["level"], s["word"]), ("info", "Partly confirmed"))
+        self.assertIn("80 of 105 orders are still open.", s["now"])
+        self.assertIn("Read on 9 Nov 2026.", s["now"])
+        for ym in ("2026-09", "2026-10"):
+            for p in (SHOP, LAZ):
+                fx.confirm(ym, p)
+        s = self.page(files=fx)["states"]["market"]
+        self.assertEqual((s["level"], s["word"]), ("ok", "Confirmed"))
+
+    def test_without_the_weekly_file_nothing_is_called_compared(self):
+        got = self.page(net=None)
+        for i in ("market", "fees"):
+            self.assertEqual((got["states"][i]["level"], got["states"][i]["word"]), ("warn", "Not compared"), i)
+        self.assertIn("SiteGiant's weekly file is not there, so these are AutoCount's figures.", got["states"]["market"]["now"])
+        self.assertEqual({c["word"] for m in got["months"]["rows"] for c in m["cells"][1:3]}, {"Not compared"})
+
+    def test_a_weekly_file_that_is_too_old_says_late(self):
+        s = self.page(now="2026-11-19T09:00:00+08:00")["states"]["market"]
+        self.assertEqual((s["level"], s["word"]), ("warn", "Late"))
+
+    def test_shopees_own_files_are_named_with_their_day_only_when_they_were_read(self):
+        self.assertIn("Shopee is not checked against its own files yet.", self.page()["states"]["market"]["now"])
+        fx = figures.Files()
+        fx.net["shopee_checked_from"], fx.net["shopee_checked_to"] = "2026-09-01", "2026-10-31"
+        self.assertIn("Shopee is checked against its own files up to 31 Oct 2026.", self.page(files=fx)["states"]["market"]["now"])
+
+    def test_shopify_is_checked_only_with_a_list_that_can_be_used(self):
+        on = self.page(shopify=self.shopify_list())
+        self.assertEqual((on["states"]["shopify"]["level"], on["states"]["shopify"]["word"]), ("ok", "Checked"))
+        self.assertIn("up to 10 Nov 2026", on["states"]["shopify"]["now"])
+        cells = {m["label"]: m["cells"][3] for m in on["months"]["rows"]}
+        self.assertEqual((cells["Oct 2026"]["word"], cells["Nov 2026"]["word"]), ("Checked", "Checked to 10 Nov"))
+        for why in ({"why": "missing"}, {"why": "failed"}, self.shopify_list(to="2026-11-01", night="2026-11-02T03:00:00"), {"raw": {"schema": "another"}}):
+            off = self.page(shopify=why)
+            self.assertEqual((off["states"]["shopify"]["level"], off["states"]["shopify"]["word"]), ("warn", "Not compared"), why)
+            self.assertIn("AutoCount's sales", off["states"]["shopify"]["now"])
+            self.assertEqual({m["cells"][3]["word"] for m in off["months"]["rows"]}, {"Not compared"})
+
+    def test_a_night_that_did_not_come_is_late_and_not_adds_up(self):
+        old = dict(self.at, feed="2026-11-09T03:00:00", itemDays="2026-11-09T03:00:00")
+        got = self.page(at=old)["states"]
+        self.assertEqual((got["shops"]["level"], got["shops"]["word"]), ("warn", "Late"))
+        self.assertIn("9 Nov 2026", got["shops"]["now"])
+        self.assertEqual(self.page()["states"]["shops"]["word"], "Adds up")
+        for key, row in (("index", "stock"), ("state", "days"), ("purchasing", "po"), ("consignment", "consign"), ("orders", "orders")):
+            s = self.page(at=dict(self.at, **{key: None}))["states"][row]
+            self.assertEqual((s["level"], s["word"]), ("warn", "Not in"), row)
+
+    def test_what_is_made_of_others_is_as_good_as_the_weakest(self):
+        got = self.page(net=None)["states"]
+        self.assertEqual(got["margin"]["level"], "warn")
+        self.assertIn("Sales on Shopee and Lazada", got["margin"]["now"])
+
+    def test_a_cost_that_moved_names_its_month(self):
+        self.assertEqual(self.page()["states"]["cost"]["level"], "ok")
+        s = self.page(moved=["2026-09"])["states"]["cost"]
+        self.assertEqual((s["level"], s["word"]), ("warn", "Moved"))
+        self.assertIn("Sep 2026", s["now"])
+
+    def test_a_file_behind_home_is_loading_in_or_missing(self):
+        for loads, word in (("in", "Adds up"), ("loading", "Loading"), ("failed", "Not in")):
+            self.assertEqual(self.page(loads={"ac1Money": loads})["states"]["old"]["word"], word)
+
+    def test_what_nobody_compares_never_looks_checked(self):
+        for i in ("targets", "marketing", "suggest", "po"):
+            s = self.page()["states"][i]
+            self.assertEqual(s["level"], "idle", i)
+            self.assertIn(s["word"], ("Not compared", "A suggestion"), i)
+
+    def test_marketing_costs_name_their_months_and_sources(self):
+        rows = copy.deepcopy(COSTS)
+        for r in rows[1:]:
+            if r[3] == "Lazada's programme fee":
+                r[7] = "monthly file"
+        now = self.page(costs=rows)["states"]["marketing"]["now"]
+        self.assertIn("From the monthly marketplace cost file and Lazada's own monthly file.", now)
+        self.assertIn("Final: Sep 2026.", now)
+        self.assertIn("Not final yet: Oct 2026 and Nov 2026.", now)
+        self.assertNotIn("own monthly file", self.page()["states"]["marketing"]["now"])
+        self.assertEqual(self.page(costs=None)["states"]["marketing"]["word"], "Not set up")
+        s = self.page(costs=None, costsWait="The marketing costs could not be used, so none is shown.")["states"]["marketing"]
+        self.assertEqual((s["level"], s["word"], s["now"]), ("warn", "Not in", "The marketing costs could not be used, so none is shown."))
+
+    def test_steps_that_were_refused_say_so(self):
+        good, bad = {"data": {"months": []}, "line": ""}, {"data": None, "line": "They do not add up. Reference: HUB-MADE-UP."}
+        got = self.page(payments=good, exports=bad)["states"]
+        self.assertEqual((got["payout"]["word"], got["export"]["word"]), ("Adds up", "Not in"))
+        self.assertIn("HUB-MADE-UP", got["export"]["now"])
+
+
+class ThePage(Case):
+    def test_the_picture_comes_first_then_the_months_then_the_rows(self):
+        h = self.page(html=True)["html"]
+        self.assertLess(h.index('class="sr-map"'), h.index('class="sr-months'))
+        self.assertLess(h.index('class="sr-months'), h.index('id="how-shops"'))
+        for f in self.static["figures"]:
+            self.assertEqual(h.count('id="how-%s"' % f["id"]), 1, f["id"])
+        text = plain(h)
+        for word in ("Comes from", "Checked against", "Shown on", "Marketplace report", "Consignment", "Not proven yet", "If the check fails", "Now"):
+            self.assertIn(word, text)
+
+    def test_the_row_a_reader_came_for_is_marked(self):
+        h = self.page(html=True, pick="cost")["html"]
+        self.assertEqual(re.findall(r'<article[^>]*aria-current="true"[^>]*>', h), re.findall(r'<article[^>]*id="how-cost"[^>]*>', h))
+
+    def test_the_way_back_names_the_page_the_reader_came_from(self):
+        self.assertIn("data-how-back>Back to Buying, Stock and POs</button>", self.page(html=True, back="Buying, Stock and POs")["html"])
+        self.assertNotIn("data-how-back", self.page(html=True)["html"])
+
+    def test_on_a_phone_a_row_opens_at_a_press_and_the_picked_one_is_open(self):
+        folded = r"<details><summary>"
+        self.assertNotRegex(self.page(html=True)["html"], folded)
+        h = self.page(html=True, phone=True, pick="cost")["html"]
+        self.assertEqual(len(re.findall(folded, h)), len(self.rows) - 1)
+        self.assertIn("<details open>", h[h.index('id="how-cost"'):h.index('id="how-margin"')])
+
+    def test_text_from_a_file_is_text_only(self):
+        h = self.page(html=True, exports={"data": None, "line": "<img src=x onerror=alert(1)>"})["html"]
+        self.assertNotIn("<img", h)
+        self.assertIn("&lt;img", h)
+
+    def test_only_the_pages_own_colours(self):
+        css = (ROOT / "dashboards/hub/hub_sources.css").read_text(encoding="utf-8")
+        self.assertNotRegex(re.sub(r"/\*.*?\*/", "", css, flags=re.S), r"#[0-9a-fA-F]{3,8}\b|rgb|hsl")
+        used = lambda *files: {v for f in files for v in re.findall(r"var\((--[a-z-]+)\)", (ROOT / "dashboards" / f).read_text(encoding="utf-8"))}  # noqa: E731
+        self.assertEqual(used("hub/hub_sources.css") - used("shared/xb_look.css", "hub/hub_look.css", "hub/hub_targets.css", "hub/hub_place.css", "shared/xb_dash_top.css"), set())
+
+    def test_it_fits_a_computer_and_a_phone(self):
+        css = "".join((ROOT / "dashboards" / p).read_text(encoding="utf-8") for p in ("shared/xb_look.css", "hub/hub_look.css", "hub/hub_sources.css"))
+        wide, phone = (self.fit(css, phone, name, *size) for phone, name, *size in ((False, "wide", 1280, 900), (True, "phone", 375, 700)))
+        self.assertEqual((wide["wide"], wide["cut"], wide["across"]), (0, 0, True), wide)
+        self.assertEqual((phone["wide"], phone["cut"], phone["down"], phone["small"]), (0, 0, True, 0), phone)
+
+    def fit(self, css, phone, name, *size):
+        body = self.page(html=True, phone=phone)["html"] + node({"fn": "links", "view": "home"})[0]
+        page = ("<!doctype html><html><head><meta charset='utf-8'><style>* { box-sizing: border-box; } body { margin: 0; padding: 12px; font-family: Arial; } .scroll { overflow-x: auto; }" + css + "</style></head><body><main id='view'>" + body +
+                "</main><script>const box = (n) => n.getBoundingClientRect(), all = (q) => [].slice.call(document.querySelectorAll(q)), lane = all('.sr-lane')[1], parts = [].slice.call(lane.querySelectorAll('.sr-from, .sr-check, .sr-to')).map(box);"
+                "window.__xbt_result = { wide: document.documentElement.scrollWidth - innerWidth, cut: all('.sr-months .scroll, .sr-map *').filter((n) => n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).display !== 'inline').length,"
+                " across: parts[0].right <= parts[1].left && parts[1].right <= parts[2].left, down: parts[0].bottom <= parts[1].top && parts[1].bottom <= parts[2].top, small: all('a, summary').filter((n) => box(n).height < 44).length }; window.__xbt_done = true;</script></body></html>")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            return run_chrome(page, tmp, [(name, *size)], "sources")[0]["result"]
+
+
+if __name__ == "__main__":
+    unittest.main()

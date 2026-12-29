@@ -260,5 +260,5 @@
       help: "What the Hub adds to AutoCount's sales to show Shopify's own, without GST, up to " + dayText(l.last) + ". An order leaves this list by itself once it is right in AutoCount. Its items are in Order lookup." };
   }
 
-  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, unseen: unseen, cardNote: cardNote, month: month, words: words, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD };
+  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, unseen: unseen, cardNote: cardNote, month: month, words: words, OLDEST_DAYS: OLDEST_DAYS, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD };
 });

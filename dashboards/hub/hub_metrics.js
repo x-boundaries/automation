@@ -21,8 +21,8 @@
  *   - Sales targets: typed on the page's Sales targets tab and kept in one Google Sheet (#292 row 183).
  *     hub_targets.js reads the Sheet and gives them as `supplied`, with their source label. With none, the
  *     pace says "No target typed yet"; with some months missing it names them. Never invented.
- *   - Marketing costs: finance's figures from one private Google Sheet (#292 row 218). hub_marketing.js reads the rows and
- *     gives them as `supplied.marketing`, with their label. A month or a channel without figures is "not in yet", never 0.
+ *   - Marketing costs: one private Google Sheet (#292 row 218). hub_marketing.js reads the rows and
+ *     gives them as `supplied.marketing`, each with its source. A month or a channel without figures is "not in yet", never 0.
  *   AR and AP are not part of the Hub (owner, 9 Dec 2026): they stay on their own dashboard.
  *
  * Correctness rules (owner, 8 Dec 2026: data must be 100% correct):
@@ -94,6 +94,7 @@
   // With SiteGiant's figures on the page: every month counts a return this way, also a month whose figures are AutoCount's.
   var NOTE_RETURNS = "A Shopee or Lazada return is taken off on the day of its order, so more of them can still come, most of all for the newest month.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
+  var NO_ROW = " has no row in the Marketing costs Sheet.";
   var NOTE_REPAID = "The marketing costs do not have vouchers that we repay to the platforms. The Hub has no figure for those.";
   var NOT_IN = "not in yet", NOT_ITS = "-";     // a figure that is still missing, and a cost that the other channel does not have
   // A cell that stands with the figures of its column: a number, or the words for why there is none.
@@ -893,19 +894,21 @@
       .slice(0, n);
   }
   /* marketingOf(mk, ym, ps, names, after, sales) -> the marketing costs of one month beside the profit after fees. mk =
-   * XBHubMarketing.toSupplied(): { label, months: { ym: { platform: [{ id, name, says, cents (null: not in yet), final, completeTo, note }] } },
+   * XBHubMarketing.toSupplied(): { months: { ym: { platform: [{ id, name, says, from, cents (null: not in yet), final, completeTo, note }] } },
    * waiting: why there are none, while they load or when they cannot be used }. What is not in stays null through every sum. */
   function marketingOf(mk, ym, ps, names, after, sales) {
     var m = (mk.months || {})[ym], label = monthLabel(ym), before = " Every margin in this report is before them.";
     if (mk.waiting) return { state: "waiting", text: str(mk.waiting) + before, how: "" };
-    if (!str(mk.label)) throw fail("supplied_source", "marketing needs the name of its source");
-    if (!m) return { state: "missing", text: "The marketing costs of " + label + " are not in yet: the month is missing from " + str(mk.label) + "." + before, how: "" };
-    var parts = [], sum = function (list) { return list.length && list.every(function (v) { return v !== null; }) ? list.reduce(function (n, v) { return n + v; }, 0) : null; };
+    if (!m) return { state: "missing", text: "The marketing costs of " + label + " are not in yet: the month" + NO_ROW + before, how: "" };
+    var parts = [], sources = [], sum = function (list) { return list.length && list.every(function (v) { return v !== null; }) ? list.reduce(function (n, v) { return n + v; }, 0) : null; };
     ps.forEach(function (p) {
       (m[p] || []).forEach(function (x) {
         var c = x.cents === null ? null : intCents(x.cents, "marketing " + ym + " " + x.name);
         if (c !== null && c < 0) throw fail("supplied_shape", "marketing " + ym + " " + x.name + " is a cost: give it as a positive amount");
-        parts.push({ id: str(x.id), platform: p, name: str(x.name), says: str(x.says), cents: c, final: x.final === true, completeTo: str(x.completeTo), note: str(x.note) });
+        var from = str(x.from);
+        if (c !== null && !from) throw fail("supplied_source", "marketing " + ym + " " + x.name + " needs its source");
+        if (from && sources.indexOf(from) < 0) sources.push(from);
+        parts.push({ id: str(x.id), platform: p, name: str(x.name), says: str(x.says) + (from ? " From " + from + "." : ""), cents: c, final: x.final === true, completeTo: str(x.completeTo), note: str(x.note) });
       });
     });
     var spend = ps.map(function (p) { return sum(parts.filter(function (x) { return x.platform === p; }).map(function (x) { return x.cents; })); });
@@ -919,10 +922,10 @@
       if (same) same.names.push(x.name); else open.push({ names: [x.name], says: says });
     });
     var status = (open.length ? ["Not final yet."] : parts.every(function (x) { return x.final; }) ? ["Final, complete up to " + dayLabel(dayNum(days[0])) + "."] : [])
-      .concat(open.map(function (o) { return o.names.join(" and ") + ": " + o.says; }), parts.filter(function (x) { return x.cents === null; }).map(function (x) { return x.name + " is not in yet: it is missing from " + str(mk.label) + "."; }));
-    return { state: "supplied", label: str(mk.label), parts: parts, spend: spend, profitAfterFees: after, marginAfterFees: after.map(function (v, i) { return ratio(v, sales[i]); }), profitAfterMarketing: net, marginAfterMarketing: margin,
+      .concat(open.map(function (o) { return o.names.join(" and ") + ": " + o.says; }), parts.filter(function (x) { return x.cents === null; }).map(function (x) { return x.name + " is not in yet: it" + NO_ROW; }));
+    return { state: "supplied", from: sources.join(" and "), parts: parts, spend: spend, profitAfterFees: after, marginAfterFees: after.map(function (v, i) { return ratio(v, sales[i]); }), profitAfterMarketing: net, marginAfterMarketing: margin,
       text: "S$ without GST. A minus is a cost. " + status.join(" "),
-      how: how("Profit after fees and marketing = profit after fees - the marketing costs; margin = that / sales. The costs come from " + str(mk.label) + ": SiteGiant and AutoCount do not have them.",
+      how: how("Profit after fees and marketing = profit after fees - the marketing costs; margin = that / sales. The costs come from " + sources.join(" and ") + ": SiteGiant and AutoCount do not have them.",
         known.map(function (i) { return names[i] + " " + tc(after[i]) + " - " + tc(spend[i]) + " = " + formatCents(net[i]); })
           .concat(known.map(function (i) { return pctSeg(names[i] + " margin", net[i], sales[i], margin[i]); }))) };
   }
@@ -1031,7 +1034,7 @@
     var mk = r.marketing;
     if (mk.state === "supplied") {
       var cost = function (c) { return c === null ? NOT_IN : fc(-c || 0); }, there = function (list, show) { return list.map(function (v, i) { return mk.spend[i] === null ? NOT_IN : show(v); }); };
-      tables.push({ key: "marketing", title: "Marketing costs, from " + mk.label, note: mk.text, columns: ["Marketing cost"].concat(r.summary.columns),
+      tables.push({ key: "marketing", title: "Marketing costs, from " + mk.from, note: mk.text, columns: ["Marketing cost"].concat(r.summary.columns),
         rows: mk.parts.map(function (x) { return { id: x.id, label: x.name, says: x.says, cells: ps.map(function (p) { return p === x.platform ? cost(x.cents) : NOT_ITS; }).concat([cost(x.cents)]), total: false }; })
           .concat([{ id: "spend", label: "Marketing costs together", cells: mk.spend.map(cost), total: true },
             { id: "profit_after_fees", label: "Profit after fees", cells: mk.profitAfterFees.map(fc), total: false },

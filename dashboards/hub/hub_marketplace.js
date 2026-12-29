@@ -42,7 +42,8 @@
     return f;
   }
 
-  /* parse(raw): the file, checked. A file that does not add up is refused, never partly shown. */
+  /* parse(raw): the file, checked. A file that does not add up is refused, never partly shown. shopeeTo = the last day checked
+   * against Shopee's own files, null when it never was. */
   function parse(raw) {
     if (!raw || raw.schema !== SCHEMA) throw bad("another file");
     if (raw.version !== VERSION) throw fail("marketplace_version", "version " + raw.version);
@@ -73,7 +74,7 @@
       return out;
     });
     months.sort(function (a, b) { return a.month < b.month ? -1 : a.month > b.month ? 1 : 0; });
-    return { readOn: raw.autocount_read_on, returnsTo: raw.returns_to, returnDays: whole(raw.return_days, "return days"), months: months };
+    return { readOn: raw.autocount_read_on, returnsTo: raw.returns_to, returnDays: whole(raw.return_days, "return days"), shopeeTo: isDay(raw.shopee_checked_to) ? raw.shopee_checked_to : null, months: months };
   }
 
   function pick(data, sel) {
