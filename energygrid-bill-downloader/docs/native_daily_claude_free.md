@@ -657,7 +657,8 @@ its own OK. Steps 2 and 4 and the undo need an administrator window; the owner a
 11:00 SGT until the run of the day has ended.
 
 1. **Before:** the task `\XB\EnergyGrid Daily Bills Native` is not running. Note the SHA-256 of the installed `egdaily.ps1`
-   and keep a copy of that file.
+   and keep a copy of that file. On 29 Dec 2026: kept as `C:\XB\backups\energygrid-20261229\egdaily.ps1`, SHA-256
+   `0E589172C8F3E2F025ACAD669D28A7DCE5F33FA38BD072602E9DA2E506DD4523`.
 2. **Copy:** put the merged commit into `C:\Program Files\EnergyGrid\app\<full commit>`, with the locks of the folder
    beside it. Compare every file with Git's own hash. On 29 Dec 2026 all 20 files were equal.
 3. **Check from the new copy:** `daily-preflight` with the live `native.daily.json` (section 8 names what it writes). Go on
@@ -671,6 +672,7 @@ its own OK. Steps 2 and 4 and the undo need an administrator window; the owner a
 6. **Second proof (still to come):** the next real bill is in Drive with Google's SHA-256, with one email. Expected in
    January 2027.
 
-**Undo:** put the `egdaily.ps1` kept in step 1 back (it points at `83a0762`) and read its SHA-256 back. The state and
-notification files are the same for both copies and need nothing. It was tried on a made-up folder only, not on the live one.
+**Undo:** copy the `egdaily.ps1` kept in step 1 over the installed one (it points at `83a0762`), and check that its SHA-256
+is the one in step 1. Copy it, never move it: a moved file does not keep the locks. The state and notification files are the
+same for both copies and need nothing. The undo was tried on a made-up folder only, not on the live one.
 Leave the folder of `83a0762` until step 6 is done, and after an undo leave the one of `6764b9b` until the undo is proven.
