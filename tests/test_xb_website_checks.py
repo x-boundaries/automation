@@ -58,7 +58,7 @@ class ExportTests(unittest.TestCase):
             "query", "CancelledOrders", "NoStockItems", "String", "ID", "search", "recent", "after", "first", "sortKey", "id",
             "orders", "order", "pageInfo", "hasNextPage", "endCursor", "nodes", "name", "cancelledAt", "cancelReason", "updatedAt",
             "createdAt", "lineItems", "title", "variantTitle", "sku", "quantity", "variant", "sellableOnlineQuantity",
-            "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location",
+            "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location", "fulfillsOnlineOrders",
             "quantities", "names", "available"})
         # `name` is only ever the order's number, a shop, or a kind of quantity.
         flat = " ".join(queries)
@@ -199,10 +199,19 @@ class RunbookTests(unittest.TestCase):
         self.assertEqual(self.rows("**`xb_website_check_runs`**"), same_day.RUNS)
         self.assertEqual(self.rows("**`xb_orders_no_stock`**"), same_day.ORDERS)
         nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
-        for name, columns in (("Save This Run", same_day.RUNS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+        for name, columns in (("Save This Run", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
             self.assertEqual(schema, {key: kind for key, kind in columns.items() if key != "cause"}, name)
             self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
+
+    def test_the_table_of_states_is_the_one_of_the_code(self):
+        part = self.text[self.text.index("## The states of an order"):self.text.index("## When a check did not run")]
+        listed = re.findall(r"(?m)^\| `([a-z]+)` \| ", part)
+        code = "\n".join(node["parameters"].get("jsCode", "") for node in load(same_day.WORKFLOW)["nodes"])
+        used = set(re.findall(r"state: (?:reminder >= REMINDERS \? )?'([a-z]+)'", code)) | set(re.findall(r"state === '([a-z]+)'", code))
+        self.assertEqual(sorted(set(listed)), sorted(used))
+        self.assertIn("**14 days**", part)
+        self.assertIn("const WATCH_DAYS = 14;", code)
 
     def test_every_code_has_a_row_and_words_for_the_email(self):
         listed = set(re.findall(r"(?m)^\| `([a-z0-9_]+)` \| ", self.text[self.text.index("## When a check did not run"):self.text.index("## The two tables")]))
@@ -212,11 +221,11 @@ class RunbookTests(unittest.TestCase):
         code = "\n".join([SHARED.read_text(encoding="utf-8")] + [nodes[name]["parameters"]["jsCode"] for name in (same_day.CHOOSE, same_day.DECIDE)])
         used = set(re.findall(r"(?:stop|fault)\('([a-z0-9_]+)'", code)) | set(re.findall(r"return '([a-z]+_[a-z0-9_]+)'", code))
         used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", SHARED.read_text(encoding="utf-8")))
-        used |= {a["value"] for name in ("Note List Not Saved", "Note Email Not Sent") for a in nodes[name]["parameters"]["assignments"]["assignments"]}
+        used |= {a["value"] for name in ("Note List Not Saved", "Note Email Not Sent") for a in nodes[name]["parameters"]["assignments"]["assignments"] if a["name"] == "problem"}
         self.assertEqual(used, listed)
 
     def test_the_apps_rights_and_customer_data_are_the_smallest(self):
-        self.assertIn("exactly three rights: `read_orders`, `read_products` and `read_inventory`", self.text)
+        self.assertIn("exactly four rights: `read_orders`, `read_products`, `read_inventory` and `read_locations`", self.text)
         self.assertNotRegex(self.text, r"`write_\w+`|`read_all_orders`|`read_customers`")
         self.assertIn("**level 1** of protected customer data", self.text)
 

@@ -202,6 +202,7 @@ ALERT_TITLES = {
     "WEBSITE": {
         "Web order #9001 cancelled, no stock": "[ Website Checks ] Web Order #9001 Cancelled, No Stock",
         "Web order #9001: item still on the website": "[ Website Checks ] Web Order #9001: Item Still on the Website",
+        "Web order #9001: Shopify no longer shows it": "[ Website Checks ] Web Order #9001: Shopify No Longer Shows It",
         "No-stock check did not run": "[ Website Checks ] No-stock Check Did Not Run",
     },
 }

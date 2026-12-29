@@ -4,11 +4,18 @@
 // The shop answers a GraphQL query with the fields that query names and nothing else, ends a list where `first` says so, and
 // refuses a query that costs more than Shopify allows (shopify.dev, "GraphQL Admin API rate limits": 1,000 points for one query, an
 // object is 1, a list is sized by `first`). A search it does not understand is ignored and warned about, as Shopify does
-// (shopify.dev, "Shopify API search syntax").
+// (shopify.dev, "Shopify API search syntax"). It also refuses a query that names a field for which the app has no right
+// (shopify.dev, "Access scopes", and "Migrate to the read_locations scope": read_inventory opens the ID of a shop only).
 'use strict';
 const fs = require('fs');
 
 const MAX_COST = 1000;
+const RIGHTS = ['read_orders', 'read_products', 'read_inventory', 'read_locations'];
+const NEEDS = { orders: 'read_orders', order: 'read_orders', variant: 'read_products', product: 'read_products', inventoryLevels: 'read_inventory' };
+const refused = (fields, rights, parent) => fields.flatMap((field) => {
+  const needs = parent === 'location' ? (field.name === 'id' ? 'read_inventory' : 'read_locations') : NEEDS[field.name];
+  return (needs && !rights.includes(needs) ? [field.name + ' field. Required access: `' + needs + '`'] : []).concat(field.inner ? refused(field.inner, rights, field.name) : []);
+});
 
 function parseQuery(text) {
   const tokens = text.match(/"(?:[^"\\]|\\.)*"|\$?\w+|[{}()[\]:,!]/g);
@@ -77,7 +84,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
   class WebsiteWorld {
     constructor(story) {
       Object.assign(this, { orders: [], items: {}, tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
-        runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false });
+        runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false,
+        rights: RIGHTS, savesLeft: Infinity });
       this.senderFile = JSON.parse(fs.readFileSync(story.sender, 'utf8'));
       this.mail = new SenderWorld({});
       this.mail.fixedClock = true;
@@ -87,11 +95,12 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       return { ...one, lineItems: list(one.lines.map(([item, quantity]) => {
         const thing = this.items[item];
         return { title: thing.title, variantTitle: thing.size, sku: thing.code, quantity, currentQuantity: 0,
-          variant: thing.gone ? null : { id: 'gid://shopify/ProductVariant/' + item, sellableOnlineQuantity: Object.values(thing.shops).reduce((a, b) => a + b, 0),
+          variant: thing.gone ? null : { id: 'gid://shopify/ProductVariant/' + item, sellableOnlineQuantity: thing.missing === 'website' ? null : Object.entries(thing.shops).reduce((sum, [name, count]) => sum + ((thing.offline || []).includes(name) ? 0 : count), 0),
             inventoryPolicy: thing.oversell ? 'CONTINUE' : 'DENY',
             product: { status: thing.status || 'ACTIVE', onlineStoreUrl: thing.hidden ? null : 'https://shop.example.com/products/' + item },
             inventoryItem: { tracked: !thing.untracked, inventoryLevels: list(Object.entries(thing.shops).map(([name, count]) => (
-              { location: { name }, quantities: ({ names }) => names.map((one) => ({ name: one, quantity: count })) }))) } } };
+              { location: { name, fulfillsOnlineOrders: thing.missing === 'online' ? null : !(thing.offline || []).includes(name) },
+                quantities: ({ names }) => (thing.missing === 'all' ? [] : names.map((one) => ({ name: one, quantity: thing.missing === 'shop' ? null : count }))) }))) } } };
       })) };
     }
     search(text, warnings) {
@@ -108,7 +117,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     }
     http(step, request) {
       this.requests.push({ step, url: request.url, headers: request.headers, body: request.body });
-      if (this.fault && this.fault.step === step) {
+      if (this.fault && this.fault.step === step && (!this.fault.order || this.fault.order === request.body.variables.id)) {
         if (this.fault.lost) throw new Error('ECONNRESET');
         return copy(this.fault.answer);
       }
@@ -118,6 +127,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       const points = cost(fields, variables);
       this.cost = Math.max(this.cost || 0, points);
       if (points > MAX_COST) return { statusCode: 200, body: { errors: [{ message: 'Query cost is ' + points, extensions: { code: 'MAX_COST_EXCEEDED' } }] } };
+      const denied = refused(fields, this.rights, '');
+      if (denied.length) return { statusCode: 200, body: { data: null, errors: denied.map((one) => ({ message: 'Access denied for ' + one + ' access scope.', extensions: { code: 'ACCESS_DENIED' } })) } };
       const warnings = [];
       const root = {
         orders: ({ first, after, query: search }) => {
@@ -137,6 +148,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         if (this.echo) return [copy(item.json)];
         throw new Error('data table not reachable');
       }
+      if (operation === 'upsert' && this.savesLeft-- <= 0) throw new Error('data table not reachable');
       const rows = this.tables[name];
       const { columns } = this.tableNames[name];
       const fits = (row) => ((filters || {}).conditions || []).every((one) => {
@@ -174,7 +186,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       else if (what === 'item') Object.assign(world.items[given.id] = world.items[given.id] || {}, given);
       else if (what === 'order') {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });
-      } else if (what === 'set') Object.assign(world, given);
+      } else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
+      else if (what === 'set') Object.assign(world, given);
       else if (what === 'run') {
         const from = { sent: world.sent.length, requests: world.requests.length };
         world.codeRuns = {};
