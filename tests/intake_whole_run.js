@@ -1,7 +1,8 @@
 // Walks a whole committed intake export offline, step by step, the way n8n 3.6.4 does (execution order v1: the higher
 // step first, a branch finished before the next one starts), against a made-up Gmail and Google Drive.
 // Used by tests/test_intake_whole_runs.py, tests/test_consignment_whole_runs.py and tests/test_email_sender_whole_runs.py (the two
-// shared email senders, class SenderWorld). No network, no n8n. Code steps run through runCodeStep of tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
+// shared email senders, class SenderWorld). A story with `world` brings its own made-up world: a file that gets the parts below and
+// returns { play } (tests/website_checks_world.js). No network, no n8n. Code steps run through runCodeStep of tests/n8n_code_runtime.py; which output `$('Step').first()` reads is worked out as n8n does (nearest connection).
 //
 // "runner fails" is the fault a Code step cannot catch: n8n's task runner is busy, too slow or out of memory, so the code
 // never ran. n8n then ignores the step's error output. A step that goes on after an error hands its INPUT to its normal
@@ -64,18 +65,23 @@ function walker(workflow, world, settings) {
         get item() { return items()[0]; }, isExecuted: name in ran };
     };
     const $execution = { id: executionId };
-    const work = (value, item, step) => {
+    const work = (value, item, step, page = {}) => {
       const $runIndex = (ran[step] || []).length; // 0 the first time a step runs
-      if (Array.isArray(value)) return value.map((one) => work(one, item, step));
-      if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, work(one, item, step)]));
+      if (Array.isArray(value)) return value.map((one) => work(one, item, step, page));
+      if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, work(one, item, step, page)]));
       if (typeof value !== 'string' || !value.startsWith('=')) return value;
-      const code = value.match(/^=\{\{([\s\S]*)\}\}$/);
-      if (!code) throw new Error('expression form not handled: ' + value.slice(0, 60));
       // As n8n (expression.ts, setErrorHandler): a field of something missing gives no value, not an error.
-      try { return new Function('$json', '$', '$execution', '$runIndex', 'return (' + code[1] + ')')(item.json, refer(step), $execution, $runIndex); } catch (error) {
-        if (error instanceof TypeError) return null;
-        throw error;
-      }
+      const solve = (code) => {
+        try { return new Function('$json', '$', '$execution', '$runIndex', '$response', 'return (' + code + ')')(item.json, refer(step), $execution, $runIndex, page.$response); } catch (error) {
+          if (error instanceof TypeError) return null;
+          throw error;
+        }
+      };
+      const code = value.match(/^=\{\{([\s\S]*)\}\}$/);
+      if (code && !code[1].includes('}}')) return solve(code[1]);
+      // Text with expressions in it, such as a web address.
+      if (!/\{\{[\s\S]*?\}\}/.test(value)) throw new Error('expression form not handled: ' + value.slice(0, 60));
+      return value.slice(1).replace(/\{\{([\s\S]*?)\}\}/g, (all, one) => solve(one));
     };
     const pairs = (group, item, step) => Object.fromEntries(((group || {}).parameters || []).map((one) => [one.name, work(one.value, item, step)]));
 
@@ -83,14 +89,38 @@ function walker(workflow, world, settings) {
       const p = node.parameters;
       const reply = ((p.options || {}).response || {}).response || {};
       const body = !p.sendBody ? undefined : p.contentType === 'binaryData'
-        ? Buffer.from(item.binary[p.inputDataFieldName].data, 'base64') : JSON.parse(work(p.jsonBody, item, node.name));
-      const answer = world.http(node.name, { method: p.method, url: work(p.url, item, node.name),
-        query: pairs(p.queryParameters, item, node.name), body });
+        ? Buffer.from(item.binary[p.inputDataFieldName].data, 'base64')
+        : p.contentType === 'form-urlencoded' ? pairs(p.bodyParameters, item, node.name) : JSON.parse(work(p.jsonBody, item, node.name));
+      const request = { method: p.method, url: work(p.url, item, node.name), query: pairs(p.queryParameters, item, node.name),
+        headers: pairs(p.headerParameters, item, node.name), body };
+      const paging = (((p.options || {}).pagination || {}).pagination || {});
+      if (paging.paginationMode === 'updateAParameterInEachRequest') return pages(node, item, request, paging);
+      const answer = world.http(node.name, request);
       if (answer.statusCode >= 400 && !reply.neverError) throw new Error('Request failed with status code ' + answer.statusCode);
       if (reply.responseFormat === 'file') {
         return { json: {}, binary: { [reply.outputPropertyName]: { data: answer.file.toString('base64'), mimeType: 'application/pdf', fileName: 'x.pdf' } } };
       }
       return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {}, body: answer.body } : answer.body };
+    }
+    // Page by page as n8n does (request-helpers/pagination.ts): the paging values are merged into the first request too, an
+    // error status ends the run of the step only when another page was due, and every page is an item of its own.
+    function pages(node, item, request, paging) {
+      const merge = (to, from) => Object.entries(from).reduce((all, [key, value]) => ({ ...all,
+        [key]: value && typeof value === 'object' && all[key] && typeof all[key] === 'object' ? merge(all[key], value) : value }), { ...to });
+      const answers = [];
+      let page = { $response: {} };
+      while (answers.length < paging.maxRequests) {
+        const added = Object.fromEntries(paging.parameters.parameters.map((one) => {
+          if (one.type !== 'body') throw new Error('paging parameter not handled: ' + one.type);
+          return [one.name, work(one.value, item, node.name, page)];
+        }));
+        const answer = world.http(node.name, { ...request, body: merge(request.body, added) });
+        answers.push({ json: answer.body });
+        page = { $response: answer };
+        if (work(paging.completeExpression, item, node.name, page)) break;
+        if (answer.statusCode >= 400) throw new Error(answer.statusCode + ' - "' + JSON.stringify(answer.body) + '"');
+      }
+      return answers;
     }
     function gmail(node, item) {
       const p = node.parameters;
@@ -143,7 +173,8 @@ function walker(workflow, world, settings) {
         const helpers = { getBinaryDataBuffer: async (index, key) => Buffer.from(items[index].binary[key].data, 'base64') };
         const $input = { all: () => items, first: () => items[0], last: () => items.at(-1), item: items[0] };
         return [copy(await runCodeStep(p.jsCode, { $input, $: refer(node.name), items, item: items[0],
-          $json: items[0] ? items[0].json : {}, $prevNode: { name: previous }, $execution, helpers }))];
+          $json: items[0] ? items[0].json : {}, $prevNode: { name: previous }, $execution, helpers },
+        world.fixedClock ? { now: Date.now() } : {}))];
       }
       if (kind === 'crypto') {
         return [items.map((item) => ({ json: { ...item.json, [p.dataPropertyName]: crypto.createHash('sha256')
@@ -163,8 +194,9 @@ function walker(workflow, world, settings) {
         try {
           if (kind === 'executeWorkflow') answers.push({ json: await world.send(node.name, work(p.workflowInputs.value, item, node.name)) });
           else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
-          else if (kind === 'httpRequest') answers.push(await http(node, item));
-          else if (kind === 'dataTable') answers.push(...world.dataTable(p.operation, work(p.operation === 'get' ? p.filters : p.columns.value, item, node.name), p.limit).map((json) => ({ json })));
+          else if (kind === 'httpRequest') answers.push(...[].concat(await http(node, item)));
+          else if (kind === 'dataTable') answers.push(...world.dataTable(p.operation, work(p.operation === 'get' ? p.filters : p.columns.value, item, node.name), p.limit,
+            { table: p.dataTableId.value, filters: work(p.filters, item, node.name) }, item).map((json) => ({ json })));
           else throw new Error('step type not handled: ' + node.type);
         } catch (error) {
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
@@ -434,6 +466,9 @@ async function play(story) {
 
 (async () => {
   const results = [];
-  for (const story of plan.stories) results.push(await (story.sender ? callSender(story) : play(story)));
+  const parts = { walker, copy, clock, SenderWorld };
+  for (const story of plan.stories) {
+    results.push(await (story.world ? require(story.world)(parts).play(story) : story.sender ? callSender(story) : play(story)));
+  }
   process.stdout.write(JSON.stringify(results));
 })().catch((error) => { console.error(error); process.exit(1); });

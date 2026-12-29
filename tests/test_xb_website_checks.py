@@ -1,0 +1,234 @@
+"""The website checks' shared code, queries, export and runbook (#325 row 49).
+
+How the workflow behaves as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
+"""
+
+import json
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+import n8n_code_runtime as runtime  # noqa: E402
+import test_xb_website_checks_same_day as same_day  # noqa: E402
+
+WF = ROOT / "n8n-workflows"
+SHARED = WF / "shared" / "xb_website_checks.js"
+RUNBOOK = same_day.RUNBOOK
+CI = ROOT / ".github" / "workflows" / "xb-website-checks-tests.yml"
+LOOP = "One Order At A Time"
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def shared(call):
+    """What the shared code answers to one expression."""
+    code = SHARED.read_text(encoding="utf-8") + "\nreturn [{ json: { out: %s } }];" % call
+    (result,) = runtime.run_code_steps([{"code": code, "input": [{"json": {}}]}])
+    assert result["ok"], result
+    return result["output"][0]["json"]["out"]
+
+
+class ExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = load(same_day.WORKFLOW)
+        cls.nodes = {node["name"]: node for node in cls.workflow["nodes"]}
+        cls.text = same_day.WORKFLOW.read_text(encoding="utf-8")
+
+    def of_type(self, kind):
+        return [node for node in self.workflow["nodes"] if node["type"] == "n8n-nodes-base." + kind]
+
+    def queries(self):
+        return [match for node in self.of_type("httpRequest")
+                for match in re.findall(r"query: '(query [^']+)'", node["parameters"].get("jsonBody", ""))]
+
+    def test_no_query_asks_for_a_buyers_details(self):
+        queries = self.queries()
+        self.assertEqual(len(queries), 2)
+        words = set(re.findall(r"[A-Za-z]+", " ".join(queries)))
+        # Every word of both queries, so that a new field fails here until somebody has looked at it.
+        self.assertEqual(words, {
+            "query", "CancelledOrders", "NoStockItems", "String", "ID", "search", "recent", "after", "first", "sortKey", "id",
+            "orders", "order", "pageInfo", "hasNextPage", "endCursor", "nodes", "name", "cancelledAt", "cancelReason", "updatedAt",
+            "createdAt", "lineItems", "title", "variantTitle", "sku", "quantity", "variant", "sellableOnlineQuantity",
+            "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location",
+            "quantities", "names", "available"})
+        # `name` is only ever the order's number, a shop, or a kind of quantity.
+        flat = " ".join(queries)
+        self.assertEqual(sorted(re.findall(r"(\w+(?:\([^)]*\))?) \{ (?:id )?name\b", flat)),
+                         ["location", "nodes", 'quantities(names: ["available"])'])
+        for word in ("customer", "email", "phone", "address", "note", "billing", "shipping", "displayname", "firstname", "lastname"):
+            self.assertNotIn(word, flat.lower())
+
+    def test_nothing_is_written_to_shopify(self):
+        for query in self.queries():
+            self.assertTrue(query.startswith("query "), query)
+        self.assertNotRegex(self.text, r"(?i)\bmutation\b")
+        for node in self.of_type("httpRequest"):
+            self.assertRegex(node["parameters"]["url"], r"^=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SHOP_DOMAIN \}\}/admin/")
+            self.assertEqual(node["parameters"]["options"]["redirect"], {"redirect": {"followRedirects": False}}, node["name"])
+
+    def test_the_export_is_off_and_holds_no_secret(self):
+        self.assertIs(self.workflow["active"], False)
+        self.assertIsNone(self.workflow["staticData"])
+        self.assertNotIn('"credentials"', self.text)
+        self.assertNotIn("pinData", self.workflow)
+        settings = self.workflow["settings"]
+        self.assertEqual((settings["saveDataErrorExecution"], settings["saveDataSuccessExecution"], settings["saveManualExecutions"],
+                          settings["saveExecutionProgress"], settings["timezone"]), ("none", "none", False, False, "Asia/Singapore"))
+        values = {a["name"]: a["value"] for a in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(values, {"DRY_RUN": True, "API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
+                                  "LOOK_BACK_DAYS": 3, "STARTED_AT": "={{ Date.now() }}"})
+        self.assertEqual(self.nodes["Every Hour"]["parameters"]["rule"]["interval"],
+                         [{"field": "hours", "hoursInterval": 1, "triggerAtMinute": 20}])
+        setup = self.nodes["Setup"]["parameters"]["content"]
+        for placeholder in set(re.findall(r"REPLACE_WITH_[A-Z_]+", self.text)):
+            self.assertIn(placeholder, setup)
+
+    def test_emails_leave_only_through_our_own_alert_sender(self):
+        kinds = {node["type"].split(".")[-1] for node in self.workflow["nodes"]}
+        self.assertEqual(kinds, {"scheduleTrigger", "manualTrigger", "set", "httpRequest", "dataTable", "code", "if", "splitInBatches",
+                                 "executeWorkflow", "stickyNote"})
+        senders = self.of_type("executeWorkflow")
+        self.assertEqual([n["name"] for n in senders], ["Send No-Stock Email", "Send Did-Not-Run Email"])
+        for node in senders:
+            self.assertEqual(node["parameters"]["workflowId"]["value"], "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
+            self.assertEqual(node["parameters"]["workflowInputs"]["value"]["system"], "WEBSITE")
+            self.assertNotIn("retryOnFail", node, "a second try could send a second email")
+
+    def test_a_failed_step_goes_on_except_the_one_that_writes_the_run(self):
+        for node in self.of_type("httpRequest") + self.of_type("dataTable") + self.of_type("code") + self.of_type("executeWorkflow"):
+            expected = None if node["name"] == "Save This Run" else "continueRegularOutput"
+            self.assertEqual(node.get("onError"), expected, node["name"])
+            self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), 1, node["name"])
+
+    def test_the_code_steps_fit_n8ns_limits(self):
+        steps = self.of_type("code")
+        self.assertEqual([node["name"] for node in steps], [same_day.CHOOSE, same_day.DECIDE])
+        marks = []
+        for node in steps:
+            code = runtime.code_only(node["parameters"]["jsCode"])
+            for name in runtime.MISSING_NAMES + ("require",):
+                self.assertNotRegex(code, r"(?<![.\w$])%s\b" % re.escape(name), node["name"])
+            marks.append(re.search(r"const MARK = '([^']+)'", node["parameters"]["jsCode"]).group(1))
+        self.assertEqual(len(set(marks)), 2, "a step that hands on the other step's result must not look like its own")
+        for mark in marks:
+            self.assertIn("$json.mark === '%s'" % mark, self.text)
+
+    def test_every_step_reads_an_earlier_step_by_its_good_output(self):
+        for node in self.workflow["nodes"]:
+            if node["type"].endswith("stickyNote"):
+                continue
+            for earlier, call in re.findall(r"\$\('([^']+)'\)\.(\w+(?:\(\d*\))?)", json.dumps(node["parameters"])):
+                self.assertIn(earlier, self.nodes)
+                if call in ("first()", "all()"):
+                    self.assertEqual(runtime.nearest_output(self.workflow, node["name"], earlier), 0, (node["name"], earlier))
+                    self.assertNotEqual(earlier, LOOP, "name the loop's output: 0 is done, 1 is the order in hand")
+
+    def test_no_expression_ends_too_early(self):
+        # n8n ends an expression at the first pair of closing braces.
+        def values(thing):
+            if isinstance(thing, dict):
+                for key, value in thing.items():
+                    if key not in ("jsCode", "content"):
+                        yield from values(value)
+            elif isinstance(thing, list):
+                for value in thing:
+                    yield from values(value)
+            elif isinstance(thing, str) and thing.startswith("="):
+                yield thing
+        for node in self.workflow["nodes"]:
+            for value in values(node["parameters"]):
+                self.assertEqual(value.count("{{"), value.count("}}"), (node["name"], value[:80]))
+
+
+class SharedCodeTests(unittest.TestCase):
+    def test_the_copies_in_the_steps_are_current(self):
+        for script in ("generate_website_checks_code.py", "generate_email_render.py"):
+            done = subprocess.run([sys.executable, str(WF / "scripts" / script), "--check"], capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_the_shared_code_knows_every_system_of_the_sender(self):
+        code = next(n for n in load(same_day.SENDER)["nodes"] if n["name"] == "Validate Alert Request")["parameters"]["jsCode"]
+        theirs = re.findall(r"'([^']+)'", re.search(r"const SYSTEMS = \[(.*?)\];", code).group(1))
+        self.assertEqual(shared("XB_ALERT_SYSTEMS"), theirs)
+
+    def test_what_an_answer_is_worth(self):
+        for answer, code in [
+                ({"data": {"orders": {}}}, ""),
+                ({"data": {}, "errors": []}, ""),
+                ({"data": None}, "no_answer"), ({}, "no_answer"), (None, "no_answer"), ("<html>", "no_answer"),
+                ({"error": "connect ETIMEDOUT"}, "no_answer"),
+                ({"error": {"message": "Request failed with status code 403"}}, "shop_refused"),
+                ({"error": {"httpCode": "401", "message": "x"}}, "shop_refused"),
+                ({"error": {"httpCode": "429"}}, "shop_busy"),
+                ({"error": {"status": 502}}, "shop_error"),
+                ({"errors": "[API] Invalid API key or access token"}, "shop_refused"),
+                ({"data": {"orders": {}}, "errors": [{"message": "Access denied for orders field."}]}, "shop_refused"),
+                ({"errors": [{"message": "x", "extensions": {"code": "THROTTLED"}}]}, "shop_busy"),
+                ({"errors": [{"message": "Field 'x' doesn't exist"}]}, "shop_error"),
+                ({"data": {"orders": {}}, "extensions": {"search": [{"warnings": [{"field": "status"}]}]}}, "search_ignored"),
+                ({"data": {"orders": {}}, "extensions": {"search": [{"path": ["orders"]}]}}, "")]:
+            with self.subTest(answer=answer):
+                self.assertEqual(shared("xbShopProblem(%s)" % json.dumps(answer)), code)
+
+    def test_text_of_the_shop_fits_the_sender(self):
+        for value, text in [("Fake Tent", "Fake Tent"), (None, "none"), ("\u767b\u5c71", "none"), ("Caf\u00e9 \u2013 2\u00d73", "Cafe - 2x3"),
+                            ("HEALTH bar", "Health bar"), ("A" * 40, "A" * 30 + "..."), ("two\n lines", "two lines")]:
+            with self.subTest(value=value):
+                self.assertEqual(shared("xbShopText(%s, 30, 'none')" % json.dumps(value)), text)
+
+
+class RunbookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = RUNBOOK.read_text(encoding="utf-8")
+
+    def rows(self, heading):
+        part = self.text[self.text.index(heading):]
+        return dict(re.findall(r"(?m)^\| `([a-z_]+)` \| (string|number|boolean) \|", part.split("\n\n**", 1)[0].split("\n## ", 1)[0]))
+
+    def test_the_tables_are_the_ones_the_workflow_writes(self):
+        self.assertEqual(self.rows("**`xb_website_check_runs`**"), same_day.RUNS)
+        self.assertEqual(self.rows("**`xb_orders_no_stock`**"), same_day.ORDERS)
+        nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
+        for name, columns in (("Save This Run", same_day.RUNS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+            schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
+            self.assertEqual(schema, {key: kind for key, kind in columns.items() if key != "cause"}, name)
+            self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
+
+    def test_every_code_has_a_row_and_words_for_the_email(self):
+        listed = set(re.findall(r"(?m)^\| `([a-z0-9_]+)` \| ", self.text[self.text.index("## When a check did not run"):self.text.index("## The two tables")]))
+        nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
+        words = nodes["Build Did-Not-Run Email"]["parameters"]["assignments"]["assignments"][0]["value"]
+        self.assertEqual(set(re.findall(r"[{,] ([a-z0-9_]+): '", words[words.index("words = "):words.index("}[code]")])), listed)
+        code = "\n".join([SHARED.read_text(encoding="utf-8")] + [nodes[name]["parameters"]["jsCode"] for name in (same_day.CHOOSE, same_day.DECIDE)])
+        used = set(re.findall(r"(?:stop|fault)\('([a-z0-9_]+)'", code)) | set(re.findall(r"return '([a-z]+_[a-z0-9_]+)'", code))
+        used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", SHARED.read_text(encoding="utf-8")))
+        used |= {a["value"] for name in ("Note List Not Saved", "Note Email Not Sent") for a in nodes[name]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(used, listed)
+
+    def test_the_apps_rights_and_customer_data_are_the_smallest(self):
+        self.assertIn("exactly three rights: `read_orders`, `read_products` and `read_inventory`", self.text)
+        self.assertNotRegex(self.text, r"`write_\w+`|`read_all_orders`|`read_customers`")
+        self.assertIn("**level 1** of protected customer data", self.text)
+
+    def test_ci_runs_these_tests_when_a_part_changes(self):
+        ci = CI.read_text(encoding="utf-8")
+        for path in re.findall(r'(?m)^      - "([^"]+)"$', ci):
+            self.assertTrue((ROOT / path).is_file(), path)
+        for path in ("n8n-workflows/xb_website_checks_same_day.workflow.json", "n8n-workflows/shared/xb_website_checks.js",
+                     "n8n-workflows/ops_alert_email.workflow.json", "tests/website_checks_world.js", "docs/website_checks.md"):
+            self.assertIn('- "%s"' % path, ci)
+        self.assertIn("python -m unittest tests.test_xb_website_checks tests.test_xb_website_checks_same_day -v", ci)
+
+
+if __name__ == "__main__":
+    unittest.main()
