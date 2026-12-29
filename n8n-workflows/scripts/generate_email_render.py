@@ -24,8 +24,8 @@ SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
 # workflow file -> {Code node name: [block names, in the order they appear in the node]}
 TARGETS = {
     "accounts_notice_email.workflow.json": {
-        "Validate Notice Request": ["report-check", "subject"],
-        "Render Email": ["design", "render"],
+        "Validate Notice Request": ["report-check", "board-check", "subject"],
+        "Render Email": ["design", "render", "board"],
     },
     "ops_alert_email.workflow.json": {
         "Validate Alert Request": ["report-check"],
@@ -39,7 +39,7 @@ TARGETS = {
         "Validate Reminder Event": ["report-check"],
     },
     "sales_weekly_send.workflow.json": {
-        "Validate Sales Event": ["report-check"],
+        "Validate Sales Event": ["report-check", "board-check"],
     },
     "stock_issues_monthly_send.workflow.json": {
         "Validate Stock Issue Event": ["report-check"],
