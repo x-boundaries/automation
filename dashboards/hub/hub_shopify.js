@@ -63,7 +63,8 @@
       if (!near(amount(had[0], what) + sum(items, "units"), amount(has[0], what)) || whole(had[1], what) + sum(items, "net") !== whole(has[1], what)) throw bad(what + " does not lead from AutoCount's sale to Shopify's");
       var sold = list(o.autocount_lines, what + " AutoCount lines").map(function (l) { return { day: start + whole(l[0], what + " day"), code: String(l[1]), units: amount(l[2], what + " units"), net: whole(l[3], what + " net sale") }; });
       if (!near(sum(sold, "units"), had[0]) || sum(sold, "net") !== had[1]) throw bad(what + " has other lines in AutoCount than its sale");
-      return { number: o.order, document: o.document, why: o.why.map(String), right: o.to_put_right === true, sold: perItem(sold), documents: whole(o.autocount_documents, what + " documents"), lines: lines };
+      return { number: o.order, document: o.document, why: o.why.map(String), right: o.to_put_right === true, sold: perItem(sold), documents: whole(o.autocount_documents, what + " documents"), onNoItem: items.length < lines.length,
+        lines: lines.filter(function (l) { return l.code !== null || l.net; }) };       // money on no item that cancels out has nothing to add
     });
     var months = raw.months || {};
     Object.keys(per).concat(Object.keys(months)).forEach(function (ym) {
@@ -114,7 +115,7 @@
       all.forEach(function (o) {
         var b = now[o.number || o.document] || none;
         o.still = !b.later && b.documents === o.documents && b.sold === o.sold;
-        if (o.still && o.lines.some(function (x) { return x.code === null; })) { o.still = false; o.waits = true; }
+        if (o.still && o.onNoItem) { o.still = false; o.waits = true; }
       });
     }
     return Object.assign({ on: true, why: "", detail: "", orders: all.filter(function (o) { return o.still !== false; }), left: all.filter(function (o) { return o.still === false; }) }, out);
