@@ -1741,7 +1741,9 @@ function sbAnswer(text, rowId) {
   if (!codes.every((code) => /^[a-z0-9_]{1,64}$/.test(code)) || (r.approved_at && !sbIsTime(r.approved_at)) || (r.requested_at && !sbIsTime(r.requested_at))) return null;
   if (['POSTED', 'CANCELLED'].includes(r.status) && !/^[\x21-\x7e]{1,30}$/.test(String(r.ac2_doc_no || ''))) return null;
   if ((r.status === 'HELD' && !['auto', 'new_tick', 'by_hand'].includes(r.retry)) || (r.status === 'DRY_RUN' && !['post', 'hold'].includes(r.would))) return null;
-  return { status: r.status, codes, retry: r.retry, would: r.would, doc: r.ac2_doc_no, approved_at: r.approved_at || '', requested_at: r.requested_at || '' };
+  // When the poster last tried and could not read the approved file that is there now (it writes `at` anew on each such run), or ''.
+  const unreadAt = r.approved_file_unreadable && sbIsTime(r.at) ? r.at : '';
+  return { status: r.status, codes, retry: r.retry, would: r.would, doc: r.ac2_doc_no, approved_at: r.approved_at || '', requested_at: r.requested_at || '', unreadAt };
 }
 // Every reason why the poster holds a stock bill, in plain words. A fault of the poster itself is shown with its code.
 const SB_POSTER_WORDS = {
@@ -1764,6 +1766,7 @@ const SB_POSTER_WORDS = {
   currency_differs: 'the receipt is in another currency', currency_rate_invalid: 'the exchange rate on the receipt cannot be right', currency_rates_differ: 'its receipts have different exchange rates',
   invoice_no_too_long: 'its invoice number has more than 30 characters', invoice_no_unusable: 'its invoice number has no letter or digit', too_many_lines: 'it has too many lines',
   ac2_login_refused: 'AutoCount refused the login; it is tried again after midnight', approval_changed_after_tick: 'the file was changed after the tick',
+  approved_file_unreadable: 'the poster cannot read the file of this approval',
 };
 const sbWhy = (codes) => codes.map((code) => SB_POSTER_WORDS[code]
   || (code.startsWith('ac2_refused_') ? 'AutoCount refused it (' : 'the poster could not finish it (') + code + ')').join('; ');
@@ -1865,6 +1868,8 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   const wanted = ready && cells.status !== 'SET ASIDE';
   // The poster's last word on this file: whatever happens to the file now, it never posts.
   const over = Boolean(now) && now.status === 'HELD' && now.retry !== 'auto';
+  // The poster tried since this tick and could not read the file. Its answer, if any, is about an earlier tick or an earlier look.
+  const unread = Boolean(answer) && live && !over && Date.parse(answer.unreadAt) > Date.parse(sent.approved_at);
   // What a row without a file at the poster says, or null when it keeps what it says. A file that is taken back now uses up its tick
   // too, and so does a stop (undo or set aside) after an earlier file was taken back, or any stop after the file was deleted.
   const idle = () => {
@@ -1890,7 +1895,7 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   if (live && mine && (!known || wanted)) {
     // The poster's last word on this very approval stands, also in an hour in which its answer cannot be read.
     if (unsure && ['NOT POSTED', 'BY HAND', 'CANCELLED'].includes(cells.posting) && sbText(cells.sent_at) === sbShortTime(sent.approved_at)) return {};
-    return { says: cancelled ? idle() : now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
+    return { says: cancelled ? idle() : unread ? says(sbAnswerSays({ status: 'HELD', codes: ['approved_file_unreadable'], retry: 'auto' })) : now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
   }
   if (wanted && !usedUp && !unsure && !(cancelled && !sent)) {
     return { file: approve(plan.payload), says: says(['SENT', 'Approved and sent. The poster picks it up on its next run.'], sbShortTime(nowIso)),

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from unittest import mock
 
 from tests import test_autocount_ap_poster as poster_tests
 from tests import test_consignment_invoice_check_workflow as consign
@@ -1230,7 +1231,7 @@ class SyncTests(unittest.TestCase):
         def alert(*problems: tuple[str, str]) -> dict:
             return out(SYNC, "Report Problems", [{"problems": [{"code": c, "row": r} for c, r in problems]}])[0]["alert"]
 
-        for code in ("AP_CHANGED_AFTER_SEND", "AP_SHEET_ROW_MOVED", "AP_SHEET_WRITE_NOT_READ_BACK"):
+        for code in ("AP_APPROVED_FILE_UNREADABLE", "AP_CHANGED_AFTER_SEND", "AP_SHEET_ROW_MOVED", "AP_SHEET_WRITE_NOT_READ_BACK"):
             with self.subTest(code):
                 first, second = alert((code, "...0a1")), alert((code, "...0b2"))
                 self.assertTrue(emailed(first, second))
@@ -1822,11 +1823,82 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
         self.run_poster(self.posting())
         self.assertFalse((self.tmp / "queue" / "results" / (self.ROW + ".json")).exists())  # so Sync has nothing to read
         self.assertEqual(["approval_shape_invalid"], self.run_poster(self.posting())[1].summary.attention)
-        self.assertEqual(["AP_RESULT_KEY_MISMATCH"], self.sync(self.approved_row(), self.result()).codes())
+        said = self.sync(self.approved_row(), self.result())  # #197 row 186: the row says it too, and the alert has its own words
+        self.assertEqual((["AP_APPROVED_FILE_UNREADABLE"], "HELD", self.UNREAD),
+                         (said.codes(), said.update(self.ROW)["status"], said.update(self.ROW)["note"]))
         self.put(poster_tests.approved())
         self.run_poster(self.posting())
         posted = self.sync(self.approved_row(), self.result())
         self.assertEqual(([], "POSTED"), (posted.codes(), posted.update(self.ROW)["status"]))
+
+    UNREAD = ("Held (approved_file_unreadable): the AutoCount poster cannot read the file of this approval, so nothing was posted. It"
+              " tries again on every run and posts the invoice once it can read the file. No need to tick again. The automation owner was alerted.")
+
+    def test_a_second_approved_file_that_never_reads_is_said_on_the_row_until_it_reads(self) -> None:
+        # #197 row 186: AutoCount refused the bill, a person ticked it again, and the row stayed "Approved" with no alert that names it.
+        file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
+        self.put(poster_tests.approved())
+        self.bridge.mode = "refused"
+        self.run_poster(self.posting())
+        self.bridge.mode = "ok"
+        tick = poster_tests.approved(approved_at="2027-01-10T10:10:00+08:00")
+        clock = [self.now]
+
+        def sync(row: dict) -> SyncRound:
+            """Sync, five minutes after the poster's last run, with the files as they are now. Drive has the approved file whole."""
+            now_ms = int(clock[0].timestamp() * 1000) + 5 * MINUTE
+            wrote_ms = int(dt.datetime.fromisoformat(self.result()["at"]).timestamp() * 1000)
+            files = [queue_file("approved", self.ROW, int(dt.datetime.fromisoformat(tick["approved_at"]).timestamp() * 1000)),
+                     queue_file("results", self.ROW, wrote_ms)]
+            return SyncRound([row], files, {files[0]["id"]: tick, files[1]["id"]: self.result()}, now_ms=now_ms)
+
+        def poster() -> list[str]:
+            clock[0] += dt.timedelta(minutes=15)
+            self.now = clock[0]
+            return self.run_poster(self.posting())[1].summary.attention
+
+        row = sheet_row(self.ROW, status="APPROVED", approve=True, status_at=tick["approved_at"], note="Approved: the poster picks it up on its next run.")
+        file.write_text(json.dumps(tick)[:100], encoding="utf-8")
+        self.assertEqual([], poster())
+        first = sync(row)
+        self.assertEqual(([], None), (first.codes(), first.update(self.ROW)))  # one bad moment
+        self.assertEqual(["approval_shape_invalid"], poster())
+        said = sync(row)
+        self.assertEqual((["AP_APPROVED_FILE_UNREADABLE"], [], "HELD", self.UNREAD),
+                         (said.codes(), said.writes, said.update(self.ROW)["status"], said.update(self.ROW)["note"]))
+        row = dict(row, **said.update(self.ROW))
+        for approve in (True, False):  # told once; a cleared box changes nothing, as on every hold that is tried again
+            poster()
+            again = sync(dict(row, approve=approve))
+            self.assertEqual(([], [], None), (again.codes(), again.writes, again.update(self.ROW)))
+        self.assertEqual("0 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run", self.notice(row["note"])["short"])
+        # Whole again, but this run posts other bills first: the row says what is true, without an alert.
+        self.put(tick)
+        with mock.patch.object(poster_tests.ap.Poster, "_ac2_gate", lambda _self: poster_tests.ap.RUN_BUDGET):
+            self.assertEqual([], poster())
+        waits = sync(row)
+        self.assertEqual(([], "APPROVED", "Approved: the poster picks it up on its next run."),
+                         (waits.codes(), waits.update(self.ROW)["status"], waits.update(self.ROW)["note"]))
+        for start in (row, dict(row, **waits.update(self.ROW))):
+            self.assertEqual([], poster())
+            posted = sync(start)
+            self.assertEqual(([], "POSTED"), (posted.codes(), posted.update(self.ROW)["status"]))
+        self.assertEqual(2, len(self.bridge.posts))
+
+    def test_a_file_that_could_not_be_read_says_nothing_about_a_later_tick_or_a_final_answer(self) -> None:
+        self.put(poster_tests.approved())
+        self.bridge.mode = "refused"
+        self.run_poster(self.posting())
+        marked = {**self.result(), "approved_file_unreadable": "approval_shape_invalid"}
+        final = self.sync(self.approved_row(), marked)  # the answer to this very tick is final
+        self.assertEqual([], final.codes())
+        self.assertTrue(final.update(self.ROW)["note"].startswith("Not posted (ac2_refused_duplicate): "))
+        early = self.sync(self.approved_row(), {**marked, "at": "2027-01-09T08:59:00+08:00", "approved_at": "2027-01-08T09:00:00+08:00"})
+        self.assertEqual((["AP_RESULT_KEY_MISMATCH"], None), (early.codes(), early.update(self.ROW)))  # as before: last tried before this tick
+        for bad in ("", 5, True, "Has Spaces", ["approval_shape_invalid"]):
+            with self.subTest(bad=bad):
+                refused = self.sync(self.approved_row(), {**marked, "approved_file_unreadable": bad})
+                self.assertEqual((["AP_RESULT_FILE_INVALID"], None), (refused.codes(), refused.update(self.ROW)))
 
     def test_a_post_is_copied_with_its_pi_number(self) -> None:
         self.put(poster_tests.approved())
