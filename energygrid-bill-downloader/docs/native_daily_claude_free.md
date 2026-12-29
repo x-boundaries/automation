@@ -17,6 +17,10 @@ The Claude task the daily run replaced is deleted. Sections 9 and 10 stay as the
 **Still to come:** the next real bill, filed by the installed copy `6764b9b` with one email (section 11.3, step 6). The same
 bill is the first one in the new email design (sections 11.1 and 11.2).
 
+**Being built:** every bill goes into the folder of its own year. The two workflows can do it in the merged
+exports (sections 3.4 and 4.2); the live ones cannot yet (section 11.4). The program does not ask for a year yet, so
+until its own change is installed every bill still goes into the one fixed folder.
+
 ## 1. Outcome
 
 The normal daily run uses no model:
@@ -100,6 +104,8 @@ following `nextPageToken` for at most 20 pages. Answer (HTTP 200):
 other status, a malformed body, a refused request (header auth) or a proxy-marked request (section 6) is
 not a listing.
 
+This is version 1. The installed program and its undo ask it. Version 2 is in section 3.4.
+
 ### 3.2 What the Core accepts
 
 `record_remote_listing` accepts a listing only with the exact schema, the echoed nonce, `folder_id` equal
@@ -148,6 +154,56 @@ Google-side verification is **always required**. This source has no other way to
 The very first copy, `af84e547`, does not read the latch: offline proof (17 Oct 2026) on a state latched by `daily`,
 with a config of the old route, it acquired a new EB bill and **sealed its upload on host-attested evidence**. Running
 `af84e547` against a latched state therefore bypasses Google-side verification; it is not a rollback (section 9.2).
+
+### 3.4 The folder of a year: version 2 of the question
+
+Drive Verify also answers a question that carries the year of the bill. **No program asks it yet.** Request (exact keys):
+
+```json
+{"schema": "energygrid.drive_verify.request.v2", "nonce": "<32 lowercase hex>", "year": "2027"}
+```
+
+- `year` is text of four digits that starts with `20`. Any other key or value is refused as in version 1 (422), before any
+  question to Google. **The question can never name a folder.**
+- Two constants in **Plan Year Folder** say where the years are:
+  - `YEARS_PARENT_FOLDER_ID`: the folder that holds the folder of each year.
+  - `YEAR_FOLDER_PATH`: the way down from it, 1 to 4 folder names separated by `/`, with `{YYYY}` where the year goes.
+    `{YYYY}` alone means that the years are directly in the parent folder.
+  - Not filled in, or wrong: 500 `FAILED`, and Google is asked nothing. Version 1 goes on as before.
+- The workflow opens the parent folder, does one search and walks down. Exactly one folder must match at every level. A
+  folder of the same name elsewhere in Drive is never taken. The parent folder must be in My Drive, not in a shared drive.
+- It only reads, with the same Google login. **It never makes a folder.**
+
+Answer (HTTP 200) when the folder is ready. The last five keys mean the same as in version 1:
+
+```json
+{"schema": "energygrid.drive_verify.response.v2", "nonce": "<echo>", "year": "2027",
+ "parent_folder_id": "<fixed parent>", "year_folder_path": "{YYYY}", "reader_account": "<emailAddress>",
+ "folder_ready": true, "folder_id": "<folder of 2027>",
+ "complete": true, "pages": 1, "incomplete_search": false, "next_page_token_present": false, "files": []}
+```
+
+When it is not ready, the answer (also HTTP 200) has `"folder_ready": false` and one `cause` in place of the last six keys:
+
+| `cause` | What it means | What a person does in Google Drive |
+|---|---|---|
+| `PARENT_NOT_OPEN` | The folder that holds the years cannot be opened, is in the trash or is not a folder | Look where it is, and share it with the automation's Google account as Editor |
+| `FOLDER_MISSING` | A folder on the way down is not there | Make it, with exactly the name of the way down |
+| `FOLDER_TWICE` | Two or more folders on the way have the same name in the same place | Keep one, rename the one without the bills |
+| `FOLDER_READ_ONLY` | The account may not add files to the folder of the year | Share it with that account as Editor |
+
+**A fault at Google is never one of these causes.** No answer, asked too often, a login that ended, an incomplete search or
+an answer in another shape: 502 `GOOGLE_UNAVAILABLE`. It says nothing about the folder, so the next run asks again. A 403
+or 404 for the parent folder counts as `PARENT_NOT_OPEN` only with Google's own reason `insufficientFilePermissions` or
+`notFound`.
+
+**Which folder now (owner, 29 Dec 2026, INT-AUT244-002):** the parent is the folder the bills are filed in today, so the
+way down is `{YYYY}` alone. If the folder that holds every year is shared later, only the two constants change.
+
+- **There is no folder for 2026.** The bills of 2026 stay loose in the parent folder. A question for 2026 answers
+  `FOLDER_MISSING`, and that is right.
+- So the program is switched to version 2 only **after the bill for December 2026 is filed** (about 25 January 2027), and
+  before the first bill of 2027 (about 25 February 2027). A bill of 2026 that comes in after the switch waits, with one email.
 
 ## 4. Owner email through n8n (C4, C5)
 
@@ -224,6 +280,10 @@ SEND request (exact keys; `null` where a field does not apply):
   | Hold released | `[ EnergyGrid ] EB Bill Hold Released, Aug 2026` | `INFO` |
 
   The month comes from the file name; a name in another form is shown without a month. Codes are in the small print.
+- **A bill that waits for the folder of its year** (no program sends this yet) is a FAILURE with the
+  `status_text` `DRIVE_YEAR_<cause>_<year>`, for example `DRIVE_YEAR_FOLDER_MISSING_2027`, with a cause of section 3.4. The
+  laid-out email then says which year, and `Next:` says what to do in Google Drive. The plain-text part keeps the agreed
+  text of every other FAILURE. A status in another form gets the general email.
 - **Without the design:** if the page cannot be drawn, the agreed text goes alone with the same subject. If `Draw Email`
   fails or n8n cannot run it, `Choose Message` builds that plain email itself, with the subject without the month. So a
   plain email means that `Draw Email` needs a look. If there is no message at all, `Message Is Ready` answers 500, with
@@ -676,3 +736,24 @@ its own OK. Steps 2 and 4 and the undo need an administrator window; the owner a
 is the one in step 1. Copy it, never move it: a moved file does not keep the locks. The state and notification files are the
 same for both copies and need nothing. The undo was tried on a made-up folder only, not on the live one.
 Leave the folder of `83a0762` until step 6 is done, and after an undo leave the one of `6764b9b` until the undo is proven.
+
+### 11.4 Drive Verify finds the folder of a year (n8n only, not live yet)
+
+The merged exports of `EnergyGrid - Drive Verify` and `EnergyGrid - Owner Email` can do more than the live copies (sections
+3.4 and 4.2). The update changes nothing the owner sees: the installed program asks version 1 and gets the same answer. It
+can go in before the December 2026 bill. The program's own change follows, after that bill (section 3.4).
+
+1. **Before:** not from 11:00 SGT until the run of the day has ended, not from 07:00 to 09:30, and not on a quarter hour.
+   Go the way of section 11.1: local n8n API, a try on a separate n8n, both backups, drift check, `PUT` only on the same
+   `versionId`, activate, read back, one POST without the auth header (403).
+2. **Drive Verify:** all steps with the Google login use the one that is there now, also the four new ones
+   (**Get Account For Year**, **Open Parent Folder**, **Look For Year Folder**, **List Year Folder**). No new right. Keep the
+   live `FOLDER_ID`, and fill in the two constants of **Plan Year Folder**. The drift check may also find this id different.
+3. **Owner Email:** only the code of `Draw Email` and the note differ. Keep the live prefix, recipient, table and logins.
+4. **Proof that nothing changed:** the operator command `drive-verify` of the **installed** copy ends with exit 0.
+5. **Proof of the new question:** one POST of version 2 on the server PC for 2027 (ready, with the list) and one for 2099
+   (`FOLDER_MISSING`). Never print the token or the folder ids.
+6. **To find out here:** whether Google tells a login that may only read if the account may add files. If the answer for 2027 is
+   `FOLDER_READ_ONLY` or `GOOGLE_UNAVAILABLE` although the account is Editor, stop and report: that check then has to go.
+
+**Undo:** put both backups back. As long as no program asks version 2, nothing depends on the update.
