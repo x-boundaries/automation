@@ -416,6 +416,15 @@ class ThePage(unittest.TestCase):
         for at in ("2027-02-05T01:00:01.900Z", "2027-02-05T00:59:58.100Z"):
             self.assertEqual(self.folder(entry, [drive("sales.csv", "A", changed=at)])[0], [("You have this one", "sales.csv", HAVE)], "the same time, read twice")
 
+    def test_a_folder_keeps_its_reason_when_its_time_differs(self):
+        """The server PC and Google Drive give two different times for a folder, so its id is enough."""
+        words = "This is a folder. Move the files out of it."
+        entry, later = [loose("New folder", "A", "unknown", words)], "2027-02-05T01:40:00Z"
+        folder = dict(drive("New folder", "A", changed=later), mimeType="application/vnd.google-apps.folder")
+        self.assertEqual(self.folder(entry, [folder])[0], [("Not used", "New folder", words)])
+        sheet = dict(folder, mimeType="application/vnd.google-apps.spreadsheet")
+        self.assertEqual(self.folder(entry, [sheet])[0], [(CHANGED[0], "New folder", CHANGED[1])], "for a file, a Google Sheet too, the time counts")
+
     def test_a_renamed_file_keeps_its_reason_and_the_one_that_takes_its_name_does_not_get_it(self):
         late = "2027-02-05T02:30:00Z"
         entries = [loose("a.csv", "A", "have_it", HAVE), loose("b.csv", "B", "less", "Fewer days.")]

@@ -27,7 +27,7 @@
  *   page does not know is shown as not known, on its own line; the rest of the list stays.
  *
  * Which file is which: a reason of the list stands beside a file only when Google Drive has the same id for it and it has not changed since
- *   (the two times differ by less than SAME_MS). No name is compared for that: the server PC sees other names than Google Drive shows, and
+ *   (the two times differ by less than SAME_MS; of a folder in it the PC sees another time, so there the id is enough). No name is compared for that: the server PC sees other names than Google Drive shows, and
  *   people use a name again. In all other cases the page says only what it knows itself (SAY), in the folder part and on the file's row:
  *   - the entry's file is gone: a line of its own says so. It stands for no other file;
  *   - the file has changed, or no entry has its id: "Arrived, being checked". One that nothing on the list can be and that was there well
@@ -39,7 +39,7 @@
  *   Every file in the folder is shown, and every entry too, but for one that a file with "Cannot be told" stands for.
  *
  * model(list, { now, here, denied }) -> what the page shows. here: the files in the upload folder now, as Google Drive gives them (id, title,
- *   createdTime, modifiedTime), or null while that is not known. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
+ *   createdTime, modifiedTime, mimeType), or null while that is not known. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
  * alert(list, now, read) -> the line on Home (an item for XBHubMetrics.homeAttention), or null when there is nothing to do.
  *   read: "now" (the list was read just now), "old" (some time ago) or "lost" (it could not be read again). Only "now" blames the server PC.
  * waitsHtml(list, month, esc, now) -> the line on a page with that month's figures: what waits for a file, with the way to this page.
@@ -69,7 +69,7 @@
   var LOOK_MS = 60000, CLICK_MS = 500;              // a look without an answer ends; how long after a finger its click can still come
   var SETTLE_MS = 30 * 60000, TICK_MS = 60000;      // a file this long in the folder when the list was written should be on it
   var SAME_MS = 2000, BACK_MS = 100;                // two readings of one time differ by less; a press comes this soon after the focus
-  var FEW = 3, FULL = 100, IN_CHECKED = "In, checked", NOT_KNOWN = "Not known, being looked into", IF_STAYS = "If this stays, tell the owner.";
+  var FEW = 3, FULL = 100, FOLDER = "application/vnd.google-apps.folder", IN_CHECKED = "In, checked", NOT_KNOWN = "Not known, being looked into", IF_STAYS = "If this stays, tell the owner.";
   var HOSTS = { Shopee: "seller.shopee.sg", Lazada: "sellercenter.lazada.sg", Drive: "drive.google.com" };
   // tone: the colour of the status. todo: the person has something to do: the file is not there, or it has to be downloaded again.
   // isIn: counts as a file that is in. out: does not count at all. say: what stands under "What to do".
@@ -204,7 +204,7 @@
   function folderView(list, here, now) {
     var at = Date.parse(list.lookedAt), arrived = isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, shown = [], rest = [], rows = [];
     var files = (here || []).map(function (r) {
-      var f = { id: r.id, name: String(r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), state: "", why: "" };
+      var f = { id: r.id, name: String(r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), isFolder: r.mimeType === FOLDER, state: "", why: "" };
       f.time = isNaN(f.changed) ? "" : when(new Date(f.changed).toISOString(), now);
       return f;
     });
@@ -213,7 +213,7 @@
     list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.file && !STATUS[f.status].isIn) entries.push({ seen: f.seen, name: f.file, why: f.why, row: f }); }); });
     entries.forEach(function (e) {
       var f = e.file = files.filter(function (x) { return e.seen.id && x.id === e.seen.id; })[0];
-      e.state = !here ? "unread" : f ? (Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : here.length < FULL ? "gone" : "unseen";
+      e.state = !here ? "unread" : f ? (f.isFolder || Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : here.length < FULL ? "gone" : "unseen";
       if (f) { f.state = e.state; f.why += JSON.stringify([e.row ? "row" : e.pill, e.why]); }
     });
     // For the reader: files that have one name are told apart by their time.
