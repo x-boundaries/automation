@@ -1431,7 +1431,7 @@
   // "Open ..." link words for an attention item's page, and the question "Ask Claude why" puts in the box
   // (prefill only: the page never sends it without a press).
   // The words name the page or view as its tab does ("Data issues", "Top sellers").
-  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Marketplace report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
+  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Marketplace report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers", inputs: "Open Monthly files" };
   var ASK_WHY = {
     target: "Why are we behind target pace, and what would it take to catch up?",
     data_checks: "Which sales data checks are open this month, and what needs fixing?",
@@ -1439,6 +1439,7 @@
     stock: "Which top sellers are low on stock, and what is on order?",
     stock_count: "Which top sellers have a stock count that cannot be right, and what could explain it?",
     cost_moved: "Which final months have another cost in AutoCount now, and by how much?",
+    month_files: "Which monthly files are missing, and what waits for them?",
     files: "Which data files are late, and what does that mean for today's figures?",
     provisional: "Why are this month's figures still provisional, and when do they turn final?"
   };
