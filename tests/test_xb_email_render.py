@@ -1240,7 +1240,8 @@ class ScoreboardTests(unittest.TestCase):
                          [("60.00%", "#d9661f"), ("23.33%", "#94479b"), ("3", self.LINE), ("16.67%", "#94479b")])
         # One of the two with returns only: the other one is the whole bar.
         parts[1]["value"] = -5
-        self.assertEqual(self.gauge("60.0%", parts=parts)[0][0], ("50.00%", "#d9661f"))
+        for order in (parts, parts[::-1]):
+            self.assertEqual(self.gauge("60.0%", parts=order)[0][0], ("50.00%", "#d9661f"))
 
     def test_the_total_on_the_navy_band(self):
         total = {"amount": "S$94", "change": "-6.2%", "against": "last week"}
@@ -1261,6 +1262,7 @@ class ScoreboardTests(unittest.TestCase):
         (out, bare) = self.draw(slices((850, "85%"), (100, "10%"), (50, "5%")), slices((85, None), (10, None), (0, None)))
         for share in ("85%", "10%", "5%"):
             self.assertEqual(len(re.findall(r">%s<" % share, out["html"])), 1, share)
+        self.assertEqual(re.findall(r"<strong>([0-9]+%)</strong>", out["html"]), ["10%", "5%"])  # too narrow: beside the name
         self.assertEqual([w for w, _ in bars(out["html"])[0]], ["85.00%", "2", "10.00%", "2", "5.00%"])
         self.assertEqual([w for w, _ in bars(bare["html"])[0]], ["89.47%", "2", "10.53%"])
 
