@@ -1745,11 +1745,22 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
     APPROVED_AT = "2027-01-09T09:00:00+08:00"
     SYNC_NOW_MS = int(dt.datetime(2027, 1, 10, 10, 5, tzinfo=SGT).timestamp() * 1000)
 
-    def sync(self, row: dict, result: dict) -> SyncRound:
+    def sync(self, row: dict, result: dict, now_ms: int = SYNC_NOW_MS) -> SyncRound:
         approved_ms = int(dt.datetime.fromisoformat(self.APPROVED_AT).timestamp() * 1000)
-        files = [queue_file("approved", self.ROW, approved_ms), queue_file("results", self.ROW, self.SYNC_NOW_MS - 5 * MINUTE)]
+        files = [queue_file("approved", self.ROW, approved_ms), queue_file("results", self.ROW, now_ms - 5 * MINUTE)]
         contents = {files[0]["id"]: poster_tests.approved(), files[1]["id"]: result}
-        return SyncRound([row], files, contents, now_ms=self.SYNC_NOW_MS)
+        return SyncRound([row], files, contents, now_ms=now_ms)
+
+    def quarter(self, row: dict, settings, cut: bool = False) -> SyncRound:
+        """A quarter of an hour later the poster runs, with its copy of the approved file whole or cut short, and five
+        minutes after it Sync, for which Drive has the file whole. `row` takes what Sync writes."""
+        self.now += dt.timedelta(minutes=15)
+        file = self.tmp / "queue" / "approved" / (self.ROW + ".json")
+        file.write_text(json.dumps(poster_tests.approved())[:100 if cut else None], encoding="utf-8")
+        self.run_poster(settings)
+        said = self.sync(row, self.result(), int(self.now.timestamp() * 1000) + 5 * MINUTE)
+        row.update(said.update(self.ROW) or {})
+        return said
 
     def approved_row(self, approve: bool = True) -> dict:
         return sheet_row(self.ROW, status="APPROVED", approve=approve, status_at=self.APPROVED_AT,
@@ -1899,6 +1910,31 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
             with self.subTest(bad=bad):
                 refused = self.sync(self.approved_row(), {**marked, "approved_file_unreadable": bad})
                 self.assertEqual((["AP_RESULT_FILE_INVALID"], None), (refused.codes(), refused.update(self.ROW)))
+
+    def test_a_trial_run_row_says_that_its_file_cannot_be_read(self) -> None:
+        # #197 row 189: "Dry run: would post" is no longer true once the poster cannot read the file.
+        row, trial = self.approved_row(), self.settings()
+        would = "Dry run: would post. Nothing was posted."
+        for cut, codes, status, note in ((False, [], "DRY_RUN", would), (True, [], "DRY_RUN", would),  # one bad moment
+                                         (True, ["AP_APPROVED_FILE_UNREADABLE"], "HELD", self.UNREAD), (True, [], "HELD", self.UNREAD),
+                                         (False, [], "DRY_RUN", would)):
+            said = self.quarter(row, trial, cut)
+            self.assertEqual((codes, status, note), (said.codes(), row["status"], row["note"]))
+        self.assertEqual([], self.bridge.posts)
+
+    def test_the_codes_a_bill_was_sent_with_stay_on_the_row_while_its_file_cannot_be_read(self) -> None:
+        # #197 row 189: the approval page reads this sentence, and shows the codes that the bill was sent with.
+        sent_with = " It was sent with account_code 6100-000, not with what this row shows now."
+        self.bridge.mode = "login_refused"  # held and tried again, so the row still waits once its file reads
+        row = self.approved_row()
+        row["note"] += sent_with
+        for cut, alerts, start in ((False, [], "Held (ac2_login_refused): "), (True, [], "Held (ac2_login_refused): "),
+                                   (True, ["AP_APPROVED_FILE_UNREADABLE"], self.UNREAD), (True, [], self.UNREAD),
+                                   (False, [], "Held (ac2_login_refused): ")):
+            said = self.quarter(row, self.posting(), cut)
+            self.assertEqual((alerts, "HELD"), (said.codes(), row["status"]))
+            self.assertTrue(row["note"].startswith(start) and row["note"].endswith(sent_with), row["note"])
+            self.assertEqual(1, row["note"].count("It was sent with"))
 
     def test_a_post_is_copied_with_its_pi_number(self) -> None:
         self.put(poster_tests.approved())

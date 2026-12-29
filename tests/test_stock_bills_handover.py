@@ -1505,6 +1505,25 @@ class RealPosterTests(HandOverCase):
         self.assertSays(world, "POSTED")
         self.assertEqual(2, len(self.case.bridge.posts))
 
+    def test_a_bill_refused_for_good_keeps_that_answer_when_its_file_is_damaged_later(self) -> None:
+        # #197 row 189: "No new tick is needed" would be wrong, because the poster never tries this tick again.
+        world = self.bill()
+        self.case.bridge.mode = "refused"
+        self.go(world)
+        self.case.bridge.mode = "ok"
+        self.check(world)
+        said = self.says(world)
+        self.assertSays(world, "NOT POSTED", "AutoCount refused it", "then tick again")
+        whole = self.content(world)
+        with mock.patch.object(self, "content", lambda _world, kind="approved": whole[:200] if kind == "approved" else None):
+            answers = [self.go(world) for _ in range(3)]
+        self.assertEqual("approval_shape_invalid", answers[-1]["approved_file_unreadable"])  # the poster does say it
+        self.check(world)
+        self.assertEqual(said, self.says(world))
+        self.go(world)
+        self.check(world)
+        self.assertEqual((said, 1), (self.says(world), len(self.case.bridge.posts)))
+
     def test_a_file_that_could_not_be_read_says_nothing_about_a_tick_made_after_it(self) -> None:
         world = self.bill()
         old = self.sent(world)["approved_at"]
