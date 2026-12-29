@@ -87,13 +87,13 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const table = (id) => all('[data-tkey="sales-' + id + '"] tr').map((r) => [...r.cells].filter((c) => c.getClientRects().length).map((c) => c.textContent.replace(/\\s+/g, " ").trim()));
     const tiles = () => Object.fromEntries(all("[data-sc-tile]").map((t) => [t.getAttribute("data-sc-tile"), [...t.children].map((c) => c.textContent.replace(/\\s+/g, " ").trim())])), tips = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-said > *")].map((e) => e.textContent)]));
     const bars = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-bar")].map((b) => [b.style.getPropertyValue("--c").trim(), b.className.includes("part"), Math.round(box(b).height * 10) / 10])]));
-    const say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all(".note").map(text);
+    const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all(".note").map(text);
     S.mount(view);
     const truth = (ym, keys) => { const p = HM.monthPeriod(model, ym); return HM.totals(model, p.from, p.to, keys || HM.groupOptions(model)).sales; };
     out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money(feed.months.find((m) => m.month === ym).platforms[p].sales)])),
       tiles: Object.fromEntries(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles.map((t) => [t.key, t.cents])), after: HM.formatPct(HM.homeTiles(model, feed, { month: ym, channels: [] }).tiles[3].pctOfSales) }]));
 
-    show("home"); out.first = { say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
+    show("home"); out.first = { lines: lines(), say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
       line: view.querySelector('[data-xbc-key="sales-home|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
     out.sizes = { handles: all("[data-sc-end]").map((h) => box(h).height), buttons: all(".sc-chip, [data-sc-last], [data-xbc-view]").map((b) => box(b).height), thumbs: (() => { const l = box($(".sc-line")), h = all("[data-sc-end]"); return h.map((e) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max, l.top + 22); return x && x.getAttribute("data-sc-end"); }); })() };
     // The table and the chart hold the same, and both follow a channel that is pressed.
@@ -106,12 +106,12 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     // The period: buttons, lists and handles are one thing, on every chart, and it stays.
     await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("home"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes() };
     const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
-    await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
+    await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { lines: lines(), say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
     const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("home").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
     out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
     out.grab = [grab()]; await pick("from", "2026-10"); $(".sc-line").scrollIntoView({ block: "center" }); out.grab.push(grab()); await pick("from", "2026-11");
     show("trend", "market"); out.other = { say: say(), same: text($(".sc-same")), controls: all(".sc-period").length };
-    await press('[data-sc-last="6"]'); out.trend = { table: table("trend"), tips: tips("sales-margin"), bars: bars("sales-margin"), sales: bars("sales-trend"), axes: all('[data-sales="trend"] .xbc-grid').map((g) => [...g.children].map(text)), status: all('[data-tkey="sales-trend"] .pill').map((e) => e.textContent), scroll: $('[data-tkey="sales-trend"]').parentElement.className };
+    await press('[data-sc-last="6"]'); out.trend = { lines: [...view.querySelectorAll('[data-sales="trend"] .sc-said')].map(text), under: [...view.querySelectorAll('[data-sales="trend"] .sc-said')].map((e) => text(e.previousElementSibling)), table: table("trend"), tips: tips("sales-margin"), bars: bars("sales-margin"), sales: bars("sales-trend"), axes: all('[data-sales="trend"] .xbc-grid').map((g) => [...g.children].map(text)), status: all('[data-tkey="sales-trend"] .pill').map((e) => e.textContent), scroll: $('[data-tkey="sales-trend"]').parentElement.className };
     out.more = [all('[data-sales="trend"] .tbar button').map(text)]; await press('[data-xbc-view="sales-trend|table"]'); out.more.push(all('[data-sales="trend"] .tbar button').map(text)); await press('[data-xbc-view="sales-trend|chart"]');
     out.market = { table: table("market"), tiles: [...view.querySelectorAll('[data-sales="market"] [data-sc-tile]')].map(text), tips: tips("sales-market") };
     await press('[data-sc-only="trend|esales"]'); out.trendOne = { table: table("trend"), bars: bars("sales-trend"), other: table("market").length }; await press('[data-sc-only="trend|esales"]');
@@ -123,7 +123,8 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     // The old book is still on its way, then failed, then in.
     s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
     // Only one month: its bar still stands.
-    await pick("from", "2026-11"); out.one = { say: say(), bars: bars("sales-home"), tiles: tiles() };
+    await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-home"), tiles: tiles() };
+    await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines();
     feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };
   } catch (e) { out.error = String(e.stack || e); }
   out.errors = errors; window.__xbt_done = true;
@@ -206,6 +207,16 @@ class OnAPage(unittest.TestCase):
             self.assertEqual(f["tips"][ym][2:], [n + " " + v for n, v in zip(f["table"][0][1:7], row[1:7])])
         self.assertEqual(f["caption"], "Net sales by month, Jun 26 - Nov 26")
         self.assertEqual(f["file"], ["All channels, S$ without GST."] + f["notes"])
+
+    def test_a_line_under_each_heading_says_what_the_chart_shows(self):
+        oct_, nov = (self.c["truth"][m] for m in ("2026-10", "2026-11"))
+        self.assertEqual(self.c["first"]["lines"], ["After the old book: Oct 2026, the only whole month, has " + oct_["all"] + ". 1 to 10 Nov 2026, still running, has " + nov["all"] + "."])
+        self.assertEqual(self.c["lists"]["lines"], ["Shops only, old book: the highest whole month is Apr 2026 with S$400.50, the lowest Feb 2026 with S$200.00."])
+        self.assertEqual(self.c["one"]["lines"], ["1 to 10 Nov 2026, still running, has " + nov["all"] + "."])
+        self.assertEqual(self.c["part"], ["Shops only, old book: Jul 2026, only partly in the old book, has S$300.00."])
+        self.assertEqual(self.c["nothing"], ["No month of this period has a figure."])
+        self.assertEqual(self.c["trend"]["under"], ["Net sales", "Margin after fees, % of net sales"])
+        self.assertEqual(self.c["trend"]["lines"], [self.c["first"]["lines"][0], "Oct 2026, the only whole month, has " + oct_["after"] + ". 1 to 10 Nov 2026, still running, has " + nov["after"] + "."])
 
     def test_the_heights_of_the_bars_are_the_figures(self):
         b = {m: sum(h for _, _, h in v) for m, v in self.c["first"]["bars"].items()}

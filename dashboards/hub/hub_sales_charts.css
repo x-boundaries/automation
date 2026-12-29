@@ -5,7 +5,7 @@
 .sc > *, .sc-charts > * { min-width: 0; }
 .sc-head { display: grid; gap: 2px; }
 .sc h4 { margin: 0; font-size: .95rem; }
-.sc .note, .sc-same { margin: 0; }
+.sc .note, .sc-same, .sc-said { margin: 0; }
 .sc-charts, .sc-month { display: grid; gap: 10px; }
 .sc-month { border-top: 1px solid var(--line); padding-top: 12px; }
 .sc-month p { margin: 0; }

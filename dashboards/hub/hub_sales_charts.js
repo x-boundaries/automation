@@ -235,6 +235,19 @@
           part: r.partial, open: open[v.id] === r.month, tip: x.tip, none: x.none, segs: x.segs, figure: x.figure };
       }) });
     }
+    /* The line under a chart's heading: its highest and lowest whole month, and the month that is not whole. rows are of one book
+     * only, and with both books in the chart it says which months it means, so a taller column of the other one is no riddle. */
+    function inWords(rows, value, show, lead) {
+      var has = rows.filter(function (r) { return value(r) !== null; }), whole = has.filter(function (r) { return !r.partial && !r.late; }), part = has.filter(function (r) { return r.partial || r.late; }).pop(), out = [];
+      var by = whole.slice().sort(function (a, b) { return value(b) - value(a) || at(b.month) - at(a.month); }), top = by[0], low = by[by.length - 1];
+      if (whole.length > 1) out.push("the highest whole month is " + top.label + " with " + show(value(top)) + ", the lowest " + low.label + " with " + show(value(low)) + ".");
+      if (whole.length === 1) out.push(top.label + ", the only whole month, has " + show(value(top)) + ".");
+      if (part) out.push(part.label + (part.kind === "old" ? ", only partly in the old book" : part.partial ? ", still running" : ", not a whole month") + ", has " + show(value(part)) + ".");
+      var text = out.length ? lead + out.join(" ") : "No month of this period has a figure.";
+      return '<p class="sc-said">' + esc(text.charAt(0).toUpperCase() + text.slice(1)) + "</p>";
+    }
+    function salesLine(v) { return inWords(v.now.length ? v.now : v.old, function (r) { return r.total; }, env.money, !v.old.length ? "" : v.now.length ? "After the old book: " : OLD_NAME + ": "); }
+    function marginLine(v) { return inWords(v.now, function (r) { return r.tile.margin_after_fees.pctOfSales; }, function (x) { return HM.formatPct(x); }, ""); }
     function salesChart(v) {
       return columns(v, "sales-" + v.id, title(v), XC.money, function (r) {
         if (r.kind === "none") return { none: "No figure", tip: ["No figure", v.name + ", " + r.label, r.why, NOT_ZERO] };
@@ -294,7 +307,7 @@
       if (id === "trend") v.now.forEach(function (r) { r.home = tiles(v, r.month); r.tile = {}; r.home.tiles.forEach(function (t) { r.tile[t.key] = t; }); });
       return '<div class="sc" data-sales="' + id + '"><div class="sc-head"><h2>' + esc(title(v)) + '</h2><span class="small muted">' + esc(v.name) + " \u00b7 S$ without GST</span></div>" + (id === "market" ? '<p class="sc-same">' + esc(words(v.p) + ", the period picked above.") + "</p>" : control(v.p)) +
         tilesHtml(v) + chipsHtml(v) + '<div class="tbar"><h3>' + esc(v.name + ", " + words(v.p)) + '</h3><div class="tbar-r">' + bar + "</div></div>" + table(v) +
-        (chart ? '<div class="sc-charts">' + (id === "trend" ? "<h4>Net sales</h4>" : "") + salesChart(v) + (id === "trend" ? "<h4>Margin after fees, % of net sales</h4>" + marginChart(v) : "") + legend(v) + detail(v) + "</div>" : "") +
+        (chart ? '<div class="sc-charts">' + (id === "trend" ? "<h4>Net sales</h4>" : "") + salesLine(v) + salesChart(v) + (id === "trend" ? "<h4>Margin after fees, % of net sales</h4>" + marginLine(v) + marginChart(v) : "") + legend(v) + detail(v) + "</div>" : "") +
         notes(v).map(function (t) { return '<p class="note">' + esc(t) + "</p>"; }).join("") + how(v) + "</div>";
     }
 
