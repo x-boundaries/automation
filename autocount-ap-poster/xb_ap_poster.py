@@ -856,8 +856,10 @@ class RowState:
     intent_deadline: str | None = None
     fence: str | None = None
     plan: Any = None  # the post intent's PostedPlan record, for the read-back of a post that a crash interrupted
+    cancel_before: Any = None  # the cancel intent's counters of the source lines, for the read-back of the cancel
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
+    unreadable: bool = False  # the approved file names no tick since an earlier run, so nothing on record was touched
     detail: dict[str, Any] | None = None  # why the last post or cancel was not made
     retry: str = RETRY_AUTO  # of a HELD row; anything but RETRY_AUTO: never tried again for this approval
     approved_at: str | None = None  # the approval the latest post or hold answer answers
@@ -950,8 +952,8 @@ class Ledger:
         if kind == "evaluated":
             r.status, r.approval_key, r.payload_sha256 = e["status"], e["approval_key"], e["payload_sha256"]
             r.reasons, r.would = list(e.get("reasons", [])), e.get("would")
-            if e.get("retry", RETRY_AUTO) != RETRY_AUTO:
-                r.refused_keys.add(e["approval_key"])  # a stock bill's hold that this approval cannot get past
+            if r.retry != RETRY_AUTO:
+                r.refused_keys.add(e["approval_key"])  # a hold that this approval cannot get past
         elif kind == "post_intent":
             r.status, r.approval_key, r.payload_sha256 = "POSTING", e["approval_key"], e["payload_sha256"]
             r.marker, r.fence, r.intent_at, r.intent_deadline = e["marker"], e["fence"], e["at"], e["deadline"]
@@ -968,10 +970,13 @@ class Ledger:
                 r.refused_keys.add(e["approval_key"])
         elif kind == "approval_used_up":
             r.refused_keys.add(e["approval_key"])
+        elif kind in ("approval_unreadable", "approval_readable"):
+            r.unreadable = kind == "approval_unreadable"
         elif kind == "post_released":
             r.status, r.reasons = "NEW", []
         elif kind == "cancel_intent":
             r.status, r.fence, r.intent_at, r.intent_deadline = "CANCELLING", e["fence"], e["at"], e["deadline"]
+            r.cancel_before = e.get("transfered_before")
         elif kind == "cancelled":
             r.status, r.reasons = "CANCELLED", list(e.get("reasons", []))
         elif kind == "cancel_not_made":
@@ -1733,6 +1738,16 @@ class BillFigures:
         return cls(**{**raw, **amounts, "charges": tuple(ChargeLine(**{**c, "amount": Decimal(c["amount"])}) for c in raw["charges"])})
 
 
+def counters_record(counters: Mapping[int, Decimal]) -> dict[str, str]:
+    """AutoCount's counter on each source line, as the ledger keeps it."""
+    return {str(key): plain(qty) for key, qty in counters.items()}
+
+
+def counters_read(raw: Any) -> dict[int, Decimal]:
+    """The counters of a ledger line; an UNFORESEEN_VALUE error when there are none or one cannot be read."""
+    return {int(key): Decimal(qty) for key, qty in raw.items()}
+
+
 @dataclass(frozen=True)
 class PostedPlan:
     """What one post must have left in AutoCount. Stored with the post intent, so a post that a crash interrupted is
@@ -1749,7 +1764,7 @@ class PostedPlan:
     def record(self) -> dict[str, Any]:
         return {**({"figures": self.figures.record()} if self.figures else {}), "kind": self.kind, "creditor_code": self.creditor_code,
                 "invoice_no_mark": self.invoice_no_mark, "doc_date": self.doc_date.isoformat(), "lines": [line.record() for line in self.lines],
-                "transfered_before": {str(key): plain(qty) for key, qty in self.transfered_before.items()}}
+                "transfered_before": counters_record(self.transfered_before)}
 
     @classmethod
     def read(cls, raw: Any) -> PostedPlan | None:
@@ -1757,7 +1772,7 @@ class PostedPlan:
         try:
             lines = tuple(Allocation(**{**line, "qty": Decimal(line["qty"]), "unit_price": Decimal(line["unit_price"])}) for line in raw["lines"])
             plan = cls(raw["kind"], raw["creditor_code"], raw["invoice_no_mark"], date.fromisoformat(raw["doc_date"]), lines,
-                       {int(key): Decimal(qty) for key, qty in raw["transfered_before"].items()},
+                       counters_read(raw["transfered_before"]),
                        BillFigures.read(raw["figures"]) if "figures" in raw else None)
         except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
             return None
@@ -2297,6 +2312,7 @@ class Poster:
             undos = list(self.queue.undos())
             self._refuse_early_undos({row_id for row_id, item in approvals if isinstance(item, StockApproval)}, undos)
             for row_id, item in approvals:
+                self._note_readable(row_id, item)
                 if isinstance(item, RefusedApproval):
                     self._hold_invalid(row_id, item)
                     continue
@@ -2328,16 +2344,34 @@ class Poster:
         return EXIT_ATTENTION if self.summary.attention else EXIT_OK
 
     # -- approvals -------------------------------------------------------
+    def _note_readable(self, row_id: str, item: Approval | StockApproval | RefusedApproval) -> None:
+        row = self.ledger.rows.get(row_id)
+        if row is not None and row.unreadable and not (isinstance(item, RefusedApproval) and item.approved_at is None):
+            self.ledger.append("approval_readable", row_id=row_id)
+
     def _hold_invalid(self, row_id: str, refused: RefusedApproval) -> None:
+        """A refused file answers the tick it names. It never takes away what is on record for a tick: a file cut short
+        for a moment (Drive still writes it) names none, and a final answer stays the answer of its tick."""
         code = refused.code
         row = self.ledger.row(row_id)
+        key = f"{row_id}@{refused.approved_at}" if refused.approved_at else None
+        if key is None and row.approval_key is not None:
+            # One such run passes by itself; an alert comes when the next run cannot read the file either.
+            if row.unreadable:
+                self._attention(code)
+            else:
+                self.ledger.append("approval_unreadable", row_id=row_id, reason=code)
+            return
         if row.status in ("POSTING", "POSTED", "CANCELLING"):
             self.ledger.append("approval_ignored", row_id=row_id, reason=code)
             self._attention(code)
             return
+        if key in row.posted_keys or key in row.refused_keys:
+            return  # as in _handle_approval: only a new tick makes a new approval
         if row.status != "HELD" or row.reasons != [code] or row.approved_at != refused.approved_at:
-            key = f"{row_id}@{refused.approved_at}" if refused.approved_at else None
-            self.ledger.append("evaluated", row_id=row_id, status="HELD", approval_key=key, payload_sha256=None, reasons=[code])
+            # The first content seen for this tick stays on record, so other content is still refused (approval_changed_after_tick).
+            first = row.payload_sha256 if key is not None and key == row.approval_key else None
+            self.ledger.append("evaluated", row_id=row_id, status="HELD", approval_key=key, payload_sha256=first, reasons=[code])
         self.summary.bump("held")
 
     def evaluate(self, approval: Approval | StockApproval) -> Decision:
@@ -2624,9 +2658,11 @@ class Poster:
         bridge = self.bridge()
         fence = "fence-" + secrets.token_hex(16)
         deadline = self._deadline()
-        # AutoCount's counter on each source line, just before the undo: the read-back proves the cancel gave the PI's quantities back.
-        transfered_before = self._transfered(row, str(head["creditor_code"]))
-        self.ledger.append("cancel_intent", row_id=undo.row_id, undo_key=undo.key, doc_no=row.doc_no, fence=fence, deadline=deadline.isoformat())
+        # AutoCount's counter on each source line, just before the undo: the read-back proves the cancel gave the PI's quantities back,
+        # also in a later run when this one stops halfway.
+        before = self._transfered(row, str(head["creditor_code"]))
+        self.ledger.append("cancel_intent", row_id=undo.row_id, undo_key=undo.key, doc_no=row.doc_no, fence=fence, deadline=deadline.isoformat(),
+                           transfered_before=counters_record(before))
         payload = {"book": self.settings.book, "doc_key": row.doc_key, "doc_no": row.doc_no, "ref_no2": row.marker}
         answer: dict[str, Any] | None
         unknown: dict[str, str] | None = None
@@ -2636,18 +2672,13 @@ class Poster:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
         self._note_login(answer, unknown)
-        self._settle_cancel(undo.row_id, undo.key, answer, unknown, transfered_before)
+        self._settle_cancel(undo.row_id, undo.key, answer, unknown)
 
-    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None,
-                       transfered_before: Mapping[int, Decimal] | None = None) -> None:
+    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None) -> None:
         row = self.ledger.row(row_id)
         head, _lines = self.reader.pi(int(row.doc_key or 0))
         if head is not None and str(head["cancelled"]).upper() == "T":
-            source = self._source(row)
-            wrong = source.undo_mismatches(self.reader, int(row.doc_key or 0))
-            if transfered_before is not None and self._undo_qty_not_returned(row, str(head["creditor_code"]), transfered_before):
-                wrong.append(source.counter)
-            reasons = ["undo_readback_" + name for name in wrong]
+            reasons = ["undo_readback_" + name for name in self._undo_mismatches(row, str(head["creditor_code"]))]
             if reasons:
                 self._attention("undo_readback_mismatch")
             self.ledger.append("cancelled", row_id=row_id, doc_no=row.doc_no, reasons=reasons)
@@ -2672,26 +2703,39 @@ class Poster:
         plan = PostedPlan.read(row.plan)
         return SOURCES[plan.kind if plan else ConsignmentSource.kind]
 
-    def _transfered(self, row: RowState, creditor_code: str) -> dict[int, Decimal]:
-        """AutoCount's counter on each line of the documents the row's PI was made from."""
-        source = self._source(row)
-        doc_keys = {int(t["from_doc_key"] or 0) for t in self.reader.pi_links(int(row.doc_key or 0)) if _norm(t["from_doc_type"]) == source.doc_type}
-        return {key: line.transfered_qty for key, line in source.source_lines(self.reader, creditor_code, doc_keys).items()}
+    def _taken(self, row: RowState) -> list[dict[str, Any]]:
+        """The DocTransfer rows from the source lines to the row's PI. AutoCount keeps them after a cancel (VM proof r9),
+        so they still say what the PI took."""
+        doc_type = self._source(row).doc_type
+        return [t for t in self.reader.pi_links(int(row.doc_key or 0)) if _norm(t["from_doc_type"]) == doc_type]
 
-    def _undo_qty_not_returned(self, row: RowState, creditor_code: str, transfered_before: Mapping[int, Decimal]) -> bool:
-        """After a confirmed cancel: each source line's TransferedQty fell by
-        exactly the qty the PI's DocTransfer rows took from it. AutoCount
-        keeps those rows after the cancel (VM proof r9), so they still say
-        what was taken."""
+    def _transfered(self, row: RowState, creditor_code: str) -> dict[int, Decimal]:
+        """AutoCount's counter on each line that the row's PI took from."""
+        links = self._taken(row)
+        now = self._source(row).source_lines(self.reader, creditor_code, {int(t["from_doc_key"] or 0) for t in links})
+        return {key: now[key].transfered_qty for key in sorted({int(t["from_dtl_key"] or 0) for t in links}) if key in now}
+
+    def _undo_mismatches(self, row: RowState, creditor_code: str) -> list[str]:
+        """After a confirmed cancel, with or without a crash in between: what it did not put right."""
+        source = self._source(row)
+        wrong: list[str] = []
+        try:
+            wrong += source.undo_mismatches(self.reader, int(row.doc_key or 0))
+            if self._undo_qty_not_returned(row, creditor_code, counters_read(row.cancel_before)):
+                wrong.append(source.counter)
+        except UNFORESEEN_VALUE:
+            wrong.append("unreadable")  # the PI is cancelled: a person looks at the source lines, and the run goes on
+        return wrong
+
+    def _undo_qty_not_returned(self, row: RowState, creditor_code: str, before: Mapping[int, Decimal]) -> bool:
+        """Each source line's TransferedQty must have fallen by exactly the qty that the PI took from it."""
 
         taken: dict[int, Decimal] = {}
-        for t in self.reader.pi_links(int(row.doc_key or 0)):
-            if _norm(t["from_doc_type"]) == self._source(row).doc_type:
-                key = int(t["from_dtl_key"] or 0)
-                taken[key] = taken.get(key, Decimal(0)) + _d(t["qty"])
+        for t in self._taken(row):
+            key = int(t["from_dtl_key"] or 0)
+            taken[key] = taken.get(key, Decimal(0)) + _d(t["qty"])
         after = self._transfered(row, creditor_code)
-        return not taken or any(key not in after or key not in transfered_before or transfered_before[key] - after[key] != qty
-                                for key, qty in taken.items())
+        return not taken or any(key not in after or key not in before or before[key] - after[key] != qty for key, qty in taken.items())
 
     # -- results ---------------------------------------------------------
     def _write_results(self) -> None:

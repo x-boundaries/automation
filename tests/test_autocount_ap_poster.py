@@ -229,10 +229,14 @@ class FakeBridge:
 
     def cancel(self, fence, deadline, payload, claims):
         self.cancels.append(payload)
-        if self.cancel_mode == "ok":
+        if self.cancel_mode == "killed_before_cancel":
+            raise KeyboardInterrupt
+        if self.cancel_mode in ("ok", "killed_after_cancel"):
             self.book.pis[payload["doc_key"]]["head"]["cancelled"] = "T"
             if self.book.returns_qty_on_cancel:  # the DocTransfer rows stay (VM proof r9)
                 self.book.move_transfered(self.book.pi_links(payload["doc_key"]), -1)
+            if self.cancel_mode == "killed_after_cancel":
+                raise KeyboardInterrupt  # the whole program stops here: no answer, no `cancelled` line
             return {"ok": True, "route": "command"}
         if self.cancel_mode == "login_refused":
             return dict(LOGIN_REFUSED_ANSWER)
@@ -1883,6 +1887,211 @@ class UndoTests(PosterCase):
         self.undo()
         code, _ = self.run_poster(self.posting())
         self.assertEqual((code, self.bridge.cancels, self.result()["reason"]), (ap.EXIT_ATTENTION, [], "undo_pi_not_ours"))
+
+
+class RecoveredCancelReadBackTests(StockCase):
+    """A program that dies during a cancel: the next run proves that the source lines' counters came back, from the
+    counters noted before the cancel, as a cancel that got its answer is proven (#197 row 158)."""
+
+    RECOVERED = "cancel_recovered_after_crash"
+
+    def kinds(self):
+        """(row, approved file, settings, the name of the source's counter)"""
+        return (("consign-ex000001", approved(), self.posting(), "pc_transfered_qty"), (STOCK_ROW, stock_approved(), self.stock(), "receipt_transfered_qty"))
+
+    def die(self, row, record, settings, mode="killed_after_cancel"):
+        self.put(record)
+        self.run_poster(settings)
+        self.assertEqual(self.result(row)["status"], "POSTED")
+        self.undo(row)
+        self.bridge.cancel_mode = mode
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_poster(settings)
+        self.bridge.cancel_mode = "ok"
+        self.now = NOW + timedelta(minutes=30)
+
+    def each(self):
+        for kind in range(2):
+            self.setUp()
+            row, record, settings, counter = self.kinds()[kind]
+            yield row, record, settings, counter
+
+    def test_counters_that_came_back_raise_no_read_back_alert(self):
+        for row, record, settings, _counter in self.each():
+            self.die(row, record, settings)
+            _code, poster = self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], self.result(row)["reason"], poster.summary.attention), ("CANCELLED", None, [self.RECOVERED]))
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], len(self.bridge.cancels)), ("CANCELLED", 1))
+
+    def test_counters_that_did_not_come_back_are_named_and_raise_the_alert(self):
+        for row, record, settings, counter in self.each():
+            self.book.returns_qty_on_cancel = False
+            self.die(row, record, settings)
+            code, poster = self.run_poster(settings)
+            self.assertEqual((code, self.result(row)["status"], self.result(row)["reason"]), (ap.EXIT_ATTENTION, "CANCELLED", "undo_readback_" + counter))
+            self.assertEqual(sorted(poster.summary.attention), [self.RECOVERED, "undo_readback_mismatch"])
+
+    def test_counters_that_cannot_be_compared_raise_the_alert_and_stop_no_run(self):
+        # an audit line from before the counters were noted, a damaged one, and a quantity that cannot be read
+        for spoil in ("missing", "damaged", "quantity"):
+            for row, record, settings, _counter in self.each():
+                with self.subTest(spoil=spoil):
+                    self.die(row, record, settings)
+                    if spoil == "quantity":
+                        self.book.transfers[0]["qty"] = None
+                    else:
+                        audit = self.tmp / "state" / "audit.jsonl"
+                        lines = self.audit()
+                        (intent,) = [e for e in lines if e["event"] == "cancel_intent"]
+                        intent["transfered_before"] = {"11": "x"}
+                        if spoil == "missing":
+                            del intent["transfered_before"]
+                        audit.write_text("".join(json.dumps(e) + "\n" for e in lines), encoding="utf-8")
+                    _code, poster = self.run_poster(settings)
+                    self.assertEqual((self.result(row)["status"], self.result(row)["reason"]), ("CANCELLED", "undo_readback_unreadable"))
+                    self.assertEqual(sorted(poster.summary.attention), [self.RECOVERED, "undo_readback_mismatch"])
+
+    def test_only_the_lines_the_invoice_took_are_noted(self):
+        for row, record, settings, counter in self.each():
+            self.die(row, record, settings)
+            (intent,) = [e for e in self.audit() if e["event"] == "cancel_intent"]
+            self.assertEqual(intent["transfered_before"], {"11": "2", "12": "5"} if counter.startswith("pc") else {"5011": "4", "5012": "10"})
+
+    def test_a_cancel_that_never_happened_is_tried_again(self):
+        for row, record, settings, _counter in self.each():
+            self.die(row, record, settings, "killed_before_cancel")
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], self.result(row)["reason"], len(self.bridge.cancels)), ("CANCELLED", None, 2))
+
+
+class UnreadableApprovedFileTests(StockCase):
+    """An approved file that cannot be read for a run, for example while Drive writes it: what is on record for its tick
+    stays (#197 row 161)."""
+
+    TICK = "2027-01-09T09:00:00+08:00"
+    LATER = "2027-01-10T09:00:00+08:00"
+
+    def kinds(self):
+        """(row, approved file, the same tick with other content, settings), each for a final hold once spoiled."""
+        return (("consign-ex000001", approved, approved(body=payload(invoice_no="INV-EX-0002")), self.posting()),
+                (STOCK_ROW, stock_approved, stock_approved(invoice_no="EX-70002"), self.stock()))
+
+    def each(self):
+        for kind in range(2):
+            self.setUp()
+            row, make, changed, settings = self.kinds()[kind]
+            yield row, make, changed, settings
+
+    def cut(self, row, record):
+        """The file as it is halfway through a write."""
+        text = json.dumps(record)
+        (self.tmp / "queue" / "approved" / f"{row}.json").write_text(text[:len(text) // 2], encoding="utf-8")
+
+    def refuse(self, row, record, settings):
+        self.bridge.mode = "refused"
+        self.put(record)
+        self.run_poster(settings)
+        first = self.result(row)
+        self.assertEqual((first["status"], first["reason"], first["retry"], first["approved_at"]), ("HELD", "ac2_refused_duplicate", "new_tick", self.TICK))
+        self.bridge.mode = "ok"
+        return first
+
+    def test_a_final_hold_keeps_its_answer_and_its_tick_stays_used_up(self):
+        for row, make, changed, settings in self.each():
+            first = self.refuse(row, make(), settings)
+            for record in (None, make(), changed):  # cut short for one run, then whole again, then other content under the same tick
+                self.cut(row, make()) if record is None else self.put(record)
+                code, poster = self.run_poster(settings)
+                self.assertEqual((code, poster.summary.attention, self.result(row), len(self.bridge.posts)), (ap.EXIT_OK, [], first, 1))
+            self.put(make(approved_at=self.LATER))  # a new tick posts it
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], len(self.bridge.posts)), ("POSTED", 2))
+
+    def test_a_final_hold_keeps_its_answer_when_its_file_is_refused_under_the_same_tick(self):
+        for row, make, _changed, settings in self.each():
+            first = self.refuse(row, make(), settings)
+            for record in (dict(make(), more=1), dict(make(), payload_sha256="0" * 64)):
+                self.put(record)
+                code, _ = self.run_poster(settings)
+                self.assertEqual((code, self.result(row)), (ap.EXIT_OK, first))
+
+    def test_a_hold_that_is_tried_again_keeps_its_answer_and_the_content_first_seen(self):
+        for row, make, changed, settings in self.each():
+            good = dict(self.book.creditors)
+            self.book.creditors.clear()
+            self.put(make())
+            self.run_poster(settings)
+            first = self.result(row)
+            self.assertEqual((first["reason"], first["retry"]), ("creditor_not_found", "auto"))
+            self.cut(row, make())
+            code, _ = self.run_poster(settings)
+            self.assertEqual((code, self.result(row)), (ap.EXIT_OK, first))
+            self.book.creditors.update(good)
+            # refused under its own tick: that is said, and the first content still counts
+            self.put(dict(changed, more=1))
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["reason"], self.result(row)["approved_at"]), ("approval_shape_invalid", self.TICK))
+            self.put(changed)
+            self.run_poster(settings)
+            answer = self.result(row)
+            self.assertEqual((answer["reason"], answer["retry"], answer["payload_sha256"]), ("approval_changed_after_tick", "new_tick", first["payload_sha256"]))
+            self.put(make())  # `new_tick` is final: also the first content waits for a new tick
+            self.run_poster(settings)
+            self.assertEqual((self.result(row), self.bridge.posts), (answer, []))
+
+    def test_a_hold_that_is_tried_again_posts_once_its_file_reads_again(self):
+        for row, make, _changed, settings in self.each():
+            self.now = NOW - timedelta(days=6)  # the bill's date is still to come
+            self.put(make())
+            self.run_poster(settings)
+            self.assertEqual(self.result(row)["reason"], "invoice_date_in_future")
+            self.now = NOW
+            self.cut(row, make())
+            self.run_poster(settings)
+            self.assertEqual(self.bridge.posts, [])
+            self.put(make())
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], len(self.bridge.posts)), ("POSTED", 1))
+
+    def test_a_posted_and_a_cancelled_row_keep_their_answer(self):
+        for row, make, _changed, settings in self.each():
+            self.put(make())
+            self.run_poster(settings)
+            for status in ("POSTED", "CANCELLED"):
+                if status == "CANCELLED":
+                    self.put(make())
+                    self.undo(row)
+                    self.run_poster(settings)
+                first = self.result(row)
+                self.assertEqual(first["status"], status)
+                self.cut(row, make())
+                code, poster = self.run_poster(settings)
+                self.assertEqual((code, poster.summary.attention, self.result(row)), (ap.EXIT_OK, [], first))
+                self.put(make())
+                self.assertEqual(self.run_poster(settings)[0], ap.EXIT_OK)
+            self.assertEqual((len(self.bridge.posts), len(self.bridge.cancels)), (1, 1))
+
+    def test_a_file_that_stays_unreadable_raises_an_alert_from_the_second_run_until_it_reads_again(self):
+        for row, make, _changed, settings in self.each():
+            first = self.refuse(row, make(), settings)
+            self.cut(row, make())
+            seen = [self.run_poster(settings)[1].summary.attention for _ in range(3)]
+            self.assertEqual((seen, self.result(row)), ([[], ["approval_shape_invalid"], ["approval_shape_invalid"]], first))
+            self.assertEqual(len([e for e in self.audit() if e["event"] == "approval_unreadable"]), 1)
+            self.put(make())
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+            self.cut(row, make())  # another moment, on another day
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+
+    def test_a_refused_new_tick_on_a_posted_row_still_raises_the_alert_at_once(self):
+        for row, make, _changed, settings in self.each():
+            self.put(make())
+            self.run_poster(settings)
+            first = self.result(row)
+            self.put(dict(make(approved_at=self.LATER), more=1))
+            code, poster = self.run_poster(settings)
+            self.assertEqual((code, poster.summary.attention, self.result(row)), (ap.EXIT_ATTENTION, ["approval_shape_invalid"], first))
 
 
 class ProofTests(PosterCase):
