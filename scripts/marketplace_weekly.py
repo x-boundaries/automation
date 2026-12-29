@@ -645,7 +645,7 @@ class ShopeeOwnFiles:
     def _whole_months(self, found, used):
         """The files of each month whose statement lies beside a pair that ends with that month, when one of them is new.
 
-        They are read together, also when some were used before: the statement can come later, and shows that their last day is whole.
+        They are read together, also when some were used before: the statement can come later, and shows that their last day has all its order income.
         """
         def is_new(path):
             try:

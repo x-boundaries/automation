@@ -13,7 +13,7 @@ month can say what changed. Neither is ever written over: a change makes a new v
 
 Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was checked, or stopped.
 
-Only MonthFolder knows files. The checks work on MonthData, so another source can give the same.
+A person downloads the files; no program signs in to a seller site. Only MonthFolder knows where they are and their names.
 """
 
 import argparse
@@ -46,7 +46,7 @@ _DAY = timedelta(days=1)
 
 
 # ---------------------------------------------------------------------------------------------
-# What a source gives, and the source we have
+# The files
 
 
 @dataclass
@@ -231,15 +231,16 @@ class MonthCheck:
     def _shopee_statement(self):
         """A hole in the balance list shows here as well, with its day, when it is an order that is missing.
 
-        The PDF is made after the month has ended, so when it agrees the last day of the balance list is whole too.
+        The PDF is made after the month has ended, so when it agrees the last day has all its order income too. It
+        says nothing about a withdrawal or a deduction that came later on that day.
         """
         statement, ledger = self._data.shopee_statement, self._shopee
         self._need(ledger, statement)
         self._need_days(ledger)
         listed = sum(self._income_by_day(ledger).values())
-        if statement.shows(listed):
+        total = statement.total
+        if total == listed:
             return f"{_money(listed)} order income in both"
-        total = statement.amounts[0]
         text = f"{_money(total)} on the statement, {_money(listed)} in the balance list, a difference of {_money(abs(total - listed))}. "
         if isinstance(self._data.shopee_income, ms.StatementError):
             raise ms.DoesNotAddUp(f"{text}The day is not known without the income file")
@@ -296,8 +297,6 @@ class MonthCheck:
         if not lines:
             raise ms.StatementError("the balance list has no line in this month")
         self._need_known(lines)
-        if None in (lines[0].after, lines[-1].after):
-            raise ms.StatementError("the balance list does not show the balance after each line")
         sums = Counter()
         for line in lines:
             sums[line.what] += line.cents
@@ -316,14 +315,20 @@ class MonthCheck:
         return [s for s in self._data.lazada_income.daily if self._month.first <= s.day <= self._month.last]
 
     def _lazada_settled(self):
-        """Each day's statement is paid into the balance on a later day, the last one after the month has ended."""
+        """Each day's statement is paid into the balance on the next day, so My Balance is compared from the 2nd to the 1st.
+
+        All of those days are compared, not only the ones the statements name: a few days without a statement are
+        normal, and only a payment without its statement shows that the income report was cut off.
+        """
         self._need(self._data.lazada_income, self._lazada)
         statements = self._statements()
         if gaps := self._data.lazada_income.missing_days(self._month.first, self._month.last):
             raise ms.StatementError(f"No statement for {_stretches(gaps)}")
         if waiting := [s.day for s in statements if s.released is None]:
             raise ms.StatementError(f"the income report does not say when these statements were paid: {_some([_text(day) for day in waiting])}")
-        first, last, reached = min(s.released for s in statements), max(s.released for s in statements), self._lazada.periods[-1][1]
+        end = self._month.last + _DAY
+        first, last = min(self._month.first + _DAY, *(s.released for s in statements)), max(end, *(s.released for s in statements))
+        (starts, ends), = self._lazada.periods
         lines = [line for line in self._lazada.lines if first <= line.day <= last]
         self._need_known([*lines, *self._lazada.of(self._month)])
         expected, settled = Counter(), Counter()
@@ -332,13 +337,15 @@ class MonthCheck:
         for line in lines:
             if line.what == ms.INCOME:
                 settled[line.day] += line.cents
-        days = sorted(day for day in expected.keys() | settled.keys() if day <= reached)
+        days = sorted(day for day in expected.keys() | settled.keys() if starts <= day <= ends)
         if differ := [day for day in days if expected[day] != settled[day]]:
             raise ms.DoesNotAddUp(_some([f"{_text(day)}: {_money(expected[day])} on the statement, {_money(settled[day])} in My Balance" for day in differ]))
-        if last > reached:
-            later = sum(cents for day, cents in expected.items() if day > reached)
-            raise ms.StatementError(f"equal on {len(days)} days. My Balance ends before {_text(last)}, the day the last statement is paid: {_money(later)}")
-        return f"{_money(sum(expected.values()))} of {len(statements)} daily statements reached the balance, each on its own day"
+        cut = [f"My Balance starts on {_text(starts)}, after the month began"] if starts > self._month.first else []
+        if ends < last:
+            cut.append(f"My Balance ends on {_text(ends)}, and the end of the month is paid on {_text(last)}")
+        if cut:
+            raise ms.StatementError(f"equal on {len(days)} days. {'; '.join(cut)}")
+        return f"{_money(sum(expected.values()))} of {len(statements)} daily statements reached the balance, each on the day it was paid"
 
     # --- the list
     def _payouts(self, platform, ledger):
@@ -378,20 +385,30 @@ class Record:
         """The platforms whose withdrawals could be read."""
         return {platform for platform in PLATFORMS if not any(row[1] == platform and row[2].startswith("NOT IN THIS LIST") for row in self.payouts)}
 
+    def withdrawals(self):
+        return Counter(row for row in self._rows() if row.cents is not None)
+
+    def notes(self):
+        """What is not sure, one text for each line without an amount."""
+        return [row.says() for row in self._rows() if row.cents is None]
+
+    def _rows(self):
+        return [Payout(*row) for row in self.payouts]
+
     def changes(self, before):
-        """What is not as in the reading `before`, in words."""
-        found = []
-        for name, days in self.days.items():
-            old = before.days.get(name, {})
-            found += [f"{name}, {_text(date.fromisoformat(day))}: {_money(old.get(day, 0))} before, {_money(days.get(day, 0))} now"
-                      for day in sorted(days.keys() | old.keys()) if days.get(day, 0) != old.get(day, 0)]
-        rows, old_rows = (Counter(Payout(*row) for row in one.payouts) for one in (self, before))
-        found += [f"New in the list: {row.says()}" for row in (rows - old_rows).elements()]
+        """What is not as in the reading `before`, in words. Only the days are cut off, so a withdrawal always shows."""
+        rows, old_rows = self.withdrawals(), before.withdrawals()
+        found = [f"New in the list: {row.says()}" for row in (rows - old_rows).elements()]
         found += [f"No longer in the list: {row.says()}" for row in (old_rows - rows).elements()]
         old_checks = {(platform, name): (status, text) for platform, name, status, text in before.checks}
         found += [f"{platform}, {name}: {old_checks.get((platform, name), ('not there',))[0]} before, {status} now"
                   for platform, name, status, _ in self.checks if old_checks.get((platform, name), ("",))[0] != status]
-        return found
+        by_day = []
+        for name, days in self.days.items():
+            old = before.days.get(name, {})
+            by_day += [f"{name}, {_text(date.fromisoformat(day))}: {_money(old.get(day, 0))} before, {_money(days.get(day, 0))} now"
+                       for day in sorted(days.keys() | old.keys()) if days.get(day, 0) != old.get(day, 0)]
+        return found + _first(by_day)
 
 
 class Kept:
@@ -429,14 +446,16 @@ class Kept:
         if before and (gone := before.platforms() - now.platforms()):
             return [f"Nothing was written: {' and '.join(sorted(gone))} was read last time and not now. {name(before.list_version)} stays the newest list"]
         newest = self._newest(self._list_folder, LIST_NAME)
-        same_list = before and before.payouts == now.payouts and newest >= before.list_version
+        same_list = before and before.withdrawals() == now.withdrawals() and newest >= before.list_version
         changes = now.changes(before) if before else []
-        if same_list and not changes:
+        notes = now.notes()
+        if same_list and not changes and before.notes() == notes:
             return [f"Nothing has changed since the last reading. The newest list is {name(before.list_version)}"]
-        said = ["What changed since the last reading:", *(f"  {text}" for text in _first(changes))] if changes else []
+        said = ["What changed since the last reading:", *(f"  {text}" for text in changes)] if changes else []
         if same_list:
             now.list_version = before.list_version
-            said.append(f"The withdrawals are the same, so {name(now.list_version)} stays the newest list")
+            said.append(f"The withdrawals are the same, so {name(now.list_version)} stays the newest list. "
+                        + (f"Not sure now: {'; '.join(notes)}" if notes else "The totals of both platforms are OK now"))
         else:
             now.list_version = newest + 1
             self._write(self._list_folder / name(now.list_version), _csv([LIST_COLUMNS, *(Payout(*row).cells() for row in now.payouts)]))

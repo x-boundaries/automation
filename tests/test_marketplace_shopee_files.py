@@ -316,7 +316,7 @@ class WholeMonthTest(OwnFilesCase):
     def statement(self, total, days=("2026-11-01", "2026-11-30"), name="monthly_report_20261101.pdf"):
         """What the statement says is read by marketplace_statements.py; test_marketplace_month_files.py has its tests."""
         (self.dir / name).write_bytes(b"%PDF fake " + name.encode("ascii"))
-        said = ms.IncomeStatement(*map(date.fromisoformat, days), (total,)) if isinstance(total, int) else total
+        said = ms.IncomeStatement(*map(date.fromisoformat, days), total) if isinstance(total, int) else total
         patch = mock.patch.object(ms, "read_shopee_statement", side_effect=said if isinstance(said, Exception) else lambda path: said)
         patch.start()
         self.addCleanup(patch.stop)
@@ -348,6 +348,20 @@ class WholeMonthTest(OwnFilesCase):
             with self.subTest(name):
                 files = self.income_file(), self.balance_file(period=(first, "2026-11-30")), self.statement(27000, days)
                 self.assertEqual(shopee_files.read(files, shopee_files.ShopeeFiles()).last, date(2026, 11, 29))
+
+
+    def last(self, *statement):
+        return shopee_files.read((self.income_file(), self.balance_file(), self.statement(*statement)), shopee_files.ShopeeFiles()).last
+
+    def test_a_statement_of_an_earlier_month_that_the_files_cover_too(self):
+        self.period = ("2026-10-01", "2026-11-30")
+        self.assertEqual(self.last(0, ("2026-10-01", "2026-10-31")), date(2026, 11, 29))
+
+    def test_the_total_is_the_order_income_of_its_month_only(self):
+        self.adjusted(self.ORDER, -700, day="2026-11-25")
+        self.released("2610FAKE000009", 900, day="2026-10-20")
+        self.period = ("2026-10-01", "2026-11-30")
+        self.assertEqual(self.last(27000), date(2026, 11, 30))
 
 
 class NotDoneTest(OwnFilesCase):

@@ -1295,7 +1295,7 @@ class ShopeeFilesTest(WeeklyCase):
         self.assertEqual((self.checked()[1], self.status()["shopee_note"]), ("2026-11-29", "used"))
         for name in ("monthly_report_20261101.pdf", "monthly_report_20261001.pdf"):  # October has no pair that ends with it
             (self.drive / name).write_bytes(name.encode("ascii"))
-        said = weekly.ms.IncomeStatement(date(2026, 11, 1), date(2026, 11, 30), (10900,))
+        said = weekly.ms.IncomeStatement(date(2026, 11, 1), date(2026, 11, 30), 10900)
         for error, day, note in ((weekly.ms.StatementError("no program"), "2026-11-29", "file_not_readable"), (None, "2026-11-30", "used"), (None, "2026-11-30", "no_new_file")):
             with self.subTest(note), mock.patch.object(weekly.ms, "read_shopee_statement", side_effect=error, return_value=said):
                 self.pull(str(date.fromisoformat(self.read_on) + timedelta(days=3)))

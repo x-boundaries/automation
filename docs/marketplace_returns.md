@@ -58,7 +58,7 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 | Income statement of the month, only for the last day | `monthly_report_<first day of the month>.pdf` |
 
 - **From:** the day after the one in `checked against Shopee's own files up to <day>`. The very first time: the first day of the oldest month you report. Files may overlap: the same line in two files counts once.
-- **To:** the last day of a month, or yesterday. The last day of the files does not count, because a file made on that day lacks what came later. **It counts when the month's PDF is given too** and has the same total as the balance report: then the next files start on the 1st. The balance report must cover that whole month.
+- **To:** the last day of a month, or yesterday. The last day of the files does not count, because a file made on that day lacks what came later. **It counts when the month's PDF is given too** and has the same total as the balance report: then the next files start on the 1st. The PDF proves the order income of that day, not a deduction late on it, so save the files after the month is over. The balance report must cover that whole month.
 - Give them with `--shopee-files`, in any order. Later runs remember what they showed through `--previous`, so only the newest files are needed.
 - Keep them as downloaded in the private folder. They hold real orders.
 

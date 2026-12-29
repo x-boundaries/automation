@@ -99,11 +99,12 @@ class MonthCase(own_tests.OwnFilesCase):
         self.income_file(f"Marketplace/Shopee/Income.released.sg.{days}.xlsx", period=period)
         self.balance_file(f"Marketplace/Shopee/my_balance_transaction_report.shopee.{days}.xlsx", period=period, rows=lines)
 
-    def save_lazada(self, header=ms.LAZADA_BALANCE_COLUMNS):
+    def save_lazada(self, header=ms.LAZADA_BALANCE_COLUMNS, more=()):
+        """`more`: what each line of My Balance has behind its four columns."""
         with open(self.folder / "Lazada" / LAZADA_INCOME, "w", newline="", encoding="utf-8-sig") as handle:
             csv.writer(handle, delimiter=";").writerows([base.LAZADA_HEADER, *(row for row in self.lazada if row[2][3:6] == "Dec")])
         base.write_xlsx(self.folder / "Lazada" / LAZADA_BALANCE, {"Sheet1": [list(header), *(
-            [day, kind, number, base.money(cents)] for day, kind, number, cents in reversed(self.settled))]})
+            [day, kind, number, base.money(cents), *more] for day, kind, number, cents in reversed(self.settled))]})
 
     def save_all(self):
         self.save_pdf()
@@ -146,7 +147,7 @@ class WholeMonthTest(MonthCase):
         self.assertEqual([self.check(name)[0] for name in (STATEMENT, BY_DAY, ORDERS, WALLET, LAZADA)], ["OK"] * 5)
         self.assertEqual(self.check(STATEMENT)[1], "S$300.00 order income in both")
         self.assertEqual(self.check(WALLET)[1], "S$100.00 at the start + S$300.00 order income - S$20.00 other lines - S$10.00 top-ups - S$210.00 withdrawals = S$160.00 at the end")
-        self.assertEqual(self.check(LAZADA)[1], "S$470.00 of 31 daily statements reached the balance, each on its own day")
+        self.assertEqual(self.check(LAZADA)[1], "S$470.00 of 31 daily statements reached the balance, each on the day it was paid")
         self.assertEqual(self.rows(), [["Date", "Platform", "Reference", "Amount per platform", "Amount per bank", "Difference", "Matched (Y/N)"], *self.PAYOUTS])
 
     def test_it_writes_nothing_unless_it_is_told_where(self):
@@ -205,6 +206,28 @@ class TotalTest(MonthCase):
     def sheet(path):
         rows = ms._workbook_rows(path, lambda book: ms.BALANCE_SHEET)
         return [[row.get(i, "") for i in range(max(row, default=0) + 1)] for row in rows]
+
+    def test_only_the_first_amount_of_the_pdf_is_its_total(self):
+        self.save_pdf("S$999.99", more=("Something else S$300.00",))
+        self.read(expect=1)
+        self.assertIn("S$999.99 on the statement, S$300.00 in the balance list", self.check(STATEMENT)[1])
+
+    def test_a_balance_list_that_covers_only_a_part_of_the_month(self):
+        self.drop(BALANCE)
+        lines = [line for line in self.lines_out if line[0] <= "2026-12-20"]
+        self.balance_file("Marketplace/Shopee/my_balance_transaction_report.shopee.20261125_20261220.xlsx", period=("2026-11-25", "2026-12-20"), rows=lines)
+        self.read(expect=2)
+        for name in (STATEMENT, WALLET):
+            self.assertEqual(self.check(name), ("NOT CHECKED", "the balance list does not cover 21 December 2026 to 31 December 2026"))
+
+    def test_a_withdrawal_that_is_still_in_process(self):
+        rows = self.sheet(self.folder / "Shopee" / BALANCE)
+        next(row for row in rows if row[2:3] == ["Automated Withdrawal"])[6] = "Processing"
+        base.write_xlsx(self.folder / "Shopee" / BALANCE, {ms.BALANCE_SHEET: rows})
+        self.read(expect=2)
+        self.assertEqual(self.check(WALLET), ("NOT CHECKED", "a kind of line nobody has seen yet: 'Withdrawals, Processing'"))
+        self.assertEqual([row[2] for row in self.rows() if row[1] == "Shopee"],
+                         ["Withdrawal 10:00:00", "NOT COMPLETE: a kind of line nobody has seen yet: 'Withdrawals, Processing'"])
 
     def test_without_the_program_the_pdf_is_not_checked(self):
         self.no_tool = True
@@ -292,7 +315,71 @@ class LazadaMonthTest(MonthCase):
         self.settled.pop()
         self.save_lazada()
         self.read(expect=2)
-        self.assertEqual(self.check(LAZADA), ("NOT CHECKED", "equal on 30 days. My Balance ends before 1 January 2027, the day the last statement is paid: S$30.00"))
+        self.assertEqual(self.check(LAZADA), ("NOT CHECKED", "equal on 30 days. My Balance ends on 31 December 2026, and the end of the month is paid on 1 January 2027"))
+
+    def cut(self, statements=("", "9"), balance=("", "9")):
+        """Both Lazada files with only the days from and to these."""
+        rows, settled = self.lazada, self.settled
+        self.lazada = [row for row in rows if statements[0] <= str(ms.to_day(row[2], "")) <= statements[1]]
+        self.settled = [line for line in settled if balance[0] <= line[0] <= balance[1]]
+        self.save_lazada()
+        self.lazada, self.settled = rows, settled
+
+    def test_a_month_that_is_cut_off_is_never_ok(self):
+        """Up to three days without a statement are normal, so only the other file can tell that days were left out."""
+        for name, statements, balance, status, words in (
+                ("no last days", ("", "2026-12-28"), ("", "9"), "DOES NOT ADD UP", "30 December 2026: S$0.00 on the statement, S$10.00 in My Balance"),
+                ("no first days", ("2026-12-04", "9"), ("", "9"), "DOES NOT ADD UP", "2 December 2026: S$0.00 on the statement, S$100.00 in My Balance"),
+                ("saved too early", ("", "2026-12-28"), ("", "2026-12-29"), "NOT CHECKED", "My Balance ends on 29 December 2026"),
+                ("My Balance starts late", ("", "9"), ("2026-12-02", "9"), "NOT CHECKED", "My Balance starts on 2 December 2026, after the month began"),
+                ("My Balance starts days late", ("", "9"), ("2026-12-05", "9"), "NOT CHECKED", "My Balance starts on 5 December 2026, after the month began")):
+            with self.subTest(name):
+                self.cut(statements, balance)
+                self.read("--list-to", str(self.folder), "--records", str(self.dir / "records"), keep=False, expect=1 if status == "DOES NOT ADD UP" else 2)
+                self.assertEqual(self.check(LAZADA)[0], status)
+                self.assertIn(words, self.check(LAZADA)[1])
+                newest = max(int(re.search(r"_v(\d+)", name)[1]) for name in self.lists())
+                self.assertIn(["", "Lazada", f"NOT PROVEN YET: {LAZADA}: {status}", "", "", "", ""], self.rows(newest))
+                for old in [*self.folder.glob("*.csv"), *(self.dir / "records").iterdir()]:
+                    old.unlink()
+
+    def test_days_without_a_statement_are_fine_when_nothing_was_paid(self):
+        self.cut()
+        self.lazada = [row for row in self.lazada if row[2] != "08 Dec 2026"]
+        self.settled = [line for line in self.settled if line[0] != "2026-12-09" or line[1] == "Withdrawal"]
+        self.save_lazada()
+        self.read()
+
+    def test_statements_without_a_pay_day(self):
+        for row in self.lazada:
+            row[7] = "" if row[2] == "05 Dec 2026" else row[7]
+        self.save_lazada()
+        self.read(expect=2)
+        self.assertEqual(self.check(LAZADA), ("NOT CHECKED", "the income report does not say when these statements were paid: 5 December 2026"))
+
+    def test_one_heading_too_many_stops_the_read(self):
+        """A failed withdrawal must not get into the list because nobody read the column that says so."""
+        self.save_lazada(header=(*ms.LAZADA_BALANCE_COLUMNS, "Status"), more=("Failed",))
+        self.read(expect=2)
+        self.assertEqual(self.check(LAZADA), ("NOT CHECKED", f"{LAZADA_BALANCE}: nobody has seen these headings yet: Status"))
+        self.assertFalse([row for row in self.rows() if row[1] == "Lazada" and row[3]])
+        with mock.patch.object(ms, "LAZADA_BALANCE_NOT_NEEDED", ("Status",)):
+            self.read()
+
+    def test_a_column_without_a_heading_or_one_heading_twice_stops_the_read(self):
+        for header, words in (((*ms.LAZADA_BALANCE_COLUMNS, ""), "a column without a heading"), ((*ms.LAZADA_BALANCE_COLUMNS, "Amount"), "Amount")):
+            with self.subTest(words):
+                self.save_lazada(header=header, more=("1.00",))
+                self.read(keep=False, expect=2)
+                self.assertIn(words, self.check(LAZADA)[1])
+
+    def test_a_withdrawal_without_a_minus(self):
+        """Nobody knows yet how Lazada writes it. As a payment into the balance it would be wrong in the list."""
+        self.settled[1] = (*self.settled[1][:3], 8000)
+        self.save_lazada()
+        self.read(expect=2)
+        self.assertIn("a withdrawal without a minus", self.check(LAZADA)[1])
+        self.assertIn("NOT IN THIS LIST", [row for row in self.rows() if row[1] == "Lazada"][0][2])
 
     def test_a_settlement_that_differs_names_its_day(self):
         self.settled[2] = (*self.settled[2][:3], 9990)
@@ -367,6 +454,35 @@ class ReadAgainTest(MonthCase):
         self.read()
         self.assertIn("Nothing has changed since the last reading", self.said)
 
+    def test_a_changed_withdrawal_is_always_on_the_screen(self):
+        """Ten changes fit on the screen. Withdrawals come first and are never cut off."""
+        self.read()
+        for number in range(3, 25):
+            self.lazada_day(f"{number:02d} Dec 2026", f"{number + 1:02d} Dec 2026", 100)
+        self.settled = [(day, kind, n, cents + 100 if kind == "Settlement" and "2026-12-04" <= day <= "2026-12-25" else cents) for day, kind, n, cents in self.settled]
+        self.save_lazada()
+        self.lines_out += [("2026-12-29", "Withdrawals", "Withdrawal", "", -100 - number) for number in range(12)]
+        self.save_shopee()
+        self.read()
+        self.assertEqual(self.said.count("New in the list: 29 December 2026, Shopee, Withdrawal"), 12)
+        self.assertIn("and 12 more", self.said)
+
+    def test_only_a_changed_withdrawal_makes_a_new_list(self):
+        """The PDF comes a day later. The accountant does not have to type everything again."""
+        self.drop(PDF)
+        self.read(expect=2)
+        self.assertIn("NOT PROVEN YET", self.rows()[3][2])
+        self.save_pdf()
+        self.read()
+        self.assertEqual(self.lists(), [LIST.format(1)])
+        self.assertIn(f"The withdrawals are the same, so {LIST.format(1)} stays the newest list. The totals of both platforms are OK now", self.said)
+        self.save_pdf("S$1.00")
+        self.read(expect=1)
+        self.assertEqual(self.lists(), [LIST.format(1)])
+        self.assertIn("Not sure now: Shopee, NOT PROVEN YET: Monthly statement and balance list: DOES NOT ADD UP", self.said)
+        self.read(expect=1)
+        self.assertIn("Nothing has changed", self.said)
+
     def test_a_list_saved_under_another_ending_still_counts(self):
         (self.folder / (LIST.format(3)[:-4] + " typed.xlsx")).write_text("x", encoding="utf-8")
         self.read()
@@ -417,18 +533,6 @@ class ReadAgainTest(MonthCase):
         text = next((self.dir / "records").iterdir()).read_text(encoding="utf-8")
         self.assertNotRegex(text, "FAKE00")
         self.assertEqual(json.loads(text)["month"], "2026-12")
-
-
-class OtherSourceTest(MonthCase):
-    def test_the_checks_need_no_file(self):
-        """The connection will give the same statements and balance lists. Nothing here knows a file name."""
-        month = month_files.Month(2026, 12)
-        lines = tuple(ms.BalanceLine(date(2026, 12, day), "", what, what, cents, None, "") for day, what, cents in ((2, ms.INCOME, 500), (3, ms.WITHDRAWAL, -500)))
-        missing = ms.StatementError("not asked for")
-        found = month_files.MonthData(ms.IncomeStatement(month.first, month.last, (500,)), missing, [ms.Balance((month.first, month.last), {}, [], lines)], missing, missing)
-        result = month_files.MonthCheck(month, found)
-        self.assertEqual([(c.name, c.status) for c in result.checks][:1], [(STATEMENT, "OK")])
-        self.assertEqual([row.cents for row in result.payouts if row.cents], [500])
 
 
 if __name__ == "__main__":

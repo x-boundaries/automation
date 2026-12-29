@@ -8,7 +8,8 @@ keeps what earlier runs read, and says how far the check goes. The rules that us
 - The check is done when both files cover the same days without a hole and say the same for every order. Else it is
   "not done", with the reason. Neither stops the month (owner, 24 Dec 2026): a deduction that was read counts anyway.
 - The last day of the files does not count: a file downloaded on that day lacks what came later. It does when it is the
-  last day of a month and Shopee's own statement of that month, a PDF made afterwards, has the same total.
+  last day of a month and Shopee's own statement of that month, a PDF made afterwards, has the same total. That proves
+  the order income of the day, not a deduction later on it.
 - A kind of deduction that nobody has classified is kept as `unknown`, which holds its order.
 - One deduction can have another day in another file. The same amount on two days that no single file shows counts once,
   and holds its order until one file shows both days.
@@ -225,7 +226,7 @@ class _Reader:
             if statement.last != last or ms.missing_days([balance.period for balance in balances], statement.first, last):
                 continue
             paid = sum(cents * times for lines in in_balance.values() for (day, what, cents), times in lines.items() if not what and statement.first <= day <= last)
-            if statement.shows(paid):
+            if paid == statement.total:
                 return True
             self._reasons.append(f"the monthly statement of {last:%B %Y} and the balance report have another total")
         return False

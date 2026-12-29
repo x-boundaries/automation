@@ -196,6 +196,7 @@ LAZADA_COLUMNS = (
 )
 # My Balance. ASSUMED: no export has been seen. Another heading or kind stops the read, and then the real one goes here.
 LAZADA_BALANCE_COLUMNS = ("Transaction Date", "Transaction Type", "Transaction Number", "Amount")
+LAZADA_BALANCE_NOT_NEEDED = ()  # headings a person has looked at, and that change nothing for the checks and the list
 LAZADA_BALANCE_KINDS = {"Settlement": INCOME, "Withdrawal": WITHDRAWAL, "Top Up": TOP_UP}
 LAZADA_QUIET_DAYS = 3  # a Lazada report names no period, but the shop has a line on almost every day
 
@@ -298,11 +299,7 @@ class IncomeStatement:
 
     first: date
     last: date
-    amounts: tuple  # every amount in Singapore dollars that can be read whole, in cents. The first is the total paid out
-
-    def shows(self, cents):
-        """The program that reads the PDF mixes up the order of labels and amounts, so only the amount itself is looked for."""
-        return cents in self.amounts
+    total: int  # the order income paid out, in cents
 
 
 @dataclass
@@ -681,12 +678,12 @@ def read_shopee_statement(path):
     days = re.search(r"Statement for (\d{4}-\d\d-\d\d) to (\d{4}-\d\d-\d\d)", text)
     if not days:
         raise StatementError(f"{name}: this is no income statement of Shopee, or its days cannot be read")
-    # In its table of days the PDF breaks amounts over two lines. The total stands before that, and must be whole.
-    shown = re.findall(r"(-?)S\$\s?([\d,.]+)", text)
-    whole = [re.fullmatch(r"\d{1,3}(,\d{3})*\.\d\d", amount) and to_cents(sign + amount.replace(",", ""), name) for sign, amount in shown]
-    if not whole or whole[0] is None or whole[0] < 0:  # below zero it is the total of the adjustments
+    # The program mixes up the order of labels and amounts, but the first amount is always the total. No other one counts:
+    # the PDF also shows its parts and its days, and an amount there can be the wrong total by chance.
+    shown = re.search(r"(-?)S\$\s?([\d,.]+)", text)
+    if not shown or shown[1] or not re.fullmatch(r"\d{1,3}(,\d{3})*\.\d\d", shown[2]):  # with a minus it is the total of the adjustments
         raise StatementError(f"{name}: the total cannot be read")
-    return IncomeStatement(*(to_day(day, name) for day in days.groups()), tuple(cents for cents in whole if cents is not None))
+    return IncomeStatement(*(to_day(day, name) for day in days.groups()), to_cents(shown[2].replace(",", ""), name))
 
 
 def _pdf_program():
@@ -830,25 +827,42 @@ def read_lazada_balance(path):
     """Read Lazada's My Balance list. It names no period, so it covers the days from its first to its last line."""
     name, header, entries, headings = Path(path).name, None, [], None
     rows = _lazada_rows(path) if Path(path).suffix.lower() == ".csv" else _workbook_rows(path, lambda book: next(iter(book.sheets)) if len(book.sheets) == 1 else None)
-    for n, cells in enumerate(rows, 1):
+    for n, cells in enumerate(list(rows), 1):  # list: the file is closed again also when a line stops the read
         texts = {text.strip(): i for i, text in cells.items() if text.strip()}
         if header is None:
             header = texts if all(column in texts for column in LAZADA_BALANCE_COLUMNS) else None
             if headings is None and len(texts) >= len(LAZADA_BALANCE_COLUMNS):
                 headings = [text for text in texts if not re.search(r"\d", text)]  # a row of data can have the number of a bank account
+            if header and (strange := _strange_headings(cells)):
+                raise StatementError(f"{name}: nobody has seen these headings yet: {', '.join(strange)}")
             continue
         if not texts:
             continue
+        if not {i for i, text in cells.items() if text.strip()} <= set(header.values()):
+            raise StatementError(f"{name} row {n}: a column without a heading")
         day, kind, number, amount = (cells.get(header[column], "").strip() for column in LAZADA_BALANCE_COLUMNS)
         where = f"{name} row {n}"
-        entries.append(BalanceLine(to_day(day, where), day[10:].strip() if ":" in day else "", LAZADA_BALANCE_KINDS.get(kind, UNKNOWN), kind,
-                                   to_cents(amount, where), None, _identifier(number)))
+        what, cents = LAZADA_BALANCE_KINDS.get(kind, UNKNOWN), to_cents(amount, where)
+        if what == WITHDRAWAL and cents >= 0:
+            raise StatementError(f"{where}: a withdrawal without a minus, which nobody has seen yet")
+        entries.append(BalanceLine(to_day(day, where), day[10:].strip() if ":" in day else "", what, kind, cents, None, _identifier(number)))
     if header is None:
         raise StatementError(f"{name}: nobody has seen these headings yet: {', '.join(headings or ['none'])}")
     if not entries:
         raise StatementError(f"{name}: the file is empty")
     entries.sort(key=lambda line: line.day)
     return Balance((entries[0].day, entries[-1].day), {}, [], tuple(entries))
+
+
+def _strange_headings(cells):
+    """The headings of My Balance that are on neither list, or there twice. One could say that a line does not count."""
+    known, strange = {*LAZADA_BALANCE_COLUMNS, *LAZADA_BALANCE_NOT_NEEDED}, []
+    for heading in filter(None, (text.strip() for text in cells.values())):
+        if heading in known:
+            known.remove(heading)
+        else:
+            strange.append(heading if not re.search(r"\d", heading) else "one with a number in it")
+    return strange
 
 
 def _statement(platform, orders, covered, quiet_days=0, without_order=0):
