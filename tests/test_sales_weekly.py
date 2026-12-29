@@ -246,7 +246,7 @@ class S2Folders:
         self.sales = self.root / "s2" / "sales"
         self.record = self.root / "record"
 
-    def settings(self, channel_emails=None, monthly_from_day=14, targets=None, sitegiant=None, **send):
+    def settings(self, channel_emails=None, monthly_from_day=14, targets=None, sitegiant=None, hub_page=None, **send):
         """The parsed settings. None leaves an optional key out, as the live file does. The weekly tests run on
         Monday 7 Dec, so by default the monthly email waits for the 14th; MonthlyRunTests leave the key out."""
         s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
@@ -261,6 +261,8 @@ class S2Folders:
             raw["channel_emails"] = channel_emails
         if monthly_from_day is not None:
             raw["monthly_from_day"] = monthly_from_day
+        if hub_page is not None:
+            raw["hub_page"] = hub_page
         if targets is not None:
             raw["targets"] = targets
         if sitegiant is not None:
