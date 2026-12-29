@@ -2,7 +2,7 @@
 
 AutoCount's Shopify sales are not right for every order: a refund can be taken off twice, and an item added by an exchange is not invoiced. Every night this job compares AutoCount with Shopify's own order records and writes one list of the orders that differ. **AutoCount's figure plus the list is Shopify's own net sale**, per order, item and day.
 
-**Status:** built, not live. The live steps are [below](#live-steps). Until the Performance Hub reads the list, which is the next part of this work, nobody sees a different figure.
+**Status:** built, not live. The live steps are [below](#live-steps). The Performance Hub reads the list as soon as its new page is published ([how](#in-the-performance-hub)). Until then nobody sees a different figure.
 
 | | |
 | --- | --- |
@@ -17,7 +17,7 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 - **Shopify's figure:** the amount less GST of the product lines and the refund adjustments, on the day in Singapore on which each sale, exchange or refund happened. Shipping, gift cards and test orders are left out. A refund adjustment is on no item, so it goes to the order's largest item of that day.
 - **AutoCount's figure:** the net sale of its Shopify invoices and credit notes.
 - **Days:** from the first day of AutoCount's file to the day before it was made (`checked_to`), so both sides are whole.
-- **Rounding:** an order that is less than 10 cents off on every day is left out. More than S$1.00 of rounding in one month stops the job.
+- **Rounding:** an order that is less than 10 cents off on every day is left out. One with money on no item is on the list also when each day adds up; two such documents that cancel out on one day are no difference. A document without an order number that sells nothing is none either. More than S$1.00 of rounding in one month stops the job.
 - **An item without a code in Shopify** takes the only AutoCount item of the same order and day with the same units.
 - **Cost:** AutoCount's cost of the item on the same order, else its newest cost on any order that is not from a marketplace, else none (`null`). The list counts the lines without a cost.
 
@@ -32,6 +32,7 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 | `credit_note_at_list_price` | The credit note gives back the price before the discount | Correct the credit note |
 | `no_gst` | Shopify charged no GST, AutoCount took it out of the price | Correct the invoice |
 | `gift_card` | A gift card was invoiced as a sale | Take it off the sales |
+| `money_on_no_item` | The order's money adds up, but AutoCount has some of it on no item, for example a credit note without an item | When `to_put_right` is true: credit the item that came back. Else nothing |
 | `credit_note_on_another_day` | Only the day differs | Nothing: the order adds up |
 | `never_in_autocount` | AutoCount has no document of the order after two days | See why the order sync left it out |
 | `not_in_autocount_yet` | It happened on the last day checked | Nothing yet |
@@ -40,6 +41,20 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 | `not_explained` | None of these | Look at the order; tell Claude |
 
 An order can have several reasons, the largest cause first. The amounts never depend on the reason. `to_put_right` is false when the order adds up in the end or is too new to judge.
+
+## In the Performance Hub
+
+Built 29 Dec 2026, live once the page is published. That happens only after the task has written its first good list. `dashboards/hub/hub_shopify.js` reads the list and adds its lines to AutoCount's per-item file before any figure is made, so every page has one Shopify figure: Home, Summary, Sales targets, Trend, Top sellers, Items and brands, Order lookup, Stores and Ask Claude. Each says up to which day Shopify is checked, or why its figures are AutoCount's.
+
+- **AutoCount itself is not changed.** The cost of one unit is AutoCount's, but the total cost changes with the list: an item that came back takes its cost off, and one that AutoCount never invoiced adds it. So the margin changes too. An item without a cost says "No cost" and is counted under the table.
+- **Rounding:** the Hub's figure can be some cents off Shopify's own, at most S$1.00 in a month. Data issues shows it as "Rounding left".
+- **To be seen, not hidden:** Items and brands and the order card have the amount in a column of its own, "Shopify difference", with the reason. Data issues has the way from AutoCount's figure to Shopify's for the month, and the orders to correct. An order that never reached AutoCount is found in Order lookup by its Shopify number.
+- **Still AutoCount's own:** the number of sales and the average basket on Stores, because they count invoices, the finance team's two workbooks and the sales emails. Buying uses units of AutoCount only. The Sales targets page says so for the emails.
+- **No list, a list that does not add up, or one made from AutoCount files more than three days old:** every page shows AutoCount's Shopify figures, exactly as before, and one line says so. A list that does not add up also has a `HUB-` reference.
+- **Last night's list beside tonight's AutoCount files:** an order counts only when AutoCount's documents of it are still the ones the list was made from. An order that AutoCount changed since, that has a document after `checked_to`, or that has money on no item keeps AutoCount's figures until the next list, and the line says how many there are.
+- **An order card in Order lookup** shows every document, also one of the morning on which the files were read. That day is not checked yet, so with such a document the card has AutoCount's figures only and says so.
+
+A program of your own that reads the list has to keep the last three rules too.
 
 ## Commands
 
@@ -82,7 +97,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
  "data_from": "2026-10-01", "checked_to": "2026-11-30", "basis": "...",
  "line_fields": ["day", "item_code", "units", "net_sale", "cost"],
  "orders": [{"order": "#<number>", "document": "", "why": ["refund_twice"], "to_put_right": true,
-             "autocount": [1, 5000], "autocount_documents": 2, "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
+             "autocount": [1, 5000], "autocount_documents": 2, "autocount_lines": [[40, "ZP001", 1, 5000]], "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
  "months": {"2026-11": {"autocount": 5000, "shopify": 10000, "rounding_left": 0, "reasons": {"refund_twice": 5000}}},
  "counts": {"orders_compared": 1, "to_put_right": 1, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0,
             "lines_without_cost": 0, "by_reason": {"refund_twice": 1}}}
@@ -93,12 +108,13 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `autocount_as_of` | The nightly read the list was made from (`as_of_local` in `latest_manifest.json`) |
 | `orders[].order`, `document` | The Shopify order number; for a document without one, `order` is empty and `document` has AutoCount's number |
 | `orders[].autocount`, `autocount_documents` | Units and net sale of the order's items in `sales_order_lines.json.gz`, and the number of its documents there, up to `checked_to` |
+| `orders[].autocount_lines` | The same units and net sale for each day and item: `[day, item code, units, net sale]` |
 | `orders[].shopify` | Units and net sale of the whole order in Shopify, up to `checked_to` |
 | `orders[].lines` | What to **add** to AutoCount: `day` counts from `data_from`; units, net sale and cost in cents are signed. `cost` is `null` when AutoCount never sold the item. `item_code` is empty when Shopify has none. It is `null` on a line that takes off money AutoCount has on no item, see below |
 | `months` | Both totals of each month and the way between them. An order's amount stands under its first reason |
 | `counts.new_...` | Orders whose last sale, refund or document is not older than seven days |
 
-**For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. Use an order only when AutoCount's units, net sale and number of documents of it, up to `checked_to`, are still the ones in `autocount` and `autocount_documents`. Add all lines of an order or none.
+**For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. With AutoCount files of another night (`autocount_as_of`), use an order only when AutoCount's sale of it on each day and item, and its number of documents, up to `checked_to`, are still the ones in `autocount_lines` and `autocount_documents`, and it has no line on no item: the orders file does not have that money, so a change of it cannot be seen. Never add the lines beside a document of a day after `checked_to`. Add all lines of an order or none.
 
 **Money on no item:** a correction can be a document with only an adjustment line, or a credit note without an item. AutoCount's per-item file then has the money under `unallocated`, by month and without a day. The list counts it on its order and takes it off with an `item_code` of `null`, so the order is not corrected twice. A reader that shows part of a month, and so leaves `unallocated` out, leaves these lines out as well.
 
@@ -121,4 +137,4 @@ The health check's own step HN1 can go before L4: until HN2 it only knows the jo
 
 ## Tests
 
-`python -m unittest tests.test_sales_checks_daily`: made-up orders only. The real command runs with the real Shopify client; only Shopify's answers are made up. Shared parts: the Shopify client (`directlocal/xb_shopify_direct.py`) and the reader of AutoCount's nightly files (`scripts/marketplace_weekly.py`).
+`python -m unittest tests.test_sales_checks_daily`: made-up orders only. The real command runs with the real Shopify client; only Shopify's answers are made up. `python -m unittest tests.test_hub_shopify`: the Hub on the files of the real nightly builder and the list of the real command. Shared parts: the Shopify client (`directlocal/xb_shopify_direct.py`) and the reader of AutoCount's nightly files (`scripts/marketplace_weekly.py`).

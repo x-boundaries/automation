@@ -350,6 +350,22 @@ class Words(unittest.TestCase):
         for said in (page, ask):
             self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from AutoCount for now", said)
 
+    def test_the_emails_count_shopify_from_autocount(self):
+        """Its own sentence: when the emails count Shopee and Lazada from SiteGiant, only the sentence on those two goes."""
+        page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
+        for said in (page, ask):
+            self.assertIn(" The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ too.", said)
+
+    def test_the_page_says_up_to_which_day_shopify_is_checked(self):
+        said = "Shopify is checked against Shopify's own sales up to 9 Mar %d: 2 orders are put right here."
+        page, ask, without = js("""const make = (more) => T.make(Object.assign({ me: () => "A", may: () => false, now: () => "2027-03-10T15:00:00+08:00", esc: (t) => String(t).replace(/&/g, "&amp;"), timeOf: String, how: () => "",
+            phone: () => false, sales: () => null, profiles: () => Promise.resolve({}), draw: () => {} }, more)), line = (y) => x.replace("%d", y) + " & more";
+          const tab = make({ checked: line }); tab.desk.put(HEAD);
+          return [tab.html(), T.askView(T.read(HEAD), 2027, () => null, line), T.askView(T.read(HEAD), 2027, () => null)];""", said)
+        self.assertIn('<p class="facts" data-basis>' + said % 2027 + " &amp; more</p>", page)
+        self.assertEqual(ask["shopify_check"], said % 2027 + " & more")
+        self.assertNotIn("shopify_check", without)
+
     def test_a_row_that_does_not_know_the_one_before_it_is_told_in_words_that_always_hold(self):
         cases = {"the same moment": """[row("100.00", "none", "A", "1"), row("300.00", "none", "B", "2")]""", "typed by hand": """[row("100.00", "none", "A", "1"), row("300.00", "none", "", "")]""",
                  "a spoiled row between": """[row("100.00", "none", "A", "1"), row("2oo", "100.00", "A", "2"), row("300.00", "200.00", "B", "3")]""", "no row before it": """[row("300.00", "100.00", "B", "3")]"""}

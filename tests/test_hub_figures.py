@@ -204,10 +204,11 @@ class MonthsWithoutSiteGiant(unittest.TestCase):
         self.assertEqual(line("2026-11"), "Before ads, campaign packages and Lazada's programme fee. 1 new order still uses AutoCount's fees.")
         self.assertEqual(line("2026-11", "2026-08"), "Before ads, campaign packages and Lazada's programme fee. 1 new order still uses AutoCount's fees. 1 order from before Sep 2026 uses AutoCount's vouchers and fees: SiteGiant's figures start there.",
                          "a figure and the month it is compared with")
-        self.assertEqual(line("2026-08", channels=("shopify", "mg")), "", "no Shopee or Lazada in the figures, so nothing to say")
+        self.assertEqual(line("2026-08", channels=("jbm", "mg")), "", "no Shopee, Lazada or Shopify in the figures, so nothing to say")
+        self.assertEqual(line("2026-08", channels=("shopify", "mg")), "The nightly check against Shopify is not in the folder. Shopify uses AutoCount's sales until it is.", "test_hub_shopify.py has the other cases")
 
     def test_the_line_as_the_page_draws_it(self):
-        shown, none = self.fx.get({"fn": "line", "months": ["2026-11"]}, {"fn": "line", "months": ["2026-11"], "channels": ["mg"]})
+        shown, none = self.fx.get({"fn": "line", "months": ["2026-11"], "channels": ["esales"]}, {"fn": "line", "months": ["2026-11"], "channels": ["mg"]})
         self.assertEqual(shown, '<p class="facts" data-basis><strong>Before ads, campaign packages and Lazada&#39;s programme fee.</strong> 1 new order still uses AutoCount&#39;s fees.</p>')
         self.assertEqual(none, "")
 

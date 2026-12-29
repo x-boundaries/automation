@@ -1,6 +1,6 @@
 /* XB Performance Hub: the one set of figures behind every money page (#520 slice 3).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_brands.js and top_sellers.js.
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_shopify.js, hub_brands.js and top_sellers.js.
  * tests/test_hub_figures.py runs it with Node on made-up data. Pure: no network, no DOM, no clock.
  *
  * Home, Trend, the Marketplace report, Ask Claude, Top sellers and Items and brands all read what of() returns, so the
@@ -9,16 +9,19 @@
  * SiteGiant does not have yet, keeps AutoCount's figures, and basis() says so in one line. Without the weekly file, or
  * when it does not add up, every page falls back to AutoCount's figures together.
  *
+ * Shopify is put right first, here and nowhere else: the nightly list of what differs from Shopify's own sales goes into the
+ * item file before any figure is made from it (hub_shopify.js). Without a list that can be used, Shopify is AutoCount's.
+ *
  * The files come in cut to finished days (hub_finished.js), so SiteGiant's orders and the running month end on one day.
  */
 (function (root, factory) {
   "use strict";
   var node = typeof module === "object" && module.exports;
-  var api = node ? factory(require("./hub_metrics.js"), require("./hub_marketplace.js"), require("./hub_brands.js"), require("../sales_margin_desk/top_sellers.js"))
-    : factory(root.XBHubMetrics, root.XBHubMarketplace, root.XBHubBrands, root.XBTopSellers);
+  var api = node ? factory(require("./hub_metrics.js"), require("./hub_marketplace.js"), require("./hub_brands.js"), require("../sales_margin_desk/top_sellers.js"), require("./hub_shopify.js"))
+    : factory(root.XBHubMetrics, root.XBHubMarketplace, root.XBHubBrands, root.XBTopSellers, root.XBHubShopify);
   if (node) module.exports = api;
   else root.XBHubFigures = api;
-})(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS) {
+})(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS, HS) {
   "use strict";
   var SITE = "SiteGiant", MARKET = "marketplace";
   var KINDS = { commission: "Commission", payment: "Payment", programme: "Programme", shipping: "Shipping", affiliate: "Affiliate", other: "Other" };
@@ -129,27 +132,38 @@
     return { state: why.length ? "provisional" : "final", final_since: "", reason: why[0] || "no order of it can change any more", reasons: why, restated: [] };
   }
 
-  /* of({ days, raw, model, feed, read, index }) -> the figures every page reads.
+  /* of({ days, raw, model, feed, read, index, shopify, docs }) -> the figures every page reads.
    * days, raw = the nightly item file and the margin feed on finished days; model, feed = the same two as HM.parseItemDays and
-   * HM.parseMarginFeed read them; read = XBHubMarketplace.items() of the weekly file; index = the stock item list, or null.
+   * HM.parseMarginFeed read them; read = XBHubMarketplace.items() of the weekly file; index = the stock item list, or null;
+   * shopify = { raw, why, today } and docs = the orders behind the rows, both as XBHubShopify.read() takes them.
    * -> { sg: the answer of XBHubMarketplace.shared(), model, raw, feed: the three with Shopee and Lazada from SiteGiant (the ones
    *      that came in when that cannot be used), ts, rows, cat: the rows of Top sellers and of Items and brands,
-   *      keep: may a version of the report be kept from these figures }
+   *      keep: may a version of the report be kept from these figures,
+   *      shopify: the list as XBHubShopify.read() gives it, books: { model, stores }: AutoCount's Shopee and Lazada with Shopify put
+   *      right, for the Stores page }
    * The parts are proved equal to each other to the cent, or SiteGiant's part is refused as a whole. */
   function of(input) {
+    var list = HS.read(input.shopify, input.days, input.docs), days = input.days, books = input.model, tables = input.raw.stores;
+    try {
+      days = HS.apply(input.days, list, input.index);
+      if (days !== input.days) books = HM.parseItemDays(days);
+      tables = HS.stores(input.raw.stores, days, list);
+    } catch (e) { days = input.days; books = input.model; tables = input.raw.stores; list = Object.assign({}, list, { on: false, why: "refused", detail: String((e && (e.message || e.code)) || "rows"), orders: [], left: [] }); }
     function use(sh) {
-      var model = sh.on ? HM.parseItemDays(sh.days) : input.model, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null);
+      var model = sh.on ? HM.parseItemDays(sh.days) : books, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null);
       var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.feed ? countSold(input.raw) : input.raw, feed = raw === input.raw ? input.feed : HM.parseMarginFeed(raw);
       if (sh.on) HM.reconcile(model, feed);
-      return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent" };
+      rows.shopify = list;
+      return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent", shopify: list, books: { model: books, stores: tables } };
     }
-    try { return use(HN.shared(input.days, input.raw, input.read)); }
-    catch (e) { return use(HN.shared(input.days, input.raw, { block: null, why: "refused", detail: String((e && (e.message || e.code)) || "rows") })); }
+    try { return use(HN.shared(days, input.raw, input.read)); }
+    catch (e) { return use(HN.shared(days, input.raw, { block: null, why: "refused", detail: String((e && (e.message || e.code)) || "rows") })); }
   }
 
   /* basis(figures, { spans: [{ from, to }], channels }) -> { line, lead, more }: what these figures are, in words. spans = the days
    * shown first, then the days they are compared with (day numbers); channels = channel group keys, [] for all.
-   * line: the one line for the page: what the margin leaves out, and which figures are AutoCount's; "" without Shopee and Lazada.
+   * line: the one line for the page: what the margin leaves out, which figures are AutoCount's, and how far Shopify is checked;
+   * lead: its first sentence, in bold; "" without Shopee and Lazada.
    * more: [the rest], for "How this is worked out". */
   function basis(f, sel) {
     var picked = HM.selection(sel.channels || [], HM.groupOptions(f.model)).values;
@@ -161,7 +175,7 @@
   }
 
   // The line on a page: what the margin leaves out in bold, as under the totals of Items and brands.
-  function lineHtml(b, esc) { return b.line ? '<p class="facts" data-basis><strong>' + esc(b.lead) + "</strong>" + esc(b.line.slice(b.lead.length)) + "</p>" : ""; }
+  function lineHtml(b, esc) { return b.line ? '<p class="facts" data-basis>' + (b.lead ? "<strong>" + esc(b.lead) + "</strong>" : "") + esc(b.line.slice(b.lead.length)) + "</p>" : ""; }
 
   /* weeklyFile(figures) -> the weekly file as HM.homeAlerts takes the data files, so Home names it when it is late. It is read on
    * Mondays: late from the ninth day after that, the same day as in the daily health check (more than eight whole days).

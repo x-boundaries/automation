@@ -63,7 +63,7 @@ MOST_ASKED_BY_NAME = 20  # orders AutoCount has and Shopify's list lacks. More t
 # Why an order is on the list, the largest cause first: a month's amounts stand under an order's first reason.
 NO_NUMBER, NOT_YET, NEVER, NOT_IN_SHOPIFY = "no_order_number", "not_in_autocount_yet", "never_in_autocount", "not_in_shopify"
 TWICE, NOT_INVOICED, LIST_PRICE, NO_GST, GIFT_CARD = "refund_twice", "replacement_not_invoiced", "credit_note_at_list_price", "no_gst", "gift_card"
-OTHER_DAY, NOT_EXPLAINED = "credit_note_on_another_day", "not_explained"
+ON_NO_ITEM, OTHER_DAY, NOT_EXPLAINED = "money_on_no_item", "credit_note_on_another_day", "not_explained"
 
 NO_ITEM = "\0no item"  # AutoCount's money that no item of its document could take, in the place of an item code. In the list it is null
 
@@ -433,14 +433,15 @@ class Difference:
     document: str  # its number, only for a document without an order number
     why: list
     to_put_right: bool
-    autocount: tuple  # (units, cents) on its items and the number of documents, so that the Hub sees when AutoCount changed after this list
+    autocount: tuple  # what AutoCount has of it, so that the Hub sees when that changed after this list: _in_the_order_lines()
     shopify: tuple
     lines: list  # of (day, item code or NO_ITEM, units, net cents, cost cents)
     last_day: date  # of the last sale, refund or document. A refund of today can make the day of an old sale differ
 
     def as_written(self, first_day):
+        units, net, documents, sold = self.autocount
         return {"order": self.order, "document": self.document, "why": self.why, "to_put_right": self.to_put_right,
-                "autocount": [_number(self.autocount[0]), self.autocount[1]], "autocount_documents": self.autocount[2], "shopify": [_number(self.shopify[0]), self.shopify[1]],
+                "autocount": [_number(units), net], "autocount_documents": documents, "autocount_lines": [[(day - first_day).days, code, _number(units), net] for day, code, units, net in sold], "shopify": [_number(self.shopify[0]), self.shopify[1]],
                 "lines": [[(day - first_day).days, None if code == NO_ITEM else code, _number(units), net, cost] for day, code, units, net, cost in self.lines]}
 
 
@@ -463,15 +464,18 @@ class Comparison:
             if document.order:
                 by_order[document.order].append(document)
             elif document.day <= books.checked_to:
-                self.differences.append(self._without_a_number(document))
+                difference = self._without_a_number(document)
+                self.differences += [difference] if difference else []
         for number in {*by_order, *orders}:
             difference = self._compare(number, by_order[number])
             self.differences += [difference] if difference else []
         self.differences.sort(key=lambda d: (len(d.order), d.order, d.document))
 
     def _without_a_number(self, document):
-        """Shopify's side of it stands under its own order, so this one is left out: together they would count twice."""
-        sold = self._in_autocount([document])
+        """Shopify's side of it stands under its own order, so this one is left out: together they would count twice. None when it sells nothing."""
+        sold = {key: figures for key, figures in self._in_autocount([document]).items() if any(figures[:2])}
+        if not sold:
+            return None
         lines = [(day, code, -units, -net, -cost) for (day, code), (units, net, cost) in sorted(sold.items())]
         return Difference("", document.number, [NO_NUMBER], True, self._in_the_order_lines([document]), (0, 0), lines, document.day)
 
@@ -484,8 +488,9 @@ class Comparison:
                 per_day[day] += sign * figures[1]
                 units[code] += sign * figures[0]
         order = self._orders.get(number)
-        items_differ = any(units.values())
-        if all(abs(net) < ROUNDING for net in per_day.values()) and not (order and order.edited and items_differ):
+        items_differ, on_no_item = any(units.values()), any(code == NO_ITEM and net for (_, code), (_, net, _) in ours.items())
+        # Money on no item has no day in the Hub, so an order with some is on the list also when each day adds up.
+        if all(abs(net) < ROUNDING for net in per_day.values()) and not on_no_item and not (order and order.edited and items_differ):
             for day, net in per_day.items():
                 self.rounding_left[f"{day:%Y-%m}"] += net
             return None
@@ -495,8 +500,9 @@ class Comparison:
             if has != had or net != had_net:
                 lines.append((day, code, has - had, net - had_net, self._cost(code, documents, has - had)))
         off = sum(per_day.values())
-        why = self._why(order, documents, lines, any(change > 0 for change in units.values()), not items_differ and abs(off) < ROUNDING)
-        wrong = why != [NOT_YET] and (items_differ or abs(off) >= ROUNDING)
+        adds_up = abs(off) < ROUNDING
+        why = self._why(order, documents, lines, any(change > 0 for change in units.values()), ON_NO_ITEM if on_no_item and adds_up else OTHER_DAY if adds_up and not items_differ else NOT_EXPLAINED)
+        wrong = why != [NOT_YET] and (items_differ or not adds_up)
         days = [thing.day for thing in (*documents, *(order.lines if order else ())) if thing.day <= self._books.checked_to]
         return Difference(number, "", why, wrong, self._in_the_order_lines(documents), _sum(theirs), lines, max(days))
 
@@ -510,9 +516,9 @@ class Comparison:
         return dict(found)
 
     def _in_the_order_lines(self, documents):
-        """(units, net, documents) as a reader finds them in the nightly order lines, which have no money on no item."""
-        sold = self._in_autocount(documents)
-        return (*_sum({key: figures for key, figures in sold.items() if key[1] != NO_ITEM}), sum(document.day <= self._books.checked_to for document in documents))
+        """(units, net, number of documents, [(day, item code, units, net)]) as a reader finds them in the nightly order lines, which have no money on no item."""
+        sold = {key: figures for key, figures in self._in_autocount(documents).items() if key[1] != NO_ITEM and any(figures[:2])}
+        return (*_sum(sold), sum(document.day <= self._books.checked_to for document in documents), [(*key, *figures[:2]) for key, figures in sorted(sold.items())])
 
     def _in_shopify(self, order):
         """{(day, item code): [units, net]}. Money that is on no item goes to the largest item of that day, else of any day."""
@@ -544,7 +550,7 @@ class Comparison:
         each = self._books.unit_cost(code, documents) if units else 0
         return None if each is None else _whole(units * each)
 
-    def _why(self, order, documents, lines, lacks_an_item, all_right):
+    def _why(self, order, documents, lines, lacks_an_item, otherwise):
         if all((self._books.read_on - line[0]).days < YOUNG_DAYS for line in lines):
             return [NOT_YET]
         if order is None:
@@ -559,7 +565,7 @@ class Comparison:
             (LIST_PRICE, self._at_list_price(bought, documents)),
             (NO_GST, bought and not any(line.tax for line in bought)),
             (GIFT_CARD, any(line.type == GIFT for line in order.lines))) if holds]
-        return why or [OTHER_DAY if all_right else NOT_EXPLAINED]
+        return why or [otherwise]
 
     @staticmethod
     def _at_list_price(bought, documents):

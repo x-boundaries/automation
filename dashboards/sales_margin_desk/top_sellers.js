@@ -97,7 +97,7 @@
         day: start + r[RF.day], channel: ch.name, item: it.code,
         units: num(r, "units"), sales: num(r, "net_sale"), cost: num(r, "cost"), fees: num(r, "fees"),
         returnedUnits: num(r, "returned_units"), returnedSales: num(r, "returned_sales"),
-        noCost: num(r, "no_cost") ? num(r, "net_sale") : 0      // only rows with SiteGiant's figures say so (hub_marketplace.js)
+        noCost: num(r, "no_cost") || num(r, "shopify_no_cost") ? num(r, "net_sale") : 0      // only rows from SiteGiant (hub_marketplace.js) and from the check against Shopify (hub_shopify.js) say so
       };
     });
     // other_charges (#520 S3b): fee-coded lines off the marketplace, such as Shopify shipping; not sales, not fees.

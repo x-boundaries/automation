@@ -128,16 +128,16 @@ class SideFiles(unittest.TestCase):
         self.assertTrue(got["none"])
 
     def test_which_files_the_hub_opens_without(self):
-        self.assertEqual(node("out.side = L.SIDE;")["side"], ["state", "purchasing", "netSales"], "sales, sales by item and day, and the item list are behind every page")
+        self.assertEqual(node("out.side = L.SIDE;")["side"], ["state", "purchasing", "netSales", "shopify"], "sales, sales by item and day, and the item list are behind every page")
 
     def test_only_the_views_that_need_a_file_wait_for_it(self):
         got = node(r"""
         const views = ['home', 'report', 'sales summary', 'sales trend', 'sales top', 'sales items', 'sales net', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign', 'sales targets'];
-        out.without = {}; ['state', 'purchasing', 'netSales', 'ac1', 'ac1Money', 'consignment', 'orderLines', 'targets'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
+        out.without = {}; ['state', 'purchasing', 'netSales', 'shopify', 'ac1', 'ac1Money', 'consignment', 'orderLines', 'targets'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
         self.assertEqual(got["without"], {
-            "state": ["buying speed", "buying seasons", "buying stock", "buying forecast"], "purchasing": [], "netSales": [],
+            "state": ["buying speed", "buying seasons", "buying stock", "buying forecast"], "purchasing": [], "netSales": [], "shopify": [],
             "ac1": ["buying seasons", "buying forecast"], "ac1Money": ["sales history"], "consignment": ["consign"], "orderLines": [], "targets": ["sales targets"]},
-            "purchase orders, marketplace net sales and the orders are named in a line of the pages that show them, and so are the targets on the Marketplace report")
+            "purchase orders, marketplace net sales, the check against Shopify and the orders are named in a line of the pages that show them, and so are the targets on the Marketplace report")
 
 
 if __name__ == "__main__":
