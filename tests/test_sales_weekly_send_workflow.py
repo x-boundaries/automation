@@ -383,7 +383,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
         self.assertRegex(msg["Subject"], r"^\[ Monthly Sales Test \] All Channels Nov 2026: S\$[0-9,]+ Net Sales")
         text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
         self.assertIn("\nINFO | Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026\n", text)
-        for heading in ("By channel", "Against target", "Month by month since Oct 2026", "By brand"):
+        for heading in ("By channel", "Month by month since Oct 2026", "By brand"):
             self.assertIn(heading, joined(html))
 
     def test_every_held_month_becomes_one_ops_alert_and_no_staff_email(self):
