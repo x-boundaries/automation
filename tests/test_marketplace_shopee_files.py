@@ -6,6 +6,7 @@ exports, and every test runs the real monthly command over them unless it says o
 
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +15,7 @@ for folder in (REPO / "scripts", REPO / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
+import marketplace_shopee_files as shopee_files  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
 import test_marketplace_match as base  # noqa: E402
 import test_marketplace_sales as sales_tests  # noqa: E402
@@ -301,6 +303,65 @@ class ControlTotalTest(OwnFilesCase):
                            ("2026-12-03", "Adjustment", "(MP) This is a reimbursement for co-sharing voucher", "", 2500)]
         self.run_own()
         self.assertEqual(self.sentence(), self.CHECKED)
+
+
+class WholeMonthTest(OwnFilesCase):
+    """The monthly statement, a PDF, is made after the month ended. When its total agrees, the last day of the files is whole."""
+
+    def setUp(self):
+        super().setUp()
+        self.three_items()
+        self.period = ("2026-11-01", "2026-11-30")
+
+    def statement(self, total, days=("2026-11-01", "2026-11-30"), name="monthly_report_20261101.pdf"):
+        """What the statement says is read by marketplace_statements.py; test_marketplace_month_files.py has its tests."""
+        (self.dir / name).write_bytes(b"%PDF fake " + name.encode("ascii"))
+        said = ms.IncomeStatement(*map(date.fromisoformat, days), total) if isinstance(total, int) else total
+        patch = mock.patch.object(ms, "read_shopee_statement", side_effect=said if isinstance(said, Exception) else lambda path: said)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return self.dir / name
+
+    def test_the_last_day_counts_and_the_next_month_starts_on_the_first(self):
+        self.run_own(self.income_file(), self.balance_file(), self.statement(27000), out="first")
+        self.assertEqual(self.sentence(), "checked against Shopee's own files up to 30 November 2026")
+        self.export_number += 1
+        self.shopee, self.lines_out, self.period = [], [], ("2026-12-01", "2027-01-30")
+        self.released("2612FAKE000001", 500, day="2027-01-02")
+        self.run_own(out="second", previous="first", fill=False)
+        self.assertEqual(self.sentence(), self.CHECKED)
+
+    def test_without_it_the_last_day_does_not_count(self):
+        self.run_own()
+        self.assertEqual(self.sentence(), "checked against Shopee's own files up to 29 November 2026")
+
+    def test_another_total_is_said_and_the_check_is_not_done(self):
+        self.run_own(self.income_file(), self.balance_file(), self.statement(27001))
+        self.assertEqual(self.sentence(), "not checked against Shopee's own files: the monthly statement of November 2026 and the balance report have another total")
+
+    def test_a_statement_that_cannot_be_read_is_said(self):
+        self.run_own(self.income_file(), self.balance_file(), self.statement(ms.StatementError("no program for the PDF")))
+        self.assertEqual(self.sentence(), "not checked against Shopee's own files: no program for the PDF")
+
+    def test_a_statement_of_another_month_closes_nothing(self):
+        for name, days, first in (("before", ("2026-10-01", "2026-10-31"), "2026-11-01"), ("not whole", ("2026-11-01", "2026-11-30"), "2026-11-10")):
+            with self.subTest(name):
+                files = self.income_file(), self.balance_file(period=(first, "2026-11-30")), self.statement(27000, days)
+                self.assertEqual(shopee_files.read(files, shopee_files.ShopeeFiles()).last, date(2026, 11, 29))
+
+
+    def last(self, *statement):
+        return shopee_files.read((self.income_file(), self.balance_file(), self.statement(*statement)), shopee_files.ShopeeFiles()).last
+
+    def test_a_statement_of_an_earlier_month_that_the_files_cover_too(self):
+        self.period = ("2026-10-01", "2026-11-30")
+        self.assertEqual(self.last(0, ("2026-10-01", "2026-10-31")), date(2026, 11, 29))
+
+    def test_the_total_is_the_order_income_of_its_month_only(self):
+        self.adjusted(self.ORDER, -700, day="2026-11-25")
+        self.released("2610FAKE000009", 900, day="2026-10-20")
+        self.period = ("2026-10-01", "2026-11-30")
+        self.assertEqual(self.last(27000), date(2026, 11, 30))
 
 
 class NotDoneTest(OwnFilesCase):

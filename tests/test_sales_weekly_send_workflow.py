@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -383,8 +384,11 @@ class SalesWeeklySendCodeTests(tsw.Base):
         self.assertRegex(msg["Subject"], r"^\[ Monthly Sales Test \] All Channels Nov 2026: S\$[0-9,]+ Net Sales")
         text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
         self.assertIn("\nINFO | Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026\n", text)
-        for heading in ("By channel", "Month by month since Oct 2026", "By brand"):
+        # The email shows the drawing, and the text part keeps the tables with every figure.
+        for heading in ("Where sales came from", "Month by month", "Top brands"):
             self.assertIn(heading, joined(html))
+        for heading in ("BY CHANNEL", "MONTH BY MONTH SINCE OCT 2026", "BY BRAND"):
+            self.assertIn("\n%s\n" % heading, text)
 
     def test_every_held_month_becomes_one_ops_alert_and_no_staff_email(self):
         cases = list(zip(sw.HOLD_CODES, reversed(sw.HELD_CHANNELS)))
@@ -496,10 +500,28 @@ class SalesWeeklySendCodeTests(tsw.Base):
                 text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
                 self.assertIn("\nINFO | Week to Sun 6 Dec 2026 - S$ ex-GST", text)
                 self.assertIn("\n--\n%s\n" % notice["report"]["notes"][0], text)
-                self.assertIn("Definitions: sales_weekly.md", html)
+                if notice["kind"] == sw.KIND_ALL:
+                    self.assertIn("Where sales came from", html)
+                    self.assertIn("Before GST, from AutoCount.", html)
+                else:
+                    self.assertIn("Definitions: sales_weekly.md", html)
                 for gone in ("SGD", "What happened", "WHAT HAPPENED"):
                     self.assertNotIn(gone, text)
                     self.assertNotIn(gone, html)
+
+    def test_a_sender_without_the_drawing_refuses_the_email_whole(self):
+        # The live order (docs/sales_weekly.md): both workflows first, then the task. The other way round nothing half drawn goes out.
+        event = self.monthly_event()
+        self.assertIn("board", event["notices"][0]["report"])
+        old = {path: re.sub(r"(?<!function )xbNoticeReportProblem\(", "xbReportProblem(", path.read_text(encoding="utf-8")) for path in (WORKFLOW, SENDER)}
+        with tempfile.TemporaryDirectory() as tmp:
+            for (name, code), outcome in zip((("WORKFLOW", old[WORKFLOW]), ("SENDER", old[SENDER])), ("SALES_REPORT", "NOTICE_REPORT_KEYS")):
+                path = Path(tmp) / (name + ".json")
+                path.write_text(code, encoding="utf-8")
+                with self.subTest(old=name), unittest.mock.patch.dict(globals(), {name: path}):
+                    (r,) = self.check(event)
+                    out = r["out"][0]["json"] if name == "WORKFLOW" else r["accepted"]
+                    self.assertEqual((out["valid"], out["reason"]), (False, outcome))
 
     def test_every_hold_becomes_one_ops_alert_and_no_staff_email(self):
         cases = [(code, channel) for code, channel in zip(sw.HOLD_CODES, sw.HELD_CHANNELS)]

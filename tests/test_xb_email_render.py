@@ -932,9 +932,10 @@ class EmailRenderTests(unittest.TestCase):
     def test_every_colour_font_and_size_lives_in_the_token_block(self):
         # One place for the brand guide to change: the builders hold no colour, font or size of their own.
         text = SOURCE.read_text(encoding="utf-8")
-        start = text.index("const XB_TOKENS = {")
-        end = text.index("\n};\n", start)
-        outside = text[:start] + text[end:]
+        outside = text
+        for table in ("XB_TOKENS", "XB_BOARD_TOKENS"):  # the scoreboard adds its own, beside the shared one
+            start = outside.index("const %s = {" % table)
+            outside = outside[:start] + outside[outside.index("\n};\n", start):]
         self.assertEqual(re.findall(r"#[0-9a-fA-F]{3,8}\b", outside), [])
         self.assertEqual(re.findall(r"\b[0-9]+(?:\.[0-9]+)?px\b", outside), [])
         self.assertEqual(re.findall(r"Arial|Helvetica|sans-serif|serif'", outside), [])
@@ -979,7 +980,7 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         generator = load_generator()
         blocks = generator.source_blocks()
-        self.assertEqual(set(blocks), {"report-check", "design", "render", "brief", "subject"})
+        self.assertEqual(set(blocks), {"report-check", "board-check", "design", "render", "board", "brief", "subject"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
         # "brief" (xbBrief) is the caller helper: the generator copies it into each caller listed in TARGETS
         # (the daily health check, email tables E2, and the three AC2 alerts, E3a). The senders use the others;
@@ -993,7 +994,11 @@ class EmailRenderTests(unittest.TestCase):
                          {"Validate Alert Request": ["report-check"], "Decide Fold Or Send": ["subject"],
                           "Render Email": ["design", "render"]})
         self.assertEqual(generator.TARGETS["accounts_notice_email.workflow.json"],
-                         {"Validate Notice Request": ["report-check", "subject"], "Render Email": ["design", "render"]})
+                         {"Validate Notice Request": ["report-check", "board-check", "subject"],
+                          "Render Email": ["design", "render", "board"]})
+        # Only the way of the two All channels sales emails knows the scoreboard; every other sender stays as it is.
+        self.assertEqual({name for name, nodes in generator.TARGETS.items() if "board" in " ".join(sum(nodes.values(), []))},
+                         {"accounts_notice_email.workflow.json", "sales_weekly_send.workflow.json"})
         # "brief" (xbBrief) is the caller helper (#117 email tables E3b): only alert callers carry it, never a
         # sender, and every node that carries it calls it.
         for file_name, nodes in generator.TARGETS.items():
@@ -1161,6 +1166,178 @@ def health_report():
                             {"label": "Since", "align": "right"}, {"label": "What is wrong", "align": "left"}], "rows": [
                             {"cells": ["AC2 hourly stock export", "FAIL", "22 Dec", "No new run for 8 h (last run 22 Dec 2026, 23:00)"]},
                             {"cells": ["Member discount check", "WARN", "23 Dec", "The till sync is late, invoice INV-2026-0123 waits"]}]}])
+
+
+BAR_CELL = re.compile(r'<td width="([^"]*)" height="[0-9]+" bgcolor="(#[0-9a-f]{6})"')
+
+
+def bars(html):
+    """[[(width, colour)]] of every row that holds bar cells only, in the order of the page."""
+    rows = []
+    for part in html.split("<tr>")[1:]:
+        cells = [BAR_CELL.match(cell) for cell in part.split("</tr>")[0].split("</td>")[:-1]]
+        if cells and all(cells):
+            rows.append([cell.groups() for cell in cells])
+    return rows
+
+
+class ScoreboardTests(unittest.TestCase):
+    """The drawing of the weekly and monthly All channels sales emails (#292 rows 214 to 216)."""
+
+    CTX = {"brand": "X-BOUNDARIES - SALES", "banner": "", "footer": ["small print"]}
+    call = EmailRenderTests.call
+    TRACK, LINE, MG = "#e9e5da", "#1c1d1d", "#2c5aa0"
+
+    def draw(self, *boards, **ctx):
+        reports = [{**next(iter(REPORTS["SALES_WEEKLY_ALL"].values())), "board": board} for board in boards]
+        self.assertEqual(self.call(*[("xbNoticeReportProblem", r) for r in reports]), [""] * len(reports))
+        return self.call(*[("xbRenderBoard", r, {**self.CTX, **ctx}) for r in reports])
+
+    @staticmethod
+    def board(rows=None, charts=None, **over):
+        row = {"name": "MG POS", "amount": "S$50", "change": "+1.0%", "parts": [{"colour": "mg", "value": 50}],
+               "target": {"amount": "S$100", "share": "50.0%"}}
+        rows = [{**row, **r} for r in rows or [{}]]
+        for r in rows:
+            if "missing" in r:
+                del r["target"]
+        return {"name": "Week to 3 Jan", "total": {"amount": "S$50", "change": "-", "against": "last week"}, "notes": ["Before GST."],
+                "charts": charts or [{"kind": "targets", "heading": "Channels against target", "rows": rows}], **over}
+
+    def gauge(self, share, **row):
+        (out,) = self.draw(self.board([{"target": {"amount": "S$100", "share": share}, **row}]))
+        (cells,) = bars(out["html"])
+        return cells, out["html"]
+
+    def test_a_bar_is_as_long_as_its_share_of_the_target(self):
+        # From zero to 120 percent, with the line at 100: 100/120 of the row is 83.33%.
+        track, line, mg = self.TRACK, ("3", self.LINE), self.MG
+        for share, cells in {
+                "0.0%": [("83.33%", track), line, ("16.67%", track)],
+                "50.0%": [("41.67%", mg), ("41.67%", track), line, ("16.67%", track)],
+                "100.0%": [("83.33%", mg), line, ("16.67%", track)],
+                "108.0%": [("83.33%", mg), line, ("6.67%", mg), ("10.00%", track)],
+                "120.0%": [("83.33%", mg), line, ("16.67%", mg)],
+                "250.0%": [("83.33%", mg), line, ("16.67%", mg)],
+                ">999%": [("83.33%", mg), line, ("16.67%", mg)],
+                "-60.0%": [("83.33%", track), line, ("16.67%", track)],
+                "<-999%": [("83.33%", track), line, ("16.67%", track)]}.items():
+            with self.subTest(share=share):
+                self.assertEqual(self.gauge(share)[0], cells)
+
+    def test_the_word_beside_the_bar_goes_by_the_share(self):
+        for share, word in (("100.0%", "On target"), (">999%", "On target"), ("99.9%", "Close"), ("90.0%", "Close"), ("89.9%", "Behind"),
+                            ("0.0%", "Behind"), ("-60.0%", "Behind")):
+            with self.subTest(share=share):
+                html = self.gauge(share)[1]
+                self.assertEqual([w for w in ("On target", "Close", "Behind") if ">%s</span>" % w in html], [word])
+                # Below zero a percent says nothing: more came back than was sold.
+                self.assertEqual((share.replace(">", "&gt;") in html, "net returns" in html), (share[0] != "-", share[0] == "-"))
+
+    def test_a_channel_without_a_target_has_words_and_no_bar(self):
+        (out,) = self.draw(self.board([{"missing": "No target for Jan 2027"}]))
+        self.assertEqual(bars(out["html"]), [])
+        self.assertIn(">No target for Jan 2027</div>", joined(out["html"]))
+        for word in ("On target", "Close", "Behind", "0.0%", self.TRACK):
+            self.assertNotIn(word, out["html"])
+
+    def test_two_channels_with_one_target_share_one_bar(self):
+        parts = [{"colour": "shopee", "value": 60}, {"colour": "lazada", "value": 40}]
+        self.assertEqual(self.gauge("120.0%", parts=parts)[0],
+                         [("60.00%", "#d9661f"), ("23.33%", "#94479b"), ("3", self.LINE), ("16.67%", "#94479b")])
+        # One of the two with returns only: the other one is the whole bar.
+        parts[1]["value"] = -5
+        for order in (parts, parts[::-1]):
+            self.assertEqual(self.gauge("60.0%", parts=order)[0][0], ("50.00%", "#d9661f"))
+
+    def test_the_total_on_the_navy_band(self):
+        total = {"amount": "S$94", "change": "-6.2%", "against": "last week"}
+        with_target, without, off = self.draw(self.board(total={**total, "target": {"amount": "S$100", "share": "94.0%"}}),
+                                              self.board(total={**total, "missing": "No target typed for Jan 2027"}), self.board(total=total))
+        band = joined(with_target["html"]).split("Channels against target")[0]
+        for part in (">S$94</div>", "&#9660; -6.2%", "</strong> on last week", "Close: ", "94.0% of target", ">S$100</td>"):
+            self.assertIn(part, band)
+        self.assertEqual([len(bars(o["html"].split("Channels against target")[0])) for o in (with_target, without, off)], [1, 0, 0])
+        self.assertIn("No target typed for Jan 2027", joined(without["html"]))
+        self.assertNotIn("target", off["html"].split("Channels against target")[0])
+
+    def test_shares_stand_beside_every_name_and_in_the_bar_when_there_is_room(self):
+        def slices(*shares):
+            colours = ("mg", "jbm", "shopify")
+            return self.board(charts=[{"kind": "split", "heading": "x", "rows": [
+                {"name": "C%d" % n, "colour": c, "value": v, **({"share": s} if s else {})} for n, (c, (v, s)) in enumerate(zip(colours, shares))]}])
+        (out, bare) = self.draw(slices((850, "85%"), (100, "10%"), (50, "5%")), slices((85, None), (10, None), (0, None)))
+        self.assertEqual(re.findall(r"</span> (C[0-9]) <strong>([0-9]+%)</strong>", out["html"]), [("C0", "85%"), ("C1", "10%"), ("C2", "5%")])
+        self.assertEqual(re.findall(r">([0-9]+%)</td>", out["html"]), ["85%"])
+        self.assertNotRegex(bare["html"], r">[0-9]+%<")
+        self.assertEqual([w for w, _ in bars(out["html"])[0]], ["85.00%", "2", "10.00%", "2", "5.00%"])
+        self.assertEqual([w for w, _ in bars(bare["html"])[0]], ["89.47%", "2", "10.53%"])
+
+    def test_columns_and_lying_bars_start_at_zero(self):
+        key = [{"name": "Stores", "colour": "mg"}, {"name": "Online", "colour": "shopify"}]
+        columns = {"kind": "columns", "heading": "x", "key": key, "rows": [
+            {"name": "27 Dec", "figure": "2k", "parts": [1000, 1000]}, {"name": "3 Jan", "figure": "0", "parts": [0, -5]}]}
+        rows = [{"name": n, "figure": "f", "value": v, "colour": "all"} for n, v in (("a", 1000), ("b", 250), ("c", 1), ("d", 0), ("e", -9))]
+        out, none = self.draw(self.board(charts=[columns, {"kind": "bars", "heading": "y", "rows": rows}]),
+                              self.board(charts=[{**columns, "rows": columns["rows"][1:]}, {"kind": "bars", "heading": "y", "rows": rows[3:]}]))
+        self.assertEqual(re.findall(r'<td width="100.00%" height="([0-9]+)" bgcolor="(#[0-9a-f]{6})"', out["html"])[:3],
+                         [("65", "#0a8f7f"), ("1", "#ffffff"), ("65", self.MG)])   # the first name of the key stands at the bottom
+        self.assertRegex(re.sub(r"<[^>]*>", "", out["html"]), r"From the bottom up: &#9632; Stores\s+&#9632; Online")
+        self.assertEqual([row[0] for row in bars(out["html"]) if row[0][0] != "100.00%" or len(row) == 1][-4:],
+                         [("25.00%", self.MG), ("1.00%", self.MG), ("100.00%", self.TRACK), ("100.00%", self.TRACK)][-4:])
+        self.assertNotIn("NaN", none["html"] + out["html"])
+
+    def test_the_text_part_keeps_every_table_and_names_the_link(self):
+        page = "https://claude.ai/example/fake-page"
+        for report in (r for kind in ("SALES_WEEKLY_ALL", "SALES_MONTHLY_ALL") for r in REPORTS[kind].values()):
+            with self.subTest(title=report["title"]):
+                plain = {k: v for k, v in report.items() if k != "board"}
+                linked = {**report, "board": {**report["board"], "link": page}}
+                bare = {**report, "board": {k: v for k, v in report["board"].items() if k != "link"}}
+                old, new, without = self.call(("xbRenderReport", plain, self.CTX), ("xbRenderBoard", linked, self.CTX), ("xbRenderBoard", bare, self.CTX))
+                self.assertEqual(new["text"].count("\nSee the details in the Hub: %s\n" % page), 1)
+                self.assertEqual(new["text"].replace("See the details in the Hub: %s\n" % page, ""), old["text"])
+                self.assertEqual(without["text"], old["text"])
+                self.assertEqual(re.findall(r'<a href="([^"]*)"', new["html"]), [page])
+                self.assertNotIn("<a ", without["html"])
+                self.assertLess(len(new["html"]), 40000)
+                for word in ("<img", "<script", "url(", "@import", "<svg", "finance"):
+                    self.assertNotIn(word, new["html"].lower())
+
+    def test_what_can_change_a_reading_is_drawn(self):
+        row = {"name": "Shopee", "amount": "S$5", "change": "-", "parts": [{"colour": "shopee", "value": 5}], "missing": "No target", "tag": "not final"}
+        bar = {"name": "Lazada", "figure": "S$4", "value": 4, "colour": "lazada", "tag": "can change"}
+        board = self.board(notes=["Before GST.", "Last week's figure was revised.", "The targets could not be read."], link="https://claude.ai/example/fake-page",
+                           charts=[{"kind": "targets", "heading": "x", "rows": [row]}, {"kind": "bars", "heading": "y", "rows": [bar]}])
+        live, test = (parse(out["html"]) for out in (*self.draw(board), *self.draw(board, banner="TEST: would go to DIRECTOR")))
+        seen = " ".join("".join(live.text).split())
+        for tagged in ("Shopee not final", "Lazada can change"):
+            self.assertIn(tagged, seen)
+        places = [seen.index(text) for text in ("Last week's figure was revised.", "The targets could not be read.", "See the details in the Hub", "Before GST.")]
+        self.assertEqual(places, sorted(places))   # the facts above the button, the basis in the small print
+        self.assertNotIn("TEST:", seen)
+        shown = " ".join("".join(test.text).split())
+        self.assertLess(shown.index("TEST: would go to DIRECTOR"), shown.index("X-BOUNDARIES - SALES"))
+
+    def test_no_element_or_attribute_comes_from_a_board(self):
+        def filled(text):
+            row = {"name": text, "amount": text, "change": text, "parts": [{"colour": "mg", "value": 5}], "tag": text}
+            bar = {"name": text, "figure": text, "value": 5, "colour": "mg", "change": text, "tag": text}
+            return self.board(name=text, notes=[text, text], total={"amount": text, "change": text, "against": text, "missing": text}, charts=[
+                {"kind": "targets", "heading": text, "rows": [{**row, "missing": text}, {**row, "target": {"amount": text, "share": "95.0%"}}]},
+                {"kind": "split", "heading": text, "rows": [{"name": text, "colour": "mg", "value": 5, "share": text}]},
+                {"kind": "columns", "heading": text, "key": [{"name": text, "colour": "mg"}], "rows": [{"name": text, "figure": text, "parts": [5]}]},
+                {"kind": "bars", "heading": text, "rows": [bar]}])
+        hostile = [h[:60] for h in HOSTILE]
+        base, *outs = self.draw(*[filled(text) for text in ["plain words"] + hostile])
+        base_tags = {tag for tag, _ in parse(base["html"]).tags}
+        for text, out in zip(hostile, outs):
+            with self.subTest(text=text):
+                page = parse(out["html"])
+                self.assertEqual({tag for tag, _ in page.tags} - base_tags, set())
+                self.assertEqual(page.comments, [])
+                self.assertIn(text.split(" ")[0], "".join(page.text))
+                self.assertNotIn("<script", out["html"].lower())
 
 
 class EmailWidthTests(unittest.TestCase):

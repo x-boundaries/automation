@@ -246,7 +246,7 @@ class S2Folders:
         self.sales = self.root / "s2" / "sales"
         self.record = self.root / "record"
 
-    def settings(self, channel_emails=None, monthly_from_day=14, targets=None, sitegiant=None, **send):
+    def settings(self, channel_emails=None, monthly_from_day=14, targets=None, sitegiant=None, hub_page=None, **send):
         """The parsed settings. None leaves an optional key out, as the live file does. The weekly tests run on
         Monday 7 Dec, so by default the monthly email waits for the 14th; MonthlyRunTests leave the key out."""
         s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
@@ -261,6 +261,8 @@ class S2Folders:
             raw["channel_emails"] = channel_emails
         if monthly_from_day is not None:
             raw["monthly_from_day"] = monthly_from_day
+        if hub_page is not None:
+            raw["hub_page"] = hub_page
         if targets is not None:
             raw["targets"] = targets
         if sitegiant is not None:
@@ -1404,10 +1406,9 @@ class MonthlyReportTests(Base):
         table = section(self.made_up("2027-09", sales), "Last 12 months")
         self.assertEqual([c["label"] for c in table["columns"]], ["Month", "Stores", "Online", "All"])
         self.assertEqual(len(table["rows"]), 12)
-        self.assertEqual((table["rows"][0]["cells"], table["rows"][0]["bar"]), (["Sep 2027", "226.00", "339.00", "678.00"], 100))
+        self.assertEqual(table["rows"][0]["cells"], ["Sep 2027", "226.00", "339.00", "678.00"])
         self.assertEqual(table["rows"][-1]["cells"][0], "Oct 2026")
-        self.assertEqual(table["rows"][-1]["bar"], 90)  # 102 against 113
-        self.assertEqual(table["intro"], "Newest first; the bar shows All against the largest month. Sep 2027 ranks 1st of 12.")
+        self.assertEqual(table["intro"], "Newest first. Sep 2027 ranks 1st of 12.")
         short = section(self.made_up("2026-12", {k: sales[k] for k in months[:6]}), "Month by month since Aug 2026")
         self.assertEqual([r["cells"][0] for r in short["rows"]], ["Dec 2026", "Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026"])
         self.assertTrue(short["intro"].endswith("Dec 2026 ranks 1st of 5. 12 months from the Jul 2027 report."), short["intro"])
@@ -1792,7 +1793,9 @@ class TargetColumnsTests(unittest.TestCase):
             with self.subTest(typed=month):
                 report = self.weekly(self.book(month, Shopee="3100"), date(2027, 1, 3))
                 self.assertEqual({tuple(r["cells"][2:4]) for r in section(report, "By channel")["rows"]}, {("-", "-")})
-                self.assertIsNone(self.under(report))   # no target shown, so not a word on how it is worked out
+                # No target shown, so not a word on how it is worked out, but which month has none (row 216).
+                self.assertEqual(self.under(report), "No week target where none is typed for %s: Shopee." % (
+                    "Jan 2027" if month == "2026-12" else "Dec 2026"))
 
     def test_february_has_its_own_number_of_days(self):
         for year, day, target in ((2027, 14, "700"), (2028, 13, "676")):   # 7 of 28 days, 7 of 29
@@ -1877,6 +1880,211 @@ class TargetColumnsTests(unittest.TestCase):
             self.assertEqual(json.dumps(report).count("target columns"), 1)
 
 
+class BoardTests(unittest.TestCase):
+    """The drawing of the two All channels emails, the scoreboard (#292 rows 214 to 216): `board` in the report. Its figures
+    are the ones of the tables, which the plain text version keeps."""
+
+    CELLS, report = AllChannelsLayoutTests.CELLS, AllChannelsLayoutTests.report
+    book, sheet, weekly, monthly = (TargetColumnsTests.book, staticmethod(TargetColumnsTests.sheet),
+                                    TargetColumnsTests.weekly, TargetColumnsTests.monthly)
+    EACH = dict(MG_store="3100", JBM_store="310", Shopify="3100", Shopee="1550", Lazada="1550", Wholesale_and_other="6200")
+
+    @staticmethod
+    def charts(report):
+        return {c["kind"]: c for c in report["board"]["charts"]}
+
+    def targets(self, report):
+        return {r["name"]: r for r in self.charts(report)["targets"]["rows"]}
+
+    def sales(self, week_end, extras=sw.NO_EXTRAS, status=None, **nets):
+        """A weekly report with these nets {channel or platform: {day: amount}}; the others sold nothing."""
+        lines = {c: [] for c in sw.CHANNELS}
+        for name, days in nets.items():
+            channel = "marketplace" if name in sw.PLATFORMS else name
+            for day, amount in days.items():
+                lines[channel].append(sw.Line(day, "IV", "IV-%s-%s" % (day, name), "", channel, name if channel == "marketplace" else "",
+                                              "ZP001", "product", Decimal(1), Decimal(amount)))
+        snap = sw.Snapshot(datetime.combine(week_end + timedelta(days=1), datetime.min.time()).replace(hour=2, minute=40), week_end,
+                           date(2026, 8, 1), lines, [], status or {})
+        ((_, notice, _),) = sw.build_notices(snap, (ADJ,), {}, extras=extras)
+        self.assertEqual(sw.notice_problem(notice), "")
+        return notice["report"]
+
+    def test_every_figure_is_the_one_of_the_table(self):
+        book = self.book(**dict(self.EACH, JBM_store="620"))
+        weekly, monthly = self.weekly(book), self.monthly(book)
+        for report in (weekly, monthly):
+            table = {r["cells"][0]: r["cells"] for r in section(report, "By channel")["rows"]}
+            total, drawn = report["board"]["total"], self.targets(report)
+            self.assertEqual(list(drawn), AllChannelsLayoutTests.LABELS[:-1])
+            for name, r in [*drawn.items(), ("Total", total)]:
+                self.assertEqual([r["amount"], "S$" + table[name][2], r["target"]["share"], r["change"]],
+                                 ["S$" + table[name][1], r["target"]["amount"], table[name][3], table[name][5]], name)
+            self.assertEqual(total["amount"], report["kpis"][0]["value"])
+        self.assertEqual((weekly["board"]["name"], weekly["board"]["total"]["against"]), ("Week to 20 Dec", "last week"))
+        self.assertEqual((monthly["board"]["name"], monthly["board"]["total"]["against"]), ("December 2026", "November"))
+
+    def test_a_share_is_rounded_before_it_is_capped(self):
+        # 999.95% rounds to 1000.0%, which the email's own check refuses: that week had no email at all.
+        for part, share in (("6999.60", "999.9%"), ("6999.64", "999.9%"), ("6999.65", ">999%"), ("6999.80", ">999%"), ("6999.99", ">999%"), ("7000", ">999%"),
+                            ("-6999.60", "-999.9%"), ("-6999.64", "-999.9%"), ("-6999.65", "<-999%"), ("-6999.80", "<-999%"), ("-7000", "<-999%")):
+            with self.subTest(part=part):
+                report = self.sales(date(2026, 12, 20), sw.Extras(targets=self.book(MG_store="3100").targets), mg_pos={date(2026, 12, 16): part})
+                self.assertEqual(self.targets(report)["MG POS"]["target"], {"amount": "S$700", "share": share})
+
+    def test_the_weekly_and_the_monthly_have_their_own_charts(self):
+        weekly, monthly = self.weekly(self.book(**self.EACH)), self.monthly(self.book(**self.EACH))
+        self.assertEqual([(c["kind"], c["heading"]) for c in weekly["board"]["charts"]],
+                         [("targets", "Channels against target"), ("split", "Where sales came from"), ("columns", "Last 8 weeks")])
+        self.assertEqual([(c["kind"], c["heading"]) for c in monthly["board"]["charts"]],
+                         [("targets", "Channels against target"), ("split", "Where sales came from"), ("bars", "Month by month"),
+                          ("bars", "Top brands")])
+        # Columns stand oldest first, as the table's weeks read from the bottom up.
+        weeks = self.charts(weekly)["columns"]["rows"]
+        table = section(weekly, "Last 8 weeks")["rows"][::-1]
+        self.assertEqual([r["name"] for r in weeks], [r["cells"][0] for r in table])
+        self.assertEqual([sum(r["parts"]) for r in weeks], [int(Decimal(r["cells"][3].replace(",", ""))) for r in table])
+        self.assertEqual(weeks[-1], {"name": "20 Dec", "figure": "6k", "parts": [2000, 3000, 1000]})
+        self.assertEqual([(k["name"], k["colour"]) for k in self.charts(weekly)["columns"]["key"]],
+                         [("Stores", "mg"), ("Online", "shopify"), ("Wholesale", "other")])
+        months = monthly["board"]["charts"][2]["rows"]
+        self.assertEqual([(r["name"], r["figure"], r["value"], r["colour"]) for r in months[:2]],
+                         [("Dec 2026", "6k", 6000, "all"), ("Nov 2026", "3k", 3000, "pale")])
+        self.assertEqual(monthly["board"]["charts"][3]["rows"],
+                         [{"name": "ZZ", "figure": "6k", "value": 6000, "colour": "all", "change": "+100%"}])
+
+    def test_only_five_brands_that_sold_are_drawn(self):
+        brands = {"2026-12": {"Brand %d" % n: Decimal(100 * n) for n in range(1, 8)}, "2026-11": {"Brand 1": Decimal("6000")}}
+        brands["2026-12"]["Returned"] = Decimal("-10")
+        report = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "1000.00", "2026-12": "465.00"}, brands=brands)
+        self.assertEqual([r["name"] for r in report["board"]["charts"][-1]["rows"]], ["Brand %d" % n for n in (7, 6, 5, 4, 3)])
+
+    def test_two_channels_with_one_target_are_one_bar_in_two_colours(self):
+        targets = dict(MG_store_plus_Shopify="3100.00", JBM_store="620.00", Shopee="1.00", Lazada="1.00",
+                       Shopee_plus_Lazada="6200.00", Wholesale_and_other="5580.00")
+        drawn = self.targets(self.weekly(self.book(**targets)))
+        self.assertEqual(list(drawn), ["MG POS + Shopify", "JBM POS", "Shopee + Lazada", "Other / wholesale"])
+        self.assertEqual((drawn["Shopee + Lazada"]["parts"], drawn["Shopee + Lazada"]["target"]),
+                         ([{"colour": "shopee", "value": 1000}, {"colour": "lazada", "value": 1000}], {"amount": "S$1,400", "share": "142.9%"}))
+        # Where the sales came from keeps them apart.
+        self.assertEqual([r["name"] for r in self.charts(self.weekly(self.book(**targets)))["split"]["rows"]],
+                         AllChannelsLayoutTests.LABELS[:-1])
+
+    def test_a_channel_without_a_target_says_so_and_has_no_share(self):
+        report = self.weekly(self.book(**dict(self.EACH, Lazada="none", Shopify="0")))
+        drawn = self.targets(report)
+        self.assertEqual([(drawn[n].get("target"), drawn[n].get("missing")) for n in ("Lazada", "Shopify")],
+                         [(None, "No target for Dec 2026"), (None, "Target is S$0")])
+        self.assertEqual((report["board"]["total"].get("target"), report["board"]["total"]["missing"]),
+                         (None, "No total target: not every channel has one for Dec 2026"))
+
+    def test_a_week_with_a_target_in_only_one_of_its_months_names_the_other(self):
+        # Row 216: the week showed "-" and nothing said why.
+        for month, other in (("2026-12", "Jan 2027"), ("2027-01", "Dec 2026")):
+            with self.subTest(typed=month):
+                report = self.weekly(self.book(month, **self.EACH), date(2027, 1, 3))
+                self.assertEqual(report["board"]["total"]["missing"], "No target typed for " + other)
+                self.assertNotIn("targets", self.charts(report))   # none has one: no row of empty boxes
+                line = "No week target where none is typed for %s: MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale." % other
+                self.assertEqual([r["cells"][0] for r in report["sections"][1]["rows"]], [line])
+                self.assertIn("- " + line, sw.report_lines(report))
+        # One channel only: the others have their target and their bar.
+        rows = typed("2026-12", **self.EACH) + typed("2027-01", **{k: v for k, v in self.EACH.items() if k != "Shopify"})
+        report = self.weekly(self.sheet(rows), date(2027, 1, 3))
+        self.assertEqual({n: r.get("missing") for n, r in self.targets(report).items()},
+                         {**dict.fromkeys(AllChannelsLayoutTests.LABELS[:-1]), "Shopify": "No target for Jan 2027"})
+        self.assertEqual(report["board"]["total"]["missing"], "No total target: not every channel has one for Jan 2027")
+        self.assertEqual([r["cells"][0] for r in report["sections"][1]["rows"]],
+                         [TargetColumnsTests.HOW + "(4 of 31 in Dec, 3 of 31 in Jan).",
+                          "No week target where none is typed for Jan 2027: Shopify."])
+
+    def test_together_in_one_month_and_each_in_the_next_is_no_missing_target(self):
+        rest = dict(JBM_store="1", Shopee="1", Lazada="1", Wholesale_and_other="1")
+        rows = typed("2026-12", MG_store_plus_Shopify="3100", **rest) + typed("2027-01", MG_store="3100", Shopify="3100", **rest)
+        report = self.weekly(self.sheet(rows), date(2027, 1, 3))
+        self.assertEqual(self.targets(report)["MG POS + Shopify"]["target"], {"amount": "S$1,000", "share": "200.0%"})
+        self.assertNotIn("none is typed", json.dumps(report))
+
+    def test_without_the_targets_setting_the_sales_are_one_chart_and_no_word_on_targets(self):
+        report = self.sales(date(2026, 12, 20), mg_pos={date(2026, 12, 20): "10.00", date(2026, 12, 13): "20.00"},
+                            shopify={date(2026, 12, 20): "30.00"})
+        self.assertNotIn("target", json.dumps(report).lower())
+        (first, *_) = report["board"]["charts"]
+        self.assertEqual((first["kind"], first["heading"]), ("bars", "Where sales came from"))
+        self.assertEqual(first["rows"][:3], [   # the largest first
+            {"name": "Shopify", "figure": "S$30", "value": 30, "colour": "shopify", "change": "new"},
+            {"name": "MG POS", "figure": "S$10", "value": 10, "colour": "mg", "change": "-50.0%"},
+            {"name": "JBM POS", "figure": "S$0", "value": 0, "colour": "jbm", "change": "-"}])
+
+    def test_a_sheet_that_could_not_be_read_is_said_and_never_looks_like_no_target(self):
+        report = self.weekly(sw.Extras(targets=sw.TargetBook(problem="no_answer")))
+        self.assertNotIn("targets", self.charts(report))
+        self.assertNotIn("missing", report["board"]["total"])
+        self.assertIn("The sales targets could not be read this time.", report["board"]["notes"])
+        self.assertNotIn("No target", json.dumps(report))
+
+    def test_returns_only_and_nothing_sold(self):
+        day = date(2026, 12, 20)
+        extras = self.book(**self.EACH)
+        report = self.sales(day, extras, mg_pos={day: "700.00"}, jbm_pos={day: "-420.00"})
+        drawn = self.targets(report)
+        self.assertEqual((drawn["JBM POS"]["amount"], drawn["JBM POS"]["target"]["share"]), ("-S$420", "-600.0%"))
+        self.assertEqual((drawn["Shopee"]["amount"], drawn["Shopee"]["target"]["share"], drawn["Shopee"]["change"]), ("S$0", "0.0%", "-"))
+        # A share beside a channel below zero would add up to more than all: no shares then.
+        self.assertEqual(self.charts(report)["split"]["rows"], [{"name": "MG POS", "colour": "mg", "value": 700}])
+        # A week of nothing, or of returns only, has nothing to split.
+        for nets in ({}, {"mg_pos": {day: "-5.00"}}):
+            self.assertNotIn("split", self.charts(self.sales(day, extras, **nets)))
+
+    def test_shares_are_those_of_the_table_in_whole_percent(self):
+        day = date(2026, 12, 20)
+        rows = self.charts(self.sales(day, self.book(**self.EACH), mg_pos={day: "995.00"}, jbm_pos={day: "3.00"}, shopify={day: "2.00"}))["split"]["rows"]
+        self.assertEqual([(r["name"], r["share"]) for r in rows], [("MG POS", "100%"), ("JBM POS", "<1%"), ("Shopify", "<1%")])
+
+    def test_wide_figures_stay_figures(self):
+        # Row 215: a total of a million or more, and a target typed far too low.
+        day = date(2026, 12, 20)
+        report = self.sales(day, self.book(**dict(self.EACH, MG_store="31")), mg_pos={day: "1234567.00", date(2026, 12, 13): "1.00"},
+                            other={day: "-1000000.00"})
+        mg = self.targets(report)["MG POS"]
+        self.assertEqual((mg["amount"], mg["target"]["share"], mg["change"]), ("S$1,234,567", ">999%", ">999%"))
+        self.assertEqual(self.targets(report)["Other / wholesale"]["target"]["share"], "<-999%")
+        self.assertEqual(row(section(report, "By channel"), "MG POS")["cells"][3], "17636671.4%")   # exact in the plain text
+
+    def test_short_figures(self):
+        for value, text in (("0", "0"), ("950.4", "950"), ("999.5", "1k"), ("3149", "3.1k"), ("9950", "10k"), ("65997", "66k"),
+                            ("999499", "999k"), ("999500", "1.0m"), ("1249999", "1.2m"), ("-3149", "-3.1k"), ("-0.4", "0")):
+            self.assertEqual(sw.money_short(Decimal(value)), text, value)
+
+    def test_shopee_and_lazada_that_can_still_change_are_marked(self):
+        day = date(2027, 1, 3)
+        both, one = {"Shopee": "provisional", "Lazada": "provisional"}, {"Shopee": "final", "Lazada": "provisional"}
+        extras = self.sheet(typed("2026-12", **self.EACH) + typed("2027-01", **self.EACH))
+        for status, tags, words in (({"2027-01": both}, {"Shopee", "Lazada"}, "Shopee and Lazada can still change."),
+                                    ({"2026-12": one}, {"Lazada"}, "Lazada can still change."), ({}, set(), None)):
+            report = self.sales(day, extras, status, mg_pos={day: "10.00"})
+            self.assertEqual({n for n, r in self.targets(report).items() if r.get("tag") == "not final"}, tags)
+            self.assertEqual(report["board"]["notes"], ["Before GST, from AutoCount." + (" " + words if words else "")])
+
+    def test_what_the_hub_does_not_show_stays_in_the_drawing(self):
+        report = self.weekly(self.book(**self.EACH))
+        self.assertEqual(report["board"]["notes"], ["Before GST, from AutoCount."])
+        day = date(2026, 12, 20)
+        lines = {c: [] for c in sw.CHANNELS}
+        lines["mg_pos"] = [sw.Line(day, "POS", "P1", "", "mg_pos", "", "ZP001", "product", Decimal(1), Decimal("10"))]
+        snap = sw.Snapshot(datetime(2026, 12, 21, 2, 40), day, date(2026, 8, 1), lines, [], {})
+        ((_, notice, _),) = sw.build_notices(snap, (ADJ,), {sw.KIND_ALL: Decimal("500.00")})
+        self.assertEqual(notice["report"]["board"]["notes"][1:],
+                         ["Last week's figure was revised from S$500.00 to S$0.00 after later documents reached AutoCount."])
+
+    def test_the_link_to_the_hub_comes_from_the_settings(self):
+        page = "https://claude.ai/example/fake-page"
+        report = self.weekly(sw.Extras(hub_page=page))
+        self.assertEqual(report["board"]["link"], page)
+        self.assertIn("- See the details in the Hub: " + page, sw.report_lines(report))
+        self.assertNotIn("link", self.weekly(sw.NO_EXTRAS)["board"])
+
+
 class SiteGiantTests(Base):
     """Shopee and Lazada from SiteGiant's per-order figures, as on the Hub (#292 row 197), through whole runs."""
 
@@ -1955,6 +2163,7 @@ class SiteGiantTests(Base):
                                            "compared with the week to 29 Nov")
         self.assertEqual(monthly["period"], "Nov 2026 - S$ ex-GST - AutoCount, Shopee and Lazada from SiteGiant - compared with Oct 2026")
         for report in (weekly, monthly):
+            self.assertIn("Before GST. Shopee and Lazada from SiteGiant, the rest from AutoCount.", report["board"]["notes"][0])
             self.assertEqual(report["notes"], ["Ex-GST, all channels; Shopee and Lazada from SiteGiant, read on 6 Dec, the rest from "
                                                "AutoCount, as read at 02:40 on Mon 7 Dec. Definitions: sales_weekly.md"])
         late = sum(1 for (p, n), (day, _, _) in self.orders().items() if "2026-12-03" < day <= "2026-12-06")
@@ -2016,6 +2225,7 @@ class SiteGiantTests(Base):
                 for got, was in zip(reports, plain):
                     also = got["sections"][-1]["rows"].pop()["cells"][0]
                     self.assertEqual(also, "SiteGiant's figures could not be read this time, so Shopee and Lazada are from AutoCount.")
+                    self.assertEqual(got["board"]["notes"].pop(), also)
                     self.assertEqual(got, was)
 
     def test_orders_in_the_feed_that_miss_the_sales_lines_are_not_used(self):
@@ -2268,6 +2478,16 @@ class TargetRunTests(Base):
         self.assertEqual((summary["sources"], self.poster.calls), ({"targets": "read"}, []))
         self.assertEqual(row(section(event["notices"][0]["report"], "By channel"), "Shopee")["cells"][2], "310")
 
+    def test_the_hub_page_of_the_settings_is_in_every_all_channels_email(self):
+        page = "https://claude.ai/example/fake-page"
+        for setting, link in (({"hub_page": page}, page), ({}, None)):
+            with self.subTest(setting=setting):
+                poster = FakePoster()
+                job = sw.SalesWeeklyRun(self.f.settings(monthly_from_day=3, **setting), NOW, poster=poster, cred_reader=fake_cred)
+                self.assertEqual(job.run()[0], sw.EXIT_OK)
+                self.assertEqual([c["event"]["notices"][0]["report"]["board"].get("link") for c in poster.calls], [link, link])
+                shutil.rmtree(self.f.record)
+
 
 class RunTests(Base):
     """T6, T7, T8, C5: sending, retries, holds, restated weeks, a run by hand. With the channel emails on,
@@ -2397,7 +2617,7 @@ class RunTests(Base):
         self.assertIn("as read at 02:40 on Mon 7 Dec", note)
         bullet = section(everything["report"], sw.ALSO)["rows"][0]["cells"][0]
         self.assertTrue(bullet.startswith("Last week's figure was revised from S$1.00 to S$"), bullet)
-        self.assertEqual(sw.report_problem(everything["report"]), "")
+        self.assertEqual(sw.notice_report_problem(everything["report"]), "")
 
     def test_no_restated_bullet_under_one_dollar(self):
         self._state_with_last_week("0.99")
@@ -2567,6 +2787,14 @@ class SettingsTests(unittest.TestCase):
         example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertIs(example["marketplace_from_sitegiant"], False)
         self.assertNotIn("targets", example)   # shown in docs/sales_weekly.md: a copied block would call a reader that is not there
+        self.assertIsNone(plain["hub_page"])
+        page = "https://claude.ai/example/fake-page"
+        self.assertEqual(sw.parse_settings(self.raw(hub_page=page))["hub_page"], page)
+        for bad in (None, "", 1, "http://claude.ai/x", "https://claude.ai.example.com/x", "https://example.com/x", page + "?a=1", page + "\n",
+                    page + '"onclick="x', "https://claude.ai/REPLACE_WITH_THE_HUB_PAGE"):
+            with self.subTest(hub_page=bad), self.assertRaises(sw.SettingsError) as caught:
+                sw.parse_settings(self.raw(hub_page=bad))
+            self.assertEqual(str(caught.exception), "settings_hub_page_invalid")
         both = sw.parse_settings(self.raw(targets=TARGETS, marketplace_from_sitegiant=True))
         self.assertEqual((both["targets"], both["marketplace_from_sitegiant"]), (TARGETS, True))
         for over, code in (({"targets": None}, "settings_targets_keys"), ({"targets": dict(TARGETS, enabled=True)}, "settings_targets_keys"),
@@ -2835,7 +3063,7 @@ RENDERER = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
 PROBLEM_HARNESS = r"""
 const r = require(process.argv[2]);
 const reports = JSON.parse(require('fs').readFileSync(process.argv[3], 'utf8'));
-process.stdout.write(JSON.stringify(reports.map((report) => r.xbReportProblem(report))));
+process.stdout.write(JSON.stringify(reports.map((report) => r.xbNoticeReportProblem(report))));
 """
 
 
@@ -2859,7 +3087,7 @@ class RendererParityTests(Base):
         reports = [n["report"] for n in self.notices().values()]
         self.assertEqual(len(reports), 5)
         self.assertEqual(self.js_problems(reports), [""] * 5)
-        self.assertEqual([sw.report_problem(r) for r in reports], [""] * 5)
+        self.assertEqual([sw.notice_report_problem(r) for r in reports], [""] * 5)
 
     def test_the_monthly_report_passes_the_real_renderer(self):
         snap = self.snapshot()
@@ -2903,6 +3131,59 @@ class RendererParityTests(Base):
                 self.assertNotEqual(a, "")
                 self.assertNotEqual(b, "")
 
+
+    def test_the_drawing_has_one_shape_in_both(self):
+        done = subprocess.run([shutil.which("node"), "-e", "const b = require(process.argv[1]).XB_BOARD; process.stdout.write(JSON.stringify("
+                               "{ ...b, percent: b.percent.source, link: b.link.source }))", str(RENDERER)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(done.stdout), {
+            "shapes": sw.BOARD_SHAPES, "text": sw.BOARD_TEXT, "colours": list(sw.BOARD_COLOURS), "most": sw.BOARD_MAX_WHOLE,
+            "percent": "^(" + sw.BOARD_PERCENT_RE.pattern + ")$", "link": "^" + sw.HUB_PAGE_RE.pattern.replace("/", "\\/").replace("9\\/_", "9/_") + "$"}, done.stderr)
+
+    def test_a_broken_drawing_gets_the_same_code_from_both(self):
+        case = BoardTests()
+        base = case.weekly(sw.Extras(targets=case.book(**case.EACH).targets, hub_page="https://claude.ai/example/fake"))
+        cases = []
+
+        def broken(code, fn):
+            r = copy.deepcopy(base)
+            fn(r["board"], r)
+            cases.append((code, r))
+
+        def chart(n):
+            return lambda b: b["charts"][n]
+
+        targets, split, columns = chart(0), chart(1), chart(2)
+        broken("", lambda b, r: None)
+        broken("", lambda b, r: b.pop("link"))
+        broken("NOTICE_REPORT_TYPE", lambda b, r: r.update(board=None))
+        broken("NOTICE_REPORT_TYPE", lambda b, r: r.update(board=[b]))
+        broken("NOTICE_REPORT_KEYS", lambda b, r: b.update(html="x"))
+        broken("NOTICE_REPORT_KEYS", lambda b, r: b.pop("total"))
+        broken("NOTICE_REPORT_KEYS", lambda b, r: targets(b).pop("kind"))
+        broken("NOTICE_REPORT_KEYS", lambda b, r: targets(b)["rows"][0].update(style="x"))
+        broken("NOTICE_REPORT_TYPE", lambda b, r: targets(b).update(kind=1))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: targets(b).update(kind="pie"))
+        broken("NOTICE_REPORT_LIMIT", lambda b, r: b.update(charts=[]))
+        broken("NOTICE_REPORT_LIMIT", lambda b, r: targets(b).update(rows=targets(b)["rows"] * 2))
+        broken("NOTICE_REPORT_TEXT", lambda b, r: b.update(name="x" * 61))
+        broken("NOTICE_REPORT_TEXT", lambda b, r: b.update(name="caf\u00e9"))
+        broken("NOTICE_REPORT_TEXT", lambda b, r: b["notes"].append(" "))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: split(b)["rows"][0].update(colour="#ff0000"))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: split(b)["rows"][0].update(value=1.5))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: split(b)["rows"][0].update(value=10 ** 10))
+        broken("NOTICE_REPORT_TYPE", lambda b, r: split(b)["rows"][0].update(value="1"))
+        broken("NOTICE_REPORT_TYPE", lambda b, r: split(b)["rows"][0].update(value=True))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: b["total"]["target"].update(share="lots"))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: b["total"]["target"].update(share="1234.5%"))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: b["total"].update(missing="No target"))
+        broken("NOTICE_REPORT_VALUE", lambda b, r: columns(b)["rows"][0]["parts"].pop())
+        for link in ("https://example.com/x", "javascript:alert(1)", "https://claude.ai/x y", "https://claude.ai/a\n"):
+            broken("NOTICE_REPORT_VALUE", lambda b, r, link=link: b.update(link=link))
+        broken("NOTICE_REPORT_KEYS", lambda b, r: r.update(extra="x"))   # the rest of the report is checked as before
+        self.assertEqual(self.js_problems([r for _, r in cases]), [code for code, _ in cases])
+        self.assertEqual([sw.notice_report_problem(r) for _, r in cases], [code for code, _ in cases])
+        # A sender without the drawing knows no `board`: it refuses the email whole, and the task alerts on the refused post.
+        self.assertEqual(sw.report_problem(base), "NOTICE_REPORT_KEYS")
 
     def test_table_first_fields_are_accepted_by_both(self):
         # The Python copy follows the renderer's table-first fields (email tables E1): next, badge, warn,
