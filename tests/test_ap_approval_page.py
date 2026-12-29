@@ -61,7 +61,7 @@ FRAMES = [
     ("supraced", 1400), ("notabs", 1400), ("supbad", 1400),
     ("crosssame", 1400), ("crossother", 1400), ("crossyes", 1400), ("crossraced", 1400), ("usedtick", 1400), ("usedraced", 1400),
     ("crosssource", 1400), ("crosssourcematch", 1400), ("editself", 1400), ("editsame", 1400),
-    ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400),
+    ("filterone", 1400), ("filterone", 375), ("filterlone", 1400), ("filterall", 1400), ("approveall", 1400), ("longnumber", 1400),
     ("mix", 1400), ("mix", 375), ("midnight", 1400), ("nosup", 1400), ("suphead", 1400), ("nolists", 1400), ("listhead", 1400),
     ("lostsup", 1400), ("lostlists", 1400), ("lostcode", 1400), ("lostall", 1400), ("raceall", 1400), ("moved", 1400),
     ("nocode", 1400), ("doubletap", 1400), ("midnightweek", 1400), ("doubled", 1400),
@@ -407,6 +407,9 @@ class PageInChrome(unittest.TestCase):
         for code, value in (("creditor_code", "400-E003"), ("account_code", "6100-000"), ("tax_code", "TX-9")):
             self.assertIn(value, courier[code]["value"])
         self.assertEqual(r["approveAll"], "Approve all 2")  # the blocked bill is left out
+
+    def test_a_number_autocount_cannot_hold_is_marked_in_words(self):
+        self.assertEqual(self.r[("longnumber", 1400)]["flagChips"], ["Number over 30 characters: key by hand"])
 
     def test_add_a_mapping_writes_one_supplier_row_and_reads_it_back(self):
         r = self.r[("addsup", 1400)]

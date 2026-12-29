@@ -109,6 +109,12 @@
       row("consign-fake-203", "Example Gear Co", "EX-2003", "30.00", "WAITING"),
       row("consign-fake-204", "Test Trail Supplies", "TT-2004", "40.00", "WAITING")];
   }
+  // An invoice number that AutoCount cannot hold, as Add Row marks it (#197 row 162).
+  function longNumberRows() {
+    return [HEAD.slice(),
+      row("consign-fake-205", "Example Gear Co", "EX-2005-00000000000000000000000", "50.00", "WAITING",
+        { check_flags: "number_too_long", note: "Do not approve: made-up reason." })];
+  }
   // For the filters, on 24 Dec 2026 just before midnight: every due band with its edges, two kinds of bill, one thing to
   // check of each sort, and rows of every other view. Approve all may take the first six.
   function mixRows() {
@@ -220,6 +226,7 @@
     editsame: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["editSameMatch"] },
     // Approve all under a filter: the invoices it hides are never ticked.
     filterone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear"] },
+    longnumber: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: [] },
     filterlone: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterTrail"] },
     filterall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["filterGear", "openAll", "confirm"] },
     approveall: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["openAll", "confirm"] },
@@ -255,6 +262,7 @@
   };
   ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   ["crosssame", "crossother", "crossyes", "crossraced", "crosssource", "crosssourcematch", "editself", "editsame"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  S.longnumber.sheets[ONE] = longNumberRows();
   ["filterone", "filterlone", "filterall", "approveall"].forEach(function (k) { S[k].sheets[ONE] = filterRows(); });
   Object.keys(S).filter(function (k) { return S[k].mix; }).forEach(function (k) {
     S[k].drive = [[file(ONE, "AP approvals")]]; S[k].sheets = {}; S[k].sheets[ONE] = mixRows(); S[k].now = "2026-12-24T23:50:00+08:00";
@@ -531,7 +539,8 @@
       reloadRight: Math.round((document.querySelector("#bar [data-xbt-action=reload]") || document.body).getBoundingClientRect().right),
       shellRight: Math.round(q("#bar").getBoundingClientRect().right),
       firstSection: (document.querySelectorAll("#work section h2")[0] || { textContent: "" }).textContent
-    };  }
+    };
+  }
   async function snapshot() {
     var band = document.querySelector(".xbt-band"), ready = vis("#work"), rows = {}, seen = {}, offered = {};
     var dialog = vis("#overlay") ? text("#overlay") : null, msg = vis("#pageMsg") ? text("#pageMsg") : "";

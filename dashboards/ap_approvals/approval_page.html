@@ -165,7 +165,8 @@ td.act .under { max-width: 230px; }
   const CODES = ['creditor_code', 'account_code', 'tax_code'];
   const CODE_NAMES = { creditor_code: 'Creditor', account_code: 'Account', tax_code: 'Tax code' };
   const FLAG_WORDS = { sums_off: 'Sums do not add up', gst_off: 'GST is not 9%', not_in_pdf: 'Not found in the PDF',
-    scanned: 'Scanned bill', supplier_mismatch: 'Supplier name differs', date_odd: 'Odd date', total_jump: 'Total much higher than usual' };
+    scanned: 'Scanned bill', supplier_mismatch: 'Supplier name differs', date_odd: 'Odd date', total_jump: 'Total much higher than usual',
+    number_too_long: 'Number over 30 characters: key by hand' };
   const CODE_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,22}[\x21-\x7E])?$/;
   const LABEL_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,58}[\x21-\x7E])?$/;
   const MATCH_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,98}[\x21-\x7E])?$/;

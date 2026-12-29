@@ -207,6 +207,7 @@ there is `HELD`.
 **Switching `post_approved` off again** stops new files and leaves the last words in the row. What was sent stays at the poster: to
 stop that too, set the supplier to `off` there, or untick the bills first and wait for `WITHDRAWN`. **`undo` does nothing while it is
 off,** and the row does not say so; the undo goes out when it is switched on again. So undo first, and wait for `CANCELLED`.
+**Switch it off only after a check that ended without an alert.** Else, if a bill is set aside before the next check, its row closes and stays closed while its file can still be posted.
 
 ## The tab `Stock suppliers`
 
