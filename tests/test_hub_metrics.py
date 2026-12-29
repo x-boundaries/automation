@@ -632,6 +632,8 @@ class ReportTests(HubCase):
         self.assertNotIn("actualToDate", b)
         bad = copy.deepcopy(self.fx["supplied_2026"]); bad["marketing"]["months"]["2026-10"]["Shopee"][0]["cents"] = -9000
         self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": bad}), "supplied_shape")
+        unnamed = copy.deepcopy(self.fx["supplied_2026"]); unnamed["marketing"]["months"]["2026-10"]["Shopee"][0]["from"] = ""
+        self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": unnamed}), "supplied_source")
 
     def test_marketing_only_needs_no_model(self):
         """H1 G2 L3: marketing figures alone need no item days model; only a budget does."""
