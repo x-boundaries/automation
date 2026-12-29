@@ -51,6 +51,8 @@ Only the HTML part is drawn this way. The plain-text part, the subject, folding,
 
 `n8n-workflows/shared/xb_email_render.js`, block `design` (all colours and sizes are in `XB_TOKENS`) and block `render` (the numbered reports and the message itself). `python n8n-workflows/scripts/generate_email_render.py` copies them into **Render Email** of `XB Ops Alert Email` and `XB Accounts Notice Email`, and the `design` block into the [heartbeat watch script](../apps-script/xb_heartbeat_watch/README.md). Edit the source, never a copy; a test fails when a copy differs.
 
+The two All channels sales emails have a drawing of their own, the [scoreboard](sales_weekly.md#the-scoreboard): block `board`, with the channels' colours and its sizes in `XB_BOARD_TOKENS`, and its check, block `board-check`. Only `XB Accounts Notice Email` and `Sales Reports - Send` hold them, so no other email changes with them.
+
 `tests/test_xb_email_render.py` opens the emails in a browser at 360, 375, 412 and 1280px and checks the width, side scrolling and figures on one line. The examples are made up:
 
 - **Plain lines:** `tests/email_alert_samples.py`.
