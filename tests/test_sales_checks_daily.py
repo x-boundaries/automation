@@ -453,6 +453,15 @@ class ReasonsTest(ChecksCase):
         entry = self.checked("2026-12-11")["#9101"]
         self.assertEqual((entry["to_put_right"], entry["since"], self.new()), (True, "2026-09-20", (0, 0)))
 
+    def test_a_refund_of_this_week_on_an_order_that_stands_on_the_list_is_new(self):
+        self.refunded_twice(day="2026-09-10", back="2026-09-14")
+        self.checked("2026-12-10")
+        self.assertEqual(self.new(), (0, 0))
+        self.shop.event("#9101", "2026-12-12", product("SKU-A", -1, -10000, "RETURN"))
+        self.books.document("CN", "CN-9101B", "2026-12-12", "#9101", ("SKU-A", -1, -10000, -4000))
+        for day, new in (("2026-12-19", (1, 0)), ("2026-12-20", (0, 0))):
+            self.assertEqual((self.checked(day)["#9101"]["since"], self.new()), ("2026-09-14", new), day)
+
     def test_new_is_what_the_last_good_list_did_not_have(self):
         """A night without a list in between, and an order that was put right and goes wrong again."""
         self.sold("#9110", "2026-09-10", ("SKU-A", 1, 10000, 4000))
