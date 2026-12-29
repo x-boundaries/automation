@@ -60,7 +60,7 @@ Row 1 holds these headings, in any order. Other columns may stand beside them.
 | `set_aside` | **person** | tick box: leave this bill alone. Untick to bring it back. A new file of it that nobody can read still gets a row of its own, and so does a bill with its number but another date, currency or amount. The note of that row says that this one was set aside |
 | `undo` | **person** | tick box: cancel the invoice that the poster made. It works only while `posting` says `POSTED` |
 | `posting`, `posting_note` | workflow | what became of the bill at the poster, and the next step. Empty while `post_approved` is `off` |
-| `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked writes `unticked after <that time> (<row_id>)`: only then can a new tick send the bill again. Never change it |
+| `sent_at` | workflow | when the last approval was sent to the poster (Singapore time). A check that sees `approve` unticked writes `unticked after <that time> (<row_id>)`: only then can a new tick send the bill again. `left to staff`: `posting` says `BY HAND`. Never change it |
 
 The workflows never write into the cells of a person or of the page. All 34 headings must be there, also while nothing is
 handed to the poster.
@@ -151,7 +151,7 @@ empty, and staff key every approved bill. On: every hourly check does this for e
 | `HELD`: the supplier is not set up or not switched on in the poster, or the bill is dated before the supplier's start date | the poster would post it by itself only if that changes. A bill from before the start date never posts | staff key it, as today |
 | `HELD` for another reason | the poster tries it again by itself, for example until accounts name an AutoCount item for the freight | the note says what is missing |
 | `NOT POSTED` | not tried again for this approval | put it right, untick `approve`, wait for the next check, tick again |
-| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED`. A row that is set aside is looked at until the poster has answered | to send it again: untick `approve`, wait until the note changes, tick again |
+| `WITHDRAWN` | the approval was taken back in time, or the poster was faster and the next check says `POSTED`. A row that is set aside is looked at until the poster has answered, and it does not say `SET ASIDE` in an hour in which its files at the poster could not be read | to send it again: untick `approve`, wait until the note changes, tick again |
 | `POSTED` | the invoice is in AutoCount, `posting_note` has its number | nobody; tick `undo` to cancel it |
 | `UNDO ASKED` | the poster cancels the invoice on its next run. That cannot be called back | nobody |
 | `UNDO NOT DONE` | the invoice still stands: `undo` was ticked before the bill was posted, or AutoCount refused the undo | untick `undo`, wait until it says `POSTED`, tick it again |
@@ -173,12 +173,16 @@ Once a file was taken back, its invoice was cancelled, or the row said `BY HAND`
 **nothing is sent until one check has seen `approve` unticked.** The row says so. Untick `approve`, wait until `posting_note`
 changes (the check at :50), then tick again. A bill that was stopped does not go out when only `undo` or `set_aside` is unticked, nor after
 a quick untick and tick of `approve` between two checks. The proof is the mark in `sent_at`, which names the approval that ended: without
-it a bill that was sent once is not sent again, also when the cell was emptied or Google refused to write the row.
+it a bill that was stopped is not sent again, also when the cell was emptied or Google refused to write the row.
 
-**Two cells that a check cannot write again** once someone emptied them or typed over them:
+**When its file in `approved/` was deleted or moved,** the row goes by its own cells. While it says `SENT`, `HELD`, `DRY RUN` or `NOT SENT`,
+nobody stopped the bill, and the next check sends it once more. With any other word beside a filled `sent_at`, it asks for a new tick.
 
-- `BY HAND` in `posting`, when its reason is gone: nothing else remembers that the bill was left to staff. With `approve` still ticked
-  the next check **sends the bill**. Untick `approve` before you touch that cell.
+**Do not empty or type over `posting` and `sent_at`.** The check cannot always write them again:
+
+- `BY HAND` stands in both cells (`left to staff` in `sent_at`), so emptying one of them sends nothing. Once **both** are empty and the reason
+  is gone, nothing remembers that the bill was left to staff: with `approve` still ticked the next check **sends the bill**. The same goes
+  for a stopped bill when both cells are empty and its file was deleted. Untick `approve` first.
 - `unticked after ...` in `sent_at`, when `approve` is ticked again already: the new tick does not count, and the row asks for one more.
 
 **A receipt that is put right** (`WAITS`): a bill that was not sent yet goes out with the next check under the tick it has, when the
@@ -420,11 +424,18 @@ After L5 every approved bill of a supplier already has its file at the poster, a
 minutes. So the other bills go first:
 
 1. Choose the supplier and the one bill.
-2. Untick `approve` on **every other** approved bill of that supplier, **also on one that says `WAITS` or `BY HAND`**: a bill that
-   waits is sent by itself as soon as its receipt is put right. Then wait for the check at :50:
-   - a bill that was sent says `WITHDRAWN`. Wait until the poster's own queue folder has these files too;
-   - a bill that was never sent keeps `WAITS` or `BY HAND`, or says nothing. It never says `WITHDRAWN`: do not wait for that;
-   - in each of them `sent_at` is now empty or starts with `unticked after`: the check has seen it.
+2. Untick `approve` on **every other** approved bill of that supplier that is **not in AutoCount yet**, **also on one that says `WAITS` or
+   `BY HAND`**: a bill that waits is sent by itself as soon as its receipt is put right. Then wait for the check at :50:
+   - a bill that was sent (`SENT`, `HELD`, `DRY RUN`, `NOT POSTED`, or `BY HAND` with a time in `sent_at`) changes to `WITHDRAWN`. Wait until
+     the poster's own queue folder has these files too;
+   - a bill that was never sent keeps `WAITS`, or says nothing. It never says `WITHDRAWN`: do not wait for that;
+   - in each of these `sent_at` is now empty or starts with `unticked after`: the check has seen it;
+   - `BY HAND` with `left to staff` in `sent_at` has no valid file at the poster: there is nothing to wait for. It stays as it is while
+     its reason stands.
+
+   **Leave the bills alone that staff keyed during the trial** (`status` says `IN AUTOCOUNT`). Their files were taken back in the hour the
+   check found the invoice, so the poster leaves them. Such a row keeps `DRY RUN` and the old time in `sent_at` for good, also when `approve`
+   is unticked, so do not wait for a change there. One that staff keyed before its trial answer was read has an empty `posting`.
 3. Look once more at the bills of this supplier that are not in AutoCount yet: only the chosen one has `approve` ticked, and only it says
    `DRY RUN`, `HELD` or `SENT`. Nobody ticks another one until step 5 is done.
 4. Set the supplier to `mode` `post` in the poster.
@@ -470,7 +481,7 @@ that new bills are not found, the other that the rows keep their last result.
 | `SB_STEP_NOT_RUN` | n8n could not run one of its Code steps: none was free within a minute, it took too long or the memory was full. The run stopped there and nothing wrong was written. The next hour does it again. When it goes on, look at the memory of the n8n server and restart n8n |
 | `unexpected_error` | a step failed without a code of its own. A packed AutoCount file that cannot be unpacked at all gives this one, from the step Unpack File: the next export puts it right. The same when n8n could not run the step before it, Name As Packed File: the next hour does it again. Else open the run named in the email |
 | `SB_QUEUE_LIST` | Google Drive gave no complete list of the poster's folders. No row was updated. Look again after an hour |
-| `SB_QUEUE_READ` | a file of the poster's folders could not be read. When Google gave no answer at all, no row was updated in that run. That row waits, or says that its answer could not be read. A tick that goes away is still passed on when only the answer is damaged. When it stays, look at the poster's runs |
+| `SB_QUEUE_READ` | a file of the poster's folders could not be read. When Google gave no answer at all, no row was updated in that run. That row waits, or says that its answer could not be read. A tick that goes away is still passed on when only the answer is damaged. A row that is set aside stays open until its files can be read. When it stays, look at the poster's runs |
 | `SB_QUEUE_SAVE` | a file for the poster could not be saved. The row says `NOT SENT` or `NOT TAKEN BACK`. The next check tries again. See the runs of AP Approvals - Save Queue File |
 | `SB_QUEUE_TWICE` | two files with the same name lie in one of the poster's folders. The row is left alone until one is gone: keep the newest |
 | `SB_AC_FILE_OLD` | the purchase file is older than 3 hours. See the AC2 ARAP Aging task and its `purchase_documents_problem`. Told once, then once a day at 09:00 |
