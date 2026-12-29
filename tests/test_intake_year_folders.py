@@ -114,13 +114,18 @@ def ops_answer(system: str, alert: dict) -> dict:
     return result["output"][0]["json"]
 
 
-def email_rows(system: str, alert: dict) -> list[tuple[str, str]]:
-    """The What / Detail rows a person sees: the alert goes through every step of XB Ops Alert Email that shapes it."""
+def email_parts(system: str, alert: dict) -> tuple[list[tuple[str, str]], list[str], str]:
+    """What a person sees: the What / Detail rows, the Next box and the plain text part.
+
+    The alert goes through every step of XB Ops Alert Email that shapes it.
+    """
     (out,) = senders.run([{"fn": "ops", "request": dict(alert, system=system)}])
     raw = out["out"]["raw"]
     message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
     page = joined(message.get_body(("html",)).get_content())
-    return re.findall(r'<tr valign="top"[^>]*><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>', page)
+    return (re.findall(r'<tr valign="top"[^>]*><td[^>]*>(.*?)</td><td[^>]*>(.*?)</td></tr>', page),
+            re.findall(r"<strong>Next:</strong> (.*?)</div>", page),
+            message.get_body(("plain",)).get_content())
 
 
 class WhichFolderTests(unittest.TestCase):
@@ -245,11 +250,11 @@ class WaitingTests(unittest.TestCase):
 
     def test_the_alert_says_what_to_do_and_the_shared_sender_accepts_it(self) -> None:
         # Whichever level is missing first, the alert names the whole path, so every missing folder is made in one go.
-        whole = "make every folder of this path that is not there yet, inside the parent folder, with exactly these names: 2026/Bills"
+        whole = "Next: Make every folder of this path that is not there yet, inside the parent folder, with exactly these names: 2026/Bills"
         cases = {("FOLDER_MISSING", "2026"): whole, ("FOLDER_MISSING", "2026/Bills"): whole,
-                 ("FOLDER_TWICE", "2026"): "keep one folder and rename the other",
+                 ("FOLDER_TWICE", "2026"): "Next: Keep one folder and rename the other",
                  ("FOLDER_READ_ONLY", "2026/Bills"): "Editor access to this folder in the parent folder: 2026/Bills",
-                 ("PARENT_NOT_OPEN", ""): "share the parent folder"}
+                 ("PARENT_NOT_OPEN", ""): "Next: Share the parent folder"}
         for intake in INTAKES:
             with self.subTest(intake.system):
                 for (problem, place), words in cases.items():
@@ -271,10 +276,27 @@ class WaitingTests(unittest.TestCase):
                 plan = intake.plan("2027-01-15", path)
                 for problem in ("FOLDER_MISSING", "FOLDER_TWICE", "FOLDER_READ_ONLY"):
                     with self.subTest(intake.system, name=name, problem=problem):
-                        rows = email_rows(intake.system, self.alert(intake, problem, name, plan=plan)["output"][0]["json"]["alert"])
-                        self.assertEqual(["What to do", "Details"], [what for what, _ in rows])
-                        self.assertTrue(rows[0][1].endswith(": " + name), rows[0][1])
-                        self.assertTrue(rows[1][1].startswith("Bill month 2027-01. "), rows[1][1])
+                        rows, (todo,), text = email_parts(
+                            intake.system, self.alert(intake, problem, name, plan=plan)["output"][0]["json"]["alert"])
+                        self.assertTrue(todo.endswith(": " + name), todo)
+                        self.assertEqual(["Details"], [what for what, _ in rows])
+                        self.assertTrue(rows[0][1].startswith("Bill month 2027-01. "), rows[0][1])
+                        self.assertIn(": " + name + "\n\nBill month 2027-01. ", text.replace("\r\n", "\n"))
+
+    def test_the_email_asks_for_one_thing_only(self) -> None:
+        # Without a "Next:" line of its own, the shared sender adds "Forward this email to Claude" beside what to do.
+        wanted = {"FOLDER_MISSING": "Make every folder", "FOLDER_TWICE": "Keep one folder and rename the other",
+                  "FOLDER_READ_ONLY": "Give the Google account", "PARENT_NOT_OPEN": "Share the parent folder"}
+        for intake in INTAKES:
+            for problem, start in wanted.items():
+                with self.subTest(intake.system, problem=problem):
+                    rows, (todo,), text = email_parts(
+                        intake.system, self.alert(intake, problem, "2026")["output"][0]["json"]["alert"])
+                    self.assertTrue(todo.startswith(start), todo)
+                    self.assertEqual(1, text.count("Next: " + start), text)
+                    seen = " ".join([todo, text] + [cell for row in rows for cell in row])
+                    self.assertNotIn("Forward this email to Claude", seen)
+                    self.assertNotIn("What to do", seen)
 
     def test_bills_waiting_for_one_folder_share_one_alert_key(self) -> None:
         for intake in INTAKES:
