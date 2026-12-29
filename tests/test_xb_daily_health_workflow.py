@@ -2244,10 +2244,12 @@ class SalesChecksEmailTests(unittest.TestCase):
             {"code": "shopify_rights_differ", "exit": 1, "list_of": "2026-11-18"},
         "Shopify did not answer; the last good list stays": {"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-18"},
         "Shopify's answer was not whole, so it was not used; the last good list stays": {"code": "shopify_cut_short", "exit": 1, "list_of": "2026-11-18"},
-        "Shopify did not answer; the Performance Hub has no list, so it shows AutoCount's own Shopify sales": {"code": "shopify_not_reached", "exit": 1, "list_of": None},
+        "Shopify did not answer; the Performance Hub has no list, so it shows AutoCount's own Shopify sales": {"code": "shopify_not_reached", "exit": 1, "list_of": None, "no_list_since": "2026-11-17"},
+        "The Performance Hub has had no list for more than 3 days, so it shows AutoCount's own Shopify sales; Shopify did not answer":
+            {"code": "shopify_not_reached", "exit": 1, "list_of": None, "no_list_since": "2026-11-12"},
         "The last good list is 5 days old, so the Performance Hub shows AutoCount's own Shopify sales; Shopify did not answer":
             {"code": "shopify_not_reached", "exit": 1, "list_of": "2026-11-14"},
-        "2 Shopify order(s) of the last 7 days differ from AutoCount and the check does not know why": {"new_not_explained": 2, "not_explained": 2},
+        "2 new Shopify order(s) differ from AutoCount and the check does not know why": {"new_not_explained": 2, "not_explained": 2},
         "The last good list is 4 days old, so the Performance Hub shows AutoCount's own Shopify sales": {"list_of": "2026-11-15"},
         "No new run for 26 h (last 18 Nov 05:45)": {"finished_at": "2026-11-18T05:45:00+08:00"},
         "No new run for 2 days (last 17 Nov 05:45)": {"finished_at": "2026-11-17T05:45:00+08:00"},

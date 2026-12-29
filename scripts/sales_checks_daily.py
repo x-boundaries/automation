@@ -13,7 +13,8 @@ What always holds:
 - The key can only read orders. With any other right, or one missing, the job stops before it reads an order. Its question
   names no buyer field.
 - The list is made new every night from what AutoCount says that night. It remembers no earlier correction, so an order
-  that somebody puts right in AutoCount leaves the list by itself and is never corrected twice.
+  that somebody puts right in AutoCount leaves the list by itself and is never corrected twice. From the last good list it
+  takes only since when an order stands on it.
 - Shopify's figure is the amount less GST of the product lines and the refund adjustments, on the day in Singapore on which
   each happened. Shipping, gift cards and test orders are left out.
 - A line type the job does not know, a cut answer or a missing page stops it. The list of the night before stays.
@@ -57,7 +58,7 @@ KEY_STORE = "ai-agent-toolkit/env/"  # where `toolkit env` keeps a key in Window
 ROUNDING = 10  # cents. An order that is less than this off on every day is rounding
 MOST_ROUNDING = 100  # cents in one month, all orders together
 YOUNG_DAYS = 2  # so long an order or a refund may take to reach AutoCount
-NEW_DAYS = 7  # so long the health check calls a difference new
+NEW_DAYS = 7  # so long an order counts as new: after it came on the list or went wrong on it, and after its own last day
 MOST_ASKED_BY_NAME = 20  # orders AutoCount has and Shopify's list lacks. More than that and the list was not whole
 
 # Why an order is on the list, the largest cause first: a month's amounts stand under an order's first reason.
@@ -410,8 +411,9 @@ class AutoCountSales:
                     on_no_item[(date.fromisoformat(row["doc_date"]), row["doc_type"], row["doc_no"])] += Decimal(row["net_subtotal"])
         self.adjusted = {order for order, amount in adjusted.items() if amount}
         for place, document in enumerate(self.documents):
-            net = outputs.to_cents(on_no_item.pop((document.day, document.type, document.number), 0))
-            if net:
+            net = on_no_item.pop((document.day, document.type, document.number), None)
+            if net is not None:  # also when its amounts cancel out: one of them can be changed later
+                net = outputs.to_cents(net)
                 self.documents[place] = replace(document, lines=(*document.lines, (NO_ITEM, 0, net, 0)))
         if any(day >= self.first_day for day, _, _ in on_no_item):
             raise ValueError  # money of a document that the order lines do not have
@@ -473,10 +475,10 @@ class Comparison:
 
     def _without_a_number(self, document):
         """Shopify's side of it stands under its own order, so this one is left out: together they would count twice. None when it sells nothing."""
-        sold = {key: figures for key, figures in self._in_autocount([document]).items() if any(figures[:2])}
-        if not sold:
+        has = self._in_autocount([document])
+        if not any(any(figures[:2]) for figures in has.values()):
             return None
-        lines = [(day, code, -units, -net, -cost) for (day, code), (units, net, cost) in sorted(sold.items())]
+        lines = [(day, code, -units, -net, -cost) for (day, code), (units, net, cost) in sorted(has.items()) if units or net or code == NO_ITEM]
         return Difference("", document.number, [NO_NUMBER], True, self._in_the_order_lines([document]), (0, 0), lines, document.day)
 
     def _compare(self, number, documents):
@@ -497,11 +499,12 @@ class Comparison:
         lines = []
         for day, code in sorted({*ours, *theirs}):
             (had, had_net, _), (has, net) = ours.get((day, code), (0, 0, 0)), theirs.get((day, code), (0, 0))
-            if has != had or net != had_net:
+            # Money on no item keeps its line also when it cancels out: it tells the Hub that a later change of it cannot be seen in the order lines.
+            if has != had or net != had_net or code == NO_ITEM:
                 lines.append((day, code, has - had, net - had_net, self._cost(code, documents, has - had)))
         off = sum(per_day.values())
         adds_up = abs(off) < ROUNDING
-        why = self._why(order, documents, lines, any(change > 0 for change in units.values()), ON_NO_ITEM if on_no_item and adds_up else OTHER_DAY if adds_up and not items_differ else NOT_EXPLAINED)
+        why = self._why(order, documents, [line for line in lines if any(line[2:4])], any(change > 0 for change in units.values()), ON_NO_ITEM if on_no_item and adds_up else OTHER_DAY if adds_up and not items_differ else NOT_EXPLAINED)
         wrong = why != [NOT_YET] and (items_differ or not adds_up)
         days = [thing.day for thing in (*documents, *(order.lines if order else ())) if thing.day <= self._books.checked_to]
         return Difference(number, "", why, wrong, self._in_the_order_lines(documents), _sum(theirs), lines, max(days))
@@ -589,12 +592,18 @@ def _sum(side):
 # The list
 
 
+def how_wrong(to_put_right, why):
+    """0: nothing to do, 1: to put right, 2: and nobody knows why."""
+    return bool(to_put_right) + (NOT_EXPLAINED in why)
+
+
 class DifferencesList:
     """The file the Hub reads, as bytes."""
 
     BASIS = ("Shopify's own net sale less AutoCount's, without GST and shipping, in cents. day counts from data_from. AutoCount's figure of an order holds "
              "until checked_to. cost is AutoCount's; null when it never sold the item. Add every line of an order, or none. "
-             "item_code null takes off money that AutoCount has on no item, which sales_item_days has under unallocated.")
+             "item_code null takes off money that AutoCount has on no item, which sales_item_days has under unallocated; also 0, when it cancels out. "
+             "since is the night on which the order came on the list or went wrong on it; on the first list its own last day.")
 
     def __init__(self, data):
         self.data, self.raw = data, weekly._json(data)
@@ -602,18 +611,26 @@ class DifferencesList:
             raise ValueError
         self.list_of = date.fromisoformat(self.raw["autocount_as_of"][:10])
         self.orders, self.counts = self.raw["orders"], self.raw["counts"]
+        self._stood = {(order["order"], order["document"]): (how_wrong(order["to_put_right"], order["why"]), date.fromisoformat(order["since"])) for order in self.orders}
+
+    def since(self, difference, tonight):
+        """Since when the order stands on the list as it does tonight. One that was not on this list, or that got worse, counts from tonight."""
+        wrong, since = self._stood.get((difference.order, difference.document), (-1, None))
+        return since if wrong >= how_wrong(difference.to_put_right, difference.why) else tonight
 
     @classmethod
-    def make(cls, books, orders, now):
+    def make(cls, books, orders, now, last=None):
+        """`last` is the last good list. Only the day on which an order came on the list is taken from it, never an amount."""
         comparison = Comparison(books, orders)
         found, months = comparison.differences, cls._months(books, orders, comparison)
-        new = {id(d) for d in found if (books.read_on - d.last_day).days <= NEW_DAYS}
+        since = {id(d): last.since(d, books.read_on) if last else d.last_day for d in found}
+        new = {id(d) for d in found if (books.read_on - max(since[id(d)], d.last_day)).days <= NEW_DAYS}
         right, unexplained = [d for d in found if d.to_put_right], [d for d in found if NOT_EXPLAINED in d.why]
         raw = {
             "schema": LIST_SCHEMA, "made_at": now.isoformat(timespec="seconds"), "autocount_as_of": books.read_at.isoformat(),
             "data_from": str(books.first_day), "checked_to": str(books.checked_to), "basis": cls.BASIS,
             "line_fields": ["day", "item_code", "units", "net_sale", "cost"],
-            "orders": [d.as_written(books.first_day) for d in found], "months": months,
+            "orders": [{**d.as_written(books.first_day), "since": str(since[id(d)])} for d in found], "months": months,
             "counts": {
                 "orders_compared": len(orders), "to_put_right": len(right), "new_to_put_right": sum(id(d) in new for d in right),
                 "not_explained": len(unexplained), "new_not_explained": sum(id(d) in new for d in unexplained),
@@ -710,13 +727,14 @@ class SalesChecks:
         self._settings, self._now, self._read_key, self._transport = settings, now, read_key, transport
         self._file = ListFile(settings)
 
-    def make(self, not_before=None):
+    def make(self, last=None):
+        """Tonight's list. `last` is the last good one, if there is one."""
         books = AutoCountSales(self._settings, self._now)
-        if not_before and books.read_on < not_before:
+        if last and books.read_on < last.list_of:
             raise JobError("autocount_old")
         wanted = {document.order for document in books.documents if document.order}
         orders = ShopifyOrders(self._settings, self._read_key, self._transport).read(books.first_day, wanted)
-        return DifferencesList.make(books, orders, self._now)
+        return DifferencesList.make(books, orders, self._now, last)
 
     def trial(self, folder):
         if folder.resolve() == self._settings.list_file.parent.resolve() or in_a_clone(folder):
@@ -730,7 +748,7 @@ class SalesChecks:
         code, where, last = "done", "", None
         try:
             last = self._file.last()
-            made = self.make(last and last.list_of)
+            made = self.make(last)
             self._file.keep(made)
             last = made
         except JobError as error:
@@ -748,11 +766,19 @@ class SalesChecks:
         self._write_status(code, shown)
         return code, where, shown
 
+    def _no_list_since(self):
+        """The Hub has no list tonight. The day of the last one it had, as the status of the run before says; when it says neither, today."""
+        try:
+            before = json.loads((self._settings.work_folder / STATUS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            before = None
+        return (before["list_of"] or before["no_list_since"]) if health.SalesChecksRules().valid(before) else str(self._now.date())
+
     def _write_status(self, code, shown):
         counts = shown.counts if shown else {}
         weekly._write_json(self._settings.work_folder / STATUS_FILE, {
             "schema": STATUS_SCHEMA, "finished_at": self._now.strftime("%Y-%m-%dT%H:%M:%S+08:00"), "code": code, "exit": CODES[code][0],
-            "list_of": shown and str(shown.list_of), "orders": len(shown.orders) if shown else 0,
+            "list_of": shown and str(shown.list_of), "no_list_since": None if shown else self._no_list_since(), "orders": len(shown.orders) if shown else 0,
             **{name: counts.get(name, 0) for name in ("to_put_right", "new_to_put_right", "not_explained", "new_not_explained", "lines_without_cost")}})
 
 

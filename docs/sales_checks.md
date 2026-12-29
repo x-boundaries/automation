@@ -10,7 +10,7 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 | **Reads** | Shopify's order records, with a key that can only read orders; AutoCount's nightly files `latest_manifest.json`, `sales_order_lines.json.gz` and `sales_lines_<YYYY-MM>.csv` |
 | **Writes** | `shopify_differences.json` in the finance folder; its own copy and `last_run_status.json` in its private work folder |
 | **Never** | Writes to Shopify or AutoCount, sends an email, or reads a buyer's name, phone, email or address |
-| **Who is told** | The [daily health check](daily_health_check.md#sales-checks): a failed run, an order nobody can explain, and how many new orders there are to put right |
+| **Who is told** | The [daily health check](daily_health_check.md#sales-checks): a failed run, an order nobody can explain, how many new orders there are to put right, and when the Performance Hub has had no good list for more than three days |
 
 ## What it compares
 
@@ -21,7 +21,7 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 - **An item without a code in Shopify** takes the only AutoCount item of the same order and day with the same units.
 - **Cost:** AutoCount's cost of the item on the same order, else its newest cost on any order that is not from a marketplace, else none (`null`). The list counts the lines without a cost.
 
-**Nothing is corrected twice.** The list is made new every night and remembers nothing. When finance puts an order right in AutoCount, or the order sync is changed, the order leaves the list or its lines change that same night. Each order carries AutoCount's own total, so a reader that still has last night's list can see that AutoCount has changed since, and leave that order alone.
+**Nothing is corrected twice.** The list is made new every night and remembers no correction: from the last good list it takes only since when an order stands on it. When finance puts an order right in AutoCount, or the order sync is changed, the order leaves the list or its lines change that same night. Each order carries AutoCount's own total, so a reader that still has last night's list can see that AutoCount has changed since, and leave that order alone.
 
 ## Why an order is on the list
 
@@ -41,6 +41,14 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 | `not_explained` | None of these | Look at the order; tell Claude |
 
 An order can have several reasons, the largest cause first. The amounts never depend on the reason. `to_put_right` is false when the order adds up in the end or is too new to judge.
+
+**New orders.** The health email points only at orders that are new. An order is new for seven days:
+
+- after the night on which it came on the list, however old the order is, for example when somebody changes or removes an invoice of last month;
+- after the night on which it went wrong on the list: before that it added up, or its reason was known;
+- after its own last sale, refund or document.
+
+An order that is put right in part is not new again. The first list has nothing to compare with, so there only the order's own last day counts. The same holds for a trial, and for the night after the job's own copy of the list was damaged.
 
 ## In the Performance Hub
 
@@ -86,7 +94,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `run_in_progress` | 1 | Another run is still busy |
 | `work_folder_error` | 1 | The work folder cannot be read or written |
 
-**When a run fails, the last good list stays.** Every run also puts it back when the copy in the finance folder is damaged or gone. A copy that was cut short cannot be read as a list. When the list in the finance folder is more than three days old, the health check says FAIL.
+**When a run fails, the last good list stays.** Every run also puts it back when the copy in the finance folder is damaged or gone. A copy that was cut short cannot be read as a list. When the list in the finance folder is more than three days old, or there has been none for more than three days, the health check says FAIL.
 
 ## The list
 
@@ -96,7 +104,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
 {"schema": "xb.shopify_differences.v1", "made_at": "2026-12-01T05:45:00", "autocount_as_of": "2026-12-01T02:40:11",
  "data_from": "2026-10-01", "checked_to": "2026-11-30", "basis": "...",
  "line_fields": ["day", "item_code", "units", "net_sale", "cost"],
- "orders": [{"order": "#<number>", "document": "", "why": ["refund_twice"], "to_put_right": true,
+ "orders": [{"order": "#<number>", "document": "", "why": ["refund_twice"], "to_put_right": true, "since": "2026-11-15",
              "autocount": [1, 5000], "autocount_documents": 2, "autocount_lines": [[40, "ZP001", 1, 5000]], "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
  "months": {"2026-11": {"autocount": 5000, "shopify": 10000, "rounding_left": 0, "reasons": {"refund_twice": 5000}}},
  "counts": {"orders_compared": 1, "to_put_right": 1, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0,
@@ -110,17 +118,18 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `orders[].autocount`, `autocount_documents` | Units and net sale of the order's items in `sales_order_lines.json.gz`, and the number of its documents there, up to `checked_to` |
 | `orders[].autocount_lines` | The same units and net sale for each day and item: `[day, item code, units, net sale]` |
 | `orders[].shopify` | Units and net sale of the whole order in Shopify, up to `checked_to` |
+| `orders[].since` | The night on which the order came on the list, or went wrong on it ([new orders](#why-an-order-is-on-the-list)). On the first list the order's own last day. With `why`, `lines` and `to_put_right` this is what an email to staff about a new exchange without an invoice needs: which order, which item, how many, and since when |
 | `orders[].lines` | What to **add** to AutoCount: `day` counts from `data_from`; units, net sale and cost in cents are signed. `cost` is `null` when AutoCount never sold the item. `item_code` is empty when Shopify has none. It is `null` on a line that takes off money AutoCount has on no item, see below |
 | `months` | Both totals of each month and the way between them. An order's amount stands under its first reason |
-| `counts.new_...` | Orders whose last sale, refund or document is not older than seven days |
+| `counts.new_...` | [New orders](#why-an-order-is-on-the-list): `since`, or the last sale, refund or document, is not older than seven days |
 
 **For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. With AutoCount files of another night (`autocount_as_of`), use an order only when AutoCount's sale of it on each day and item, and its number of documents, up to `checked_to`, are still the ones in `autocount_lines` and `autocount_documents`, and it has no line on no item: the orders file does not have that money, so a change of it cannot be seen. Never add the lines beside a document of a day after `checked_to`. Add all lines of an order or none.
 
-**Money on no item:** a correction can be a document with only an adjustment line, or a credit note without an item. AutoCount's per-item file then has the money under `unallocated`, by month and without a day. The list counts it on its order and takes it off with an `item_code` of `null`, so the order is not corrected twice. A reader that shows part of a month, and so leaves `unallocated` out, leaves these lines out as well.
+**Money on no item:** a correction can be a document with only an adjustment line, or a credit note without an item. AutoCount's per-item file then has the money under `unallocated`, by month and without a day. The list counts it on its order and takes it off with an `item_code` of `null`, so the order is not corrected twice. The line is there also with an amount of 0, when such documents cancel out on one day: it adds nothing, but a reader with AutoCount files of another night has to leave that order alone. An order is never on the list for such a line alone. A reader that shows part of a month, and so leaves `unallocated` out, leaves these lines out as well.
 
 ## Status file
 
-`last_run_status.json` in the work folder has codes, days and counts only: `schema` (`xb.sales_checks.status.v1`), `finished_at`, `code`, `exit`, `list_of` (the day of AutoCount's files behind the list the Hub can read now; `null` when it has none), `orders`, `to_put_right`, `new_to_put_right`, `not_explained`, `new_not_explained`, `lines_without_cost`. The counts are those of that list too, also after a failed run.
+`last_run_status.json` in the work folder has codes, days and counts only: `schema` (`xb.sales_checks.status.v1`), `finished_at`, `code`, `exit`, `list_of` (the day of AutoCount's files behind the list the Hub can read now; `null` when it has none), `no_list_since` (when it has none: the day of the last list it had, or of the first run; else `null`), `orders`, `to_put_right`, `new_to_put_right`, `not_explained`, `new_not_explained`, `lines_without_cost`. The counts are those of that list too, also after a failed run.
 
 ## Live steps
 
