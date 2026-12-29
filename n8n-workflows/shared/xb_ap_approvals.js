@@ -324,9 +324,9 @@ const apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 360
 // (apNoticeProblem). So the columns, status words and wording are fixed, an invoice number shows its last 3
 // characters only, and no amount or free text can pass: the amounts are on the approval page and in the Sheet.
 // facts: { kind: 'AP_APPROVE' or 'AP_POSTED', day: 'YYYY-MM-DD' (Singapore), time: 'HH:MM', page: '' or the
-//   approval page link, counts: { WAITING } or { WAITING, NO_SUPPLIER } (NO_SUPPLIER at least 1: with none, the
+//   approval page link, counts: { WAITING } with BY_HAND and NO_SUPPLIER only when they are at least 1 (with neither, the
 //   notice is exactly the v1 one) or { POSTED, HELD, NOT_POSTED, CANCELLED, DRY_RUN },
-//   entries: up to 20 of { supplier, invoice, dated, state, detail } (AP_APPROVE: NO_SUPPLIER rows first) }
+//   entries: [{ supplier, invoice, dated, state, detail }] (AP_APPROVE: NO_SUPPLIER rows first), cut to what a table shows }
 //   supplier  a name matching AP_NOTICE_NAME_RE, or 'Unknown supplier'
 //   invoice   '...' and the last 1-3 letters or digits of the invoice number, or 'no number'
 //   dated     the invoice date day-first ('5 Nov 2026', apDayFirst), or 'unknown'
@@ -334,8 +334,8 @@ const apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 360
 //             the row's note was edited by hand; DRY_RUN: 'post' or 'hold'; NO_SUPPLIER: 'no_mapping',
 //             'creditor_missing' or '' (note edited by hand); otherwise ''
 // A NO_SUPPLIER row shows the CHECK badge (the badge words are one closed set for every notice) with a grey line
-// that starts "No matching supplier".
-const AP_NOTICE_MAX_ENTRIES = 20;
+// that starts "No matching supplier". BY_HAND is a waiting row that Add Row marked "Do not approve": it stands in a
+// table of its own, so nobody reads it as one to approve.
 const AP_NOTICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;
 // A claude.ai page with a path of at most 80 characters, so the Next line (at most 200) always has room for it.
 const AP_NOTICE_PAGE_RE = /^https:\/\/claude\.ai\/[A-Za-z0-9\/._-]{1,80}$/;
@@ -348,6 +348,7 @@ const AP_NOTICE_SEE_NOTE = 'see the note in the Sheet';
 const AP_NOTICE_STATES = {
   WAITING: { word: 'WAITING', tone: 'none' },
   NO_SUPPLIER: { word: 'CHECK', tone: 'none' },
+  BY_HAND: { word: 'By hand', tone: 'warn' },
   POSTED: { word: 'Posted', tone: 'pos' },
   HELD: { word: 'Held', tone: 'warn' },
   NOT_POSTED: { word: 'Not posted', tone: 'neg' },
@@ -355,7 +356,28 @@ const AP_NOTICE_STATES = {
   DRY_RUN: { word: 'Dry run', tone: 'muted' },
 };
 const AP_NOTICE_POSTED_STATES = ['POSTED', 'HELD', 'NOT_POSTED', 'CANCELLED', 'DRY_RUN'];
-const AP_NOTICE_APPROVE_STATES = ['WAITING', 'NO_SUPPLIER'];
+// The tables of each notice, in order: which states a table holds and how many rows it lists. An empty table is left out.
+// The two of AP_APPROVE together stay within the 40 lines of the text-only fallback.
+const AP_NOTICE_TABLES = {
+  AP_APPROVE: [{ heading: '', states: ['WAITING', 'NO_SUPPLIER'], badge: true, max: 20 },
+    { heading: 'Do not approve', states: ['BY_HAND'], badge: false, max: 10,
+      intro: 'Do not tick these: the invoice number is too long for AutoCount. Ask accounts to key them into AutoCount by hand,'
+        + ' then ask the automation owner to drop the rows.' }],
+  AP_POSTED: [{ heading: '', states: AP_NOTICE_POSTED_STATES, badge: false, max: 20 }],
+};
+// What a held row says when trying again changes nothing, or only tonight. The first code that the row has counts, in the
+// order of Sync's notes (fromResult in Decide Changes). Any other hold is checked again on every run.
+const AP_NOTICE_HELD_SUBS = [
+  ['invoice_no_too_long', 'Accounts key it into AutoCount by hand'],
+  ['supplier_invoice_no_used_by_cancelled', 'Accounts key it by hand, with a suffix on the number such as -R1'],
+  // After a refused AutoCount login the poster makes no login until its night run (#117 decision D1).
+  ['ac2_login_refused', 'Tried again tonight by itself, no action needed'],
+];
+const apNoticeHeldSub = (codes) => AP_NOTICE_HELD_SUBS.find(([code]) => codes.split(',').includes(code));
+// The poster's codes as the notice shows them: a list that is too long is cut to the code that decides what to do, or to none.
+function apNoticeCodes(codes) {
+  return codes.length <= AP_NOTICE_MAX_CODES ? codes : (apNoticeHeldSub(codes) || [''])[0];
+}
 const AP_NOTICE_NO_SUPPLIER_SUB = {
   no_mapping: 'No matching supplier: add a supplier-table row on the approval page',
   creditor_missing: 'No matching supplier: the creditor is not in AutoCount yet (ask accounts)',
@@ -378,15 +400,12 @@ function apNoticeRow(entry) {
   const reason = entry.detail === '' ? AP_NOTICE_SEE_NOTE : entry.detail;
   let sub = '';
   if (entry.state === 'POSTED' && entry.detail !== '') sub = 'AutoCount ' + entry.detail;
-  // A guard hold is checked again on every run; after a refused AutoCount login (ac2_login_refused) the poster
-  // makes no login until its night run (#117 decision D1), so that line says tonight. Neither needs staff.
-  if (entry.state === 'HELD') sub = (entry.detail.split(',').includes('ac2_login_refused')
-    ? 'Tried again tonight by itself, no action needed (' : 'Tried again by itself (') + reason + ')';
+  if (entry.state === 'HELD') sub = (apNoticeHeldSub(entry.detail) || ['', 'Tried again by itself'])[1] + ' (' + reason + ')';
   if (entry.state === 'NOT_POSTED') sub = 'Fix the cause, clear Approve and tick it again (' + reason + ')';
   if (entry.state === 'DRY_RUN') sub = 'Would ' + entry.detail;
   if (entry.state === 'NO_SUPPLIER') sub = AP_NOTICE_NO_SUPPLIER_SUB[entry.detail];
   if (sub !== '') row.sub = sub;
-  if (!AP_NOTICE_APPROVE_STATES.includes(entry.state)) row.tones = ['none', 'none', 'none', state.tone];
+  if (state.tone !== 'none') row.tones = ['none', 'none', 'none', state.tone];
   return row;
 }
 // One request for XB Accounts Notice Email: { kind, ref, short, lines, report }. `lines` is the text-only
@@ -395,37 +414,50 @@ function apNoticeRequest(facts) {
   const approve = facts.kind === 'AP_APPROVE';
   const c = facts.counts;
   const none = approve && c.NO_SUPPLIER > 0 ? c.NO_SUPPLIER : 0;
-  const total = approve ? c.WAITING + none : AP_NOTICE_POSTED_STATES.reduce((sum, state) => sum + c[state], 0);
-  const short = approve ? c.WAITING + ' waiting' + (none ? ', ' + none + ' no supplier' : '') : c.POSTED + ' posted, '
+  const byHand = approve && c.BY_HAND > 0 ? c.BY_HAND : 0;
+  const onlyByHand = byHand > 0 && c.WAITING + none === 0;
+  const short = approve ? c.WAITING + ' waiting' + (byHand ? ', ' + byHand + ' to key by hand' : '')
+    + (none ? ', ' + none + ' no supplier' : '') : c.POSTED + ' posted, '
     + c.HELD + ' held, ' + c.NOT_POSTED + ' not posted, ' + c.CANCELLED + ' cancelled, ' + c.DRY_RUN + ' dry run';
-  const rows = facts.entries.map(apNoticeRow);
-  const more = total > AP_NOTICE_MAX_ENTRIES ? 'And ' + (total - AP_NOTICE_MAX_ENTRIES) + ' more' : '';
+  const invoices = (n) => n + (n === 1 ? ' invoice' : ' invoices');
+  const tables = [];
+  for (const { heading, intro, states, badge, max } of AP_NOTICE_TABLES[facts.kind]) {
+    const total = states.reduce((sum, state) => sum + (c[state] || 0), 0);
+    if (total === 0) continue;
+    const rows = facts.entries.filter((entry) => states.includes(entry.state)).slice(0, max).map(apNoticeRow);
+    tables.push({ rows, more: total > max ? 'And ' + (total - max) + ' more' : '', heading, intro, badge });
+  }
   const where = facts.page !== '' ? 'on the approval page or in the "AP approvals" Sheet: ' + facts.page
     : 'in the "AP approvals" Sheet (Google Drive, Shared with me).';
   const weekday = AP_WEEKDAYS[new Date(facts.day + 'T00:00:00Z').getUTCDay()];
   const report = {
-    title: !approve ? 'Invoice posting, last 24 hours' : none ? c.WAITING + ' to approve, ' + none + ' with no matching supplier'
-      : total + (total === 1 ? ' invoice' : ' invoices') + ' to approve',
+    title: !approve ? 'Invoice posting, last 24 hours' : onlyByHand ? invoices(byHand) + ' to key by hand'
+      : !none && !byHand ? invoices(c.WAITING) + ' to approve' : c.WAITING + ' to approve'
+        + (byHand ? ', ' + byHand + ' to key by hand' : '') + (none ? ', ' + none + ' with no matching supplier' : ''),
     status: approve || c.POSTED + c.HELD + c.NOT_POSTED > 0 ? 'TO DO' : 'INFO',
     period: weekday + ' ' + apDayFirst(facts.day) + ', ' + facts.time + ' SGT',
     headline: !approve ? 'In the last 24 hours: ' + short + '.'
-      : 'Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.' + (none
-        ? ' A bill with no matching supplier needs a supplier-table row and its creditor in AutoCount first.' : ''),
+      : onlyByHand ? 'The automation cannot post these into AutoCount. Totals and PDFs are in the Sheet.'
+        : 'Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.' + (none
+          ? ' A bill with no matching supplier needs a supplier-table row and its creditor in AutoCount first.' : ''),
     kpis: [],
-    sections: [{
-      heading: '',
+    sections: tables.map(({ rows, more, heading, intro, badge }) => ({
+      heading,
+      ...(intro ? { intro } : {}),
       kind: 'table',
       columns: [{ label: 'Supplier', align: 'left' }, { label: 'Invoice', align: 'left' }, { label: 'Dated', align: 'left' },
-        approve ? { label: 'Status', align: 'left', badge: true } : { label: 'Status', align: 'left' }],
+        badge ? { label: 'Status', align: 'left', badge } : { label: 'Status', align: 'left' }],
       rows: more === '' ? rows : [...rows, { cells: [more, '', '', ''], style: 'muted' }],
-    }],
+    })),
     notes: [],
-    next: approve ? 'Tick Approve ' + where : 'Check posted invoices in AutoCount. Notes are ' + where,
+    next: !approve ? 'Check posted invoices in AutoCount. Notes are ' + where
+      : onlyByHand ? 'Key them into AutoCount by hand. They are ' + where
+        : byHand ? 'Tick Approve on the WAITING rows only, ' + where : 'Tick Approve ' + where,
   };
   const lines = [report.title + ' (' + report.status + ', ' + report.period + ')', report.headline,
     'Supplier | Invoice | Dated | Status',
-    ...rows.map((row) => '- ' + row.cells.join(' | ') + (row.sub ? ': ' + row.sub : '')),
-    ...(more === '' ? [] : [more + '.']),
+    ...tables.flatMap(({ rows, more, heading, intro }) => [...(heading ? [heading] : []), ...(intro ? [intro] : []),
+      ...rows.map((row) => '- ' + row.cells.join(' | ') + (row.sub ? ': ' + row.sub : '')), ...(more === '' ? [] : [more + '.'])]),
     'Next: ' + report.next];
   return { kind: facts.kind, ref: (approve ? 'apapprove:' : 'apposted:') + facts.day, short, lines, report };
 }
@@ -437,9 +469,9 @@ function apNoticeFacts(request) {
   if (!ref || apDayFirst(ref[1]) === 'unknown') return { problem: 'NOTICE_REF' };
   let counts;
   if (approve) {
-    const m = /^(\d{1,4}) waiting(?:, ([1-9]\d{0,3}) no supplier)?$/.exec(request.short);
+    const m = /^(\d{1,4}) waiting(?:, ([1-9]\d{0,3}) to key by hand)?(?:, ([1-9]\d{0,3}) no supplier)?$/.exec(request.short);
     if (!m) return { problem: 'NOTICE_SHORT' };
-    counts = m[2] ? { WAITING: Number(m[1]), NO_SUPPLIER: Number(m[2]) } : { WAITING: Number(m[1]) };
+    counts = { WAITING: Number(m[1]), ...(m[2] ? { BY_HAND: Number(m[2]) } : {}), ...(m[3] ? { NO_SUPPLIER: Number(m[3]) } : {}) };
   } else {
     const m = /^(\d{1,4}) posted, (\d{1,4}) held, (\d{1,4}) not posted, (\d{1,4}) cancelled, (\d{1,4}) dry run$/
       .exec(request.short);
@@ -454,13 +486,15 @@ function apNoticeFacts(request) {
   if (!time) return { problem: 'NOTICE_REPORT_VALUE' };
   const page = /: (https:\/\/claude\.ai\/[A-Za-z0-9\/._-]{1,80})$/.exec(typeof report.next === 'string' ? report.next : '');
   const entries = [];
-  for (const row of report.sections[0].rows.slice(0, AP_NOTICE_MAX_ENTRIES)) {
+  const tables = AP_NOTICE_TABLES[request.kind];
+  const states = tables.flatMap((table) => table.states);
+  // Every row but the muted "And <n> more" ones, which have no status word: the rebuild checks those, and which table a row is in.
+  const listedRows = report.sections.flatMap((section) => section.rows).filter((row) => !(row.style === 'muted' && row.cells[3] === ''));
+  for (const row of listedRows) {
     const [supplier, invoice, dated, word] = row.cells;
     // CHECK is NO_SUPPLIER: the only state with that word.
     const state = Object.keys(AP_NOTICE_STATES).find((name) => AP_NOTICE_STATES[name].word === word);
-    // The muted "And <n> more" row has no status word: it is not an entry, and the rebuild checks it.
-    if (!state && row.style === 'muted') break;
-    if (!state || AP_NOTICE_APPROVE_STATES.includes(state) !== approve) return { problem: 'NOTICE_REPORT_VALUE' };
+    if (!state || !states.includes(state)) return { problem: 'NOTICE_REPORT_VALUE' };
     const date = /^(\d{1,2}) ([A-Z][a-z]{2}) (20\d{2})$/.exec(dated);
     const iso = date && AP_MONTHS.includes(date[2]) ? date[3] + '-' + String(AP_MONTHS.indexOf(date[2]) + 1).padStart(2, '0')
       + '-' + date[1].padStart(2, '0') : '';
@@ -481,6 +515,7 @@ function apNoticeFacts(request) {
     const detailOk = {
       WAITING: detail === '',
       NO_SUPPLIER: detail !== null,
+      BY_HAND: detail === '',
       POSTED: detail === '' || AP_NOTICE_DOC_NO_RE.test(detail),
       HELD: codesOk,
       NOT_POSTED: codesOk,
@@ -490,13 +525,13 @@ function apNoticeFacts(request) {
     if (!detailOk[state]) return { problem: 'NOTICE_REPORT_VALUE' };
     entries.push({ supplier, invoice, dated, state, detail });
   }
-  // As many entries as the counts say (at most 20), and no state more often than its count (exactly as often
-  // when all are listed).
-  if (entries.length !== Math.min(total, AP_NOTICE_MAX_ENTRIES)) return { problem: 'NOTICE_REPORT_VALUE' };
-  if (entries.some((entry) => !(entry.state in counts))) return { problem: 'NOTICE_REPORT_VALUE' };
+  // Per table: as many entries as the counts say (at most its max), and no state more often than its count (so exactly as
+  // often when all are listed).
   const listed = (state) => entries.filter((entry) => entry.state === state).length;
-  if (Object.keys(counts).some((state) => listed(state) > counts[state]
-    || (total <= AP_NOTICE_MAX_ENTRIES && listed(state) !== counts[state]))) return { problem: 'NOTICE_REPORT_VALUE' };
+  const sum = (of, count) => of.reduce((n, state) => n + count(state), 0);
+  const counted = (state) => counts[state] || 0;
+  if (tables.some((table) => sum(table.states, listed) !== Math.min(sum(table.states, counted), table.max)
+    || table.states.some((state) => listed(state) > counted(state)))) return { problem: 'NOTICE_REPORT_VALUE' };
   return { facts: { kind: request.kind, day: ref[1], time: time[1] + ':' + time[2], page: page ? page[1] : '', counts,
     entries } };
 }

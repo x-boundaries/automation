@@ -1461,6 +1461,22 @@ class RealPosterTests(HandOverCase):
                         self.assertSays(world, "CANCELLED")
                     self.assertEqual((first, 1), (self.content(world), len(self.case.bridge.posts)))
 
+    def test_a_first_file_the_poster_never_reads_does_not_stay_at_sent(self) -> None:
+        # #197 row 182: the row said "Approved and sent" for good, and no alert came.
+        world = self.bill()
+        whole = self.content(world)
+        with mock.patch.object(self, "content", lambda _world, kind="approved": whole[:200] if kind == "approved" else None):
+            self.assertIsNone(self.go(world))  # one bad moment: nothing is said
+            self.check(world)
+            self.assertSays(world, "SENT", "Approved and sent.")
+            self.assertEqual(("HELD", None), tuple(self.go(world)[k] for k in ("status", "approved_at")))
+        self.check(world)
+        self.assertSays(world, "HELD", "the poster could not finish it (approval_shape_invalid). It is tried again by itself")
+        self.assertEqual(whole, self.content(world))  # no second file, no new tick
+        self.assertEqual("POSTED", self.go(world)["status"])
+        self.check(world)
+        self.assertSays(world, "POSTED")
+
     def test_a_trial_run_posts_nothing(self) -> None:
         world = self.bill(ac=books([PO], [GR]))
         for given in ({"dry_run": True}, {"mode": "dry_run"}):

@@ -35,7 +35,7 @@ TARGETS = {
         "Check Sheet Updated": ["sheet"],
     },
     "ap_approvals_daily_notices.workflow.json": {
-        "Build Daily Notices": ["sheet", "supplier", "notice"],
+        "Build Daily Notices": ["sheet", "long-number", "supplier", "notice"],
     },
     # The supplier table's Lists tab (#197 v2).
     "ap_approvals_refresh_lists.workflow.json": {

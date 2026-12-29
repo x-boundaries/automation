@@ -410,7 +410,8 @@ class GuardTests(PosterCase):
             with self.subTest(code=code):
                 self.setUp()
                 (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(record), encoding="utf-8")
-                self.run_poster(self.posting())
+                for _ in range(2):  # a file that names no tick of its own is held from the second run on
+                    self.run_poster(self.posting())
                 self.assertEqual(self.bridge.posts, [])
                 self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", code))
 
@@ -898,7 +899,8 @@ class LimitTests(PosterCase):
             with self.subTest(reason=reason, answers=answers):
                 self.setUp()
                 self.put(record)
-                self.run_poster(self.posting())
+                for _ in range(1 if answers else 2):
+                    self.run_poster(self.posting())
                 result = self.result()
                 self.assertEqual((result["status"], result["reason"], result["approved_at"]), ("HELD", reason, answers))
         (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved(row_id="consign-ex000002")), encoding="utf-8")
@@ -1378,7 +1380,8 @@ class StockHoldTests(StockCase):
             with self.subTest(code=code):
                 self.setUp()
                 (self.tmp / "queue" / "approved" / f"{STOCK_ROW}.json").write_text(json.dumps(record), encoding="utf-8")
-                self.run_poster(self.stock())
+                for _ in range(2):  # a file that names no tick of its own is held from the second run on
+                    self.run_poster(self.stock())
                 self.assertEqual((self.answer(), self.bridge_made), (("HELD", code, "auto"), 0))
 
 
@@ -2082,6 +2085,69 @@ class UnreadableApprovedFileTests(StockCase):
             self.put(make())
             self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
             self.cut(row, make())  # another moment, on another day
+            self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
+
+    def test_a_first_file_that_is_never_readable_raises_an_alert_from_the_second_run(self):
+        # #197 row 182: a row without any answer yet. A stock bill then said "Approved and sent" for good, with no alert.
+        for row, make, _changed, settings in self.each():
+            result = self.tmp / "queue" / "results" / f"{row}.json"
+            self.cut(row, make())
+            code, poster = self.run_poster(settings)
+            self.assertEqual((code, poster.summary.attention, poster.summary.counts.get("held", 0), result.exists()), (ap.EXIT_OK, [], 0, False))
+            for _ in range(3):
+                code, poster = self.run_poster(settings)
+                answer = self.result(row)
+                self.assertEqual((code, poster.summary.attention, answer["status"], answer["reason"], answer["approved_at"]),
+                                 (ap.EXIT_ATTENTION, ["approval_shape_invalid"], "HELD", "approval_shape_invalid", None))
+            self.assertEqual([e["event"] for e in self.audit() if e.get("row_id") == row], ["approval_unreadable", "evaluated", "result_written"])
+            self.put(make())  # whole at last: the same tick posts
+            code, poster = self.run_poster(settings)
+            self.assertEqual((code, poster.summary.attention, self.result(row)["status"], self.result(row)["approved_at"]), (ap.EXIT_OK, [], "POSTED", self.TICK))
+
+    def test_a_first_file_that_is_cut_short_for_one_run_posts_without_an_alert(self):
+        for row, make, _changed, settings in self.each():
+            self.cut(row, make())
+            self.assertEqual(self.run_poster(settings)[0], ap.EXIT_OK)
+            self.put(make())
+            code, _ = self.run_poster(settings)
+            self.assertEqual((code, self.result(row)["status"], len(self.bridge.posts)), (ap.EXIT_OK, "POSTED", 1))
+
+    # The three edges that no test noticed (review g2-197-20: M10a, M11a, M13).
+    def test_a_cancelled_row_stays_cancelled_when_its_file_is_refused_under_the_posted_tick(self):
+        for row, make, _changed, settings in self.each():
+            self.put(make())
+            self.run_poster(settings)
+            self.undo(row)
+            self.run_poster(settings)
+            first = self.result(row)
+            self.assertEqual(first["status"], "CANCELLED")
+            self.put(dict(make(), more=1))
+            code, _ = self.run_poster(settings)
+            self.assertEqual((code, self.result(row)), (ap.EXIT_OK, first))
+
+    def test_a_new_tick_refused_once_posts_when_its_file_is_put_right(self):
+        for row, make, changed, settings in self.each():
+            good = dict(self.book.creditors)
+            self.book.creditors.clear()
+            self.put(make())
+            self.run_poster(settings)  # held; its content stays on record for this tick only
+            self.assertEqual(self.result(row)["reason"], "creditor_not_found")
+            self.book.creditors.update(good)
+            again = dict(changed, approved_at=self.LATER)
+            self.put(dict(again, more=1))
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["reason"], self.result(row)["approved_at"]), ("approval_shape_invalid", self.LATER))
+            self.put(again)
+            self.run_poster(settings)
+            self.assertEqual((self.result(row)["status"], self.result(row)["reason"]), ("POSTED", None))
+
+    def test_a_refused_file_that_names_its_tick_ends_the_unreadable_runs(self):
+        for row, make, _changed, settings in self.each():
+            self.cut(row, make())
+            self.run_poster(settings)
+            self.put(dict(make(), more=1))
+            self.run_poster(settings)
+            self.cut(row, make())  # another moment: the first of its kind again
             self.assertEqual(self.run_poster(settings)[1].summary.attention, [])
 
     def test_a_refused_new_tick_on_a_posted_row_still_raises_the_alert_at_once(self):
