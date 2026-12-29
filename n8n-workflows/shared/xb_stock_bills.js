@@ -1775,6 +1775,10 @@ const SB_SAYS = {
 };
 // While suppliers are switched on one by one nobody puts these right for one bill, so staff do not wait for it.
 const SB_KEY_AS_TODAY = ['supplier_not_configured', 'stock_supplier_off', 'before_from_date'];
+// In sent_at beside BY HAND, so that emptying one of the two cells does not make the row forget it.
+const SB_LEFT = 'left to staff';
+// The words of a row whose approval counts until something stops the bill. When its file is deleted, it is sent again.
+const SB_GOING = ['SENT', 'HELD', 'DRY RUN', 'NOT SENT'];
 const SB_KEY_AGAIN = 'key the bill by hand with an ending such as -R1, then tick set_aside: the check does not find it under that number.';
 function sbHeldNext(codes, retry) {
   if (retry === 'auto' && codes.some((code) => SB_KEY_AS_TODAY.includes(code))) return 'Staff key it in AutoCount, as today. Only if that changes first, the poster posts it by itself.';
@@ -1840,12 +1844,14 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   const cancelled = Boolean(now) && now.status === 'CANCELLED';
   // One tick sends one file. When the file was taken back, its invoice was cancelled, or the bill was for staff to key or keyed already,
   // the tick is used up: nothing is sent until a check has seen approve unticked. Only that check writes the mark into sent_at. It names
-  // the approval that ended and the row, so an empty cell, an older mark or one of another row proves nothing. A bill that never had a
-  // file has no mark: its BY HAND stays until approve is unticked. Without its file a row goes by what it says.
+  // the approval that ended and the row, so an empty cell, an older mark or one of another row proves nothing. Without its file a row
+  // goes by what it says: a filled sent_at means that the bill went out, and only a row that says it is still on its way was not stopped.
   const mark = sent ? 'unticked after ' + sbShortTime(sent.approved_at) + ' (' + rowId + ')' : '';
-  const forStaff = cells.posting === 'BY HAND' || cells.status === 'IN AUTOCOUNT';
-  const stopped = cells.approve === true && !live && (sent ? sbText(cells.sent_at) !== mark
-    : cancelled || cells.posting === 'WITHDRAWN' || (cells.posting === '' && sbText(cells.sent_at) !== ''));
+  const left = sbText(cells.sent_at) === SB_LEFT;
+  const forStaff = cells.posting === 'BY HAND' || left || cells.status === 'IN AUTOCOUNT';
+  const wentOut = !sent && !left && sbText(cells.sent_at) !== '';
+  const stopped = cells.approve === true && !live && !left && (sent ? sbText(cells.sent_at) !== mark
+    : cancelled || cells.posting === 'WITHDRAWN' || (wentOut && !['BY HAND', ...SB_GOING].includes(cells.posting)));
   const usedUp = stopped || (cells.approve === true && forStaff);
   const aside = cells.set_aside === true;
   const tick = cells.approve === true && !aside && cells.undo !== true;
@@ -1856,16 +1862,16 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
   // The poster's last word on this file: whatever happens to the file now, it never posts.
   const over = Boolean(now) && now.status === 'HELD' && now.retry !== 'auto';
   // What a row without a file at the poster says, or null when it keeps what it says. A file that is taken back now uses up its tick
-  // too, and so does a stop (undo or set aside) after an earlier file was taken back.
+  // too, and so does a stop (undo or set aside) after an earlier file was taken back, or any stop after the file was deleted.
   const idle = () => {
-    const spent = cells.approve === true && (live || usedUp || (Boolean(sent) && !tick));
+    const spent = cells.approve === true && (live || usedUp || wentOut || (Boolean(sent) && !tick));
     const at = !spent ? mark : sent ? sbShortTime(sent.approved_at) : sbText(cells.sent_at);
     if (cancelled) { const [posting, note] = sbAnswerSays(now); return says([posting, note + (spent ? ' It is not sent again under this tick.' : '')], at); }
     if (keyed) return cells.posting === 'DRY RUN' ? null : says(['', ''], at);
-    if (plan && plan.stop === 'BY HAND') return says(['BY HAND', 'The automation does not post this bill: ' + plan.why + '. Once it is approved, staff key it in AutoCount.' + undoHint], at);
+    if (plan && plan.stop === 'BY HAND') return says(['BY HAND', 'The automation does not post this bill: ' + plan.why + '. Once it is approved, staff key it in AutoCount.' + undoHint], SB_LEFT);
     if (usedUp && forStaff && !stopped && !(aside && sent)) {
-      if (aside) return says(['BY HAND', 'This row is set aside, so there is nothing to do here.' + undoHint], at);
-      return says(['BY HAND', 'This bill was left to staff, or was in AutoCount already, so its tick sends nothing. Key it in AutoCount. If nobody does and the automation should post it: ' + SB_NEW_TICK + '.' + undoHint], at);
+      if (aside) return says(['BY HAND', 'This row is set aside, so there is nothing to do here.' + undoHint], SB_LEFT);
+      return says(['BY HAND', 'This bill was left to staff, or was in AutoCount already, so its tick sends nothing. Key it in AutoCount. If nobody does and the automation should post it: ' + SB_NEW_TICK + '.' + undoHint], SB_LEFT);
     }
     if (plan && plan.stop) {
       return says(['WAITS', 'The automation cannot post this bill yet: ' + plan.why + '. Once that is put right, '
@@ -1873,10 +1879,12 @@ function sbHandOver(rowId, cells, look, { sent, undo, answer, unsure }, nowIso) 
     }
     // A row that is set aside is closed once the poster has given its last word, not before: it may be posting the bill right now.
     if (aside && over) return says(['', undoHint.trim()], at);
-    if (sent || stopped) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, ' + (spent ? SB_NEW_TICK : 'tick approve') + '.' + undoHint], at);
+    if (sent || spent) return says(['WITHDRAWN', 'The approval was taken back. If the poster was faster, the next check says POSTED. To send the bill, ' + (spent ? SB_NEW_TICK : 'tick approve') + '.' + undoHint], at);
     return says(['', undoHint.trim()], at);
   };
   if (live && mine && (!known || wanted)) {
+    // The poster's last word on this very approval stands, also in an hour in which its answer cannot be read.
+    if (unsure && ['NOT POSTED', 'BY HAND', 'CANCELLED'].includes(cells.posting) && sbText(cells.sent_at) === sbShortTime(sent.approved_at)) return {};
     return { says: cancelled ? idle() : now ? says(sbAnswerSays(now)) : says(['SENT', 'Approved and sent. The poster picks it up on its next run.' + (unsure ? ' Its answer could not be read.' : '')]) };
   }
   if (wanted && !usedUp && !unsure && !(cancelled && !sent)) {

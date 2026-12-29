@@ -222,10 +222,13 @@ COINS_COLUMNS = (_SHOPEE_ORDER, "Platform Coins (SGD)")  # of the file a person 
 
 GIVEN_BACK, STANDS, UNDECIDED = "given back", "the sale stands", "undecided"
 CLOSED = "closed"  # no proof that the sale stands: Shopee took money back for one, and only its own files show that
-# Each platform has its own words. A word is only known for the platform where its orders were looked at.
+# Each platform has its own words: those in the return flow chart of its own developer guide. The runbook has the links.
 RETURN_STATUSES = {
     (SHOPEE, "ACCEPTED"): GIVEN_BACK,
+    (SHOPEE, "REQUESTED"): UNDECIDED,  # the buyer has only just asked
     (SHOPEE, "PROCESSING"): UNDECIDED,
+    (SHOPEE, "JUDGING"): UNDECIDED,  # the buyer or the seller disputes it, and Shopee decides
+    (SHOPEE, "SELLER_DISPUTE"): UNDECIDED,  # the seller disputes it after the buyer sent it back, and Shopee decides
     (SHOPEE, "CANCELLED"): STANDS,
     (SHOPEE, "CLOSED"): CLOSED,
     (LAZADA, "REFUND_SUCCESS"): GIVEN_BACK,
@@ -233,8 +236,12 @@ RETURN_STATUSES = {
     (LAZADA, "REQUEST_INITIATE"): UNDECIDED,  # the buyer has only just asked
     (LAZADA, "BUYER_RETURN_ITEM"): UNDECIDED,  # the buyer is sending it back; the refund comes later
     (LAZADA, "SELLER_AGREE_RETURN"): UNDECIDED,
+    (LAZADA, "SELLER_AGREE_REFUND"): UNDECIDED,  # agreed, but the refund has not started
+    (LAZADA, "SELLER_REJECT_RETURN"): UNDECIDED,  # the buyer can still change the request or dispute it
+    (LAZADA, "SELLER_REJECT_REFUND"): UNDECIDED,  # the same, after the item came back
     (LAZADA, "REQUEST_CANCEL"): STANDS,
     (LAZADA, "REFUND_REJECT"): STANDS,  # this return only: the buyer can ask again
+    (LAZADA, "RETURN_REJECT"): STANDS,  # Lazada decided the dispute against the buyer
 }
 
 
