@@ -7,8 +7,9 @@ per event to one private recipient:
 - SUCCESS: an invoice's Drive upload is VERIFIED (body carries the Drive link).
 - FAILURE: an actionable incident, deduplicated: a Drive intent in HOLD or UNKNOWN (once
   per intent and state; an upload that can still be checked only after a check found it still
-  waiting), or a failed acquisition (once per incident; a stream that
-  recovers closes it, and a later failure opens a new one).
+  waiting; a bill held again after an operator's release is a new incident), or a failed
+  acquisition (once per incident; a stream that recovers closes it, and a later failure opens
+  a new one).
 - FAILURE (owner notice, P-7): an operator's audited `hold-release NO_DISPATCH`, once per
   release (derived from the v5 audit row, so it survives a crash after the release).
 
@@ -220,8 +221,12 @@ def sweep(state, store: NotificationStore, now_iso: str, acquisition: dict | Non
                             byte_size=invoice["byte_size"],
                         )
                 elif drive["state"] in ("HOLD", "UNKNOWN") and drive["intent_id"] not in unchecked:
+                    incident = f"INTENT|{drive['intent_id']}|{drive['state']}"
+                    released = sum(row["intent_id"] == drive["intent_id"] for row in releases.get(stream, ()))
+                    if drive["state"] == "HOLD" and released:
+                        incident += f"|{released}"  # held again after an operator's release: a new incident
                     created += store._insert(
-                        conn, f"INTENT|{drive['intent_id']}|{drive['state']}", now_iso, kind=KIND_FAILURE,
+                        conn, incident, now_iso, kind=KIND_FAILURE,
                         stream=stream, status_text=f"DRIVE_UPLOAD_{drive['state']}",
                         support_ref=drive["support_ref"] or "EG_V4_INTENT_HELD",
                     )
