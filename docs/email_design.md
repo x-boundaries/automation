@@ -43,7 +43,7 @@ A calling workflow needs no change. When it sends no `report`, the shared code d
 
 A long line without an end mark goes on in the next line. A folder path or number after a colon ends its line, so it can be copied as it stands. A name with a word after the number (`2027 Example`) looks like a sentence that goes on: the caller puts an empty line after it, as the two bill intakes do.
 
-An `ERROR` or `WARN` alert without a `Next:` line says "Forward this email to Claude."
+An `ERROR` or `WARN` alert without a `Next:` line says "Forward this email to Claude." So an alert that asks its reader for something else says it in a `Next:` line, as the folder alert of the two bill intakes does. Under another label, such as `What to do:`, the email asks for two things.
 
 Only the HTML part is drawn this way. The plain-text part, the subject, folding, the flood limit, the duplicate checks and the email logs do not depend on it.
 
@@ -146,6 +146,10 @@ Avoid 07:00 to 09:30 and the quarter hours. Use the local API only, and keep eve
 
 **Undo of D4 or D5:** the same, with the backup of 26 Dec 2026. A workflow that sends `NET-SALES` alerts or restock emails must be switched off first, because the older sender refuses them.
 
+**Done, 27 Dec 2026, early evening: a folder name that stands alone.** The senders did not change.
+
+- [x] **D9, the folder alert of the two bill intakes:** 18:31 to 18:36. An empty line after the folder name, in **Build Waiting Alert**. n8n holds the version of commit 794f90fc of both intakes and of SIMBA's error alert since then, all three switched off. Each folder alert was tried once on a small copy with a made-up bill, and nothing followed the folder name. The full trial of the two pages was not run. Undo: step 7 of each page.
+
 **Next:**
 
-- [ ] **D9, the folder alert of the two bill intakes:** an empty line after the folder name, in **Build Waiting Alert**. Both intakes are switched off in n8n and wait for a larger update; this goes with it. Backup, drift check, update, read-back and undo: [SIMBA](simba_invoice_intake.md#live-update-to-this-version), [Town Council](town_council_notice_intake.md#live-update-to-this-version). The senders do not change.
+- [ ] **D10, one thing to do in the folder alert of the two bill intakes:** "Next" asks for the folder, and no longer for the email to be forwarded, in **Build Waiting Alert**. Both intakes are switched off in n8n; it goes with their next live update, before the switch-on. Backup, drift check, update, read-back and undo: [SIMBA](simba_invoice_intake.md#live-update-to-this-version), [Town Council](town_council_notice_intake.md#live-update-to-this-version). The senders do not change.
