@@ -355,8 +355,8 @@ def second_emails() -> Intake:
     """SIMBA: one bill, and other emails with its invoice number that cannot be filed by themselves."""
     first = INTAKES[0]
     emails = Intake(first.system, first.export, first.daily, first.settings, first.source, first.review, first.waiting, first.label_step)
-    same, corrected, gone, stranger, unsafe = (simba.TRACKER.replace("SYNTHETICTOKEN123", token)
-                                               for token in ("TOKEN1", "TOKEN9", "TOKEN8", "TOKEN7", "TOKEN6"))
+    same, corrected, gone, stranger, unsafe, other = (simba.TRACKER.replace("SYNTHETICTOKEN123", token) for token in (
+        "TOKEN1", "TOKEN9", "TOKEN8", "TOKEN7", "TOKEN6", "TOKEN5"))
     bill = {"invoice": "S0000000101", "issued": "01-Jan-2027"}
     pdf = b"%PDF-1.7\n" + simba.pdf_text("S0000000101").encode() + b"%%EOF\n"
     for key, mail in {
@@ -384,12 +384,14 @@ def second_emails() -> Intake:
         "SIMBA's own, same PDF": simba.direct(link=same, **bill),
         "SIMBA's own, corrected": simba.direct(link=corrected, **bill),
         "SIMBA's own, another account": simba.direct(link=stranger, **bill),
+        "SIMBA's own, a third account": simba.direct(link=other, **bill),
         "SIMBA's own, link is dead": simba.direct(link=gone, **bill),
         "SIMBA's own, unsafe PDF": simba.direct(link=unsafe, **bill),
     }.items():
         emails.add(key, mail, "/v1/invoices/TOKEN1/pdf", pdf)
     for token, content in {"TOKEN9": pdf + b"corrected", "TOKEN6": pdf + b"<< /S /JavaScript >>",
-                           "TOKEN7": b"%PDF-1.7\n" + simba.pdf_text("S0000000101", "ZZ0000000003").encode() + b"%%EOF\n"}.items():
+                           "TOKEN7": b"%PDF-1.7\n" + simba.pdf_text("S0000000101", "ZZ0000000003").encode() + b"%%EOF\n",
+                           "TOKEN5": b"%PDF-1.7\n" + simba.pdf_text("S0000000101", "ZZ0000000004").encode() + b"%%EOF\n"}.items():
         emails.pdfs[f"/v1/invoices/{token}/pdf"] = base64.b64encode(content).decode("ascii")
     return emails
 
@@ -415,7 +417,7 @@ class NotFiledByItselfTests(WholeRunCase):
         self.assertTrue(alert["accepted"], alert)
         self.assertEqual("needs_review_" + self.emails.tail(key)[-3:], alert["key"])
         self.assertIn(reason, next(line for line in alert["lines"] if line.startswith("Reason: ")))
-        self.assertEqual(reason.startswith("PDF_"), FILED_ALREADY in alert["lines"], alert["lines"])
+        self.assertIn(FILED_ALREADY, alert["lines"])
         if stored:
             self.assertIn("Drive: review copy stored in the review folder", alert["lines"])
             self.assertEqual(["bill", key], shot["from"])
@@ -466,6 +468,27 @@ class NotFiledByItselfTests(WholeRunCase):
                 self.in_review(shot, key, f"{problem}, {compared}", stored)
                 self.in_review(again, key, f"{problem}, {compared}", None)
                 self.assertEqual(shot["files"], again["files"])
+
+    def test_the_alert_about_a_bill_that_is_not_filed_never_says_it_is(self) -> None:
+        # Row 71: the same emails as after a filed bill, each also a second time, when only its review copy is in Drive.
+        for key in ("not proven, same PDF", "forward, same PDF", "forward, link is dead", "SIMBA's own, another account"):
+            with self.subTest(key):
+                for shot in self.emails.play(self.MADE, ["new emails", key], ["new emails", key]):
+                    self.quiet(shot)
+                    self.assertEqual([key], shot["from"])
+                    (alert,) = shot["alerts"]
+                    self.assertNotIn(FILED_ALREADY, alert["lines"])
+
+    def test_every_bad_pdf_of_a_bill_that_is_not_filed_is_kept_once(self) -> None:
+        # Row 73: the link of the second bad PDF may stop working too.
+        one, two, dead = "SIMBA's own, another account", "SIMBA's own, a third account", "SIMBA's own, link is dead"
+        shots = self.emails.play(self.MADE, *(["new emails", key] for key in (one, two, one, two, dead)))
+        self.assertEqual([[one], [one, two], [one, two], [one, two], [one, two]], [shot["from"] for shot in shots])
+        self.assertTrue(shots[1]["files"][1].endswith("S0000000101 (2).pdf"), shots[1]["files"])
+        for shot, stored in zip(shots, ("review copy stored in the review folder",) * 2 + ("nothing new stored",) * 3):
+            self.quiet(shot)
+            (alert,) = shot["alerts"]
+            self.assertIn("Drive: " + stored, alert["lines"])
 
     def test_a_filed_bill_sent_again_that_cannot_be_read(self) -> None:
         # The very same PDF is a copy whatever its text says; another one is kept for a person.
