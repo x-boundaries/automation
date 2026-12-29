@@ -739,7 +739,7 @@ class WhatThePageSays(unittest.TestCase):
             self.assertRegex(said, r"[Aa]ds, campaign packages and Lazada's programme fee")
             self.assertIn("so it is not in the voucher and free shipping fees", said)
         items = self.both(channel="Shopee")[0]
-        self.assertIn("<strong>Before ads and campaign packages.</strong> Finance's net margin takes those off too, so it is lower.", items, "Lazada is not in this view")
+        self.assertIn("<strong>Before ads and campaign packages.</strong> Those come off too in the marketplace cost file's net margin, so it is lower.", items, "Lazada is not in this view")
 
     def test_the_guide_says_what_is_exact_and_what_is_an_estimate(self):
         guide = self.fx.run({"fn": "guide"})[0]
@@ -860,7 +860,7 @@ class WhatThePageSays(unittest.TestCase):
             self.assertNotIn("not in the weekly file yet", said)
         for said in self.both(net="failed")[::2]:
             self.assertIn("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use AutoCount's vouchers and fees until it is.", said)
-        self.assertIn("Lazada bills that fee apart from its orders. Finance's", items, "there is no such figure without SiteGiant's")
+        self.assertIn("Lazada bills that fee apart from its orders. All of these come off in the marketplace cost file's", items, "there is no such figure without SiteGiant's")
 
     def test_gst_comes_from_the_file(self):
         net = self.key(gst_percent=8)
@@ -884,7 +884,7 @@ class WhatThePageSays(unittest.TestCase):
 class ItemMarginPages(unittest.TestCase):
     """What the two views, the panel and the order card show."""
     OCT = {"from": "2026-10-01", "to": "2026-10-31"}
-    ADS = "<strong>Before ads, campaign packages and Lazada's programme fee.</strong> Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Finance's net margin takes all of them off, so it is lower."
+    ADS = "<strong>Before ads, campaign packages and Lazada's programme fee.</strong> Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. All of these come off in the marketplace cost file's net margin, so it is lower."
     ALL_COLUMNS = ["Item", "Units", "Price", "Returns", "Discounts", "Net sale", "Cost", "Margin before fees", *FEE_NAMES, "All fees", "Profit", "Margin after fees"]
 
     @classmethod

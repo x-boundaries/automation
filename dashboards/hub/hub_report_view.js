@@ -91,7 +91,7 @@
       return '<span class="says" data-xskip><span>' + (own > 0 && t.key === "expenses" ? "Money back. " : "") + esc(row.says) + "</span></span>" +
         (t.key === "expenses" && own && told.length > 1 ? '<span class="fee-bar' + (own > 0 ? " back" : "") + '" aria-hidden="true"><i style="width:' + (Math.abs(own) / most * 100).toFixed(1) + '%"></i></span>' : "");
     }
-    // above: what stands between the table's words and its figures.
+    // above: what stands between the table's words and its figures. The marketing costs run down to a margin, so they are not sorted.
     function tableHtml(t, above) {
       var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (row) { return HM.isFigure(row.cells[j - 1]); }); });
       var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3>' + esc(t.title) + "</h3>";
@@ -100,7 +100,7 @@
       out += above || "";
       if (t.rows.length) {
         out += '<div class="scroll"><table class="report" data-tkey="rpt-' + esc(t.key) + '"><thead><tr>' + t.columns.map(function (c, j) {
-          return "<th" + (numeric[j] ? ' class="n"' : "") + ">" + esc(c) + "</th>";
+          return "<th" + (numeric[j] ? ' class="n"' : "") + (t.key === "marketing" ? " data-nosort" : "") + ">" + esc(c) + "</th>";
         }).join("") + "</tr></thead><tbody>" + t.rows.map(function (row) {
           return "<tr" + (row.total ? ' class="total"' : "") + "><td data-raw>" + esc(row.label) + saysHtml(t, row) + "</td>" + row.cells.map(function (c, j) { return "<td" + (numeric[j + 1] ? ' class="n"' : "") + ">" + esc(c) + "</td>"; }).join("") + "</tr>";
         }).join("") + "</tbody></table></div>";

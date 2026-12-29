@@ -32,7 +32,7 @@
   // Every line's name and, where the name is not enough, what it means.
   var WORDS = {
     payout: ["Payout in SiteGiant's report"], charges: ["Fees and shipping, taken off before the payout"],
-    fees: ["Fees", FEE.commission.name + ", " + FEE.payment.name.toLowerCase() + ", and " + FEE.programme.name.toLowerCase() + "."], affiliate: [FEE.affiliate.name, FEE.affiliate.says],
+    fees: ["Fees", FEE.commission.name + ", " + FEE.payment.name.toLowerCase() + ", " + FEE.programme.name.toLowerCase() + ", and Lazada's small fees."], affiliate: [FEE.affiliate.name, FEE.affiliate.says],
     shipping: [FEE.shipping.name, FEE.shipping.says],
     other: ["Adjustments and claims", "Corrections, claims and handling fees. Affiliate commission that Shopee took later is in here too."],
     unpaid_shipping: ["Buyer's shipping that nobody paid out", "The report shows it on orders without a sale, or without their amounts yet. It is in the shipping above, so it goes back out here."],

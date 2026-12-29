@@ -336,8 +336,8 @@
   function monthOf(o) { return o.platform + " of " + HM.monthLabel(o.day.slice(0, 7)); }
   // What the margin leaves out: the sentence in bold, then the rest.
   function ads(f) {
-    return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders" + (f.shared ? ", so it is not in the " + FE.KINDS.programme.name.toLowerCase() : "") + ". Finance's net margin takes all of them off, so it is lower."]
-      : ["Before ads and campaign packages.", "Finance's net margin takes those off too, so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
+    return (f.lazada ? ["Before ads, campaign packages and Lazada's programme fee.", "Lazada bills that fee apart from its orders" + (f.shared ? ", so it is not in the " + FE.KINDS.programme.name.toLowerCase() : "") + ". All of these come off in " + FE.COST_FILE.margin + ", so it is lower."]
+      : ["Before ads and campaign packages.", "Those come off too in " + FE.COST_FILE.margin + ", so it is lower."]).concat(f.shopify ? ["Shopify's payment fees are not in it either."] : []);
   }
   // How old SiteGiant's figures are, and the list of goods received back that goes with them. When that list is too old, the weekly tool says so.
   function age(f) {

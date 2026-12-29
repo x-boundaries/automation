@@ -12,7 +12,7 @@
  *   - finance/sales_margin_feed.json(.gz) xb.ac2.sales_margin_feed v1: the marketplace month figures per
  *     platform (Shopee, Lazada), month status, fee lines, brands and items, data issues. Money in SGD.
  *     feedSource(latest_manifest) picks the .gz when the manifest lists it (with its sha256), else the .json.
- *   - finance/<YYYY-MM>/Mkp Margin|Mkp Expenses ... .xlsx: the finance team's two workbooks per month.
+ *   - finance/<YYYY-MM>/Mkp Margin|Mkp Expenses ... .xlsx: two workbooks per month.
  *     financeWorkbooks(latest_manifest, feed, parsed feed, month) offers them only by the names the feed
  *     gives for that month and only when the manifest lists each path with its sha256 (#292 row 18).
  *   - finance/ac1_sales_monthly_money.json.gz  xb.ac1.sales_monthly_money v1 (#246 Hub H5): the one-off AC1
@@ -869,7 +869,7 @@
     return out;
   }
 
-  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
+  // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the monthly Esales email.
   // The result is plain data, so H3 can keep it as a version and build the email, PDF and Excel file from it.
   var UNMATCHED_ITEM = "Product not matched in AutoCount";
   var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
@@ -898,8 +898,8 @@
   function marketingOf(mk, ym, ps, names, after, sales) {
     var m = (mk.months || {})[ym], label = monthLabel(ym), before = " Every margin in this report is before them.";
     if (mk.waiting) return { state: "waiting", text: str(mk.waiting) + before, how: "" };
-    if (!m) return { state: "missing", text: "The marketing costs of " + label + " are not in yet: finance has given no figures for this month." + before, how: "" };
     if (!str(mk.label)) throw fail("supplied_source", "marketing needs the name of its source");
+    if (!m) return { state: "missing", text: "The marketing costs of " + label + " are not in yet: the month is missing from " + str(mk.label) + "." + before, how: "" };
     var parts = [], sum = function (list) { return list.length && list.every(function (v) { return v !== null; }) ? list.reduce(function (n, v) { return n + v; }, 0) : null; };
     ps.forEach(function (p) {
       (m[p] || []).forEach(function (x) {
@@ -919,10 +919,10 @@
       if (same) same.names.push(x.name); else open.push({ names: [x.name], says: says });
     });
     var status = (open.length ? ["Not final yet."] : parts.every(function (x) { return x.final; }) ? ["Final, complete up to " + dayLabel(dayNum(days[0])) + "."] : [])
-      .concat(open.map(function (o) { return o.names.join(" and ") + ": " + o.says; }), parts.filter(function (x) { return x.cents === null; }).map(function (x) { return x.name + " is not in yet."; }));
+      .concat(open.map(function (o) { return o.names.join(" and ") + ": " + o.says; }), parts.filter(function (x) { return x.cents === null; }).map(function (x) { return x.name + " is not in yet: it is missing from " + str(mk.label) + "."; }));
     return { state: "supplied", label: str(mk.label), parts: parts, spend: spend, profitAfterFees: after, marginAfterFees: after.map(function (v, i) { return ratio(v, sales[i]); }), profitAfterMarketing: net, marginAfterMarketing: margin,
       text: "S$ without GST. A minus is a cost. " + status.join(" "),
-      how: how("Profit after fees and marketing = profit after fees - the marketing costs; margin = that / sales. The costs are " + str(mk.label) + ": SiteGiant and AutoCount do not have them.",
+      how: how("Profit after fees and marketing = profit after fees - the marketing costs; margin = that / sales. The costs come from " + str(mk.label) + ": SiteGiant and AutoCount do not have them.",
         known.map(function (i) { return names[i] + " " + tc(after[i]) + " - " + tc(spend[i]) + " = " + formatCents(net[i]); })
           .concat(known.map(function (i) { return pctSeg(names[i] + " margin", net[i], sales[i], margin[i]); }))) };
   }
@@ -1031,7 +1031,7 @@
     var mk = r.marketing;
     if (mk.state === "supplied") {
       var cost = function (c) { return c === null ? NOT_IN : fc(-c || 0); }, there = function (list, show) { return list.map(function (v, i) { return mk.spend[i] === null ? NOT_IN : show(v); }); };
-      tables.push({ key: "marketing", title: "Marketing costs, " + mk.label, note: mk.text, columns: ["Marketing cost"].concat(r.summary.columns),
+      tables.push({ key: "marketing", title: "Marketing costs, from " + mk.label, note: mk.text, columns: ["Marketing cost"].concat(r.summary.columns),
         rows: mk.parts.map(function (x) { return { id: x.id, label: x.name, says: x.says, cells: ps.map(function (p) { return p === x.platform ? cost(x.cents) : NOT_ITS; }).concat([cost(x.cents)]), total: false }; })
           .concat([{ id: "spend", label: "Marketing costs together", cells: mk.spend.map(cost), total: true },
             { id: "profit_after_fees", label: "Profit after fees", cells: mk.profitAfterFees.map(fc), total: false },
@@ -1772,8 +1772,8 @@
     return { name: FEED_JSON, gz: false, sha256: null };
   }
 
-  /* financeWorkbooks(manifest, raw, feed, ym) -> the finance team's two workbooks for one month (#292 row 18,
-   * INT-AUT292-005), for the Marketplace report's Finance workbooks button. Never a guessed name: the feed's
+  /* financeWorkbooks(manifest, raw, feed, ym) -> the two Excel workbooks of one month (#292 row 18,
+   * INT-AUT292-005), for the Marketplace report's Monthly workbooks button. Never a guessed name: the feed's
    * months[].workbooks names each file (the builder's own record) and the finance folder's latest_manifest.json
    * must list it at "<YYYY-MM>/<name>" with a sha256, which the page checks on the bytes it reads.
    * manifest: latest_manifest.json (null when the folder has none); raw: the margin feed as read; feed:
@@ -1790,7 +1790,7 @@
     var fm = feed && Array.isArray(feed.months) ? feed.months.filter(function (m) { return m.month === ym; })[0] : null;
     if (!rm || !fm) {
       out.missing = "no_month";
-      out.note = "There are no finance workbooks for " + label + ": the nightly job writes them only for months with sales in AutoCount.";
+      out.note = "There are no monthly workbooks for " + label + ": the nightly job writes them only for months with sales in AutoCount.";
       return out;
     }
     var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
@@ -1813,10 +1813,10 @@
     });
     if (unnamed) {
       out.missing = "not_built";
-      out.note = "The sales feed names no finance workbooks for " + label + ", so none are offered. Tell the owner if this stays after the next nightly run.";
+      out.note = "The sales feed names no monthly workbooks for " + label + ", so none are offered. Tell the owner if this stays after the next nightly run.";
     } else if (unlisted) {
       out.missing = "not_listed";
-      out.note = "The finance workbooks for " + label + " are not in last night's build list (latest_manifest.json), so they are not offered. Press Reload after the next nightly run; tell the owner if this stays.";
+      out.note = "The monthly workbooks for " + label + " are not in last night's build list (latest_manifest.json), so they are not offered. Press Reload after the next nightly run; tell the owner if this stays.";
     } else out.files = files;
     return out;
   }

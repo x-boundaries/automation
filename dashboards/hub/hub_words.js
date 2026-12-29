@@ -140,7 +140,7 @@
         rows: [["Price", "218.00", "54.50", "272.50"], ["Bundle 10%, then voucher", "-61.04", "-15.26", "-76.30"], ["Net sale", "156.96", "39.24", "196.20"], ["Platform commission", "-22.24", "-5.56", "-27.80"], ["Payment processing", "-5.14", "-1.28", "-6.42"], ["Voucher and free shipping fees", "-8.55", "-2.14", "-10.69"], ["Affiliate commission", "-8.72", "-2.18", "-10.90"],
           ["Shipping we paid", "-1.15", "-1.15", "-2.30"], ["Payout from SiteGiant", "111.16", "26.93", "138.09"], ["Without GST", "101.98", "24.71", "126.69"], ["Cost", "-60.00", "-15.00", "-75.00"], ["Profit", "41.98", "9.71", "51.69"], ["Margin after fees", "29.2%", "27.0%", "28.7%"]],
         note: "The margin is a % of the net sale without GST: 144.00, 36.00 and 180.00." },
-      missing: "Not in it: ads, campaign packages and Lazada's programme fee, so finance's net margin is lower. Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Shopify's payment fees are not in it either."
+      missing: "Not in it: ads, campaign packages and Lazada's programme fee, so " + FE.COST_FILE.margin + " is lower. Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Shopify's payment fees are not in it either."
     },
     payments: {
       answers: "How the payout in SiteGiant's report becomes our net sales, and what is left after fees and cost.",
@@ -152,10 +152,10 @@
       example: { title: "An example: one order", cols: ["Order"], key: ["Sale in SiteGiant's report", "Net sales", "Profit after fees", "Margin after fees"],
         rows: [["Payout in SiteGiant's report", "97.01"], ["Fees and shipping", "+11.99"], ["Sale in SiteGiant's report", "109.00"], ["GST", "-9.00"], ["Net sales", "100.00"], ["Fees and shipping, without GST", "-11.00"], ["Cost of the goods", "-50.00"], ["Profit after fees", "39.00"], ["Margin after fees", "39.0%"]],
         note: "The payout is already without the fees. They are added back to find the sale, and come off again for the margin." },
-      missing: "Not in it: ads, campaign and marketing packages, Lazada's programme fee and vouchers that we repay, so finance's net margin is lower."
+      missing: "Not in it: ads, campaign and marketing packages, Lazada's programme fee and vouchers that we repay, so " + FE.COST_FILE.margin + " is lower."
     },
     exports: {
-      answers: "Why the totals of finance's two SiteGiant exports are not our net sales, and what makes the difference.",
+      answers: "Why the totals of the two SiteGiant exports are not our net sales, and what makes the difference.",
       steps: [["Total of the orders", "every order of the month in the order export, once. Without that export, the orders in SiteGiant's payment report."],
         ["Returns", "what buyers got back by the return list, each return once. When the platform took back more than that, it is mostly what its voucher or coins had paid."],
         ["Discounts that the platforms pay us", "the buyer paid less, and Shopee or Lazada pays us the rest. So it is our sale."],

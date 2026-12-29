@@ -1,32 +1,32 @@
 /* XB Performance Hub: what we spend on Shopee and Lazada ads and campaigns, per month and channel (#292 row 218, INT-AUT292-055).
  *
- * SiteGiant and AutoCount do not have these costs. They are finance's figures, kept as rows in one private Google Sheet, whose ID is
- * in the page's private settings. No figure is in this file or anywhere on GitHub.
+ * SiteGiant and AutoCount do not have these costs. They come from the monthly marketplace cost file and are kept as rows in one private Google Sheet,
+ * whose ID is in the page's private settings. No figure is in this file or anywhere on GitHub.
  *
  * read(rows) -> the book { "2026-09": { "Shopee": { "Shopee ads": { cents, final, completeTo, source, note } } } }. HEADER says what is
  *   in a row. One row that is not right refuses all of them, so half of a month never looks like the whole: throws { code:
  *   "marketing_rows", rows: [row numbers in the Sheet], message } or, for another first row, { code: "sheet_layout" }.
  * toSupplied(book) -> what the Marketplace report takes as supplied.marketing: { label, months: { ym: { channel: [part] } } }. A part:
  *   { id, name, says, cents (null: not in yet), final, completeTo, note }. This is the one place to change when the figures come
- *   from Shopee and Lazada themselves: another reader that gives the same answer, with its own label.
+ *   from Shopee and Lazada themselves: another reader that gives the same answer, with its own label (the source, as in "from ...").
  * waiting(text) -> the same while the figures are not there: loading, or refused.
  * monthsHtml(supplied, months, month, esc) -> the months as bars, newest first, with what is not final and what is not in yet.
  * Pure: no network, no DOM, no clock. Pairs with hub_marketing.css. Tests: tests/test_hub_fees_marketing.py.
  */
 (function (root, factory) {
   "use strict";
-  var api = factory();
-  if (typeof module === "object" && module.exports) module.exports = api;
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_fees.js") : root.XBHubFees);
+  if (node) module.exports = api;
   else root.XBHubMarketing = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (FE) {
   "use strict";
   var TAB = "Marketing costs", HEADER = ["year", "month", "channel", "cost", "amount", "final", "complete_to", "source", "note"];
   var PARTS = {
     Shopee: [["Shopee ads", "What ads on Shopee cost us. Money topped up counts only once it is used."],
       ["Shopee campaign packages", "Fixed packages that we bought for Shopee's sale campaigns."]],
-    Lazada: [["Lazada's programme fee", "Billed apart from the orders, by the vouchers used. Lazada's ads are paid out of its voucher, so they are in here."]]
+    Lazada: [["Lazada's programme fee", "What Lazada charges us for its seller programme, by the vouchers used, apart from the orders. Its voucher pays for our Lazada ads, so they are in here."]]
   };
-  var SOURCES = { finance: "finance's figures" };
+  var SOURCES = { "cost file": FE.COST_FILE.name };
   var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" "), FIRST_YEAR = 2026, LAST_YEAR = 2099, MAX = 10000000 * 100, NOTE = 200, SHOWN = 6;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
@@ -79,6 +79,7 @@
         });
       });
     });
+    if (!sources.length) sources = Object.keys(SOURCES);     // a Sheet without rows: a month is missing from there
     return { label: sources.map(function (s) { return SOURCES[s]; }).join(" and "), months: months };
   }
   function waiting(words) { return { label: "", months: {}, waiting: words }; }

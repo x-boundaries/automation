@@ -235,7 +235,7 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 
 ## XB Performance Hub (finance dashboard)
 
-The finance dashboard is the **XB Performance Hub**, a private claude.ai page. It replaces the Sales Margin Desk at the same link (the desk's figures, renamed, with a Home page, plus the Buying page and the Marketplace report). The page source stays private; its figures logic lives here and is embedded in the page unchanged: `dashboards/hub/hub_metrics.js` (Home and the Marketplace report), `dashboards/hub/hub_figures.js` (the one set of figures behind every money page), `dashboards/hub/hub_fees.js` (the name and the plain line of every fee), `dashboards/hub/hub_marketing.js` with `.css` (marketing costs), `dashboards/hub/hub_shopify.js` (Shopify's own sales, from the nightly check against Shopify), `dashboards/hub/hub_home.js` (Home's channel rows, the files it looks at and the Top 20), `dashboards/hub/hub_pdf.js` (the report's PDF), `dashboards/hub/hub_tables.js` and `dashboards/hub/hub_xlsx.js` (sortable tables and Export to Excel), `dashboards/hub/hub_finished.js` (finished days), `dashboards/hub/hub_orders.js` (Order lookup, and the orders of the other channels), `dashboards/hub/hub_load.js` (one listing per Drive folder, and the files that load behind Home), `dashboards/hub/hub_fit.js` (wide tables on a phone and headings that stay in view), `dashboards/hub/hub_place.js` with `hub_place.css` (the reader's place and the menu that follows the scroll), `dashboards/hub/hub_notes.js` and `.css` (the "How this is worked out" box), `dashboards/hub/hub_consignment.js` (the Consignment page and the vendor's file), `dashboards/sales_margin_desk/top_sellers.js` (the Sales & margin views), `dashboards/sales_margin_desk/buying_tools.js` (buying questions), with the shared top band, controls, loading screen and Ask Claude from `dashboards/shared/`.
+The sales and margin dashboard is the **XB Performance Hub**, a private claude.ai page. It replaces the Sales Margin Desk at the same link (the desk's figures, renamed, with a Home page, plus the Buying page and the Marketplace report). The page source stays private; its figures logic lives here and is embedded in the page unchanged: `dashboards/hub/hub_metrics.js` (Home and the Marketplace report), `dashboards/hub/hub_figures.js` (the one set of figures behind every money page), `dashboards/hub/hub_fees.js` (the name and the plain line of every fee), `dashboards/hub/hub_marketing.js` with `.css` (marketing costs), `dashboards/hub/hub_shopify.js` (Shopify's own sales, from the nightly check against Shopify), `dashboards/hub/hub_home.js` (Home's channel rows, the files it looks at and the Top 20), `dashboards/hub/hub_pdf.js` (the report's PDF), `dashboards/hub/hub_tables.js` and `dashboards/hub/hub_xlsx.js` (sortable tables and Export to Excel), `dashboards/hub/hub_finished.js` (finished days), `dashboards/hub/hub_orders.js` (Order lookup, and the orders of the other channels), `dashboards/hub/hub_load.js` (one listing per Drive folder, and the files that load behind Home), `dashboards/hub/hub_fit.js` (wide tables on a phone and headings that stay in view), `dashboards/hub/hub_place.js` with `hub_place.css` (the reader's place and the menu that follows the scroll), `dashboards/hub/hub_notes.js` and `.css` (the "How this is worked out" box), `dashboards/hub/hub_consignment.js` (the Consignment page and the vendor's file), `dashboards/sales_margin_desk/top_sellers.js` (the Sales & margin views), `dashboards/sales_margin_desk/buying_tools.js` (buying questions), with the shared top band, controls, loading screen and Ask Claude from `dashboards/shared/`.
 
 **Loading.** A full-page Google Drive screen reads the files Home uses through the viewer's own Google Drive connection, then Home shows. The files marked "behind Home" start straight away in the background, whichever page is open. A page whose file is not in yet says it is still loading and fills in by itself; it never shows a figure from half the files, nor an empty table. When such a file fails, only its own pages say so, with what to do and a `HUB-` reference. Each Drive folder is listed once per opening. There is no sample data. Only people the two folders are shared with (view only) see figures.
 
@@ -333,7 +333,7 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
 - **How old the figures are:** a line under the total gives the day SiteGiant's figures were read (`reports_read_on`) and the day of the list of goods received back (`stock_receives_read_on`). When that list is too old, the weekly tool writes one sentence (`stock_receives_warning`) and the page shows it; the page has no rule of its own. Without a list the page says so. A file without these fields says nothing about it.
 - **Exact or estimate:** platform commission, payment processing, and voucher and free shipping fees go by net sale, as the platforms charge them. Affiliate commission, corrections and small fees (by net sale), shipping (by piece) and every line of an order whose discount or returned item SiteGiant does not tell are an estimate: the order card says "our split".
 - **SiteGiant's total:** with only Shopee and Lazada in the view, and no brand or search, one line adds what is in no row (sold without an item, paid without goods) and gives the net sale and the profit with them. The money paid without goods counts in the profit only. That net sale is the month on Marketplace net sales.
-- **Before ads, campaign packages and Lazada's programme fee:** SiteGiant does not have these per item, so finance's net margin is lower. Lazada bills that programme fee apart from its orders, so it is not in the column Voucher and free shipping fees. What an order costs that SiteGiant has no payout of is in a column of its own, Fees not split yet, because AutoCount has one figure for all its fees. Stores, Shopify, wholesale and Metro have no fees here; their margin after fees is the margin before fees.
+- **Before ads, campaign packages and Lazada's programme fee:** SiteGiant does not have these per item, so the marketplace cost file's net margin is lower. Lazada bills that programme fee apart from its orders, so it is not in the column Voucher and free shipping fees. What an order costs that SiteGiant has no payout of is in a column of its own, Fees not split yet, because AutoCount has one figure for all its fees. Stores, Shopify, wholesale and Metro have no fees here; their margin after fees is the margin before fees.
 - **No cost in AutoCount** shows "No cost" and no margin, never 0. An item with a cost on only some of its sales has a mark on its row. AutoCount's placeholder item is in no row, and neither is a sale without an invoice yet (`NOT IN AUTOCOUNT YET` in the file); the line under the total says what was sold on them.
 - **The guide:** one closed box, "How this is worked out", the same in both views, from `GUIDES` in `hub_words.js`: at most five steps and one made-up example that a test works out through the real rule.
 - **The same figures on every money page** (`of` in `hub_figures.js`; live since 26 Dec 2026): Home, Summary, Trend and fees, the Marketplace report and Ask Claude read the rows of Items and brands, so a month has one net sale, cost, fees and margin. No page adds them up on its own. The day is the day of the order, and a return is taken off on that day, so an earlier month can still move a little, and the newest month reads a little too well while its returns are still to come. "How this is worked out" says so.
@@ -489,16 +489,17 @@ Built 29 Dec 2026, live once published. Every fee has one name and one plain lin
 | Shipping we paid | What we were charged, after what the buyer and the platform paid | Shipping |
 | Affiliate commission | For people who brought us the buyer through their own link | Affiliate |
 | Corrections and small fees | Corrections, claims for lost parcels, and small fees without a line of their own | Other |
-| Fees not split yet | All fees of orders without the platform's payout report. Once it is in, they move into the other lines | New orders, fees not split yet |
+| Fees not split yet | All fees of orders without the platform's payout report, also of months before SiteGiant's figures start. When a report comes in, they move into the other lines | New orders, fees not split yet |
 
 - **"Programme"** is in one name only: Lazada's programme fee, a marketing cost.
 - **Months without SiteGiant's figures** keep AutoCount's own fee names, and the line says so.
-- **From payout to margin** has one line of its own, Adjustments and claims. It is not the same sum as Corrections and small fees: affiliate commission that Shopee took later is in it, as in SiteGiant's report.
+- **From payout to margin** has one line of its own, Adjustments and claims. It is not the same sum as Corrections and small fees: affiliate commission that Shopee took later is in it, as in SiteGiant's report. Its line Fees also has Lazada's small fees (campaign, coin promotion, and commission that Lazada funds), which the other pages have under Corrections and small fees. The totals are the same.
+- **No team as a source:** what people read names the file a figure comes from (`COST_FILE` in `hub_fees.js`), never "finance". A test reads every text of the Hub's parts for that word.
 - **To change a name or its line:** change `name` or `says` in `KINDS`, never `id`. Kept versions of the report hold the `id`, so an old version still compares with the figures now, and new words alone keep no new version.
 
 ### Marketing costs on the Hub
 
-Built 29 Dec 2026, live once the Sheet is made and the page is published. The Marketplace report shows what we spend on Shopee and Lazada marketing, per month and channel, marked as finance's figures (`hub_marketing.js`, `hub_marketing.css`; the Sheet is read with `dashboards/shared/xb_sheet.js`).
+Built 29 Dec 2026, live once the Sheet is made and the page is published. The Marketplace report shows what we spend on Shopee and Lazada marketing, per month and channel, named by their source, the monthly marketplace cost file (`hub_marketing.js`, `hub_marketing.css`; the Sheet is read with `dashboards/shared/xb_sheet.js`).
 
 - **What it shows:** bars per month and channel, then each cost by name, their total, and profit and margin after fees **and** marketing beside those after fees. No other figure changes: every other margin on the Hub stays before marketing.
 - **Costs:** Shopee ads and Shopee campaign packages for Shopee; Lazada's programme fee for Lazada. Lazada's ads are paid out of its voucher, so they are in that fee and have no line. Vouchers that we repay to the platforms are in no figure on the Hub, and the report says so.
@@ -517,23 +518,23 @@ The header, in row 1: `year | month | channel | cost | amount | final | complete
 | `amount` | S$ without GST, 0 or more, such as `1,250.50`. No minus: the page shows it as a cost |
 | `final` | `yes` or `no` |
 | `complete_to` | The last day the figure covers, such as `2026-09-30`. For a final figure the last day of the month; it may be empty when not final and not known |
-| `source` | `finance` |
+| `source` | `cost file` |
 | `note` | Why a figure is not final, for the readers of the report. Needed when `final` is `no`; at most 200 characters |
 
 **Add a month:**
 
-1. Take the month's figures from finance's file, without GST.
-2. Add three rows, one for each cost. Type `0` where nothing was spent. Leave out the row of a cost that finance does not have yet.
-3. Open the Hub's Marketplace report for that month, press Reload, and compare the three figures and their total with finance's file.
+1. Take the month's figures from the monthly marketplace cost file, without GST.
+2. Add three rows, one for each cost. Type `0` where nothing was spent. Leave out the row of a cost that the file does not have yet.
+3. Open the Hub's Marketplace report for that month, press Reload, and compare the three figures and their total with the file.
 4. When a figure becomes final or changes, change its row; do not add a second one.
 
 One row that is not right refuses all of them, so half of a month never looks like the whole: the report then says that the marketing costs could not be used, with the row numbers. Correct those rows and press Reload.
 
 **Switch on (live steps, each with the owner's OK):**
 
-- [ ] Make the Sheet with the header above and finance's months, and share it with the people who open the Hub, view only. Undo: move it to the bin.
-- [ ] Put the Sheet's ID in the page's private settings and publish the page with the parts of this change. Undo: publish the version before.
-- [ ] Compare each month on the page with finance's file, to the cent.
+- [ ] Make the Sheet with the header above and the months of the cost file, and share it with the people who open the Hub, view only. Undo: move it to the bin.
+- [ ] Put the Sheet's ID in the page's private settings and publish the page with the parts of this change. The newest Sales targets needs the chart files `dashboards/shared/xb_charts.js` and `xb_charts.css` in the page too: without `xb_charts.js` the whole Hub stays on its loading screen. Undo: publish the version before.
+- [ ] Compare each month on the page with the cost file, to the cent.
 
 ## Hard errors
 

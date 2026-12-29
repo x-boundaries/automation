@@ -308,7 +308,7 @@ EXPENSES_OCT = "Mkp Expenses Oct 26 - with platform.xlsx"
 
 
 class FinanceWorkbooksTests(ReportCase):
-    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Marketplace report offers the finance team's two workbooks
+    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Marketplace report offers the two monthly workbooks
     for the chosen month. The files are found only by the names the feed records and the paths and sha256 the finance
     folder's latest_manifest.json lists, never by a guessed name; a month without them gets a plain sentence, and the
     month says whether it is Final or Provisional."""
@@ -361,7 +361,7 @@ class FinanceWorkbooksTests(ReportCase):
             out = self.call(fn="workbooks", manifest=manifest, feed=self.feed(), month="2026-10")
             self.assertEqual(out["missing"], "not_listed", why)
             self.assertEqual(out["files"], [], why)
-            self.assertEqual(out["note"], "The finance workbooks for Oct 2026 are not in last night's build list (latest_manifest.json), so they are not "
+            self.assertEqual(out["note"], "The monthly workbooks for Oct 2026 are not in last night's build list (latest_manifest.json), so they are not "
                                           "offered. Press Reload after the next nightly run; tell the owner if this stays.", why)
             self.assertFalse(out["final"], why)
             self.assertTrue(out["statusText"].startswith("Provisional: "), why)
@@ -378,14 +378,14 @@ class FinanceWorkbooksTests(ReportCase):
             out = self.call(fn="workbooks", manifest=self.manifest(), feed=feed, month="2026-10")
             self.assertEqual(out["missing"], "not_built", why)
             self.assertEqual(out["files"], [], why)
-            self.assertEqual(out["note"], "The sales feed names no finance workbooks for Oct 2026, so none are offered. "
+            self.assertEqual(out["note"], "The sales feed names no monthly workbooks for Oct 2026, so none are offered. "
                                           "Tell the owner if this stays after the next nightly run.", why)
 
     def test_a_month_with_no_sales_has_no_workbooks(self):
         out = self.call(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-09")
         self.assertEqual(out["missing"], "no_month")
         self.assertEqual(out["files"], [])
-        self.assertEqual(out["note"], "There are no finance workbooks for Sep 2026: the nightly job writes them only for months with sales in AutoCount.")
+        self.assertEqual(out["note"], "There are no monthly workbooks for Sep 2026: the nightly job writes them only for months with sales in AutoCount.")
 
     def test_a_bad_month_is_refused(self):
         self.assertEqual(self.error(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-13"), "month")
