@@ -9,7 +9,8 @@
  * LANES    the picture: the systems, the check and the rows it holds. VIEWS: the rows that each page leads to.
  * states(p) -> { row id: { level: ok, info (some of it still open), idle (compared with nothing) or warn, word, now } }: how things
  *   stand, worked out from the files that were read. No check is called done here because somebody typed so: a state is green only when
- *   the check was made on what the pages show. A final month is not read again, so it says how many documents changed in it since.
+ *   the check was made on what the pages show, and a figure is as weak as the weakest file and figure in it (asWeak). A final month is
+ *   not read again, so it says how many invoices and credit notes changed in it since; no count has a till receipt or a deleted document.
  * months(p) -> { columns: [{ id, name }], rows: [{ month, label, cells: [{ level, word }] }] }: what is compared so far, newest month first.
  * html(p, { pick, back, phone }) -> the page; pick = the row the reader came for; back = the name of the page they came from, for its button;
  *   phone: each row then shows its name and state, and the rest at a press, but for the picked one. linksHtml(view) -> the line under a page that leads here.
@@ -45,7 +46,7 @@
     { id: "shops", name: "Sales in the stores, wholesale and Metro", names: SALES.concat("MG and JBM stores now: net sales", "Number of sales", "Average basket"),
       what: "What customers paid for the goods, after discounts and returns.", from: "AutoCount: receipts, invoices and credit notes. The number of sales counts AutoCount's receipts and invoices for every channel on the Stores page.", gst: NO_GST, age: "New every night. " + late("nightly"),
       against: "AutoCount's own lines, every night: each month and channel must add up to them, to the cent. A final month is compared with AutoCount as it was when it was last read. It is not read again: the invoices and credit notes that change in it later are counted every night.",
-      open: "What changed in a final month since it was last read is not in the figures, and a changed till receipt is not in the count. Nothing is compared with the card machines, the cash count or the bank, nor is the number of sales, so a sale keyed wrongly in AutoCount is wrong here too.",
+      open: "What changed in a final month since it was last read is not in the figures, and a changed till receipt or a deleted document is not in the count. Nothing is compared with the card machines, the cash count or the bank, nor is the number of sales, so a sale keyed wrongly in AutoCount is wrong here too.",
       fails: LATE_LINE + " If the files do not fit each other when the Hub opens, it shows no figure at all and says so." },
     { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("Gross sale", "Voucher share"),
       what: "What buyers paid for the goods, and what the platform pays for its own vouchers, after our discounts and returns.",
@@ -60,12 +61,12 @@
       open: "The fees on a refund after the payout are our own working: we take off the same part of the percentage fees. Which item of an order an affiliate commission, a shipping cost or a correction belongs to is our own estimate. AutoCount's fees are compared with nothing.",
       fails: "The fees are AutoCount's, under AutoCount's own names, and the page says so." },
     { id: "payout", name: "From payout to margin", names: ["Column in the report", "Total", "Shopee", "Lazada"],
-      what: "The way from the platforms' payout to our net sales and margin.", from: "SiteGiant's payment reports. The cost is AutoCount's, and so are the sales and fees of orders without a payout and of orders that only AutoCount has: each has a line of its own.", gst: "With GST down to the line GST, without it below that line.", age: "New once a week. " + late("weekly"),
-      against: "The month's net sales, and Home's sales, cost, fees and profit: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "A fee that differs without a known reason stands in a line of its own.",
+      what: "The way from the platforms' payout to our net sales and margin.", from: "SiteGiant's payment reports. The cost is AutoCount's, and so are the sales and fees of orders without a payout and of orders that only AutoCount has: each has a line of its own.", gst: "With GST down to the line GST, without it below that line.", age: "New once a week. " + late("weekly") + " What is AutoCount's is new every night. " + late("nightly"),
+      against: "The month's net sales, and Home's sales, cost, fees and profit: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "A fee that differs without a known reason stands in a line of its own. A month that the reports do not have is not there.",
       fails: "Without a margin that agrees with Home, the steps stop at the net sales and a line says why. Steps that do not add up are not shown at all, and a line gives the reference. The other pages are not affected." },
     { id: "export", name: "From order export to net sales", names: ["Shopee", "Lazada", "Refunds"],
       what: "Why the total of SiteGiant's order export is not our net sales.", from: "SiteGiant's order export, return list and payment reports.", gst: "With GST. The last line is without it.", age: "New once a week. " + late("weekly"),
-      against: "The month's net sales: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "What no file explains stands in a line of its own, No reason found.", fails: "The tab does not show the steps, and a line gives the reference. The other pages are not affected." },
+      against: "The month's net sales: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "What no file explains stands in a line of its own, No reason found. A month without an order export starts from the payment report.", fails: "The tab does not show the steps, and a line gives the reference. The other pages are not affected." },
     { id: "shopify", name: "Sales on Shopify", names: SALES.concat("Shopify difference", "To add", "Amount"),
       what: "What customers paid in the web shop for the goods, after discounts and returns, without shipping.", from: "AutoCount, put right with what differs from Shopify's own orders.", gst: NO_GST, age: "New every night, and checked every morning. " + late("nightly"),
       against: "Shopify's own orders, one by one, every morning. An order that is less than 10 cents off is left as rounding, at most S$1.00 in a month.",
@@ -75,7 +76,7 @@
       against: "The orders: outside Shopee and Lazada they must have the same units for each day, channel and item. It is as good as the sales and the orders.", open: "Not compared with what the shops and the warehouse handed out.", fails: "As for the sales of the channel." },
     { id: "orders", name: "Orders", names: ["Orders", "Still open", "Waiting for", "Status"],
       what: "The orders behind the figures, and whether an order can still change.", from: "SiteGiant for Shopee and Lazada, AutoCount for every other channel.", gst: "Without GST. On an order's card, SiteGiant's lines are with GST and say so.", age: "As the sales of the channel.",
-      against: "The items: outside Shopee and Lazada, the orders of each day, channel and item must add up to them, to the cent. On Shopee and Lazada the items are made from the orders. A final month is compared as it was last read.", open: "A Shopify order that changed in AutoCount after the morning's check keeps AutoCount's figure until the next one.",
+      against: "The items: outside Shopee and Lazada, the orders of each day, channel and item must add up to them, to the cent. On Shopee and Lazada the items are made from the orders. A final month is compared as it was last read.", open: "On Shopee and Lazada they are only as good as the sales there. A Shopify order that changed in AutoCount after the morning's check keeps AutoCount's figure until the next one.",
       fails: "Order lookup says that the orders could not be loaded. The sales on the other pages stay." },
     { id: "cost", name: "Cost", names: ["Cost"],
       what: "What the goods that were sold cost us.", from: "AutoCount's stock cost. Where a receipt from an overseas supplier was booked too low, the missing part is added.", gst: NO_GST, age: "New every night, and on Shopee and Lazada once a week with the sales. " + late("nightly"),
@@ -87,11 +88,11 @@
       fails: "An item without a cost shows \"No cost\" and no margin, never 0. The lines on the sales and the fees count here too." },
     { id: "stock", name: "Stock now", names: ["Stock now", "Weeks of cover", "Weeks left", "Items"],
       what: "Units on hand, and how long they last.", from: "AutoCount's stock movements.", gst: UNITS, age: "New every hour. " + late("hourly") + " Buying shows last night's close.",
-      against: "AutoCount's own balance: every movement added up, for every item and place, at each run. One difference, and the run is not used.", open: "Not compared with a count on the shelf. Goods that nobody has keyed in or out yet are not in it. How long the stock lasts is our own estimate, from past sales.",
+      against: "AutoCount's own balance: every movement added up, for every item and place, at each run. One difference, and the run is not used.", open: "Not compared with a count on the shelf. Goods that nobody has keyed in or out yet are not in it. How long the stock lasts is our own estimate, from past sales, so it is only as new as those.",
       fails: "The last good stock stays, and Home says that the file is late." },
     { id: "days", name: "Days in stock and speed", names: ["Days in stock", "Days without stock", "Sold out on", "Sold per day", "Sell-through", "Sales missed", "Of which negative"],
       what: "On which days an item was there to sell, and how fast it sold on them.", from: "AutoCount's stock movements and sales.", gst: UNITS, age: "New every night. " + late("nightly"),
-      against: "The same movements as Stock now, which must add up to AutoCount's balance.", open: "Sales missed is our estimate of what more could have sold.", fails: "The Buying page that needs it shows no figure and says why." },
+      against: "The same movements as Stock now, which must add up to AutoCount's balance. The speed is as good as the nightly sales.", open: "Sales missed is our estimate of what more could have sold.", fails: "The Buying page that needs it shows no figure and says why." },
     { id: "po", name: "On order", names: ["On order", "Open PO", "PO ordered", "PO received", "PO open"],
       what: "Units on purchase orders, and what has not arrived.", from: "AutoCount's purchase orders and goods received.", gst: UNITS, age: "New every night. " + late("nightly"),
       against: "Nothing. What is open is worked out from the lines of each order.", open: "An order that will never arrive counts as on order until it is closed in AutoCount.", fails: "What is on order is not shown, and a line says that the purchase orders could not be loaded." },
@@ -145,10 +146,19 @@
       var f = p.files.filter(function (x) { return x.key === k; })[0];
       if (!f) bad = p.loads[loads] === "loading" ? state("idle", "Loading", "The file is still loading.") : state("idle", "Not there yet", "The file is not made yet.");
       else if (!f.asOf) bad = state("warn", "Not in", "The file \"" + f.name + "\" is not there or could not be used.");
-      else if (Date.parse(p.now) - Date.parse(f.asOf) > f.staleAfterMinutes * 60000) bad = state("warn", "Late", "The newest figures are of " + (f.when ? day(sgt(f.asOf)) : time(f.asOf)) + ".");
+      else if (Date.parse(p.now) - Date.parse(f.asOf) > f.staleAfterMinutes * 60000) bad = state("warn", "Late", "The newest figures in the file \"" + f.name + "\" are of " + (f.when ? day(sgt(f.asOf)) : time(f.asOf)) + ".");
     });
     return bad;
   }
+  // A figure is as weak as the weakest of what is in it: its own state stays, unless a part (a state, or null when it is fine) is weaker.
+  function asWeak(own, parts) {
+    var worst = parts.reduce(function (w, x) { return x && ORDER.indexOf(x.level) > ORDER.indexOf(w.level) ? x : w; }, own);
+    return worst === own ? own : state(worst.level, worst.word, (own.now + " " + worst.now).trim());
+  }
+  // Another figure as a part. The reader finds the rest in its own row.
+  function part(s, id) { return state(s[id].level, s[id].word, "The weakest part of it: " + BY_ID[id].name + "."); }
+  // SiteGiant's weekly file as a part: only while its figures are on the pages.
+  function weeklyState(p) { return p.sg.on ? trouble(p, ["weekly"]) : null; }
   function asOf(p, key) { return "As of " + time(p.files.filter(function (x) { return x.key === key; })[0].asOf) + "."; }
   // A file that loads behind Home and checks itself.
   function behind(p, key, words) {
@@ -168,7 +178,7 @@
   function nightState(p) { return trouble(p, ["feed", "itemDays"]); }
   function addsUp(p, key) {
     var kept = p.feed.months.filter(function (m) { return m.kept; }), old = sinceFinal(p.feed.months);
-    return old ? state(old.level, old.word, asOf(p, key) + " " + old.now) : state("ok", "Adds up", asOf(p, key) + (kept.length ? " Final months: " + and(labels(kept)) + ", with nothing changed since." : ""));
+    return old ? state(old.level, old.word, asOf(p, key) + " " + old.now) : state("ok", "Adds up", asOf(p, key) + (kept.length ? " Final months: " + and(labels(kept)) + ", with no invoice or credit note changed since." : ""));
   }
 
   // One month of Shopee or Lazada, by the rule of the Marketplace report: Confirmed only when no order of it can change any more.
@@ -176,51 +186,80 @@
     var x = p.sg.on && p.sg.months.filter(function (y) { return y.month === m.month && y.platform === platform; })[0];
     return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? state("ok", "Confirmed") : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
   }
+  function named(platforms, of, label) { return platforms.length === of.length ? label : and(platforms) + " of " + label; }
+  function soldOn(m) { return MARKET.filter(function (x) { return m.platforms[x].orders || m.platforms[x].sales; }); }
   function marketState(p) {
-    var sg = p.sg, old = sg.on && trouble(p, ["weekly"]);
+    var sg = p.sg, old = weeklyState(p);
     if (!sg.on) return state("warn", "Not compared", sg.why === "loading" ? "SiteGiant's weekly file is still loading, so these are AutoCount's figures." : (sg.why === "absent" ? "SiteGiant's weekly file does not have the orders yet" : sg.why === "missing" ? "SiteGiant's weekly file is not there" : "SiteGiant's weekly file could not be read or does not add up") + ", so these are AutoCount's figures.");
     var all = sg.months.reduce(function (n, m) { return n + m.orders; }, 0), open = sg.months.reduce(function (n, m) { return n + m.open; }, 0), done = 0, cells = 0, not = [];
     p.feed.months.forEach(function (m) {
-      var sold = MARKET.filter(function (x) { return m.platforms[x].orders || m.platforms[x].sales; }), alone = sold.filter(function (x) {
+      var sold = soldOn(m), alone = sold.filter(function (x) {
         var c = marketCell(p, m, x);
         cells++; if (c.level === "ok") done++;
         return c.level === "idle";
       });
-      if (alone.length) not.push(alone.length === sold.length ? m.label : and(alone) + " of " + m.label);
+      if (alone.length) not.push(named(alone, sold, m.label));
     });
     var now = "Read on " + day(sg.readOn) + ". " + (open ? open.toLocaleString("en-SG") + " of " + count(all, "order", "orders") + (open === 1 ? " is" : " are") + " still open. " : "") + (not.length ? "AutoCount's figures, compared with nothing: " + and(not) + ". " : "") +
       (p.shopeeTo ? "Shopee is checked against its own files up to " + day(p.shopeeTo) + "." : "Shopee is not checked against its own files yet.") + (sg.warning ? " " + sg.warning : "");
     return old ? state("warn", "Late", now) : done && done === cells ? state("ok", "Confirmed", now) : done ? state("info", "Partly confirmed", now) : state("info", "Still open", now);
   }
-  function feesState(p, sales) {
+  // way: the months of the tab From payout to margin, which finds the fees that differ without a reason.
+  function feesState(p, sales, way) {
     if (!p.sg.on) return state("warn", "Not compared", "These are AutoCount's fees.");
-    var n = p.sg.orders.filter(function (o) { return o.notInPayout; }).length;
-    return state(sales.level, sales.word, "As the sales on Shopee and Lazada." + (n ? " On " + count(n, "order", "orders") + " the sale less the fees is not the payout. " + (n === 1 ? "The order says why." : "Each order says why.") : ""));
+    var off = p.sg.orders.filter(function (o) { return o.notInPayout; }), why = off.filter(function (o) { return o.note; }).length, not = off.length - why, odd = oddFees(way);
+    var says = function (n, more) { return n ? " On " + count(n, "order", "orders") + " the sale less the fees is not the payout" + more : ""; };
+    return asWeak(state(sales.level, sales.word, "As the sales on Shopee and Lazada." + says(why, why === 1 ? ". The order says why." : ". Each order says why.") + says(not, ", and no reason is given.") + (odd ? " " + odd : "")),
+      [not || odd ? state("info", "Not all explained", "") : null]);
   }
-  /* The steps of a tab, or why they do not lead to what the other pages show. more(data) -> a state of its own, or null. */
-  function steps(p, got, more) {
+  /* One rule for both tabs of steps: green only when every month is there, nothing is without a reason, and the steps lead to what the
+   * other pages show. notes(data) -> what is wrong with the steps, one state each. */
+  function steps(p, got, notes) {
     if (p.loads.netSales === "loading") return state("idle", "Loading", "The file is still loading.");
     if (!got) return state("warn", "Not in", "SiteGiant's weekly file could not be loaded.");
     if (!got.data) return got.line ? state("warn", "Not in", got.line) : state("idle", "Not there yet", "The weekly file does not have these steps yet.");
     if (!p.sg.on) return state("warn", "Not compared", "The other pages show AutoCount's figures now, and these steps do not lead to those.");
-    return trouble(p, ["weekly"]) || more(got.data) || state("ok", "Adds up", "The steps lead to our net sales.");
+    var gone = monthsGone(p, got.data);
+    if (!got.data.months.length) return state("warn", "Not in", "No month has these steps." + (gone ? " " + gone.now : ""));
+    var all = notes(got.data).concat(gone).filter(Boolean), worst = asWeak(state("ok", "Adds up", ""), all);
+    return asWeak(state(worst.level, worst.word, ["The steps lead to our net sales."].concat(all.map(function (x) { return x.now; })).join(" ")), [weeklyState(p)]);
   }
   // Each month once, though it has a part for each platform.
   function monthsOf(parts) { return parts.map(function (m) { return m.month; }).filter(function (ym, i, a) { return a.indexOf(ym) === i; }).sort(); }
-  // The tab holds a margin back that is not Home's. The months are asked one by one, as a reader opens them.
-  function marginBack(p) {
-    return function (data) {
-      var why = "", off = monthsOf(data.months).filter(function (ym) {
-        var m = HP.view(data, { month: ym, platform: "all", sg: p.sg, market: p.market }).margin;
-        if (!m.on) why = m.why;
-        return !m.on;
-      });
-      return off.length ? state("warn", "Margin not shown", "The steps lead to our net sales. The margin of " + and(off.map(HM.monthLabel)) + " is held back: " + HP.MARGIN_OFF[why] + ".") : null;
-    };
+  // The months of a platform that the reports do not have: the file names them, or AutoCount has sales there between its first and last month.
+  function monthsGone(p, data) {
+    var all = monthsOf(data.months.concat(data.missing)), has = function (list, ym, x) { return list.some(function (m) { return m.month === ym && m.platform === x; }); };
+    p.feed.months.forEach(function (m) { if (all.indexOf(m.month) < 0 && m.month > all[0] && m.month < all[all.length - 1]) all.push(m.month); });
+    var out = all.sort().map(function (ym) {
+      var sold = p.feed.months.filter(function (m) { return m.month === ym; }).reduce(function (l, m) { return l.concat(soldOn(m)); }, []);
+      var off = MARKET.filter(function (x) { return !has(data.months, ym, x) && (has(data.missing, ym, x) || sold.indexOf(x) >= 0); });
+      return off.length ? named(off, MARKET, HM.monthLabel(ym)) : "";
+    }).filter(Boolean);
+    return out.length ? state("info", "Months missing", and(out) + (out.length === 1 ? " is" : " are") + " not in the reports.") : null;
   }
-  function unexplained(data) {
-    var off = monthsOf(data.months.filter(function (m) { return m.steps.some(function (x) { return x.unknown || (x.step === "not_explained" && x.orders); }); })).map(HM.monthLabel);
-    return off.length ? state("info", "Not all explained", "The steps lead to our net sales. A part of " + and(off) + " is not known or has no reason yet: the tab names it.") : null;
+  /* The months of the tab From payout to margin, one by one as a reader opens them: { ym, margin, odd: has it fees without a reason }.
+   * The tab holds a margin back that is not Home's. */
+  function payoutWay(p) {
+    var data = p.payments && p.payments.data;
+    return !data || !p.sg.on ? [] : monthsOf(data.months).map(function (ym) {
+      var v = HP.view(data, { month: ym, platform: "all", sg: p.sg, market: p.market });
+      return { ym: ym, margin: v.margin, odd: v.lines.some(function (l) { return (l.lines || []).some(function (x) { return x.key === "hub_fees|none"; }); }) };
+    });
+  }
+  function oddFees(way) {
+    var odd = way.filter(function (m) { return m.odd; });
+    return odd.length ? "A fee of " + and(odd.map(function (m) { return HM.monthLabel(m.ym); })) + " differs without a reason: the tab From payout to margin names it." : "";
+  }
+  function payoutNotes(way) {
+    var off = way.filter(function (m) { return !m.margin.on; }), odd = oddFees(way);
+    return [off.length ? state("warn", "Margin not shown", "The margin of " + and(off.map(function (m) { return HM.monthLabel(m.ym); })) + " is held back: " + HP.MARGIN_OFF[off[off.length - 1].margin.why] + ".") : null,
+      odd ? state("info", "Not all explained", odd) : null];
+  }
+  function exportNotes(data) {
+    var of = function (test) { return and(monthsOf(data.months.filter(test)).map(HM.monthLabel)); };
+    var off = of(function (m) { return m.steps.some(function (x) { return x.unknown || (x.step === "not_explained" && x.orders); }); }), without = of(function (m) { return m.why; });
+    return [off ? state("info", "Not all explained", "A part of " + off + " is not known or has no reason yet: the tab names it.") : null,
+      without ? state("info", "Months missing", "The order export of " + without + " is not in the reports: the steps start from the payment report.") : null];
   }
   function short(n) { return day(HM.dayIso(n)).replace(/ \d{4}$/, ""); }
   // Green only when the check of this very night has every day of the sales and no order was left out.
@@ -256,31 +295,33 @@
     return not.length ? state(worst.level, worst.word, "Because of: " + and(not.map(function (i) { return BY_ID[i].name; })) + ".") : state("ok", word, "All of it: " + and(ids.map(function (i) { return BY_ID[i].name; })) + ".");
   }
   function states(p) {
-    var s = {}, night = nightState(p);
+    var s = {}, night = nightState(p), way = payoutWay(p), late = function (key) { return p.files.some(function (f) { return f.key === key && f.asOf; }) ? trouble(p, [key]) : null; };
     s.shops = night || addsUp(p, "feed");
-    s.market = marketState(p);
-    s.fees = feesState(p, s.market);
-    s.payout = steps(p, p.payments, marginBack(p));
-    s.export = steps(p, p.exports, unexplained);
-    s.shopify = shopifyState(p);
-    s.orders = trouble(p, ["orders"], "orderLines") || addsUp(p, "orders");
+    s.market = asWeak(marketState(p), [night]);
+    s.fees = feesState(p, s.market, way);
+    s.payout = asWeak(steps(p, p.payments, function () { return payoutNotes(way); }), [night]);
+    s.export = steps(p, p.exports, exportNotes);
+    s.shopify = asWeak(shopifyState(p), [night]);
+    // Without the list from Shopify its orders are AutoCount's own, and those add up to the items.
+    s.orders = asWeak(trouble(p, ["orders"], "orderLines") || addsUp(p, "orders"), [part(s, "market"), p.shopify.on ? part(s, "shopify") : null]);
     s.units = madeOf(s, ALL_SALES.concat("orders"), "Adds up");
-    s.cost = night || costState(p);
+    s.cost = asWeak(night || costState(p), [weeklyState(p)]);
     s.margin = madeOf(s, ALL_SALES.concat("fees", "cost"), "Adds up");
-    s.stock = trouble(p, ["index"]) || state("ok", "Adds up", asOf(p, "index"));
-    s.days = trouble(p, ["state"], "state") || state("ok", "Adds up", asOf(p, "state"));
+    // How long it lasts comes from the sales, and Buying shows the stock history's close. Buying shows nothing without that file, so only a late one counts.
+    s.stock = asWeak(trouble(p, ["index"]) || state("ok", "Adds up", asOf(p, "index")), [late("itemDays"), weeklyState(p), late("state")]);
+    s.days = asWeak(trouble(p, ["state"], "state") || state("ok", "Adds up", asOf(p, "state")), [part(s, "shops")]);
     s.po = trouble(p, ["purchasing"], "purchasing") || state("idle", "Not compared", asOf(p, "purchasing"));
-    s.suggest = state("idle", "A suggestion", "Worked out again each time the Hub opens.");
+    s.suggest = asWeak(state("idle", "A suggestion", "Worked out again each time the Hub opens."), [part(s, "days"), part(s, "stock"), part(s, "po")]);
     s.consign = trouble(p, ["consignment"], "consignment") || state("ok", "Adds up", asOf(p, "consignment"));
     s.old = behind(p, "ac1Money", "Added up again when the Hub opened.");
-    s.marketing = marketingState(p);
+    s.marketing = asWeak(marketingState(p), p.costs ? [part(s, "fees"), part(s, "cost")] : []);        // the profit after them
     s.targets = p.loads.targets === "in" ? state("idle", "Not compared", "Read when the Hub opened.") : p.loads.targets === "loading" ? state("idle", "Loading", "The targets are still loading.") : state("warn", "Not in", "The targets are not there or could not be loaded.");
     return s;
   }
 
   function lastDay(ym) { return HM.dayNum(new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5), 0)).toISOString().slice(0, 10)); }
   function months(p) {
-    var sh = p.shopify, night = nightState(p), weekly = p.sg.on && trouble(p, ["weekly"]), morning = sh.on && trouble(p, ["shopify"]);
+    var sh = p.shopify, night = nightState(p), weekly = weeklyState(p) || night, morning = sh.on && trouble(p, ["shopify"]) || night;
     // A cell is not green while its file is late or not in.
     function cell(c, bad) { return bad && c.level === "ok" ? { level: bad.level, word: bad.word } : { level: c.level, word: c.word }; }
     function shopify(ym) {
@@ -316,7 +357,7 @@
         return '<li class="sr-lane"><div class="sr-from">' + head("Comes from") + l.from.map(function (x) { return "<b>" + esc(x) + "</b>"; }).join("") + '</div><i class="sr-go" aria-hidden="true"></i><div class="sr-check ' + weakest(s, l.rows).level + '">' + head("Checked against") + "<span>" + esc(l.check) + "</span>" +
           '</div><i class="sr-go" aria-hidden="true"></i><div class="sr-to">' + head("Shown on, and how it stands") + '<span class="sr-rows">' + l.rows.map(function (i) { return "<span>" + link(i) + pill(s[i]) + "</span>"; }).join("") + "</span><small>" + esc(pagesOf(l.rows).join(", ")) + "</small></div></li>";
       }).join("") + "</ul></div>" +
-      '<p class="note">"Adds up" means that no line was lost or changed on the way from the system to this page. A final month is not read again: it says how many documents changed in AutoCount since. "Adds up" cannot tell whether the line was keyed right in the first place.</p></section>' +
+      '<p class="note">"Adds up" means that no line was lost or changed on the way from the system to this page. A final month is not read again: it says how many invoices and credit notes changed in AutoCount since. A changed till receipt or a deleted document is not counted. "Adds up" cannot tell whether the line was keyed right in the first place.</p></section>' +
       '<section class="panel" aria-labelledby="hHowMonths"><h3 id="hHowMonths">Compared so far, by month</h3><table class="sr-months" data-dressed data-noexport><thead><tr><th scope="col">Month</th>' + m.columns.map(function (c) { return '<th scope="col">' + esc(c.name) + "</th>"; }).join("") + "</tr></thead><tbody>" + m.rows.map(function (r) {
         return '<tr><th scope="row">' + esc(r.label) + "</th>" + r.cells.map(function (c, i) { return '<td data-label="' + esc(m.columns[i].name) + '">' + pill(c) + "</td>"; }).join("") + "</tr>";
       }).join("") + "</tbody></table>" +
