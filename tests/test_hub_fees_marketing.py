@@ -238,6 +238,8 @@ class Marketing(Case):
         self.assertEqual(got["Margin after fees and marketing"][1:], ["not in yet"] * 2)
         self.assertRegex(got["Profit after fees and marketing"][0], r"^-?[\d,.]+$")
         self.assertIn("Lazada's programme fee is not in yet.", t["note"])
+        raw = one(fn="report", feed=self.feed, month="2026-11", rows=ROWS)["marketing"]
+        self.assertEqual((raw["spend"][1:], raw["profitAfterMarketing"][1:], raw["marginAfterMarketing"][1:]), ([None] * 2,) * 3, "no sum takes a missing cost for 0")
 
     def test_a_month_without_figures_says_so_everywhere(self):
         v = self.view("2026-08")
