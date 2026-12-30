@@ -451,12 +451,18 @@ def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None
 class LinkSet:
     """``basis``: customer -> (MemberNo, ``sync155`` or ``claim``) for one
     clean link; ``conflicts``: customer -> conflict code (left alone);
-    ``voided``: customers that hold a pair a person took apart, in either
-    ledger, and nobody linked again."""
+    ``apart``: the pairs (customer, ``sync.member_no_key``) a person took
+    apart, in either ledger, and nobody linked again."""
 
     basis: dict[str, tuple[str, str]]
     conflicts: dict[str, str]
-    voided: set[str]
+    apart: frozenset[sync.Pair]
+
+    @property
+    def voided(self) -> set[str]:
+        """The customers of ``apart``."""
+
+        return {gid for gid, _key in self.apart}
 
 
 def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[str, str]], voided: Iterable[tuple[str, str]]) -> LinkSet:
@@ -482,7 +488,7 @@ def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[st
                 conflicts.setdefault(gid, "link_conflict_member")
     basis = {gid: (entry["member_no"], "sync155" if "sync155" in entry["sources"] else "claim")
              for (gid, _key), entry in pairs.items() if gid not in conflicts}
-    return LinkSet(basis, conflicts, {gid for gid, _key in voided})
+    return LinkSet(basis, conflicts, frozenset((gid, sync.member_no_key(member_no)) for gid, member_no in voided))
 
 
 # --------------------------------------------------------------------------

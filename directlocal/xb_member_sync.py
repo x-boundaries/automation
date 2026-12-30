@@ -2008,7 +2008,7 @@ def attach_link_voids_read_only(conn: sqlite3.Connection, root: str | Path) -> b
 # It holds one row per undone link (of any kind since row 60) and the
 # pairs ``link-pair`` linked again after an undo (``pair_relinks``: the
 # ledger's ``links`` keeps its row and is never changed). Nothing in it is
-# ever changed or deleted. Missing file = no undos.
+# ever changed or deleted. File never made = no undos (``ANSWER_FILES``).
 #
 # Every reader (``read_effective_links``: the digest, coverage, the missed-
 # match list, the tags tool, the member core and the probe) drops an undone
@@ -2039,6 +2039,28 @@ CREATE TRIGGER link_undos_no_delete BEFORE DELETE ON link_undos BEGIN SELECT RAI
 CREATE TRIGGER pair_relinks_immutable BEFORE UPDATE ON pair_relinks BEGIN SELECT RAISE(ABORT, 'link_immutable'); END;
 CREATE TRIGGER pair_relinks_no_delete BEFORE DELETE ON pair_relinks BEGIN SELECT RAISE(ABORT, 'link_immutable'); END;
 """
+MISSED_MATCHES_FILE = "missed_matches.sqlite3"  # its tables: below, at row 23
+
+# #268 row 157: what a person said about a pair is in these two files, and a
+# missing one is no answer only as long as it was never made. So the ledger
+# keeps a ``watermarks`` row for each file it has had (the time it was first
+# noted): (that row's name, the refusal when the file is gone).
+ANSWER_FILES = {LINK_UNDOS_FILE: ("link_undos_file_made", "link_undos_missing"),
+                MISSED_MATCHES_FILE: ("missed_matches_file_made", "missed_matches_missing")}
+
+
+def answer_file_there(conn: sqlite3.Connection, root: str | Path, name: str) -> bool:
+    """False: this file was never made. A refusal when it was and is gone.
+    ``conn``: the sync's ledger (``main``), as ``read_effective_links``."""
+
+    mark, missing = ANSWER_FILES[name]
+    if (Path(root) / name).is_file():
+        return True
+    if conn.execute("SELECT 1 FROM main.watermarks WHERE name = ?", (mark,)).fetchone() is not None:
+        raise dl.DirectLocalError(missing)
+    return False
+
+
 _LINK_X = ", ".join("x." + column.strip() for column in LINK_COLUMNS.split(","))
 
 
@@ -2077,7 +2099,7 @@ def attach_link_undos_read_only(conn: sqlite3.Connection, root: str | Path) -> b
     """As ``attach_link_voids_read_only``, for the undo sidecar (``lu``)."""
 
     path = Path(root) / LINK_UNDOS_FILE
-    if not path.is_file():
+    if not answer_file_there(conn, root, LINK_UNDOS_FILE):
         return False
     try:
         conn.execute("ATTACH DATABASE ? AS lu", (path.resolve().as_uri() + "?mode=ro",))
@@ -2157,7 +2179,7 @@ def read_answered_pairs(conn: sqlite3.Connection, root: str | Path) -> dict[Pair
 
     pairs = read_undone_pairs(conn, root)
     path = Path(root) / MISSED_MATCHES_FILE
-    if path.is_file():
+    if answer_file_there(conn, root, MISSED_MATCHES_FILE):
         ledger_id = conn.execute("SELECT ledger_id FROM meta WHERE id = 1").fetchone()[0]
         answers = _open_read_only(path, "missed_matches_missing", "missed_matches_unreadable")
         try:
@@ -2281,7 +2303,7 @@ def links_that_count(links: SyncLinks, claims: Iterable[MemberLink], unlinked: M
 # ``missed-matches`` (read-only) and emails them to the owner; a case closes
 # when either side is linked (``link-pair`` or any other link) or the owner
 # dismisses it (``dismiss-missed-match``: not the same person). Rows are
-# never changed or deleted. Missing file = no cases.
+# never changed or deleted. File never made = no cases (``ANSWER_FILES``).
 #
 # Near numbers (rows 67, 71 and 73) are kept apart in ``near_numbers``: one
 # line per sign-up and member, each with a case ref of its own. So two
@@ -2304,7 +2326,6 @@ def links_that_count(links: SyncLinks, claims: Iterable[MemberLink], unlinked: M
 # ``match_backlog``: the questions of the first look at everybody. They are on
 # its private list, never in the owner's email, until a run meets the pair
 # again as a new sign-up or a new member (``match_backlog_asked``).
-MISSED_MATCHES_FILE = "missed_matches.sqlite3"
 MISSED_MATCHES_VERSION = 1
 # #268 row 23, near numbers: the one code whose MemberNo is not the phone.
 NEAR_NUMBER_CODE = "memberno_one_slip_away"
@@ -2561,9 +2582,10 @@ def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
     }
 
 
-def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], dict[Pair, str]]:
-    """``(meta, links in use, undone pairs)`` from this config's ledger,
-    read-only as the digest: no lock, no migration, no login, no write."""
+def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], dict[Pair, str], bool]:
+    """``(meta, links in use, undone pairs, whether there is a missed-match
+    file)`` from this config's ledger, read-only as the digest: no lock, no
+    migration, no login, no write."""
 
     conn = _open_read_only(Path(root) / LEDGER_FILE, "sync_ledger_missing", "sync_ledger_unreadable")
     try:
@@ -2573,7 +2595,7 @@ def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple
         if meta is None:
             raise dl.DirectLocalError("sync_ledger_not_initialised")
         check_binding(meta, config)
-        return meta, read_effective_links(conn, root), read_undone_pairs(conn, root)
+        return meta, read_effective_links(conn, root), read_undone_pairs(conn, root), answer_file_there(conn, root, MISSED_MATCHES_FILE)
     finally:
         conn.close()
 
@@ -2589,7 +2611,7 @@ def list_links(root: Path, config: SyncConfig, *, last3: str | None = None) -> d
 
     if last3 is not None and not re.fullmatch(r"[0-9A-Za-z]{3}", last3):
         raise dl.DirectLocalError("links_last3_invalid")
-    meta, links, _undone = _read_links(root, config)
+    meta, links, _undone, _cases = _read_links(root, config)
     if last3 is not None:
         links = [link for link in links if link[1].strip().upper().endswith(last3.upper()) or link[0].endswith(last3)]
     links.sort(key=lambda link: (link[5], link[0]), reverse=True)
@@ -2611,12 +2633,11 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     everybody are only counted (``backlog``): the alert wrapper emails what
     is in ``open``, and those are on that look's private list."""
 
-    meta, links, undone = _read_links(root, config)
+    meta, links, undone, cases = _read_links(root, config)
     result: dict[str, Any] = {"status": "ok", "open_count": 0, "open": [], "dismissed": 0, "closed_by_link": 0}
-    mm_path = Path(root) / MISSED_MATCHES_FILE
-    if not mm_path.is_file():
+    if not cases:
         return result
-    mm = _open_read_only(mm_path, "missed_matches_missing", "missed_matches_unreadable")
+    mm = _open_read_only(Path(root) / MISSED_MATCHES_FILE, "missed_matches_missing", "missed_matches_unreadable")
     try:
         _check_missed_matches(mm, meta["ledger_id"])
         try:
@@ -2703,6 +2724,8 @@ class SyncLedger:
             # #268 row 22 undo: the hand-link undo sidecar, when it exists
             # (made only by link-undo-readers-ready, under this same lock).
             self.undos_attached = self._attach_link_undos()
+            for name in ANSWER_FILES:
+                self._note_answer_file(name)
         except BaseException:
             try:
                 self.conn.close()
@@ -2710,6 +2733,14 @@ class SyncLedger:
                 pass
             self._lock.release()
             raise
+
+    def _note_answer_file(self, name: str) -> None:
+        """#268 row 157: a file that is there is noted, once, also one made
+        before this rule; one that was noted and is gone is a refusal."""
+
+        if answer_file_there(self.conn, self.root, name):
+            now = dl.ts(self.now())
+            self.conn.execute("INSERT OR IGNORE INTO watermarks(name, value, updated_at) VALUES (?, ?, ?)", (ANSWER_FILES[name][0], now, now))
 
     def _attach_link_undos(self) -> bool:
         path = self.root / LINK_UNDOS_FILE
@@ -2931,6 +2962,7 @@ class SyncLedger:
             return {"status": "existing"}
         self._build_marked_sidecar(LINK_UNDOS_FILE, LINK_UNDOS_SCHEMA, LINK_UNDOS_VERSION, LINK_UNDO_READER_VERSION, "link_undos_unreadable")
         self.undos_attached = self._attach_link_undos()
+        self._note_answer_file(LINK_UNDOS_FILE)
         return {"status": "created"}
 
     def reader_links_sql(self) -> str:
@@ -3048,7 +3080,7 @@ class SyncLedger:
             return self._mm_conn
         ledger_id = self.meta()["ledger_id"]
         path = self.root / MISSED_MATCHES_FILE
-        if not path.is_file():
+        if not answer_file_there(self.conn, self.root, MISSED_MATCHES_FILE):
             if not create:
                 return None
             if path.exists():
@@ -3087,6 +3119,7 @@ class SyncLedger:
         except BaseException:
             conn.close()
             raise
+        self._note_answer_file(MISSED_MATCHES_FILE)
         self._mm_conn = conn
         return conn
 
@@ -6244,7 +6277,7 @@ LOOK_LIST_SCHEMA = "xb.member_sync.match_everybody_list.v1"
 
 
 class LookNotComplete(dl.DirectLocalError):
-    """One of the two lists was not read to its end, or not in time."""
+    """One of the two lists was not read to its end, or not in time, or is short."""
 
 
 class EverybodyLook:
@@ -6378,18 +6411,20 @@ class EverybodyLook:
     def _gone(self, customers: Collection[str], keys: Collection[str]) -> list[MemberLink]:
         """The links in use of these customers to a member that is not in the
         list. A pair is named once only, so AutoCount is first asked for those
-        numbers, all in one read: a member that answers is there, and a read
-        that fails stops the look like any other. Not asked for more than
-        ``LOOK_MAX_GONE``: none of them is named."""
+        numbers, in one read (the first ``LOOK_MAX_GONE``: when there are more,
+        none is named). A member that answers proves that the list was short,
+        and part of a list decides nothing (#268 row 161): that stops the look,
+        as a read that fails does."""
 
         gone = list({link.pair: link for link in self.desk.links_in_use() if link.customer_gid in customers and link.pair[1] not in keys}.values())
-        if not 0 < len(gone) <= LOOK_MAX_GONE:
+        if not gone:
             return gone
-        there = {member_no_key(member.member_no) for member in self.engine.ac2.lookup(None, [link.member_no for link in gone])}
-        still = [link for link in gone if link.pair[1] not in there]
-        if len(still) < len(gone):
-            self.engine.summary.counts["linked_member_not_in_list"] = len(gone) - len(still)
-        return still
+        there = {member_no_key(member.member_no) for member in self.engine.ac2.lookup(None, [link.member_no for link in gone[:LOOK_MAX_GONE]])}
+        answered = sum(link.pair[1] in there for link in gone)
+        if answered:
+            self.engine.summary.counts["linked_member_not_in_list"] = answered
+            raise LookNotComplete("match_everybody_list_short")
+        return gone
 
     def links(self, look: MatchLook) -> list[tuple[str, Ac2Member]]:
         """The sure pairs that nothing in the ledgers holds back."""
