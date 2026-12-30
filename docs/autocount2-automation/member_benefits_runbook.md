@@ -163,7 +163,7 @@ The void row and its `runs` row are the record. A mistaken unlink is put right w
 
 ### Link a pair again that was taken apart by mistake (the sync's `link-pair --reason`)
 
-For a pair that `unlink` took apart here, when it was one person after all (#268 row 155). Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
+For a pair that `unlink` took apart here, when it was one person after all. Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
 
 1. Find the two refs: `match-look --last3 <last 3>` of the sync, or `links --last3 <last 3>` when the sync still has a link of the pair. Both read only.
 2. Dry run, right after a sync run ended. It must say `would_link`, `answered_before` `unlinked_by_staff`, the same reason and the same two masked numbers:
@@ -253,7 +253,7 @@ Before the online discounts start. Owner OK word: "BENEFITS LINKED MEMBERS".
 
 **Undo:** put `STOP` in place if it is not, switch the task off, run the line of step 3, switch it on. Before B4 nothing was written to AutoCount. The older version reads the same ledger; it still decides the orders that are already `ready`, and settles later orders of customers without the sign-up mark as `not_signed_up` again.
 
-### ONE LINK ANSWER. Move the member tools to the version where all of them read the links the same way (#268 rows 150, 151, 154, 155)
+### ONE LINK ANSWER. Move the member tools to the version where all of them read the links the same way
 
 Before the online discounts start and before the email step (section 11) is switched on. Nothing here runs on merge. `STOP` stays in place throughout.
 

@@ -1328,7 +1328,7 @@ records of one person, or a record that was corrected later.
 
 A member that is linked to an online customer and is deleted in AutoCount (or
 gets another number) leaves the customer linked to nobody: no tag, no
-discount, no upgrade (#268 row 151). The look names it, as
+discount, no upgrade. The look names it, as
 `linked_member_deleted`.
 
 - **Which:** every link in use of either ledger whose customer is still online
@@ -1431,7 +1431,7 @@ the owner's yes must be on record for this very pair:
 - **A pair that was undone or called NOT SAME** needs a word, and a new one
   each time.
 - **A pair that staff unlinked in the member core** needs a new word and
-  `--reason` (#268 row 155): `taken_apart_by_mistake`, `confirmed_same_person`
+  `--reason`: `taken_apart_by_mistake`, `confirmed_same_person`
   or `other`. The reason is kept with the word (table `relink_reasons` of
   `missed_matches.sqlite3`). The member core then looks at the held order
   again; the steps are in [its runbook](member_benefits_runbook.md), section 4,
