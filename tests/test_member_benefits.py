@@ -48,6 +48,7 @@ LM = "2026-10-01T09:00:00.000"
 START = "2026-11-15T00:00:00Z"
 ORDER_AT = "2026-11-18T03:00:00Z"  # 11:00 Singapore, 18 Nov
 SIGNUP_AT = "2026-11-17T02:00:00Z"
+LINKED_AT = "2026-11-17T02:15:00Z"  # the sync's run after that sign-up
 NEW_EXPIRY = "2028-11-18T00:00:00"
 PAST_DEADLINE = 120 + dl.WRITER_GRACE_SECONDS + 1
 
@@ -318,6 +319,8 @@ class Base(unittest.TestCase):
         self.shopify = FakeShopify()
         self.book = FakeBook([], self.root / "claims")
         self.links_by_gid: dict[str, str] = {}
+        self.links_made_at: dict[str, str] = {}
+        self.links_by_hand: set[str] = set()
         self.ledger = None
         self.probe_result = "exited"
         # G2 B7: every CLI output of every test is kept for the privacy check.
@@ -354,7 +357,7 @@ class Base(unittest.TestCase):
     CONFIG_KEYS = frozenset({
         "status", "autocount_book", "api_version", "required_scopes", "orders_start_utc", "benefits_write_enabled", "max_upgrades_per_run",
         "max_member_reads_per_run", "qualify_threshold_cents", "amount_before_discounts", "amount_include_tax", "amount_exclude_shipping",
-        "amount_exclude_gift_cards", "gift_card_gateways", "amount_count_sale_items", "same_day_signup_counts", "expiry_months", "target_type",
+        "amount_exclude_gift_cards", "gift_card_gateways", "amount_count_sale_items", "expiry_months", "target_type",
         "type_move_lock", "ac2_credential", "ac2_login_mode", "rule_fingerprint", "upgrade_from",
         "email_fill"})  # #268 row 57
     RUN_KEYS = frozenset({"status", "command", "run_id", "saves", "counts", "alerts", "refs", "stopped"})
@@ -552,13 +555,15 @@ class Base(unittest.TestCase):
     def cfg(self, **overrides) -> bm.BenefitsConfig:
         return bm.parse_config(raw_config(self.root, self.sync_root, **overrides))
 
-    def link(self, n: int, member_no: str | None = None) -> str:
+    def link(self, n: int, member_no: str | None = None, *, at: str = LINKED_AT) -> str:
         member_no = member_no or sg(n)
         self.links_by_gid[customer_gid(n)] = member_no
+        self.links_made_at[customer_gid(n)] = at
         return member_no
 
     def sync_links(self) -> bm.SyncLinks:
-        return bm.SyncLinks(self.links_by_gid, {sync.member_no_key(m): g for g, m in self.links_by_gid.items()})
+        return bm.SyncLinks(self.links_by_gid, {sync.member_no_key(m): g for g, m in self.links_by_gid.items()}, made_at=self.links_made_at,
+                            by_hand=self.links_by_hand)
 
     def engine(self, **overrides) -> bm.BenefitsEngine:
         cfg = self.cfg(**overrides)
@@ -776,8 +781,8 @@ class ClosureRowTests(Base):
         self.assertEqual(self.receipt(1)["state"], "applied")
         self.assertEqual(self.book.members[sg(1)]["type"], "MEMBER")
 
-    def test_q07_a_customer_who_never_signed_up_gets_nothing(self):
-        self.guest_with_order(1, customer=customer_node(1, tags=(), registration=None))
+    def test_q07_a_customer_who_never_signed_up_gets_nothing(self):  # and is not linked (INT-AUT268-056)
+        self.guest_with_order(1, linked=False, customer=customer_node(1, tags=(), registration=None))
         engine = self.engine()
         engine.run(apply=True)
         self.assertEqual(self.receipt(1)["state"], "pending_signup")
@@ -785,21 +790,6 @@ class ClosureRowTests(Base):
         engine.run(apply=True)
         self.assertEqual(self.receipt(1)["state"], "not_signed_up")
         self.assertEqual(self.book.saves, 0)
-
-    def test_q07_sign_up_later_the_same_singapore_day_counts_and_a_later_day_does_not(self):
-        # Order 11:00 SGT; sign-up 15:00 SGT the same day -> counts.
-        self.guest_with_order(1, customer=customer_node(1, registration="2026-11-18T07:00:00Z"))
-        # Sign-up the next Singapore day -> does not count.
-        self.guest_with_order(2, customer=customer_node(2, registration="2026-11-18T17:00:00Z"))
-        self.engine().run(apply=True)
-        self.assertEqual(self.receipt(1)["state"], "applied")
-        self.assertEqual(self.receipt(2)["state"], "not_signed_up")
-
-    def test_q07_same_day_rule_can_be_switched_off(self):
-        self.guest_with_order(1, customer=customer_node(1, registration="2026-11-18T07:00:00Z"))
-        self.now = datetime(2026, 11, 21, 4, 0, tzinfo=timezone.utc)
-        self.engine(same_day_signup_counts=False).run(apply=True)
-        self.assertEqual(self.receipt(1)["state"], "not_signed_up")
 
     def test_q07_sign_up_seen_on_a_later_run_moves_the_receipt_on(self):
         self.guest_with_order(1, customer=customer_node(1, tags=(), registration=None))
@@ -1304,7 +1294,7 @@ class G2FixRound1Tests(Base):
         self.assertIsNone(self.ledger.claim_for_gid(customer_gid(1)))
 
     def test_later8_g09_the_sign_up_tag_is_required(self):
-        self.guest_with_order(1, customer=customer_node(1, tags=("newsletter",)))  # metafield, no member-mg tag
+        self.guest_with_order(1, linked=False, customer=customer_node(1, tags=("newsletter",)))  # metafield, no member-mg tag, no link
         self.now = datetime(2026, 11, 21, 4, 0, tzinfo=timezone.utc)
         self.engine().run(apply=True)
         self.assertEqual(self.receipt(1)["state"], "not_signed_up")
@@ -1807,7 +1797,7 @@ class ConfigTests(Base):
                 cfg = bm.parse_config(example_config(name)) if "live" in name else bm.load_config(ROOT / "config" / name)
                 self.assertFalse(cfg.benefits_write_enabled)
                 self.assertEqual((cfg.max_upgrades_per_run, cfg.qualify_threshold_cents, cfg.shopify.api_version), (3, 30000, "2026-10"))
-                self.assertTrue(cfg.amount_exclude_shipping and cfg.same_day_signup_counts)
+                self.assertTrue(cfg.amount_exclude_shipping)
                 self.assertIs(cfg.amount_before_discounts, False)  # INT-AUT268-009
                 self.assertIs(cfg.amount_exclude_gift_cards, False)
                 self.assertEqual(cfg.gift_card_gateways, ("gift_card",))
@@ -2757,14 +2747,14 @@ class RuleFingerprintTests(Base):
     def test_settings_outside_the_rule_and_the_order_of_gateways_change_nothing(self):
         self.guest_with_order(1)
         self.engine(gift_card_gateways=["gift_card", "store_credit"])
-        same = {"gift_card_gateways": ["store_credit", "gift_card"], "same_day_signup_counts": False, "signup_wait_hours": 72,
+        same = {"gift_card_gateways": ["store_credit", "gift_card"], "signup_wait_hours": 72,
                 "orders_start_utc": "2026-11-16T00:00:00Z", "max_upgrades_per_run": 1, "max_member_reads_per_run": 5,
                 "waiting_member_alert_hours": 24, "shopify_max_pages": 3, "http_timeout_seconds": 10}
         for key, value in same.items():
             with self.subTest(key=key):
                 cfg = self.cfg(**{"gift_card_gateways": ["gift_card", "store_credit"], key: value})
                 self.assertTrue(self.ledger.rule_settings_match(cfg))
-        out = self.engine(gift_card_gateways=["store_credit", "gift_card"], same_day_signup_counts=False).run(apply=False)
+        out = self.engine(gift_card_gateways=["store_credit", "gift_card"]).run(apply=False)
         self.assertEqual(out["counts"].get("would_upgrade"), 1)
 
     def test_the_fingerprint_is_shown_and_the_other_commands_still_run(self):
@@ -3765,7 +3755,7 @@ class LedgerV2Tests(Base):
         self.assertIsNone(self.ledger.claim_for_member(member_no))
         self.assertIsNotNone(self.ledger.claim_for_gid(customer_gid(2)))
         engine._load_links()
-        self.assertEqual(engine.linked_gids, {customer_gid(2)})
+        self.assertEqual(set(engine.basis), {customer_gid(2)})
         status = engine.status()
         self.assertEqual((status["claim_links"], status["claim_links_voided"]), (1, 1))
         digest = bm.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
@@ -4070,8 +4060,13 @@ class UnlinkTests(Base):
         self.assertIn({"ref": ref, "code": "claim_pair_unlinked", "member_no_masked": bm.mask(member_no)}, out["refs"])
         self.assertEqual(self.ledger.claim_counts(), (0, 1))
         self.assertIn(("unlinked:" + customer_gid(1), "claim_pair_unlinked"), [tuple(r)[:2] for r in conn.execute("SELECT * FROM reviews")])
-        # A #155 link for the customer re-opens the hold and is followed (the #155 sync is the master link).
-        self.link(1, member_no)
+        # A link the #155 sync makes by itself changes nothing (#268 row 152, G2 M1); one a person makes after the
+        # unlink re-opens the hold and is followed.
+        self.link(1, member_no, at=dl.ts(self.now))
+        self.advance(minutes=15)
+        out = self.engine().run(apply=True)
+        self.assertEqual((self.receipt(1)["state"], self.receipt(1)["code"], out["saves"], out["alerts"]), ("held", "claim_pair_unlinked", 0, []))
+        self.links_by_hand.add(customer_gid(1))
         self.advance(minutes=15)
         out = self.engine().run(apply=True)
         self.assertEqual((self.receipt(1)["state"], self.receipt(1)["link_source"], out["saves"]), ("applied", "sync155", 1))
@@ -4422,6 +4417,527 @@ class TakenApartInTheSyncTests(Base):
         self.guest_with_order(1, linked=False)
         self.assertEqual(self.code(lambda: self.engine().run(apply=False)), "missed_matches_unreadable")
         self.assertEqual(self.ledger.claim_counts(), (0, 0))
+
+
+class LinkedMemberTests(Base):
+    """#268 row 152 (owner INT-AUT268-056): a S$300 online order counts for every customer who is linked to an
+    AutoCount member, whichever way the link was made; the sign-up mark is no longer needed. The core reads a real
+    sync ledger here, made by the sync's own code."""
+
+    IMPORTED = ("created_in_shopify", "bf2_created")
+    MATCHED = ("matched", sync.MATCH_RULE_LINK_CODE)
+    BEFORE = "2026-11-10T02:00:00Z"  # a week before the order
+    WAIT_ENDS = "2026-11-20T03:00:00Z"  # ORDER_AT + signup_wait_hours (48)
+    ALREADY_SETTLED = "2026-11-21T03:00:00Z"
+
+    def setUp(self):
+        super().setUp()
+        self.link_time = dl.parse_ts(self.BEFORE)
+        self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.link_time, check_custody=False)
+        self.addCleanup(self.sync_ledger.close)
+        self.sync_ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=STORE_GID, shop_domain=SHOP)
+
+    def restart(self) -> None:
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+
+    def engine(self, **overrides):
+        config = super().engine(**overrides).config  # opens the ledger once
+        return bm.BenefitsEngine(config, self.ledger, shopify=self.shopify, ac2=self.book, writer_probe=lambda pid, created: self.probe_result)
+
+    def sync_link(self, n: int = 1, member_no: str | None = None, *, at: str = BEFORE, made: tuple[str, str] = MATCHED) -> None:
+        self.link_time = dl.parse_ts(at)
+        with self.sync_ledger.tx() as conn:
+            self.sync_ledger.add_link(conn, customer_gid(n), member_no or sg(n), *made)
+
+    def undo(self, n: int = 1) -> None:
+        if self.sync_ledger.undo_readers_ready() is None:
+            self.sync_ledger.mark_undo_readers_ready()
+        sync.undo_link_pair(self.sync_ledger, claims=sync.ClaimLinks({}, {}), customer_ref=self.sync_ledger.ref("c", customer_gid(n)),
+                            member_ref=self.sync_ledger.ref("m", sync.member_no_key(sg(n))), apply=True)
+
+    def unmarked(self, n: int = 1, *, member: dict | None = None, **order) -> str:
+        """A S$300 order of a customer without the sign-up mark, and their record in AutoCount."""
+
+        return self.guest_with_order(n, linked=False, member=member, customer=customer_node(n, tags=(), registration=None), **order)
+
+    def read_once_only(self) -> None:
+        """A newer order (nobody's) moves the watermark on, so order 1 is not read again by the next run."""
+
+        self.shopify.add(order_node(9, customer=None, created="2026-11-18T03:30:00Z"))
+
+    def run_at(self, moment: str, *, apply: bool = True) -> dict:
+        self.now = dl.parse_ts(moment)
+        return self.engine().run(apply=apply)
+
+    def state(self, n: int = 1) -> tuple:
+        row = self.receipt(n)
+        return row["state"], row["code"]
+
+    def assert_no_member_made(self, n: int = 1) -> None:
+        self.assertEqual((self.book.members[sg(n)]["type"], self.book.saves, self.ledger.claim_counts()[0]), ("GUEST", 0, 0))
+
+    # -- who counts ---------------------------------------------------------
+    def test_an_imported_a_matched_and_a_signed_up_account_all_become_member(self):
+        signed_up = customer_node(3)
+        self.unmarked(1)
+        self.unmarked(2)
+        self.guest_with_order(3, linked=False, customer=signed_up)
+        self.sync_link(1, made=self.IMPORTED)
+        self.sync_link(2, made=self.MATCHED)
+        self.sync_link(3, at=LINKED_AT)
+        out = self.engine().run(apply=True)
+        for n in (1, 2, 3):
+            with self.subTest(n=n):
+                self.assertEqual((self.book.members[sg(n)]["type"], self.book.members[sg(n)]["expiry"]), ("MEMBER", NEW_EXPIRY + ".000"))
+                self.assertEqual((*self.state(n), self.receipt(n)["link_source"]), ("applied", "upgrade", "sync155"))
+        self.assertEqual((out["saves"], out["alerts"]), (3, []))
+
+    def test_an_account_linked_by_this_tools_own_claim_becomes_member(self):
+        self.unmarked()
+        self.now = dl.parse_ts(self.BEFORE)
+        self.assertEqual(self.engine().index(apply=True, max_members=10)["counts"].get("claim_linked"), 1)
+        self.run_at("2026-11-18T04:00:00Z")
+        self.assertEqual((*self.state(), self.receipt(1)["link_source"]), ("applied", "upgrade", "claim"))
+
+    def test_observe_reports_a_linked_account_and_saves_nothing(self):
+        self.unmarked()
+        self.sync_link()
+        out = self.engine().run(apply=False)
+        self.assertEqual((out["counts"].get("would_upgrade"), self.book.saves, self.state()), (1, 0, ("ready", bm.LINKED_MEMBER)))
+
+    def test_what_autocount_holds_decides_as_for_a_sign_up(self):
+        valid, past = "2027-05-31T00:00:00.000", "2026-05-31T00:00:00.000"
+        cases = {"valid member": ("MEMBER", valid, "MEMBER", valid, ("no_change", "membership_still_valid")),
+                 "expired member": ("MEMBER", past, "MEMBER", NEW_EXPIRY + ".000", ("applied", "extend")),
+                 "expired member, a guest again": ("GUEST", past, "MEMBER", NEW_EXPIRY + ".000", ("applied", "upgrade"))}
+        for name, (kind, expiry, kind_after, expiry_after, state) in cases.items():
+            with self.subTest(name):
+                self.restart()
+                self.unmarked(member=fake_member(sg(1), member_type=kind, expiry=expiry))
+                self.sync_link(made=self.IMPORTED)
+                self.engine().run(apply=True)
+                self.assertEqual((self.book.members[sg(1)]["type"], self.book.members[sg(1)]["expiry"], self.state()), (kind_after, expiry_after, state))
+
+    def test_a_shopper_with_no_link_and_no_mark_stays_a_shopper(self):
+        """Also when AutoCount has a member with the same mobile and name: nothing is linked or made here."""
+
+        self.unmarked()
+        self.engine().run(apply=True)
+        self.assertEqual(self.state(), ("pending_signup", "not_signed_up_yet"))
+        self.run_at(self.WAIT_ENDS)
+        self.assertEqual(self.state()[0], "not_signed_up")
+        self.assert_no_member_made()
+        self.assertEqual(self.book.reads, 0)
+
+    def test_a_voided_or_undone_link_is_no_basis(self):
+        for how in ("voided", "undone"):
+            with self.subTest(how):
+                self.restart()
+                self.unmarked()
+                self.sync_link(made=self.IMPORTED)
+                if how == "voided":
+                    self.sync_ledger.mark_readers_ready()
+                    self.sync_ledger.record_void(self.sync_ledger.ref("c", customer_gid(1)), customer_gid(1))
+                else:
+                    self.undo()
+                self.engine().run(apply=True)
+                self.assertEqual(self.state(), ("pending_signup", "not_signed_up_yet"))
+                self.run_at(self.WAIT_ENDS)
+                self.assertEqual(self.state()[0], "not_signed_up")
+                self.assert_no_member_made()
+
+    def test_a_link_conflict_is_held(self):
+        self.unmarked()
+        self.engine()
+        self.ledger.add_claim(customer_gid(1), sg(7), "index", "phone_and_name_match")
+        self.sync_link()
+        out = self.engine().run(apply=True)
+        self.assertEqual((self.state(), out["alerts"], self.book.saves), (("held", "link_conflict"), ["link_conflict"], 0))
+
+    # -- from when ----------------------------------------------------------
+    def test_a_link_made_inside_the_wait_counts_and_a_later_one_does_not(self):
+        """The time of the link decides, not the time of the run: the same answer when the server read the order late."""
+
+        for linked, counts in (("2026-11-19T22:00:00Z", True), (self.WAIT_ENDS, True), ("2026-11-20T03:00:01Z", False)):
+            for seen_first in (True, False):
+                with self.subTest(linked=linked, seen_first=seen_first):
+                    self.restart()
+                    self.unmarked()
+                    if seen_first:
+                        self.read_once_only()
+                        self.engine().run(apply=True)
+                        self.assertEqual(self.state(), ("pending_signup", "not_signed_up_yet"))
+                    self.sync_link(at=linked)
+                    self.run_at("2026-11-20T03:00:10Z")
+                    self.assertEqual(self.state()[0], "applied" if counts else "not_signed_up")
+                    self.assertEqual(self.book.members[sg(1)]["type"], "MEMBER" if counts else "GUEST")
+
+    def test_with_a_link_in_both_ledgers_the_first_one_dates_it(self):
+        self.unmarked()
+        self.now = dl.parse_ts(self.BEFORE)
+        self.engine().index(apply=True, max_members=10)
+        self.sync_link(at=self.ALREADY_SETTLED)  # the sync links the same two later
+        self.run_at("2026-11-21T04:00:00Z")
+        self.assertEqual(self.state(), ("applied", "upgrade"))
+
+    def test_an_old_order_read_again_makes_nobody_a_member(self):
+        """Fulfilled, tagged or noted later, an order is read again. Neither a link made since, nor one that was there
+        when the version before this rule settled the order, opens it."""
+
+        for linked in (self.BEFORE, self.ALREADY_SETTLED):
+            with self.subTest(linked=linked):
+                self.restart()
+                self.unmarked()
+                self.engine().run(apply=True)
+                self.run_at("2026-11-20T03:10:00Z")
+                self.assertEqual(self.state()[0], "not_signed_up")
+                self.sync_link(at=linked)
+                self.shopify.add(order_node(1, customer=customer_node(1, tags=(), registration=None), updated="2026-11-24T03:00:00Z"))
+                out = self.run_at("2026-11-24T04:00:00Z")
+                self.assertEqual((out["counts"].get("receipt_replayed"), self.state()[0]), (1, "not_signed_up"))
+                self.assert_no_member_made()
+
+    def test_a_settled_order_moved_to_a_linked_customer_is_that_customers_order(self):
+        self.unmarked(1)
+        self.unmarked(2)
+        del self.shopify.orders_nodes[order_gid(2)]
+        self.sync_link(2)
+        self.engine().run(apply=True)
+        self.run_at("2026-11-20T03:10:00Z")
+        self.assertEqual(self.state()[0], "not_signed_up")
+        self.shopify.add(order_node(1, customer=customer_node(2, tags=(), registration=None), updated="2026-11-20T04:00:00Z"))
+        self.run_at("2026-11-20T04:10:00Z")
+        self.assertEqual((self.state()[0], self.receipt(1)["member_no"]), ("applied", sg(2)))
+        self.assertEqual(self.book.members[sg(1)]["type"], "GUEST")
+
+    # -- signing up online after the order (#268 row 153, owner INT-AUT268-058) ---
+    NEXT_MORNING = "2026-11-19T01:00:00Z"  # 09:00 in Singapore, the day after the order
+
+    def test_a_sign_up_the_next_morning_counts(self):
+        """A guest whose record was there before the order, and somebody new whose record is made by that sign-up."""
+
+        for new in (False, True):
+            for seen_first in (True, False):
+                with self.subTest(new=new, seen_first=seen_first):
+                    self.restart()
+                    self.unmarked()
+                    self.read_once_only()
+                    if new:
+                        del self.book.members[sg(1)]
+                    if seen_first:
+                        self.engine().run(apply=True)
+                        self.assertEqual(self.state(), ("pending_signup", "not_signed_up_yet"))
+                    signed_up = customer_node(1, registration=self.NEXT_MORNING)
+                    self.shopify.customers[customer_gid(1)] = signed_up
+                    self.shopify.add(order_node(1, customer=signed_up))
+                    if new:
+                        self.run_at("2026-11-19T01:10:00Z")
+                        self.assertEqual(self.state()[0], "waiting_member")
+                        self.book.members[sg(1)] = fake_member(sg(1), name="Fake Member 1")
+                    # The sync's own link; it may come after the 48 hours, the sign-up did not.
+                    self.sync_link(at="2026-11-20T05:00:00Z", made=("created_in_ac2", "created") if new else self.MATCHED)
+                    self.run_at("2026-11-20T05:10:00Z")
+                    self.assertEqual((*self.state(), self.receipt(1)["link_source"]), ("applied", "upgrade", "sync155"))
+                    self.assertEqual((self.book.members[sg(1)]["type"], self.book.members[sg(1)]["expiry"]), ("MEMBER", NEW_EXPIRY + ".000"))
+
+    def test_a_sign_up_counts_until_exactly_48_hours_after_the_order(self):
+        """The time of the sign-up decides, not the time of the run: also when the server read the order days later."""
+
+        for signed_up, counts in ((self.WAIT_ENDS, True), ("2026-11-20T03:00:01Z", False)):
+            for run in ("2026-11-20T03:30:00Z", "2026-11-25T03:00:00Z"):
+                with self.subTest(signed_up=signed_up, run=run):
+                    self.restart()
+                    self.guest_with_order(1, linked=False, customer=customer_node(1, registration=signed_up))
+                    self.sync_link(at="2026-11-20T03:15:00Z")
+                    self.run_at(run)
+                    self.assertEqual((self.state()[0], self.book.members[sg(1)]["type"]), ("applied", "MEMBER") if counts else ("not_signed_up", "GUEST"))
+
+    def test_a_late_sign_up_takes_nothing_from_a_link_that_was_in_time(self):
+        self.guest_with_order(1, linked=False, customer=customer_node(1, registration="2026-11-22T02:00:00Z"))
+        self.sync_link(at=self.NEXT_MORNING)
+        self.run_at("2026-11-22T04:00:00Z")
+        self.assertEqual(self.state(), ("applied", "upgrade"))
+
+    def test_a_sign_up_after_the_order_with_a_link_conflict_or_a_pair_taken_apart_is_held(self):
+        for name, code, alert in (("conflict", "link_conflict", "link_conflict"), ("apart", "claim_pair_unlinked", "claim_needs_review")):
+            with self.subTest(name):
+                self.restart()
+                self.guest_with_order(1, linked=False, customer=customer_node(1, registration=self.NEXT_MORNING))
+                self.engine()
+                self.ledger.add_claim(customer_gid(1), sg(7) if name == "conflict" else sg(1), "index", "phone_and_name_match")
+                self.sync_link(at="2026-11-19T01:15:00Z")
+                if name == "apart":
+                    self.undo()
+                out = self.run_at("2026-11-19T04:00:00Z")
+                self.assertEqual((self.state(), out["alerts"], self.book.saves), (("held", code), [alert], 0))
+
+    def test_an_order_the_same_day_rule_settled_stays_settled(self):
+        """The version before settled such an order at once. Read again by this one, it makes nobody a member."""
+
+        self.guest_with_order(1, linked=False, customer=customer_node(1, registration=self.NEXT_MORNING))
+        self.run_at("2026-11-18T04:00:00Z", apply=False)
+        self.ledger.update_receipt(order_gid(1), state="not_signed_up", code=None)
+        self.sync_link(at="2026-11-19T01:15:00Z")
+        self.shopify.add(order_node(1, customer=customer_node(1, registration=self.NEXT_MORNING), updated="2026-11-19T03:00:00Z"))
+        out = self.run_at("2026-11-19T04:00:00Z")
+        self.assertEqual((out["counts"].get("receipt_replayed"), self.state()[0], self.book.saves), (1, "not_signed_up", 0))
+
+    def test_a_half_made_mark_waits_for_the_link_like_no_mark(self):
+        """The tag without its time, or the time without the tag."""
+
+        for name, customer in {"tag": customer_node(1, registration=None), "time": customer_node(1, tags=())}.items():
+            with self.subTest(name):
+                self.restart()
+                self.guest_with_order(1, linked=False, customer=customer)
+                self.engine().run(apply=True)
+                self.assertEqual(self.state()[0], "pending_signup")
+                self.sync_link(at="2026-11-19T22:00:00Z")
+                self.run_at("2026-11-19T22:10:00Z")
+                self.assertEqual(self.state(), ("applied", "upgrade"))
+
+    # -- until the write ----------------------------------------------------
+    def test_a_link_taken_apart_before_the_write_ends_the_basis(self):
+        """The order waits as ``ready`` (observed, or upgrades paused); then the link goes. The order is not claimed or
+        upgraded on the mobile number alone."""
+
+        for how in ("the sync's link", "this tool's claim"):
+            for paused in (False, True):
+                with self.subTest(how, paused=paused):
+                    self.restart()
+                    self.unmarked()
+                    self.read_once_only()
+                    claim = how != "the sync's link"
+                    if claim:
+                        self.now = dl.parse_ts(self.BEFORE)
+                        self.engine().index(apply=True, max_members=10)
+                    else:
+                        self.sync_link()
+                    stop = self.root / bm.STOP_UPGRADES_FILE
+                    if paused:
+                        stop.write_text("", encoding="ascii")
+                    self.run_at("2026-11-18T04:00:00Z", apply=paused)
+                    self.assertEqual((self.state(), self.book.saves), (("ready", bm.LINKED_MEMBER), 0))
+                    if claim:
+                        self.engine().unlink(customer_ref=self.ledger.ref("c", customer_gid(1)), member_last3=sg(1)[-3:], reason="wrong_person",
+                                             accept_applied=False, apply=True)
+                    else:
+                        self.undo()
+                    stop.unlink(missing_ok=True)
+                    out = self.run_at("2026-11-18T04:15:00Z")
+                    self.assertEqual((self.state(), out["alerts"], out["counts"].get("linked_member_gone")), (("pending_signup", "not_signed_up_yet"), [], 1))
+                    row = self.receipt(1)
+                    self.assertEqual([row[k] for k in ("member_no", "link_source", "observed", "observed_at")], [None] * 4)
+                    self.run_at(self.WAIT_ENDS)
+                    self.assertEqual(self.state()[0], "not_signed_up")
+                    self.assert_no_member_made()
+
+    def claimed(self, *, marked: bool = False) -> None:
+        """Customer 1 and member 1, linked by this tool's own claim, and their S$300 order."""
+
+        if marked:
+            self.guest_with_order(1, linked=False)
+        else:
+            self.unmarked()
+        self.now = dl.parse_ts(self.BEFORE)
+        self.engine().index(apply=True, max_members=10)
+        self.assertEqual(self.ledger.claim_counts()[0], 1)
+
+    def linked_twice(self, *, marked: bool) -> None:
+        self.claimed(marked=marked)
+        self.sync_link(made=self.IMPORTED)
+
+    def take_apart(self, how: str) -> None:
+        if how == "undone in the sync":
+            self.undo()
+        elif how == "called NOT SAME in the sync":
+            self.sync_ledger.record_missed_match(customer_gid(1), sg(1), "match_same_mobile_other_name", signed_up=self.now, member_created=None,
+                                                 names_match=True)
+            case, = self.sync_ledger.open_cases(gid=customer_gid(1))
+            self.sync_ledger.dismiss_missed_match(sync._missed_match_view(case, self.sync_ledger.meta()["ref_key"])["case_ref"], apply=True)
+        else:
+            self.engine().unlink(customer_ref=self.ledger.ref("c", customer_gid(1)), member_last3=sg(1)[-3:], reason="wrong_person",
+                                 accept_applied=False, apply=True)
+
+    def link_by_hand(self, at: str, n: int = 1, member_no: str | None = None) -> None:
+        """What ``link-pair --apply`` writes, by the sync's own code."""
+
+        self.link_time = dl.parse_ts(at)
+        sync._add_hand_link(self.sync_ledger, customer_gid(n), member_no or sg(n), lambda: None)
+
+    TAKEN_APART = ("undone in the sync", "unlinked here")
+
+    def test_a_pair_taken_apart_in_one_ledger_is_no_basis_while_the_other_still_links_it(self):
+        """G2 M1: staff undo one of the two links; the wrong person is not upgraded through the one that is left. With the
+        sign-up mark the order is held for staff, once; without it the customer is a shopper."""
+
+        for how in self.TAKEN_APART:
+            for marked in (False, True):
+                for already_ready in (False, True):
+                    for read_again in (False, True):
+                        with self.subTest(how, marked=marked, already_ready=already_ready, read_again=read_again):
+                            self.restart()
+                            self.linked_twice(marked=marked)
+                            if not read_again:
+                                self.read_once_only()
+                            if already_ready:
+                                self.run_at("2026-11-18T04:00:00Z", apply=False)
+                                self.assertEqual((self.state()[0], self.receipt(1)["observed"]), ("ready", "would_upgrade"))
+                            self.take_apart(how)
+                            out = self.run_at("2026-11-18T04:15:00Z", apply=not already_ready or read_again)
+                            after = ("held", "claim_pair_unlinked") if marked else ("pending_signup", "not_signed_up_yet")
+                            self.assertEqual((self.state(), out["alerts"]), (after, ["claim_needs_review"] if marked else []))
+                            self.assertIsNone(self.receipt(1)["member_no"])
+                            again = self.run_at(self.WAIT_ENDS)
+                            self.assertEqual((self.state()[0], again["alerts"]), ("held" if marked else "not_signed_up", []))
+                            self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
+
+    def test_a_pair_taken_apart_is_held_as_such_whatever_the_mobile_number_says_now(self):
+        """Staff hear the real reason, once: not that a member is missing, or that there is no mobile number."""
+
+        for name, phone in (("a number no member has", "+" + sg(8)), ("no number", None)):
+            for how in self.TAKEN_APART:
+                with self.subTest(name, how=how):
+                    self.restart()
+                    self.linked_twice(marked=True)
+                    self.take_apart(how)
+                    changed = customer_node(1, phone=phone)
+                    self.shopify.customers[customer_gid(1)] = changed
+                    self.shopify.add(order_node(1, customer=changed))
+                    out = self.run_at("2026-11-18T04:15:00Z")
+                    self.assertEqual((self.state(), out["alerts"]), (("held", "claim_pair_unlinked"), ["claim_needs_review"]))
+                    self.assertEqual(self.run_at("2026-11-18T04:30:00Z")["alerts"], [])
+                    self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
+
+    def test_an_order_that_settles_at_once_after_its_link_went_names_no_member(self):
+        self.unmarked()
+        self.sync_link()
+        self.run_at("2026-11-18T04:00:00Z", apply=False)
+        self.assertEqual(self.receipt(1)["member_no"], sg(1))
+        self.undo()
+        self.run_at("2026-11-20T04:00:00Z")  # the next run is after the 48 hours, and reads the order again
+        row = self.receipt(1)
+        self.assertEqual([row[k] for k in ("state", "member_no", "link_source", "observed", "observed_at")], ["not_signed_up", None, None, None, None])
+
+    def test_a_claim_of_a_pair_called_not_same_in_the_sync_is_no_basis(self):
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                self.restart()
+                self.claimed(marked=marked)
+                self.take_apart("called NOT SAME in the sync")
+                self.run_at("2026-11-18T04:15:00Z")
+                self.assertEqual(self.state()[0], "held" if marked else "pending_signup")
+                self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
+
+    def test_a_pair_taken_apart_and_linked_again_by_hand_counts(self):
+        for how in self.TAKEN_APART:
+            for marked in (False, True):
+                with self.subTest(how, marked=marked):
+                    self.restart()
+                    self.linked_twice(marked=marked)
+                    self.take_apart(how)
+                    self.run_at("2026-11-18T04:00:00Z")
+                    self.assertEqual(self.state()[0], "held" if marked else "pending_signup")
+                    if how == "unlinked here":
+                        self.undo()  # the sync's own link stands: ``link-pair`` asks for its undo first
+                    self.link_by_hand("2026-11-18T05:00:00Z")
+                    self.run_at("2026-11-18T05:15:00Z")
+                    self.assertEqual((*self.state(), self.receipt(1)["link_source"]), ("applied", "upgrade", "sync155"))
+
+    def test_a_link_made_by_hand_and_then_unlinked_here_is_taken_apart_too(self):
+        """The last word of a person counts, and a link the sync makes by itself is no word."""
+
+        for name, link in {"by hand, before": lambda: self.link_by_hand(self.BEFORE), "by itself, after": lambda: self.sync_link(at="2026-11-18T03:30:00Z")}.items():
+            with self.subTest(name):
+                self.restart()
+                self.claimed()
+                if name == "by hand, before":
+                    link()
+                self.now = dl.parse_ts("2026-11-11T02:00:00Z")
+                self.take_apart("unlinked here")
+                if name == "by itself, after":
+                    link()
+                self.run_at("2026-11-18T04:00:00Z")
+                self.assertEqual(self.state()[0], "pending_signup")
+                self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
+
+    def test_an_order_names_and_shows_only_the_member_it_is_linked_to_now(self):
+        """G2 L2: linked to member 1 and seen, undone, then linked by hand to member 7, who is still valid. ``observe``
+        reads member 7 at once, also when the order is read again and when no run came in between."""
+
+        for marked in (False, True):
+            for run_between in (False, True):
+                for read_again in (False, True):
+                    with self.subTest(marked=marked, run_between=run_between, read_again=read_again):
+                        self.restart()
+                        customer = customer_node(1, phone=None) if marked else customer_node(1, phone=None, tags=(), registration=None)
+                        self.guest_with_order(1, linked=False, customer=customer)
+                        self.book.members[sg(7)] = fake_member(sg(7), member_type="MEMBER", expiry="2027-05-31T00:00:00.000")
+                        if not read_again:
+                            self.read_once_only()
+                        self.sync_link()
+                        self.run_at("2026-11-18T04:00:00Z", apply=False)
+                        self.assertEqual((self.receipt(1)["member_no"], self.receipt(1)["observed"]), (sg(1), "would_upgrade"))
+                        self.undo()
+                        if run_between:
+                            self.run_at("2026-11-18T04:15:00Z", apply=False)
+                            row = self.receipt(1)
+                            self.assertEqual([row[k] for k in ("member_no", "link_source", "observed", "observed_at")], [None] * 4)
+                        self.link_by_hand("2026-11-18T04:20:00Z", member_no=sg(7))
+                        out = self.run_at("2026-11-18T04:30:00Z", apply=False)
+                        self.assertEqual((self.state(), self.receipt(1)["member_no"]), (("no_change", "membership_still_valid"), sg(7)))
+                        self.assertNotIn("would_upgrade", out["counts"])
+
+    def test_a_signed_up_customer_keeps_their_basis_whatever_the_link_does(self):
+        """First read and claim-linked after the wait: the mark counts, so the time of the link does not matter."""
+
+        self.guest_with_order(1, linked=False)
+        self.read_once_only()
+        self.run_at(self.ALREADY_SETTLED, apply=False)
+        self.assertEqual((self.state(), self.receipt(1)["link_source"]), (("ready", None), "claim"))
+        out = self.run_at("2026-11-21T03:15:00Z", apply=False)
+        self.assertEqual((self.state(), out["counts"].get("linked_member_gone")), (("ready", None), None))
+
+    def test_a_link_that_goes_while_its_write_is_unclear_leaves_the_receipt_to_resolve(self):
+        for read_again in (False, True):
+            with self.subTest(read_again=read_again):
+                self.restart()
+                self.unmarked()
+                self.sync_link()
+                if not read_again:
+                    self.read_once_only()
+                self.book.mode = "uncertain_saved"
+                self.engine().run(apply=True)
+                self.undo()
+                self.advance(minutes=15)
+                self.engine().run(apply=False)
+                if not read_again:
+                    self.assertEqual(self.state(), ("ready", bm.LINKED_MEMBER))
+                self.assertEqual(self.receipt(1)["member_no"], sg(1))
+                self.advance(seconds=PAST_DEADLINE)
+                self.engine().resolve()
+                self.assertEqual((self.state(), self.receipt(1)["member_no"], self.book.saves), (("applied", "upgrade"), sg(1), 1))
+
+    def test_a_refund_below_300_before_or_after_the_upgrade(self):
+        refunded = dict(customer=customer_node(1, tags=(), registration=None), lines=(("200.00", 1, 1, False, ()), ("150.00", 1, 0, False, ())),
+                        status="PARTIALLY_REFUNDED", refunded="150.00", updated="2026-11-18T05:00:00Z")
+        with self.subTest("before: the link comes after the refund"):
+            self.unmarked(lines=(("200.00", 1, 1, False, ()), ("150.00", 1, 1, False, ())))
+            self.engine().run(apply=True)
+            self.shopify.add(order_node(1, **refunded))
+            self.sync_link(at="2026-11-18T22:00:00Z")
+            self.run_at("2026-11-18T22:10:00Z")
+            self.assertEqual(self.state()[0], "below_threshold")
+            self.assert_no_member_made()
+        with self.subTest("after: one alert, for the removals tool"):
+            self.restart()
+            self.unmarked(lines=(("200.00", 1, 1, False, ()), ("150.00", 1, 1, False, ())))
+            self.sync_link()
+            self.engine().run(apply=True)
+            self.shopify.add(order_node(1, **refunded))
+            out = self.run_at("2026-11-18T05:10:00Z")
+            self.assertEqual((self.state()[0], self.receipt(1)["alerted"], out["alerts"]), ("applied", "refund_on_basis", ["refund_on_basis"]))
 
 
 class ClaimConflictTriggerTests(Base):
