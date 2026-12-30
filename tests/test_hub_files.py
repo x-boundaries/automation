@@ -62,13 +62,15 @@ def with_status(*codes, month="2027-01"):
     def change(d):
         d["months"] = [m for m in d["months"] if m["month"] == "2027-01"]
         d["months"][0]["month"], d["loose"] = month, []
-        for f, code in zip(d["months"][0]["files"], codes):
+        for i, (f, code) in enumerate(zip(d["months"][0]["files"], codes)):
             shopee = f["platform"] == "Shopee"
+            for key in ("id", "changed"):
+                f.pop(key, None)
             f.update(status=code, words=WORDS[code], why="", file="" if code in ("missing", "not_yet", "left_out") else "made-up.xlsx", choose="", path="", address="")
             if code in TODO:
                 f.update(choose="1 to 31 Jan 2027", path="My Balance, Export", address="https://seller.shopee.sg/portal/finance/income?a=1" if shopee else "https://sellercenter.lazada.sg/")
             if code == "wrong_file":
-                f.update(why="made-up.xlsx has days of December.", id="MADE-UP-WRONG", changed=SEEN)
+                f.update(why="made-up.xlsx has days of December.", id=f"MADE-UP-WRONG-{i}", changed=SEEN)
     return changed(change)
 
 
@@ -131,6 +133,16 @@ class TheReader(unittest.TestCase):
                  "missing, but In, checked": bad(4, 0, words="In, checked"), "waits, but In, checked": bad(4, 1, words="In, checked"), "missing, but In, waits": bad(4, 0, words="In, waits for something"), "checked, but Missing": bad(0, 0, words="Missing"),
                  "a month after the running one": changed(lambda d: d["months"][5].update(month="2027-03")), "a day that there is not": changed(lambda d: d.update(looked_at="2027-02-30T10:20:00+08:00"))}
         self.assertEqual(dict(zip(lists, self.codes(list(lists.values())))), dict.fromkeys(lists, "files_shape"))
+
+    def test_a_list_that_names_one_file_of_google_drive_twice_is_refused(self):
+        a = loose("a.csv", "A", "have_it", HAVE)
+        row = {"id": "MADE-UP-A", "changed": SEEN}
+        lists = {"two in the folder": changed(lambda d: d.update(loose=[a, loose("b.csv", "A", "less", "Fewer days.")])), "the same line twice": changed(lambda d: d.update(loose=[a, a])),
+                 "the wrong file of a row": changed(lambda d: (d.update(loose=[a]), d["months"][4]["files"][3].update(row))), "two rows": changed(lambda d: [d["months"][m]["files"][0].update(row) for m in (0, 1)])}
+        self.assertEqual(dict(zip(lists, self.codes(list(lists.values())))), dict.fromkeys(lists, "files_shape"))
+        said = js("try { I.read(x); } catch (e) { return e.message; }", lists["two in the folder"])
+        self.assertNotIn("MADE-UP", said, "the id is private")
+        self.assertEqual(self.codes([changed(lambda d: d.update(loose=[loose("a.csv", "", "arriving", ""), loose("b.csv", "", "arriving", "")]))]), ["read"], "two that have no id yet")
 
     def test_every_status_and_code_of_the_page_can_be_written(self):
         """The job's table: each key of STATUS and of LOOSE, as list-form.md says it, is read as itself."""
@@ -248,7 +260,7 @@ def on_the_page(steps="", screens=SCREENS, **x):
 class ThePage(unittest.TestCase):
     def test_what_is_missing_comes_first_and_a_finished_month_is_one_line(self):
         files = [drive("scan 0004.pdf", "SCAN"), drive("copy of income.xlsx", "COPY"), drive("export (2).csv", "WRONG"), drive("export (3).xlsx", "", "2027-02-05T02:31:00Z")]
-        r = on_the_page("""    await press("show", 0); out.shown = look(); await press("show", 0); await press("all"); out.all = look();""", files=files)
+        r = on_the_page("""    await press("show", 0); out.shown = look(); await press("show", 0); out.n = world.asked.length; await press("all"); out.all = look();""", files=files)
         for width, got in r.items():
             with self.subTest(width=width):
                 f = got["first"]
@@ -267,7 +279,7 @@ class ThePage(unittest.TestCase):
                                                ["Arrived, being checked", "info", "export (3).xlsx", "10:31 am"]], "the wrong file stands on its row")
                 self.assertEqual(len(got["shown"]["rows"]), 10, "a month in one line opens")
                 self.assertIn("September 2026 All 5 files in, checked Show", got["all"]["months"])
-                self.assertEqual(got["asked"], ["folder Upload here", "files FOLDER-MADE-UP"], "drawing again reads nothing again")
+                self.assertEqual((got["n"], got["asked"]), (2, ["folder Upload here", "files FOLDER-MADE-UP"] * 2), "drawing again reads nothing again; the last press gives the window the focus, and that is a return")
                 for at in ("first", "shown", "all"):
                     self.assertEqual((got[at]["wide"], got[at]["low"], got[at]["cut"]), (0, [], []), at)
 
@@ -375,6 +387,50 @@ class ThePage(unittest.TestCase):
             self.assertEqual(got["n"], [0, 1, 1, 1], "once, not again at once, and only with this page open")
             self.assertEqual(got["back"]["folder"][-1][2], "export (9).csv", width)
 
+    def test_a_quick_return_from_the_upload_shows_the_folder_as_it_is_now(self):
+        """Within a minute of the last look: both old files were replaced under the same names, and nothing says any more that they can go."""
+        late = "2027-02-05T02:41:20Z"
+        old, new = [drive("sales.csv", "A"), drive("export (2).csv", "WRONG")], [drive("sales.csv", "", late, late), drive("export (2).csv", "", late, late)]
+        steps = f"""    const n = (what) => world.asked.filter((a) => a.startsWith(what)).length, fresh = {json.dumps(new)};
+    world.files = fresh; world.now = "2027-02-05T10:41:40+08:00"; await comeBack(); out.back = look(); out.n = [n("list"), n("files")];"""
+        for width, got in on_the_page(steps, list=changed(lambda d: d.update(loose=[loose("sales.csv", "A", "have_it", HAVE)])), files=old).items():
+            self.assertIn("You can delete it", got["first"]["text"])
+            self.assertNotIn("You can delete it", got["back"]["text"], width)
+            self.assertEqual([x[:3] for x in got["back"]["folder"]], [[GONE[0], "idle", "sales.csv"], ["Arrived, being checked", "info", "sales.csv"], ["Arrived, being checked", "info", "export (2).csv"]])
+            self.assertEqual((got["back"]["rows"][1]["notes"], got["n"]), ([GONE[1]], [0, 2]), "the folder again, the list can wait")
+
+    def test_a_return_that_the_page_could_not_follow_at_once_is_made_up_for(self):
+        new = json.dumps([drive("new.csv", "", "2027-02-05T02:41:20Z", "2027-02-05T02:41:20Z")])
+        steps = """    const n = (what) => world.asked.filter((a) => a.startsWith(what)).length, seen = () => view.innerText.includes("new.csv"), ask = world.files; let go;
+    const slow = () => { world.now = "2027-02-05T10:41:20+08:00"; world.files = new Promise((r) => { go = r; }); dispatchEvent(new Event("focus")); };
+    dispatchEvent(new Event("blur")); slow(); await settle(); dispatchEvent(new Event("focus")); go(ask); await settle(); out.once = n("files");
+    slow(); await settle(); dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")); world.files = %s; go(ask); await settle(); out.during = [seen(), n("files")];
+    world.on = ""; world.files = []; await comeBack(); out.away = n("files"); world.on = "page"; draw(); await settle(); out.opened = [seen(), n("files"), n("list")];""" % new
+        got = on_the_page(steps)[1280]
+        self.assertEqual(got["once"], 2, "the browser tells one return twice: one look")
+        self.assertEqual(got["during"], [True, 4], "came back while it was looking: what that look saw can be from before the upload")
+        self.assertEqual((got["away"], got["opened"]), (4, [False, 5, 0]), "came back to another page of the Hub: this one looks when it is opened")
+
+    def test_look_again_reads_the_list_also_as_the_press_that_brings_the_window_back(self):
+        steps = """    world.now = "2027-02-05T10:41:40+08:00"; dispatchEvent(new Event("focus")); find("Looking\u2026").click(); await settle(); await settle(); out.now = look();"""
+        got = on_the_page(steps)[1280]
+        self.assertEqual((got["asked"].count("list"), got["now"]["busy"]), (1, 0))
+        self.assertIn("Looked again today at 10:41 am.", got["now"]["text"])
+
+    def test_look_again_is_answered_also_while_a_look_from_another_page_is_running(self):
+        """Home reads the list only, and here it gets no answer. The person opens this page meanwhile and presses."""
+        steps = """    const n = () => world.asked.filter((a) => a.startsWith("files")).length; let go; await press("look"); out.n = [n()];
+    world.on = "line"; world.now = "2027-02-05T10:56:00+08:00"; world.wrong = { late: new Promise((r) => { go = r; }), again: true }; page.visit(); await settle(); world.on = "page"; draw(); await press("look"); out.n.push(n());
+    go(); await tick(); world.wrong = {}; await settle(); out.n.push(n()); out.now = look();"""
+        got = on_the_page(steps)[1280]
+        self.assertEqual((got["n"], got["now"]["busy"]), ([2, 2, 3], 0))
+        self.assertIn("Looked again today at 10:56 am.", got["now"]["text"])
+
+    def test_a_good_list_keeps_its_green_when_the_person_comes_back(self):
+        steps = """    world.now = "2027-02-05T10:41:40+08:00"; dispatchEvent(new Event("focus")); out.at = look().green; await settle(); out.then = look().green;"""
+        for width, got in on_the_page(steps).items():
+            self.assertEqual((got["first"]["green"], got["at"], got["then"]), (3, 3, 3), width)
+
     def test_ask_claude_reads_the_statuses_and_no_file_name(self):
         got = on_the_page()[1280]["claude"]
         jan = [m for m in got["months"] if m["month"] == "January 2027"][0]
@@ -464,6 +520,21 @@ class ThePage(unittest.TestCase):
         self.assertEqual([x[2] for x in three], [HAVE + same + "This is about the 2 last changed today at 9:00 am."] * 2 + ["Fewer days." + same + "This is the one last changed today at 8:30 am."], "both may go, the third may not")
         lines, row = self.folder([], [drive("export (2).csv", "WRONG"), drive("export  (2).csv")])
         self.assertEqual((lines, row), ([(UNSURE[0], "export (2).csv", UNSURE[1])] * 2, [UNSURE[1]]), "one is on its row, and the other is not on the list")
+
+    def test_the_row_of_a_wrong_file_says_which_of_two_files_it_is_about(self):
+        early = "2027-02-05T00:30:00Z"
+        two = [drive("export (2).csv", "WRONG"), drive("export (2).csv", "B", early, early)]
+        lines, row = self.folder([loose("export (2).csv", "B", "less", "Fewer days.", "2027-02-05T08:30:00+08:00")], two)
+        which = " There are 2 files with this name. This is the one last changed today at "
+        self.assertEqual((lines, row), ([("Not used", "export (2).csv", "Fewer days." + which + "8:30 am.")], [WRONG + which + "9:00 am."]))
+
+    def test_two_ways_of_writing_an_accent_are_one_name(self):
+        """A Mac writes the letter and its accent apart. A person sees two files with one name."""
+        early = "2027-02-05T00:30:00Z"
+        entries = [loose("a.csv", "A", "have_it", HAVE), loose("b.csv", "B", "less", "Fewer days.", "2027-02-05T08:30:00+08:00")]
+        lines = self.folder(entries, [drive("caf\u00e9.csv", "A"), drive("cafe\u0301.csv", "B", early, early)])[0]
+        self.assertEqual([x[1] for x in lines], ["caf\u00e9.csv"] * 2)
+        self.assertTrue(all("There are 2 files with this name." in x[2] for x in lines), lines)
 
     def test_an_entry_without_an_id_gives_no_reason_to_any_file(self):
         late = "2027-02-05T02:30:00Z"
@@ -670,10 +741,11 @@ class ThePage(unittest.TestCase):
 
     def test_the_buttons_stay_while_the_page_looks_and_when_nothing_is_new(self):
         steps = """    world.now = "2027-02-05T10:43:00+08:00"; const b = find("Show"), l = find("Look again"), n = world.drawn; dispatchEvent(new Event("focus")); out.busy = [words(l), l.getAttribute("aria-disabled"), l.isConnected]; await settle(); out.idle = [words(l), l.getAttribute("aria-disabled"), l.isConnected, b.isConnected, world.drawn - n];
-    world.now = "2027-02-05T10:46:00+08:00"; dispatchEvent(new Event("focus")); l.click(); await settle(); out.told = look();"""
+    world.now = "2027-02-05T10:46:00+08:00"; dispatchEvent(new Event("focus")); l.click(); await settle(); out.told = look(); out.lists = world.asked.filter((a) => a === "list").length;"""
         got = on_the_page(steps)[1280]
         self.assertEqual((got["busy"], got["idle"]), (["Looking\u2026", "true", True], ["Look again", None, True, True, 0]))
         self.assertIn("Looked again today at 10:46 am.", got["told"]["text"], "pressed while it was looking already: the answer is told")
+        self.assertEqual(got["lists"], 2, "and that look read the list, so no other one follows")
 
     def test_a_press_by_keyboard_or_let_go_outside_does_not_hold_the_page(self):
         steps = """    const news = async (now, title) => { world.now = now; world.files = [{ title, createdTime: "2027-02-05T02:42:00Z" }]; await comeBack(); return view.innerText.includes(title); }, key = (t, k) => find("Show").dispatchEvent(new KeyboardEvent(t, { key: k, bubbles: true }));

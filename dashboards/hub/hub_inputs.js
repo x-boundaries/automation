@@ -18,6 +18,7 @@
  *     loose: [{ name, code (a key of LOOSE), words, id, changed }] } files in the upload folder that are on no row
  *   id, changed: which file in the upload folder it is: Google Drive's own id of it, and the time of its last change with seconds, as the
  *   server PC saw both. id is "" while the PC has none. A row has both keys when its file is in the upload folder, so always for "wrong_file".
+ *   One id stands on the list once.
  *   The id is private: it stands in the list only, never on the page, in a message or in a test.
  *   months: from the first one to the running one without a gap, and none after it. The page names a finished month that is not there.
  *   file is the name of the file that is in, of the wrong one for "wrong_file", and "" where there is none. words are "In, checked" for
@@ -119,10 +120,12 @@
       if (may && !has(o, "id")) return { id: "", changed: NaN };
       var id = text(o, "id", what, true), changed = text(o, "changed", what, !id);
       if (id && !moment(changed, true)) throw bad(what + " changed");
+      if (id && has(ids, id)) throw bad(what + " id is on the list twice");
+      ids[id] = true;
       return { id: id, changed: Date.parse(changed) };
     }
     function known(table, code) { return has(table, code) ? code : "?"; }
-    var form = String(thing(raw, "list").schema), v = form.indexOf(FORM) === 0 ? form.slice(FORM.length) : "";
+    var ids = {}, form = String(thing(raw, "list").schema), v = form.indexOf(FORM) === 0 ? form.slice(FORM.length) : "";
     if (!/^\d+$/.test(v) || +v < VERSION) throw bad("schema");
     if (+v > VERSION) throw fail("files_newer", form);
     var at = text(raw, "looked_at", "list"), f = thing(raw.folder, "folder"), seen = {};
@@ -292,6 +295,8 @@
   function make(env) {
     var esc = env.esc, seen = {}, shown = {}, all = false, said = "", drawnHtml = "", drawnOld = false;
     var busy = false, tell = false, tried = 0, lost = false;      // reading now; the person asked for it; when we last tried; it did not get through
+    // whole: the look that is running reads the list too. away: the person is in another window or tab. next: the look that is still owed.
+    var FOLDER = 1, LIST = 2, whole = false, away = false, next = 0;
     var pressed = "", up = false, owed = [], timer = 0;           // pressed: what is down, or waits for its click; up: the button or finger is up again
 
     // A page that is drawn again under a finger or a mouse button loses the click. So every drawing that no click asked for waits here.
@@ -317,7 +322,7 @@
     // The focus comes a millisecond before the press that brought the window back. So this drawing waits a moment, and then for that press.
     // The green of a list that got too old goes at once: only its colour, so nothing moves.
     function paintSoon() {
-      if (old()) root.querySelectorAll(".in-page .pill.ok").forEach(function (e) { e.classList.replace("ok", "idle"); });
+      root.querySelectorAll(".in-page .pill.ok").forEach(function (e) { e.classList.replace("ok", "idle"); });
       setTimeout(function () { whenFree(paint); }, BACK_MS);
     }
     function paint() { if (env.onScreen() === "page" && build() !== drawnHtml) env.draw(); }
@@ -407,6 +412,7 @@
       busy = true;
       if (old() && !drawnOld) paintSoon();
       if (was) return;
+      whole = listToo; next = 0;
       var s, before = seen.here, line = lineNow(), limit = timeLimit();
       mark();
       try {
@@ -414,18 +420,18 @@
         s = env.source();
         if (s.status === "ready") { await folder(s.list, limit); if (tell && !said && !seen.trouble && !seen.denied) said = "Looked again " + when(env.now(), env.now()) + (before && seen.here && seen.here.length > before.length ? ": a new file is in the folder." : "."); }
         else seen = {};
-      } finally { busy = tell = false; mark(); after(line); }
+      } finally { busy = false; if (!next) tell = false; mark(); after(line); }
     }
     // The reader may be on another page by now: this page, or the one with a line from here, follows.
     function after(line) {
       var on = env.onScreen();
       if (on === "page") { whenFree(paint); due(); } else if (on === "line" && lineNow() !== line) whenFree(env.changed);
     }
-    // Opened from the menu, or drawn with a list that came in another way: what was read long ago is read again.
+    // Opened from the menu, or drawn with a list that came in another way: what was read long ago is read again, and what is owed is done.
     function due() {
       var s = env.source();
       if (s.status === "loading" || busy) return;
-      if (age() > AGAIN_MS) look(true); else if (s.status === "ready" && seen.list !== s.list) look(false);
+      if (next === LIST || age() > AGAIN_MS) look(true); else if (next || s.status === "ready" && seen.list !== s.list) look(false);
     }
     function lineNow() { var s = env.source(); return JSON.stringify([s.status, s.list, home()]); }
     var root = null;
@@ -450,7 +456,7 @@
     async function visit() {
       if (busy || env.source().status === "loading" || age() <= SURE_MS) return;
       var line = lineNow(), limit = timeLimit();
-      busy = true;
+      busy = true; whole = false;        // it does not read the folder
       try { await readList(limit); } finally { busy = false; after(line); }
     }
     function mount(view) {
@@ -459,18 +465,25 @@
       root.addEventListener("click", function (e) {
         var b = e.target.closest && e.target.closest(".in-page [data-in]"), act = b && b.getAttribute("data-in"), m = b && b.getAttribute("data-inmonth");
         if (!b) return;
-        if (act === "look") { tell = true; look(true); return; }        // while it is looking already, the answer is told when it is there
+        // While it is looking already, the answer is told when it is there. A look at the folder only is followed by one at the list too.
+        if (act === "look") { tell = true; if (busy && !whole) next = LIST; look(true); return; }
         if (act === "show") { shown[m] = !shown[m]; env.draw(); return; }
         all = true; m = root.querySelectorAll('.in-page [data-incard="finished"] [data-in="show"]').length; env.draw();
         b = root.querySelectorAll('.in-page [data-incard="finished"] [data-in="show"]')[m];    // the button is gone: on to the first month that it added
         if (b) b.focus();
       });
-      // Back from the upload in another window or tab: the new file shows by itself.
+      /* Back from the upload in another window or tab: the folder is read again each time, also a moment after the last look, so a new file shows
+       * by itself and a reason goes with the file it was for. The list can wait a minute. A look that is running when they come back can have seen
+       * the folder as it was, so one more follows it; another page of the Hub leaves it for when this one opens. The browser can tell one return
+       * twice, by the tab and by the window. */
       function back() {
-        if (document.visibilityState !== "visible" || env.onScreen() !== "page" || env.source().status === "loading") return;
-        if (age() > AGAIN_MS) look(true); else paintSoon();
+        if (document.visibilityState !== "visible") { away = true; return; }
+        if (!busy || away) next = Math.max(next, FOLDER);
+        away = false;
+        if (env.onScreen() === "page" && env.source().status !== "loading") look(age() > AGAIN_MS);
       }
       document.addEventListener("visibilitychange", back); window.addEventListener("focus", back);
+      window.addEventListener("blur", function (e) { if (e.target === window) away = true; });
       // The page stays open: its words follow the clock, and a list that got old is read again before anybody is blamed for it.
       setInterval(function () {
         var on = env.onScreen(), again = old() && age() > SURE_MS;
