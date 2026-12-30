@@ -379,15 +379,32 @@ class DeletedMemberTests(EverybodyTestCase):
                 base.mock.patch.object(self.ac2, "lookup", by_number):
             yield asked
 
-    def test_a_member_that_answers_by_its_number_is_not_gone(self):
-        """A list cut short: the one that is there is not named, now or later; the one that is gone is."""
+    def test_a_member_that_answers_by_its_number_proves_the_list_short_and_the_look_is_not_complete(self):
+        """#268 row 161: nobody is named, linked or asked about on a list that left somebody out, and the next run tries
+        again. Customer 3 fits two records and the list has one of them; the record that holds customer 2's email is a
+        question only while member 2 is gone; customer 4 is a sure pair on any list."""
 
         self.delete(sg(1))
-        with self.asked(missing=[sg(2)]) as asked:
-            result = self.at(5)
-        self.assertEqual((asked, self.gone(), result["alerts"]), ([[sg(1), sg(2)]], self.named(1), []))
-        self.assertEqual((result["counts"][self.GONE], result["counts"]["linked_member_not_in_list"]), (1, 1))
-        self.assert_no_pii(result)
+        self.account(3, phone=plus(sg(3)))
+        self.member(sg(3), email_address=em(3))
+        self.member(NO_PHONE, phone=plus(sg(3)), email_address=em(3))
+        self.member("M000902", phone=plus(sg(40)), email_address=em(2))
+        self.account(4)
+        self.member(sg(4), email_address=em(4))
+        links = self.in_use()
+        for hour, minute, days in ((5, 0, 1), (5, 15, 0)):
+            with self.asked(missing=[sg(2), NO_PHONE]) as asked:
+                result = self.at(hour, minute, days=days)
+            self.assertEqual((asked, result["alerts"]), ([[sg(1), sg(2)]], [NOT_COMPLETE]))
+            self.assertEqual((self.gone(), self.in_use(), self.open()), ([], links, set()))
+            self.assertEqual((result["counts"]["linked_member_not_in_list"], result["counts"].get("match_everybody_done")), (1, None))
+            self.assert_no_pii(result)
+        with self.asked(missing=[sg(2)]):
+            self.now += MIN
+            self.assertEqual(self.code(lambda: self.by_hand(apply=True)), "match_everybody_list_short")
+        self.at(5, 30, days=0)
+        self.assertEqual((self.gone(), self.in_use()), (self.named(1), {**links, gid(4): sg(4)}))
+        self.assertEqual({key for _gid, key, _code in self.open()}, {sg(3), NO_PHONE})
         self.delete(sg(2))  # deleted later: named then
         self.at(5)
         self.assertEqual(sorted(self.gone()), sorted(self.named(1, 2)))
@@ -416,7 +433,25 @@ class DeletedMemberTests(EverybodyTestCase):
         self.delete(sg(1))
         with self.asked() as asked:
             self.assertEqual(self.at(5)["alerts"], ["match_everybody_too_many_members_gone"])
-        self.assertEqual(asked, [])
+        self.assertEqual([len(numbers) for numbers in asked], [20])
+
+    def test_a_list_that_left_out_more_than_twenty_who_are_there_decides_nothing(self):
+        """#268 row 161: the first twenty are asked, so a list that is far too short links nobody either."""
+
+        for n in range(30, 51):
+            self.account(n)
+            self.member(sg(n))
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), sg(n), "matched", "test_link")
+        self.account(4)
+        self.member(sg(4), email_address=em(4))
+        links = self.in_use()
+        with self.asked(missing=[sg(n) for n in range(30, 51)]) as asked:
+            result = self.at(5)
+        self.assertEqual(([len(numbers) for numbers in asked], result["alerts"]), ([20], [NOT_COMPLETE]))
+        self.assertEqual((self.gone(), self.in_use(), self.open()), ([], links, set()))
+        self.at(5, 15, days=0)
+        self.assertEqual(self.in_use(), {**links, gid(4): sg(4)})
 
     def test_more_than_twenty_at_once_is_an_alert_and_names_nobody(self):
         """A member list that is short although it was read to its end looks like this."""

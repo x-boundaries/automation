@@ -985,6 +985,35 @@ class CreateTests(TripBase):
         self.assertEqual(result["counts"]["created"], 1)
 
 
+class PairTakenApartTests(TripBase):
+    """#268 row 162: staff took the customer and the member apart, and the customer's mobile is that member's number."""
+
+    def test_the_member_is_not_moved_and_no_second_record_is_made(self):
+        self.tagshop.customers[customer_gid(1)] = mv.Customer(customer_gid(1), "Fake", "Traveller", "fake1@example.com", "+" + sg(1))
+        self.voided.append((customer_gid(1), sg(1)))
+        for member_type in ("GUEST", XT, None):
+            with self.subTest(member_type):
+                self.shopify.store.clear()
+                self.book.members.clear()
+                self.traveller(1, member_type=member_type, link=False)
+                result = self.run_trip(create_enabled=True, tag_write_enabled=True)
+                self.assertEqual((self.ac2.saves, self.ledger_rows("periods"), self.tagshop.tag_writes, result["alerts"]), ([], [], [], []))
+                self.assertEqual(result["counts"].get("till_status:pair_taken_apart"), 1)
+
+    def test_taken_apart_during_the_trip_ends_it(self):
+        """As when the last code ends: the record goes back to GUEST and the tag comes off."""
+
+        _code, member_no = self.traveller(1)
+        self.run_trip(tag_write_enabled=True)
+        self.assertEqual((self.book.members[member_no], self.tagshop.tag_writes), (XT, [("add", customer_gid(1), TAG)]))
+        self.sync_links.clear()
+        self.voided.append((customer_gid(1), member_no))
+        self.run_trip(tag_write_enabled=True)
+        self.assertEqual((self.book.members[member_no], self.tagshop.tag_writes[1:]), ("GUEST", [("remove", customer_gid(1), TAG)]))
+        self.run_trip(tag_write_enabled=True)
+        self.assertEqual((self.book.members[member_no], len(self.ac2.saves), len(self.tagshop.tag_writes)), ("GUEST", 2, 2))
+
+
 class CodePhoneTripTests(TripBase):
     """#355 no-phone slice S2: a traveller found by the phone stored on the
     code gets a record and is adopted exactly as one found by the Shopify

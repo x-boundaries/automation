@@ -1148,6 +1148,25 @@ changed or deleted; how an almost-the-same case ended is a row of its own. A cas
 cannot keep is the run alert `missed_match_unrecorded` (an error email:
 the skip itself is still recorded).
 
+**A lost file stops every member tool.** The ledger notes that
+`missed_matches.sqlite3` and `link_undos.sqlite3` were made (one `watermarks`
+row each, `missed_matches_file_made` and `link_undos_file_made`; a file from
+before this rule is noted at the sync's next run). Never made means no answers,
+as on a first start. Noted and gone is a refusal, `missed_matches_missing` or
+`link_undos_missing`: without the file, a pair that staff called NOT SAME or
+undid would count as linked again. The sync refuses and sends the one email
+(`sync_refused` with the code, at most once a day); no n8n change is needed.
+The member core, the tags, the birthday month and member removals (every run
+that looks at refunds) refuse with the same code and send nothing. XT till
+status stops with `links_unreadable`, and emails that itself as for any links it
+cannot read (at most once a day).
+
+What to do: put the file back from the newest backup of the state folder (with
+its `-wal` file, if the backup has one) and let the next run go. Answers given
+after that backup are lost and must be given again. No backup: leave the tools
+stopped and tell the Controller. No command makes a new, empty file, and nobody
+deletes the ledger's note to get past the refusal.
+
 **The email.** After a completed run, the error-alert wrapper reads
 `xb_member_sync.py missed-matches` (read-only) and POSTs the closed event
 `xb.member_sync.missed_match.v1` to the same webhook as the error alerts
@@ -1315,6 +1334,8 @@ records of one person, or a record that was corrected later.
   than 300 seconds: no link, no question and no new member, and an alert
   (`match_everybody_not_complete`; the count
   `match_everybody_stopped_by_<why>` says which). Every next run tries again.
+  A member list that left out somebody who is there is not in full either
+  (`match_everybody_list_short`; how it shows: next section).
   A look that was stopped from outside rests for an hour first.
 - **A linked member that is gone from AutoCount** is named once, below.
 - **Alerts** of the look are said again by every run until midnight, so an
@@ -1335,10 +1356,11 @@ discount, no upgrade. The look names it, as
   and whose member is not in the full AutoCount list. An inactive record is
   there, so it is not named. A pair that somebody took apart is not named.
 - **Asked again first:** the look asks AutoCount for those member numbers, all
-  in one read. A member that answers is there and is not named (the count
-  `linked_member_not_in_list`). When that read fails, nobody is named and the
-  look is not complete (`match_everybody_not_complete`): the next run tries
-  again.
+  in one read. When one of them answers, the list was short (the count
+  `linked_member_not_in_list` says how many answered). Then, and when that read
+  fails, the look is not complete (`match_everybody_not_complete`): nobody is
+  named, linked or asked about, and the next run tries again. When it comes
+  back run after run, tell the Controller: no new member is made meanwhile.
 - **Once:** one email, with the last 3 digits of the member number and of the
   online customer. It goes out with the first run that can send it and is not on the
   Monday list. `missed-matches` lists it until it closes.
@@ -1348,7 +1370,8 @@ discount, no upgrade. The look names it, as
   member is back, at the next look; or when the owner replies DONE. A pair is
   never named a second time.
 - **More than 20 at once** may be a member list that is short: none is named,
-  and the alert `match_everybody_too_many_members_gone` goes out. Look at the
+  and the alert `match_everybody_too_many_members_gone` goes out. The first 20
+  are asked as above, and one that answers stops the look. Look at the
   list of `match-everybody` (dry run), under `linked_members_gone`, before
   anything else.
 - Kept in the tables `gone_member_cases` and `gone_member_closures` of
@@ -3163,7 +3186,7 @@ wrapper:
 
 | Code | Means | First look |
 | --- | --- | --- |
-| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge. `ledger_locked_by_another_owner` while an import sitting holds the sync is not sent ("An import sitting") |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge; for `missed_matches_missing` and `link_undos_missing`, "A lost file stops every member tool". `ledger_locked_by_another_owner` while an import sitting holds the sync is not sent ("An import sitting") |
 | `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
 | `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
 | `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |

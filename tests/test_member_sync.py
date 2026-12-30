@@ -11628,6 +11628,35 @@ class MissedMatchTests(SyncTestCase):
         self.assertEqual(sorted(p.name for p in self.temp.iterdir() if p.name.startswith(sync.MISSED_MATCHES_FILE) and not p.name.endswith(("-wal", "-shm"))),
                          [sync.MISSED_MATCHES_FILE])  # no temp file left behind
 
+    def test_the_ledger_notes_each_answer_file_once_also_one_made_before_the_rule(self):
+        """#268 row 157: never made is no answer, as on a first start; noted and gone is a refusal, also in the middle of a
+        run; a file from before the rule is noted when the ledger is opened next."""
+
+        def noted() -> dict[str, str]:
+            return dict(tuple(row) for row in self.ledger.conn.execute("SELECT name, value FROM watermarks WHERE name LIKE '%_file_made'"))
+
+        def reopen() -> None:
+            self.ledger.close()
+            self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+        reopen()
+        self.assertEqual((noted(), self.ledger.answered_pairs(), self.report()["status"]), ({}, {}, "ok"))
+        self.ledger.mark_undo_readers_ready()
+        self.ledger.record_missed_match(gid(1), sg(1), "match_same_mobile_other_name", signed_up=T0, member_created=None, names_match=True)
+        first = noted()
+        self.assertEqual(set(first), {"link_undos_file_made", "missed_matches_file_made"})
+        self.now += timedelta(days=1)
+        reopen()
+        self.assertEqual(noted(), first)
+        self.ledger.conn.execute("DELETE FROM watermarks WHERE name LIKE '%_file_made'")
+        reopen()
+        self.assertEqual(set(noted()), set(first))
+        self.assertEqual(self.ledger.conn.execute("PRAGMA user_version").fetchone()[0], sync.SCHEMA_VERSION)
+        (self.temp / sync.MISSED_MATCHES_FILE).unlink()  # this ledger has not opened it yet
+        with self.assertRaisesRegex(dl.DirectLocalError, "missed_matches_missing"):
+            self.ledger.record_missed_match(gid(2), sg(2), "match_same_mobile_other_name", signed_up=T0, member_created=None, names_match=True)
+        self.assertFalse((self.temp / sync.MISSED_MATCHES_FILE).exists())
+
     def test_a_shopify_side_skip_is_one_open_case_with_masked_numbers_days_and_the_name_rule(self):
         self.signup(1, first="Ann", last="Lee")
         self.staff(sg(1), T0 + timedelta(days=2), name="MARY ANN LEE")  # the 2-word rule: yes

@@ -4435,7 +4435,7 @@ class LinkedMemberTests(Base):
         super().setUp()
         self.link_time = dl.parse_ts(self.BEFORE)
         self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.link_time, check_custody=False)
-        self.addCleanup(self.sync_ledger.close)
+        self.addCleanup(lambda: self.sync_ledger.close())  # the one open at the end
         self.sync_ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=STORE_GID, shop_domain=SHOP)
 
     def restart(self) -> None:
@@ -4814,8 +4814,9 @@ class LinkedMemberTests(Base):
         self.assertEqual([(row["customer_gid"], row["member_no"], row["code"]) for row in self.sync_ledger.reader_links_with_source()],
                          [(customer_gid(1), sg(1), sync.MATCH_RULE_LINK_CODE)])
 
-    def command(self, tool, raw_config, engine, *commands, **config) -> list[dict]:
-        """What a member tool prints for each command, on this test's two ledgers and with a new state folder of its own."""
+    def command(self, tool, raw_config, engine, *commands, ends: int = 0, **config) -> list[dict]:
+        """What a member tool prints for each command, on this test's two ledgers and with a new state folder of its own.
+        ``ends``: the exit code of the commands after ``init``."""
 
         root = Path(tempfile.mkdtemp(prefix="tool-", dir=self.temp))
         path = root.with_suffix(".json")
@@ -4824,13 +4825,15 @@ class LinkedMemberTests(Base):
         with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}), \
                 mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(tool, "_emit", printed.append):
             for args in (["init"], *commands):
-                self.assertEqual(tool.main([args[0], "--config", str(path), *args[1:]], clock=lambda: self.now, engine_factory=engine), 0, printed)
+                self.assertEqual(tool.main([args[0], "--config", str(path), *args[1:]], clock=lambda: self.now, engine_factory=engine),
+                                 0 if args[0] == "init" else ends, printed)
         return printed[1:]
 
     def test_a_pair_taken_apart_in_one_ledger_is_linked_in_no_other_tool(self):
         """Row 154 on one pair of ledger files, with each tool's own command: an order's claim, the same person's sign-up,
         one of the two links taken apart, then the tags, the birthday month and the XT till status. Whichever link staff
-        took apart, both tags come off, no birthday month is filled in and no receipt of that member counts."""
+        took apart, both tags come off, no birthday month is filled in and no receipt of that member counts, also when the
+        customer's mobile is that member's number (row 162)."""
 
         from tests import test_member_birthday_fill as birthday, test_xt_till_status as till  # not at the top, as above
         tags, mt, bf, xt = birthday.tmt, birthday.mt, birthday.bf, till.xt
@@ -4863,12 +4866,71 @@ class LinkedMemberTests(Base):
                 self.assertEqual((run["counts"].get("filled", 0), run["counts"].get("link_voided_or_undone", 0)), (1, 0) if linked else (0, 1))
 
                 self.now = till.NOW
-                codes, receipts = till.FakeShopify(), till.FakeBook()
-                codes.add(till.make_code(1))
-                receipts.members[sg(1)] = "GUEST"
-                receipts.receipt(sg(1), till.date(2026, 11, 20))
-                run, = self.command(xt, till.raw_config, lambda cfg, ledger, _write: xt.XtEngine(cfg, ledger, shopify=codes, book=receipts), ["observe"])
-                self.assertEqual((run["counts"].get("till_status:matched", 0), run["counts"]["in_store_uses"], run["alerts"]), (int(linked), int(linked), []))
+                for mobile, status in ((None, "no_phone"), (1, "pair_taken_apart")):
+                    codes, receipts = till.FakeShopify(), till.FakeBook()
+                    codes.add(till.make_code(1, phone_n=mobile))
+                    receipts.members[sg(1)] = "GUEST"
+                    receipts.receipt(sg(1), till.date(2026, 11, 20))
+                    run, = self.command(xt, till.raw_config, lambda cfg, ledger, _write: xt.XtEngine(cfg, ledger, shopify=codes, book=receipts), ["observe"])
+                    self.assertEqual(([key for key in run["counts"] if key.startswith("till_status:")], run["counts"]["in_store_uses"], run["alerts"]),
+                                     (["till_status:" + ("matched" if linked else status)], int(linked), []), mobile)
+
+    def test_a_lost_answer_file_stops_every_member_tool_and_the_sync_reports_it(self):
+        """#268 row 157: the file with the undone links, or the one with the answers, was there and is gone. No tool reads
+        that as "nobody took them apart": each stops, and the sync's refusal is the email. Put back, all go on."""
+
+        import xb_member_removals as removals
+        import xb_member_sync_alert as alert
+        from tests import test_member_birthday_fill as birthday, test_member_sync as sync_tests, test_xt_till_status as till  # as above
+        tags, mt, bf, xt = birthday.tmt, birthday.mt, birthday.bf, till.xt
+
+        for how, name, code in (("undone in the sync", sync.LINK_UNDOS_FILE, "link_undos_missing"),
+                                ("called NOT SAME in the sync", sync.MISSED_MATCHES_FILE, "missed_matches_missing")):
+            with self.subTest(how):
+                self.restart()
+                (self.linked_twice if name == sync.LINK_UNDOS_FILE else self.claimed)(marked=False)
+                self.take_apart(how)
+                self.sync_ledger.close()
+                away = self.temp / "away"
+                away.mkdir()
+                for path in self.sync_root.glob(name + "*"):
+                    path.rename(away / path.name)
+                config = {**sync_tests.config_value(), "state_root": str(self.sync_root), "member_core_state_root": str(self.root)}
+                config["shopify"] = {**config["shopify"], "store_gid": STORE_GID, "shop_domain": SHOP}
+                path = self.temp / "sync.json"
+                path.write_text(json.dumps(config), encoding="utf-8")
+
+                def sync_says(*args) -> tuple[int, dict]:
+                    printed: list[dict] = []
+                    with mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(dl, "validate_state_root", Path), \
+                            mock.patch.object(sync, "_emit", printed.append):
+                        return sync.main([*args, "--config", str(path)]), printed[-1]
+
+                refused = {"status": "refused", "code": code}
+                for args in (("run",), ("status",), ("missed-matches",), ("link-undo-readers-ready", "--apply")):
+                    self.assertEqual(sync_says(*args), (2, refused), args)
+                self.assertEqual(alert.judge_run(2, refused), {"sync_refused": code})
+                self.assertFalse((self.sync_root / name).exists())  # no empty one is made
+
+                self.assertEqual(self.code(lambda: self.engine().run(apply=True)), code)
+                self.assertEqual(self.code(lambda: removals.load_sync_links(mock.Mock(core=self.cfg()))), code)
+                nothing = mock.Mock(spec=[])  # any read or write of Shopify or AutoCount fails the test
+                self.now = tags.NOW
+                self.assertEqual(self.command(mt, tags.raw_config, lambda cfg, ledger, _write: mt.TagsEngine(cfg, ledger, shopify=nothing, ac2=nothing),
+                                              ["apply"], ends=2), [refused])
+                self.now = birthday.NOW
+                self.assertEqual(self.command(bf, birthday.raw_config, lambda cfg, ledger: bf.FillEngine(cfg, ledger, shopify=nothing, ac2=nothing),
+                                              ["run", "--apply"], ends=2), [refused])
+                self.now = till.NOW
+                run, = self.command(xt, till.raw_config, lambda cfg, ledger, _write: xt.XtEngine(cfg, ledger, shopify=nothing, book=nothing), ["observe"], ends=1)
+                self.assertEqual((run["status"], run["failure_code"]), ("failed", "links_unreadable"))
+
+                for path_away in away.iterdir():
+                    path_away.rename(self.sync_root / path_away.name)
+                self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.link_time, check_custody=False)
+                self.now = dl.parse_ts("2026-11-18T04:15:00Z")
+                self.engine().run(apply=True)
+                self.assertEqual(self.state(), ("pending_signup", "not_signed_up_yet"))
 
     def test_a_pair_taken_apart_is_held_as_such_whatever_the_mobile_number_says_now(self):
         """Staff hear the real reason, once: not that a member is missing, or that there is no mobile number."""
