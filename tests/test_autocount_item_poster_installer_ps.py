@@ -32,7 +32,7 @@ class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="xb-item-installer-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        for sub in ("rows", "results"):
+        for sub in ("rows", "results", "status"):
             (self.tmp / "queue" / sub).mkdir(parents=True)
         self.settings = self.tmp / "item_poster.json"
         self.write_settings(dry_run=True)

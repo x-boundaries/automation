@@ -292,7 +292,8 @@ Settings in `Decide Send Or Hold`: `DEDUPE_DAYS = 30`, `KIND_CAP = 10`, `TOTAL_C
 - A `sent` row with the same `<kind>:<ref>` in the last 30 days: `held` `NOTICE_DUPLICATE`, no email.
 - 10 `sent` of one kind, or 25 in all, in the last 24 hours: `held` `NOTICE_FLOOD`, no email. `ITEM_IMPORT` has its own limit of 40 (`OWN_CAP`) and does not count in the 25: it sends one email for each run that made items.
 - Test mode logs as system `ACCOUNTS-TEST` and real mode as `ACCOUNTS`; each reads only its own rows, so test emails never hold back real ones.
-- The log read and the insert are not one atomic step: two calls in the same second can both send (one duplicate at worst). It reads the 500 newest rows of its system; more than 500 rows in 30 days could hide an older `sent` row.
+- **The log is read twice.** **Read Recent Notices** takes the newest 1,000 rows of the system, for the flood. **Find Same Notice** asks for the `sent` rows of this very key, so a busy month never hides that a notice went already. When one of the two reads fails, nothing is sent (`NOTICE_LOG_READ_FAILED`).
+- The log read and the insert are not one atomic step: two calls in the same second can both send (one duplicate at worst).
 
 ### Answer
 
@@ -358,7 +359,7 @@ The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
     - Rollback: re-apply the backups, `Stock Issues Monthly - Send` first.
 13. **Wider emails in one design:** step D2 of [email_design.md](email_design.md#live-steps). Done 26 Dec 2026, 14:32.
 14. **No email without a checked result:** step D5 of [email_design.md](email_design.md#live-steps). It also brings step 12's change of this workflow.
-15. **Item import email** (step 1 of [item_sheet_reader.md](item_sheet_reader.md#live-steps)): back up the live copy with its sha256 and check it for drift. Update it from the merged export: the code of **Validate Notice Request**, **Decide Send Or Hold** and **Render Email**, the limit of 1,000 rows in **Read Recent Notices**, the three new steps **Kind Has A List**, **Read Recipient List** and **Choose Recipients** with their connections, and the two notes. Keep every private value, `test_mode`, `live_kinds` and the credentials. `recipient_sheet` may stay out: it is optional. Publish.
+15. **Item import email** (step 1 of [item_sheet_reader.md](item_sheet_reader.md#live-steps)): back up the live copy with its sha256 and check it for drift. Update it from the merged export: the code of **Validate Notice Request**, **Decide Send Or Hold** and **Render Email**, the limit of 1,000 rows in **Read Recent Notices**, the four new steps **Find Same Notice**, **Kind Has A List**, **Read Recipient List** and **Choose Recipients** with their connections, and the two notes. **Find Same Notice** needs the ID of the same Data Table as the other log steps. Keep every private value, `test_mode`, `live_kinds` and the credentials. `recipient_sheet` may stay out: it is optional. Publish.
     - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backup, and `ITEM_IMPORT` not in `live_kinds`. The next real notice of another kind arrives as before.
     - It goes live with its own owner OK (step 7 there), the list of addresses with another one (step 8 there).
     - Rollback: re-apply the backup, with **Item Import - Send Emails** switched off first, because the older sender refuses its kind.

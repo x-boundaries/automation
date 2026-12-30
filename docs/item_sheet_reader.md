@@ -1,15 +1,16 @@
 # Item import: the sheet reader and its emails
 
-Two n8n workflows around the [item poster](autocount2-automation/item_poster_runbook.md), which makes AutoCount items of the finished rows of the stock master sheet.
+Three n8n workflows around the [item poster](autocount2-automation/item_poster_runbook.md), which makes AutoCount items of the finished rows of the stock master sheet.
 
-**Status: built and tested offline (30 Dec 2026). Not in n8n, switched off.** Nothing on this page is switched on by a merge.
+**Status: built and tested offline (31 Dec 2026). Not in n8n, switched off.** Nothing on this page is switched on by a merge.
 
 | Workflow | Starts | Does |
 | --- | --- | --- |
 | `Item Import - Read Stock Master Sheet` ([export](../n8n-workflows/item_sheet_reader.workflow.json)) | Every 15 minutes, at :03, :18, :33 and :48 | Reads the sheet and leaves the new rows in a file for the poster |
 | `Item Import - Send Emails` ([export](../n8n-workflows/item_results_mail.workflow.json)) | Every 15 minutes, at :08, :23, :38 and :53 | Reads the poster's results and tells people what went in and what is held |
+| `Item Import - Error Alert` ([export](../n8n-workflows/item_import_error_alert.workflow.json)) | When a run of one of the two above breaks off | Tells operations which workflow broke off, and at which step |
 
-The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All times are Singapore time. Both workflows can also be run by hand.
+The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All times are Singapore time. The first two workflows can also be run by hand.
 
 **What they never do:** write to the sheet, write to AutoCount, or keep a run in n8n (the files hold cost prices).
 
@@ -36,9 +37,9 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 **A held line is emailed also when nothing was imported** (owner decision INT-AUT546-9, 30 Dec 2026), so that nobody waits for an item that will not come. A run with nothing new to say sends no email.
 
-**A held line is told once for each reason.** Another edit of the row, a reading that shows the sheet empty or half, or fewer reasons than before tells nothing again. A new reason does, and so does a line that went on and is held again later. The poster keeps count of that ([how](autocount2-automation/item_poster_runbook.md#resultsitem_resultsjson-written-by-this-tool)).
+**A held line is told once for each reason.** Another edit of the row, a reading that shows the sheet empty or half, or fewer reasons than before tells nothing again. Neither does a line that was put right and is held again for a reason that was told before. A new reason does. Only an item that is in AutoCount starts afresh. The poster keeps count of that ([how](autocount2-automation/item_poster_runbook.md#resultsitem_resultsjson-written-by-this-tool)).
 
-**No held line is lost.** It is left out only when it went on before the email goes. When the last run knew no rows, or the line was just edited or is not in the reading, it is told from its event. So after an outage an email may name a line that somebody corrected or deleted shortly before.
+**No held line is lost.** It is left out only when its item is in AutoCount before the email goes. In every other case it is told from its event: because it is told once only, leaving it out would lose it for good. So after an outage an email may name a line that somebody corrected or deleted shortly before.
 
 - **Never in it:** a cost price.
 - **Dry run:** nothing is emailed. Only the problems below are told.
@@ -71,6 +72,8 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 | `[ Item Import ] Sheet Not Read: A Heading Is Missing or There Twice` | See below, `II_HEADINGS` |
 | `[ Item Import ] Reading the Sheet Stopped`, `[ Item Import ] Email Not Sent` | See below |
 
+**When a run breaks off** without a word of its own, `Item Import - Error Alert` sends the alert: which of the two workflows, and its last step. A stop that already sent its alert is not told a second time.
+
 ### What the email workflow remembers
 
 One row in the n8n Data Table `xb_item_email_state`. It holds numbers and times only, no items:
@@ -83,6 +86,7 @@ One row in the n8n Data Table `xb_item_email_state`. It holds numbers and times 
 | `sending_no` | number | Where the email that is on its way ends. The same as `emailed_no` when none is |
 | `alerted_no` | number | The poster's problems up to this event were told |
 | `told_file` | string | Since when a missing, damaged or old results file was told, such as `old 2027-01-11T02:12:00.000Z`. Empty: the file is fine |
+| `checked_at` | string | When the workflow last ran through, such as `2027-01-11T02:12:00.000Z`. It is saved at every run, also without an email. The [daily health check](daily_health_check.md#item-poster-and-item-import-546) reads it |
 
 **A lost row** is no disaster: the items of the last 14 days are told once more, in one email.
 
@@ -117,13 +121,15 @@ Each step needs the owner's OK. They belong between steps 6 and 11 of the [item 
    - `AP Approvals - Save Queue File`: only **Validate Save Request** and the note. It takes files up to 20 MB instead of 200 KB. Read back with one made-up AP file.
    - The two website check workflows hold a copy of the sender's list of systems. Their live copies take the new name at their next update; until then only a web order's text with the words `ITEM-IMPORT` in it could stop one of their alerts.
    - **Undo:** first switch off both new workflows, if they are on: the older versions refuse their emails and alerts, so a stop would be silent. Then put the backup back and publish it.
-2. **The folders and the table.** The poster's queue folder has `rows` and `results`. Both hold cost prices: share them only with the two tools' accounts and people who may see cost prices. Make the Data Table `xb_item_email_state` with the six columns above.
+2. **The folders and the table.** The poster's queue folder has `rows`, `results` and `status`. The first two hold cost prices: share them only with the two tools' accounts and people who may see cost prices. `status` holds one small file without items, for the daily health check. Make the Data Table `xb_item_email_state` with the seven columns above.
    - **Undo:** delete the empty table.
-3. **Import both workflows, switched off.** Fill the placeholders in a private copy and bind the Google Drive OAuth2 login of the intake account.
+3. **Import the three workflows, switched off.** Fill the placeholders in a private copy and bind the Google Drive OAuth2 login of the intake account.
+   - First the error alert: `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. Publish it: n8n takes only a published workflow as an Error workflow. It does nothing until a run of the other two breaks off.
+   - Its ID goes into both others, as `REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID` (in n8n: Settings, Error workflow).
    - Reader: `REPLACE_WITH_STOCK_MASTER_SPREADSHEET_ID`, `REPLACE_WITH_STOCK_MASTER_TAB_NAME`, `REPLACE_WITH_ITEM_ROWS_FOLDER_ID`, `REPLACE_WITH_AC2_STOCK_BALANCE_FOLDER_ID`, `REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID`, `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`.
    - Emails: `REPLACE_WITH_ITEM_RESULTS_FOLDER_ID`, `REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID`, `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID`, `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`.
-   - **Read back:** inactive, no saved runs, not available in MCP.
-   - **Undo:** delete the two workflows.
+   - **Read back:** the reader and the emails inactive, the error alert active, no saved runs, not available in MCP, and `errorWorkflow` of both is the error alert's ID.
+   - **Undo:** unpublish the error alert and delete the three workflows.
 4. **Read the live sheet once, by hand.** Run the reader by hand.
    - **Read back:** `item_rows.json` is there. Compare its number of rows with the sheet's codes that AutoCount lacks, and three rows by eye. The sheet's version history shows no change. Note how long the run took.
    - Then once with `by_hand_scope` `all`, for step 7 of the poster. Set it back to `new`.
@@ -140,9 +146,8 @@ Each step needs the owner's OK. They belong between steps 6 and 11 of the [item 
 8. **The list of people**, when the Hub's settings page keeps it: share that sheet with the login, set `recipient_sheet` in the live copy and bind the Google login to **Read Recipient List**.
    - **Read back:** the next email goes to exactly the people on the list, and its small print names no problem.
    - **Undo:** set `recipient_sheet` back to empty. The owner alone gets the email again.
-
-**Later:** the daily health check does not watch these two workflows yet. Each tells its own stops, and the 45-minute alert watches the poster. Nothing tells that n8n does not start the email workflow at all.
+9. **The daily health check**, after step 6: [its own live steps](daily_health_check.md#item-poster-and-item-import-546). It is the only one that tells that n8n does not start these workflows at all. Until then its email says `not live yet` for both rows.
 
 ## Tests
 
-[tests/test_item_sheet_reader_workflow.py](../tests/test_item_sheet_reader_workflow.py) and [tests/test_item_results_mail_workflow.py](../tests/test_item_results_mail_workflow.py) walk the two exports step by step against a made-up sheet, Drive and Data Table, with the real senders, the real `Save Queue File` and the poster's own code on both sides. They break every Google call, table access and Code step in turn. No n8n, Google or AutoCount is used.
+[tests/test_item_sheet_reader_workflow.py](../tests/test_item_sheet_reader_workflow.py) and [tests/test_item_results_mail_workflow.py](../tests/test_item_results_mail_workflow.py) walk the exports step by step against a made-up sheet, Drive and Data Table, with the real senders, the real `Save Queue File` and the poster's own code on both sides. They break every Google call, table access and Code step in turn. No n8n, Google or AutoCount is used.
