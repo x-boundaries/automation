@@ -674,6 +674,12 @@ class PageInChrome(unittest.TestCase):
                     self.assertLessEqual(snap["scrollWidth"], snap["innerWidth"])
                     self.assertEqual(snap["small"], [], "controls under 44px")
 
+    def test_the_heading_of_every_table_stands_on_the_band_of_its_columns(self):
+        for width in (1400, 375):
+            r = self.one("demo", width)
+            self.assertEqual((r["shots"]["vendor"]["bands"], r["bands"]), (2, 1), "a table for each vendor, and the History")
+            self.assertEqual([snap["bandless"] for snap in [r, *r["shots"].values()] if snap["bandless"]], [])
+
     def test_values_are_shown_as_text(self):
         r = self.one("escape")
         for snap in [r, *r["shots"].values()]:

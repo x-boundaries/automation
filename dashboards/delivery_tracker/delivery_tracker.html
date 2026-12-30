@@ -505,6 +505,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         [el('div', null, Array.isArray(shown) ? shown : [shown])]);
     }))))]);
   }
+  // A heading and its table, which stand on one band (xb_headings.css).
+  const headed = (head, node) => [el('div', { class: 'card-head tbar' }, head), el('div', { class: 'scroll' }, [node])];
   function sorted(columns, rows, sort) {
     if (!sort) return rows;
     const c = columns[sort.col], cells = rows.map((r) => T.cellValue(c.value(r), c.key ? c.key(r) : null));
@@ -665,9 +667,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const cards = groups.map((g) => {
         const rows = g.rows.filter((r) => shown.has(r));
         return rows.length ? el('section', { class: 'card' }, [
-          el('div', { class: 'card-head' }, [el('h2', { text: g.name }),
-            el('span', { class: 'sub', text: sum(g.rows, 'open') + ' still to arrive · ' + sum(g.rows, 'dated') + ' with a date · ' + sum(g.rows, 'undated') + ' no date yet' + (g.rows.some((r) => r.notComing) ? ' · ' + sum(g.rows, 'notComing') + ' not coming' : '') })]),
-          tableNode(columns, rows, this.sort.vendor, this.sortBy('vendor'))]) : null;
+          ...headed([el('h2', { text: g.name }),
+            el('span', { class: 'sub', text: sum(g.rows, 'open') + ' still to arrive · ' + sum(g.rows, 'dated') + ' with a date · ' + sum(g.rows, 'undated') + ' no date yet' + (g.rows.some((r) => r.notComing) ? ' · ' + sum(g.rows, 'notComing') + ' not coming' : '') })],
+          tableNode(columns, rows, this.sort.vendor, this.sortBy('vendor')))]) : null;
       }).filter(Boolean);
       if (!cards.length) cards.push(el('p', { class: 'card empty', text: 'Nothing still to arrive matches.' }));
       return cards.concat(pager || [], this.noOrderCard(f) || []);
@@ -676,9 +678,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     noOrderCard(f) {
       const rows = this.view.noOrder.filter((n) => (!f.vendor || n.vendor === f.vendor) && (!f.text || n.item.toLowerCase().includes(f.text)));
       if (!rows.length || f.brand || f.show) return null;
-      return el('section', { class: 'card', id: 'noOrder' }, [el('h2', { text: 'Received with no order' }),
-        el('p', { class: 'sub', text: 'Goods receipts AutoCount did not make from an order, and that no open order of the same item and vendor can take. They change no count here.' }),
-        tableNode([{ label: 'Received', value: (n) => day(n.day) }, { label: 'Vendor', value: (n) => n.vendor }, { label: 'Item', value: (n) => n.item }, { label: 'Units', num: true, value: (n) => units(n.units) }], rows)]);
+      return el('section', { class: 'card', id: 'noOrder' }, headed([el('div', null, [el('h2', { text: 'Received with no order' }),
+        el('p', { class: 'sub', text: 'Goods receipts AutoCount did not make from an order, and that no open order of the same item and vendor can take. They change no count here.' })])],
+        tableNode([{ label: 'Received', value: (n) => day(n.day) }, { label: 'Vendor', value: (n) => n.vendor }, { label: 'Item', value: (n) => n.item }, { label: 'Units', num: true, value: (n) => units(n.units) }], rows)));
     }
 
     orderView() {
@@ -781,9 +783,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         && (!f.text || [orderNo(h), h.before && h.before.note, h.after && h.after.note].some((x) => String(x || '').toLowerCase().includes(f.text)))), this.sort.history);
       const pager = this.pager(rows.length, ROWS_PER_PAGE, 'Changes');
       this.exportRows = rows.length ? { name: 'History', columns: columns.map((c) => ({ label: c.label, value: c.value })), rows } : null;
-      return [el('section', { class: 'card' }, [el('h2', { text: 'History' }), el('p', { class: 'sub', text: 'Every saved change, newest first. Nothing is ever deleted.' }),
+      return [el('section', { class: 'card' }, headed([el('div', null, [el('h2', { text: 'History' }), el('p', { class: 'sub', text: 'Every saved change, newest first. Nothing is ever deleted.' })])],
         rows.length ? tableNode(columns, rows.slice(this.page * ROWS_PER_PAGE, (this.page + 1) * ROWS_PER_PAGE), this.sort.history, this.sortBy('history'))
-          : el('p', { class: 'empty', text: 'No change matches.' })])].concat(pager || []);
+          : el('p', { class: 'empty', text: 'No change matches.' })))].concat(pager || []);
     }
 
     async export() {
