@@ -561,9 +561,10 @@ class Base(unittest.TestCase):
         self.links_made_at[customer_gid(n)] = at
         return member_no
 
-    def sync_links(self) -> bm.SyncLinks:
-        return bm.SyncLinks(self.links_by_gid, {sync.member_no_key(m): g for g, m in self.links_by_gid.items()}, made_at=self.links_made_at,
-                            by_hand=self.links_by_hand)
+    def sync_links(self) -> sync.SyncLinks:
+        return sync.SyncLinks(tuple(
+            sync.MemberLink(gid, number, "matched", sync.LINK_PAIR_CODE if gid in self.links_by_hand else "test", self.links_made_at.get(gid, LINKED_AT))
+            for gid, number in self.links_by_gid.items()))
 
     def engine(self, **overrides) -> bm.BenefitsEngine:
         cfg = self.cfg(**overrides)
@@ -1941,9 +1942,9 @@ class SyncLinkVoidTests(Base):
             uris.append(str(target))
             return real(target, *args, **kwargs)
         with mock.patch.object(bm.sqlite3, "connect", spy):
-            links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(2): sg(2), customer_gid(3): sg(1)})
-        self.assertEqual(links.by_key[sync.member_no_key(sg(1))], customer_gid(3))
+            links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(2), sg(2)), (customer_gid(3), sg(1))})
+        self.assertEqual((links.apart, set(links.voided)), ({}, {(customer_gid(1), sg(1))}))
         self.assertEqual(len(uris), 1)
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
@@ -1951,14 +1952,14 @@ class SyncLinkVoidTests(Base):
     def test_an_undone_hand_link_is_out(self):
         sidecar = make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
         before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-        links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(2): sg(2)})
-        self.assertNotIn(sync.member_no_key(sg(1)), links.by_key)
+        links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(2), sg(2))})
+        self.assertEqual((set(links.apart), links.voided), ({(customer_gid(1), sg(1))}, {}))
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
     def test_an_undone_older_member_link_is_out(self):  # #268 row 53
         make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
-        self.assertEqual(bm.SyncLinks.load(self.sync_root, self.cfg()).by_gid, {customer_gid(2): sg(2)})
+        self.assertEqual({link.pair for link in bm.load_sync_links(self.sync_root, self.cfg()).links}, {(customer_gid(2), sg(2))})
 
 
 class SyncLedgerReadOnlyTests(Base):
@@ -1973,8 +1974,8 @@ class SyncLedgerReadOnlyTests(Base):
     def test_links_are_read_without_any_write(self):
         path = self.make_sync_ledger()
         before = hashlib.sha256(path.read_bytes()).hexdigest()
-        links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(1): sg(1)})
+        links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(1), sg(1))})
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
     def test_later8_g29_the_sync_ledger_is_opened_read_only(self):
@@ -1986,15 +1987,15 @@ class SyncLedgerReadOnlyTests(Base):
             uris.append((str(target), kwargs.get("uri")))
             return real(target, *args, **kwargs)
         with mock.patch.object(bm.sqlite3, "connect", spy):
-            bm.SyncLinks.load(self.sync_root, self.cfg())
+            bm.load_sync_links(self.sync_root, self.cfg())
         self.assertEqual(len(uris), 1)
         self.assertTrue(uris[0][0].endswith(sync.LEDGER_FILE + "?mode=ro"))
         self.assertTrue(uris[0][1])
 
     def test_a_sync_ledger_for_another_store_or_book_is_refused(self):
         self.make_sync_ledger(store="gid://shopify/Shop/2")
-        self.assertEqual(self.code(lambda: bm.SyncLinks.load(self.sync_root, self.cfg())), "sync_ledger_binding_mismatch")
-        self.assertEqual(self.code(lambda: bm.SyncLinks.load(self.temp / "missing", self.cfg())), "sync_ledger_missing")
+        self.assertEqual(self.code(lambda: bm.load_sync_links(self.sync_root, self.cfg())), "sync_ledger_binding_mismatch")
+        self.assertEqual(self.code(lambda: bm.load_sync_links(self.temp / "missing", self.cfg())), "sync_ledger_missing")
 
 
 class FakeTransport:

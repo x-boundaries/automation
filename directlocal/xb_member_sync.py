@@ -102,6 +102,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping
@@ -1951,6 +1952,7 @@ CREATE TRIGGER relinks_immutable BEFORE UPDATE ON relinks BEGIN SELECT RAISE(ABO
 CREATE TRIGGER relinks_no_delete BEFORE DELETE ON relinks BEGIN SELECT RAISE(ABORT, 'link_immutable'); END;
 """
 LINK_COLUMNS = "customer_gid, member_no, member_no_key, origin, code, created_at"
+Pair = tuple[str, str]  # (customer GID, MemberNo key)
 # Every link a reader may use: the ledger's links and the relinks, less every
 # voided customer. With no sidecar a reader runs LINKS_SQL, exactly as before.
 LINKS_SQL = f"SELECT {LINK_COLUMNS} FROM links"
@@ -2112,40 +2114,160 @@ def read_effective_links(conn: sqlite3.Connection, root: str | Path) -> list[tup
             conn.execute("DETACH DATABASE lv")
 
 
-def read_undone_pairs(conn: sqlite3.Connection, root: str | Path) -> list[tuple[str, str]]:
-    """Every pair whose link was undone, as ``(customer_gid, member_no_key)``,
-    from the same kind of connection as ``read_effective_links`` (a pair
-    linked again after its undo is in both answers). No undo sidecar: none."""
+def read_undone_pairs(conn: sqlite3.Connection, root: str | Path) -> dict[Pair, str]:
+    """Every pair whose link was undone, with the last time, from the same
+    kind of connection as ``read_effective_links`` (a pair linked again after
+    its undo is in both answers). No undo sidecar: none."""
 
     if not attach_link_undos_read_only(conn, root):
-        return []
+        return {}
     try:
-        return [tuple(row) for row in conn.execute("SELECT DISTINCT customer_gid, member_no_key FROM lu.link_undos")]
+        return {(gid, key): at for gid, key, at in conn.execute(
+            "SELECT customer_gid, member_no_key, MAX(created_at) FROM lu.link_undos GROUP BY customer_gid, member_no_key")}
     except sqlite3.Error:
         raise dl.DirectLocalError("link_undos_unreadable") from None
     finally:
         conn.execute("DETACH DATABASE lu")
 
 
-def read_answered_pairs(conn: sqlite3.Connection, root: str | Path) -> frozenset[tuple[str, str]]:
-    """#268 row 80: every pair a person took apart, as ``(customer_gid,
-    member_no_key)``: its link was undone, or the owner called it NOT SAME.
-    No tool may link such a pair by itself. The same kind of connection as
-    ``read_undone_pairs``; a file that cannot be read is a refusal."""
+def read_voided_pairs(conn: sqlite3.Connection, root: str | Path) -> dict[Pair, str]:
+    """Every pair whose import link was voided (its customer was deleted in
+    Shopify; nobody took the two apart), with the last time. No void sidecar:
+    none."""
 
-    pairs = set(read_undone_pairs(conn, root))
+    if not attach_link_voids_read_only(conn, root):
+        return {}
+    try:
+        return {(gid, key): at for gid, key, at in conn.execute(
+            "SELECT customer_gid, member_no_key, MAX(created_at) FROM lv.link_voids GROUP BY customer_gid, member_no_key")}
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_voids_unreadable") from None
+    finally:
+        conn.execute("DETACH DATABASE lv")
+
+
+def read_answered_pairs(conn: sqlite3.Connection, root: str | Path) -> dict[Pair, str]:
+    """#268 row 80: every pair a person took apart, with the last time: its
+    link was undone, or the owner called it NOT SAME. No tool may link such a
+    pair by itself. The same kind of connection as ``read_undone_pairs``; a
+    file that cannot be read is a refusal."""
+
+    pairs = read_undone_pairs(conn, root)
     path = Path(root) / MISSED_MATCHES_FILE
     if path.is_file():
         ledger_id = conn.execute("SELECT ledger_id FROM meta WHERE id = 1").fetchone()[0]
         answers = _open_read_only(path, "missed_matches_missing", "missed_matches_unreadable")
         try:
             _check_missed_matches(answers, ledger_id)
-            pairs |= {(row["customer_gid"], row["member_no_key"]) for row in missed_match_rows(answers) if row["closed"] == "not_same"}
+            for row in missed_match_rows(answers):
+                if row["closed"] == "not_same":
+                    pair = row["customer_gid"], row["member_no_key"]
+                    pairs[pair] = max(row["closed_at"], pairs.get(pair, ""))
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
         finally:
             answers.close()
-    return frozenset(pairs)
+    return pairs
+
+
+# --------------------------------------------------------------------------
+# #268 row 154: one answer to "is this customer linked to this member?"
+#
+# Two ledgers hold links: this sync's (``links`` and its sidecars) and the
+# member core's (``claim_links``). A person can take a pair apart in either.
+# ``links_that_count`` is the only place that puts the two together. The
+# member core, its email step, the member tags, the birthday fill, the XT
+# till status, the member removals and the coverage check all use it. A tool
+# that reads one ledger alone may ask "is there a link row", never "are they
+# linked".
+# --------------------------------------------------------------------------
+
+CLAIM_ORIGIN = "claim"
+CLAIM_LINK_CODE = "member_core_claim"  # the member core's own link
+# The member core's ledger, read inside one transaction so that a pair is
+# never both linked and unlinked. A voided link is history, never a link.
+ACTIVE_CLAIMS_SQL = "SELECT customer_gid, member_no, created_at FROM active_claim_links ORDER BY link_id"
+UNLINKED_PAIRS_SQL = ("SELECT c.customer_gid, c.member_no_key, MAX(u.created_at) FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id "
+                      "GROUP BY c.customer_gid, c.member_no_key")
+
+
+@dataclass(frozen=True)
+class MemberLink:
+    """One link row of either ledger."""
+
+    customer_gid: str
+    member_no: str
+    origin: str
+    code: str
+    created_at: str
+
+    def __repr__(self) -> str:  # never render customer or member data
+        return "MemberLink()"
+
+    @property
+    def pair(self) -> Pair:
+        return self.customer_gid, member_no_key(self.member_no)
+
+
+@dataclass(frozen=True)
+class SyncLinks:
+    """What this sync's files say about links: the ones in use, the pairs a
+    person took apart and the pairs whose import link was voided, each with
+    the last time (UTC, as ``dl.ts``)."""
+
+    links: tuple[MemberLink, ...] = ()
+    apart: Mapping[Pair, str] = field(default_factory=dict)
+    voided: Mapping[Pair, str] = field(default_factory=dict)
+
+    def __repr__(self) -> str:
+        return "SyncLinks()"
+
+    @cached_property
+    def customers(self) -> frozenset[str]:
+        return frozenset(link.customer_gid for link in self.links)
+
+    @cached_property
+    def member_keys(self) -> frozenset[str]:
+        return frozenset(link.pair[1] for link in self.links)
+
+
+def read_sync_links(conn: sqlite3.Connection, root: str | Path) -> SyncLinks:
+    """The same kind of connection as ``read_effective_links``. The files
+    cannot be read in one statement, so the links are read again after the
+    rest until nothing changed in between: a pair undone or linked again at
+    that moment is seen as it is, never as half of each. (An email taken back
+    on half an answer is never written again.)"""
+
+    links = read_effective_links(conn, root)
+    for _ in range(5):
+        apart, voided = read_answered_pairs(conn, root), read_voided_pairs(conn, root)
+        before, links = links, read_effective_links(conn, root)
+        if links == before:
+            return SyncLinks(tuple(MemberLink(gid, member_no, origin, code, at) for gid, member_no, _key, origin, code, at in links), apart, voided)
+    raise dl.DirectLocalError("sync_links_changing")
+
+
+def read_member_core_claims(conn: sqlite3.Connection) -> tuple[list[MemberLink], dict[Pair, str]]:
+    """The member core's links in use, and the pairs staff unlinked there with
+    the last time. ``conn``: its ledger, checked by the caller, inside a
+    transaction."""
+
+    claims = [MemberLink(gid, member_no, CLAIM_ORIGIN, CLAIM_LINK_CODE, at) for gid, member_no, at in conn.execute(ACTIVE_CLAIMS_SQL)]
+    return claims, {(gid, key): at for gid, key, at in conn.execute(UNLINKED_PAIRS_SQL)}
+
+
+def links_that_count(links: SyncLinks, claims: Iterable[MemberLink], unlinked: Mapping[Pair, str]) -> tuple[list[MemberLink], list[MemberLink]]:
+    """The links of both ledgers that count, and the ones that do not. A pair
+    a person took apart, in either ledger, does not count through a link that
+    is left in the other one: only through a link a person made after that
+    (``link-pair``). ``claims`` and ``unlinked``: ``read_member_core_claims``."""
+
+    def counts(link: MemberLink) -> bool:
+        linked_again = link.code == LINK_PAIR_CODE and link.created_at > unlinked.get(link.pair, "")
+        return linked_again or (link.pair not in links.apart and link.pair not in unlinked)
+
+    every = [*links.links, *claims]
+    return [link for link in every if counts(link)], [link for link in every if not counts(link)]
 
 
 # #268 row 23 (owner INT-AUT268-008, 22 Dec 2026): missed matches. When the
@@ -2404,7 +2526,7 @@ def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
     }
 
 
-def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], list[tuple[str, str]]]:
+def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], dict[Pair, str]]:
     """``(meta, links in use, undone pairs)`` from this config's ledger,
     read-only as the digest: no lock, no migration, no login, no write."""
 
@@ -6817,13 +6939,14 @@ MEMBER_CORE_LEDGER_VERSION = 2
 
 @dataclass(frozen=True)
 class ClaimLinks:
-    """The member core's active claim links (customer GID -> MemberNo key,
-    and back), plus the voided pairs ``(customer GID, MemberNo key)`` that
-    staff unlinked there: history, never an active link, never relinked."""
+    """The member core's claim links in use (customer GID -> MemberNo key, and
+    back): who holds a link there, whether or not it counts. ``voided``: the
+    pairs staff unlinked there, with the last time; no run links them again,
+    only a person does (``link-pair``, #268 row 155)."""
 
     by_gid: Mapping[str, str]
     by_key: Mapping[str, str]
-    voided: frozenset[tuple[str, str]] = frozenset()
+    voided: Mapping[Pair, str] = field(default_factory=dict)
 
     def __repr__(self) -> str:  # never render customer or member data
         return "ClaimLinks()"
@@ -6855,14 +6978,9 @@ def read_claim_links(root: str | Path, config: SyncConfig) -> ClaimLinks:
         if meta is None or meta["tool"] != MEMBER_CORE_TOOL or (meta["autocount_book"], meta["store_gid"], meta["shop_domain"]) != (
                 config.autocount_book, config.shopify.store_gid, config.shopify.shop_domain):
             raise dl.DirectLocalError("member_core_ledger_binding_mismatch")
-        by_gid: dict[str, str] = {}
-        by_key: dict[str, str] = {}
-        for row in conn.execute("SELECT customer_gid, member_no_key FROM active_claim_links"):
-            by_gid[row["customer_gid"]] = row["member_no_key"]
-            by_key[row["member_no_key"]] = row["customer_gid"]
-        voided = frozenset((row["customer_gid"], row["member_no_key"]) for row in conn.execute(
-            "SELECT c.customer_gid, c.member_no_key FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id"))
-        return ClaimLinks(by_gid, by_key, voided)
+        conn.execute("BEGIN")  # one snapshot; ends with the connection
+        claims, unlinked = read_member_core_claims(conn)
+        return ClaimLinks(dict(claim.pair for claim in claims), {key: gid for gid, key in (claim.pair for claim in claims)}, unlinked)
     except sqlite3.Error:
         raise dl.DirectLocalError("member_core_ledger_unreadable") from None
     finally:
@@ -6938,6 +7056,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
     each side adds up to its total. Counts, codes and keyed refs (with a
     masked MemberNo) only."""
 
+    member_core_ledger = "read" if claims is not None else "not_configured"
     customers: dict[str, ShopifyCustomer] = {}
     for tag in (REGISTRATION_TAG, LEGACY_TAG):
         found, complete = shopify.registrations(f"tag:'{tag}'", config.shopify_max_pages, config.birthday_month_metafield)
@@ -6955,7 +7074,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
             raise dl.DirectLocalError("sync_ledger_not_initialised")
         check_binding(meta, config)
         ref_key = meta["ref_key"]
-        links = {row[0]: row[2] for row in read_effective_links(conn, root)}  # #268 PR-B: voids and relinks
+        sync_links = read_sync_links(conn, root)
         open_writes = {row[0] for row in conn.execute(
             "SELECT customer_gid FROM writes WHERE direction = 'shopify_to_ac2' AND state IN ('INTENT', 'UNCERTAIN') AND customer_gid IS NOT NULL")}
         # The latest person code per customer ref from the applied backfill
@@ -6982,9 +7101,14 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
         raise dl.DirectLocalError("sync_ledger_unreadable") from None
     finally:
         conn.close()
-    claim_gids = dict(claims.by_gid) if claims is not None else {}
-    claim_keys = dict(claims.by_key) if claims is not None else {}
-    unlinked_gids = {pair[0] for pair in claims.voided} if claims is not None else set()
+    claims = claims or ClaimLinks({}, {})
+    counting, apart = links_that_count(
+        sync_links, [MemberLink(gid_value, key, CLAIM_ORIGIN, CLAIM_LINK_CODE, "") for gid_value, key in claims.by_gid.items()], claims.voided)
+    links = dict(link.pair for link in counting if link.origin != CLAIM_ORIGIN)
+    claim_gids = dict(link.pair for link in counting if link.origin == CLAIM_ORIGIN)
+    claim_keys = {key: gid_value for gid_value, key in claim_gids.items()}
+    # Taken apart by a person: also when one of the two ledgers still holds the link.
+    unlinked_gids = {pair[0] for pair in claims.voided} | {link.customer_gid for link in apart}
     classes: dict[str, int] = {}
     refs: list[dict[str, str]] = []
     listed = 0  # customers with a ref-worthy class (refs holds the first COVERAGE_MAX_REFS)
@@ -7027,7 +7151,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
     person = sum(n for code, n in classes.items() if code not in ("linked", "linked_claim_only", "gap", "after_cutover_not_linked", "open_write"))
     return {
         "schema": COVERAGE_SCHEMA, "status": "ok", "autocount_book": config.autocount_book,
-        "member_core_ledger": "read" if claims is not None else "not_configured",
+        "member_core_ledger": member_core_ledger,
         "shopify": {"tagged_total": len(customers), "classes": dict(sorted(classes.items())), "gap": classes.get("gap", 0),
                     "after_cutover_not_linked": classes.get("after_cutover_not_linked", 0), "needs_person": person},
         "ac2": {"linked_members_total": len(set(sync_by_key) | set(claim_keys)), "classes": dict(sorted(member_classes.items())),

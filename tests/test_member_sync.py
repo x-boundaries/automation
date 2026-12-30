@@ -6335,7 +6335,7 @@ class MemberCoreV2Tests(BackfillTestCase):
     def test_claims_hold_active_links_and_voided_pairs_apart(self):
         claims = self.core(claims=[(gid(31), "CLAIM31")], voided=[(gid(32), "CLAIM32")])
         self.assertEqual((dict(claims.by_gid), dict(claims.by_key)), ({gid(31): "claim31"}, {"claim31": gid(31)}))
-        self.assertEqual(claims.voided, frozenset({(gid(32), "claim32")}))
+        self.assertEqual(set(claims.voided), {(gid(32), "claim32")})
         self.assertEqual(repr(claims), "ClaimLinks()")
 
     def test_P1_a_customer_whose_only_claim_was_voided_follows_the_normal_rules(self):
@@ -6395,6 +6395,27 @@ class MemberCoreV2Tests(BackfillTestCase):
         self.assertEqual(report["shopify"]["classes"], {"linked": 1, "linked_claim_only": 1})
         self.assertEqual(report["ac2"]["classes"], {"linked_claim_only": 1, "linked_sync_only": 1})
         self.assertTrue(report["complete"])
+
+    def test_a_pair_only_one_ledger_undid_is_not_linked(self):
+        """#268 row 154: coverage gives the member core's own answer, and a person decides."""
+
+        for apart in ("in the member core", "in the sync"):
+            with self.subTest(apart):
+                self.setUp()
+                self.shopify.add(old_sign_up(49))
+                pair = gid(49), sync.member_no_key(sg(49))
+                with self.ledger.tx() as conn:
+                    self.ledger.add_link(conn, gid(49), sg(49), "matched", "test")
+                claims = sync.ClaimLinks(dict([pair]), {pair[1]: pair[0]})
+                self.assertEqual(self.report(claims)["ac2"]["classes"], {"linked_both": 1})
+                if apart == "in the sync":
+                    self.ledger.mark_undo_readers_ready()
+                    sync.undo_link_pair(self.ledger, claims=claims, customer_ref=self.ledger.ref("c", pair[0]), member_ref=self.ledger.ref("m", pair[1]),
+                                        apply=True)
+                else:
+                    claims = sync.ClaimLinks({}, {}, {pair: "2026-12-01T00:00:00Z"})
+                report = self.report(claims)
+                self.assertEqual((report["shopify"]["classes"], report["ac2"]["classes"], report["complete"]), ({"claim_unlinked_not_linked": 1}, {}, False))
 
     def test_a_voided_member_is_never_counted_as_linked_on_the_member_side(self):
         claims = self.core(voided=[(gid(48), "CLAIM48")])
@@ -9665,7 +9686,7 @@ class ImportCleanTableTests(ImportTestCase):
                             self.add("OTHER17", "Zulu Nobody")), {},
              ["bf2_customer_linked_elsewhere"]),
             ("B3", lambda: (self.add("IMP18", phone=plus(sg(18)), email=em(18), expiry=today), self.shop(18)),
-             {"claims": sync.ClaimLinks({}, {}, frozenset({(gid(18), "imp18")}))}, ["bf2_pair_answered"]),
+             {"claims": sync.ClaimLinks({}, {}, {(gid(18), "imp18"): "2026-11-01T00:00:00Z"})}, ["bf2_pair_answered"]),
             ("B4 emails agree", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19, email=" M19@Example.COM ")),
              {}, ["bf2_left_for_morning_look"]),
             ("B4 customer has no email", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19)), {},
@@ -9829,7 +9850,7 @@ class ImportMatchRuleTests(ImportTestCase):
                     self.assertTrue(self.ledger.dismiss_missed_match(ref, apply=True)["dismissed"])
                 self.held(code)
         self.world(online=apart)
-        self.held("bf2_pair_answered", claims=sync.ClaimLinks({}, {}, frozenset({(gid(1), "imm01")})))
+        self.held("bf2_pair_answered", claims=sync.ClaimLinks({}, {}, {(gid(1), "imm01"): "2026-11-01T00:00:00Z"}))
 
     def test_an_account_that_is_another_members_in_either_ledger_stops_the_create(self):
         for label, claims in (("the sync's", None), ("the member core's", sync.ClaimLinks({gid(1): "imm09"}, {"imm09": gid(1)}))):
@@ -11990,7 +12011,7 @@ class LinkPairTests(SyncTestCase):
         self.assertEqual(self.code(), "link_pair_claim_linked")
         self.claims = sync.ClaimLinks({}, {sync.member_no_key(sg(20)): gid(99)})
         self.assertEqual(self.code(), "link_pair_claim_linked")
-        self.claims = sync.ClaimLinks({}, {}, frozenset({(gid(20), sync.member_no_key(sg(20)))}))
+        self.claims = sync.ClaimLinks({}, {}, {(gid(20), sync.member_no_key(sg(20))): "2026-11-01T00:00:00Z"})
         self.assertEqual(self.code(), "link_pair_unlinked_by_staff")
         self.claims = sync.ClaimLinks({}, {})
         with self.ledger.tx() as conn:

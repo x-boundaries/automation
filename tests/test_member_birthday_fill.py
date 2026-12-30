@@ -432,6 +432,20 @@ class StateTableTests(Base):
                 self.assertEqual(counts["link_voided_or_undone"], 1)
                 self.assertEqual(counts["would_fill"], counts["linked_customers"] - 1)
 
+    def test_a_claim_of_a_pair_undone_in_the_sync_is_counted_and_skipped(self):
+        """#268 row 154: which pairs are linked is the member core's own answer."""
+
+        for path in self.sync_root.iterdir():
+            path.unlink()
+        tmt.make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        self.make_core([(1, sg(1))])
+        for n in (1, 2):
+            self.shop.fields[customer_gid(n)] = None
+            self.private.add(customer_gid(n))
+            self.book.add(sg(n), "1990-05-20")
+        counts = self.run_tool()["counts"]
+        self.assertEqual((counts["link_voided_or_undone"], counts["would_fill"]), (1, 1))
+
     # Row 5: not an active, in-date MEMBER.
     NOT_VALID = {"member_not_member": {"member_type": "GUEST"}, "member_inactive": {"active": "F"}, "member_expired": {"expiry": "2026-12-08"},
                  "expiry_unreadable": {"expiry": None}, "member_active_unreadable": {"active": None}, "member_not_found": {"in_book": False}}
