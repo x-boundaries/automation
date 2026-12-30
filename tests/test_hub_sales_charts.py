@@ -16,14 +16,14 @@ HUB, SHARED = ROOT / "dashboards" / "hub", ROOT / "dashboards" / "shared"
 MODULE = HUB / "hub_sales_charts.js"
 FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture").read_text(encoding="utf-8"))
 MAIN = FIXTURE["main"]                                    # every channel, 1 Oct to 10 Nov 2026
-OLD_SALES = {"2025-12": 700, "2026-01": 100, "2026-02": 200, "2026-04": 400.5, "2026-05": 500, "2026-06": 600, "2026-07": 300}   # no March; July only in part
+OLD_SALES = {"2025-12": 700, "2026-01": 100, "2026-02": 200, "2026-04": 400.5, "2026-05": 500, "2026-06": 600, "2026-07": 300}   # no March; the first and the last month only in part
 
 
 def old_book():
     months = sorted(OLD_SALES)
     sales = [OLD_SALES[m] for m in months]
     years = [{"year": y, "months": sum(m[:4] == y for m in months), "sold": sum(m[:4] == y for m in months), "subtotal": sum(OLD_SALES[m] for m in months if m[:4] == y), "cost": sum(OLD_SALES[m] for m in months if m[:4] == y) / 2} for y in ("2025", "2026")]
-    return {"schema": "xb.ac1.sales_monthly_money", "schema_version": 1, "label": "made-up", "fields": ["item", "month", "sold", "subtotal", "cost"], "months": months, "gaps": ["2026-03"], "partial_months": ["2026-07"],
+    return {"schema": "xb.ac1.sales_monthly_money", "schema_version": 1, "label": "made-up", "fields": ["item", "month", "sold", "subtotal", "cost"], "months": months, "gaps": ["2026-03"], "partial_months": ["2025-12", "2026-07"],
             "first_month": months[0], "last_month": months[-1], "ac2_from_month": "2026-08", "items": ["ZZ1"], "groups": ["TEES"], "types": ["ZZ"], "item_group": [0], "item_type": [0],
             "columns": {"item": [0] * len(months), "month": list(range(len(months))), "sold": [1] * len(months), "subtotal": sales, "cost": [s / 2 for s in sales]},
             "month_subtotal": sales, "month_cost": [s / 2 for s in sales], "month_units": [1] * len(months), "year_totals": years}
@@ -134,7 +134,7 @@ STEPS = r"""    show("home"); out.first = { lines: lines(), say: say(), table: t
     s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
     // Only one month: its bar still stands.
     await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-home"), tiles: tiles() };
-    await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); await pick("to", "2026-08"); out.endOfBook = [all(".xbc-legend span").map(text), all(".xbc-cut").length]; await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines();
+    await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); out.partKeys = all(".xbc-legend span").map(text); await pick("to", "2026-08"); out.endOfBook = [all(".xbc-legend span").map(text), all(".xbc-cut").length]; await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines(); await pick("from", "2025-12"); await pick("to", "2026-01"); out.afterPart = tiles().month;
     feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };"""
 
 # The second book: it starts late, in a month the old book has too, has a month whole and one that runs, large amounts and a loss.
@@ -152,6 +152,7 @@ SECOND = r"""    const keys = () => all(".xbc-legend span").map(text), cuts = ()
       s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() }; s.channels = []; show("home");
     }
     s.old = old; s.oldState = "in"; show("history"); out.history = { row: table("history").find((r) => r[0].includes("Oct 2026")), cuts: cuts() };
+    out.both = {}; for (const shop of ["mg", "jbm"]) { show("history"); await press('[data-sc-only="history|' + shop + '"]'); out.both[shop] = tips("sales-history")["2026-10"]; await press('[data-sc-only="history|' + shop + '"]'); }
     // The handles in the middle of the line: one is pushed over the other and stops there; the line between them moves with it.
     show("home"); await pick("from", "2024-01"); await pick("to", "2025-01"); const move = (end, v) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const l = $(".sc-line").style, on = box($(".sc-ticks .on")), all_ = box($(".sc-ticks")); return [+h.value, say(), Math.round((on.left - all_.left) / all_.width * 46), Math.round((on.right - all_.left) / all_.width * 46)]; };
     out.push = [move("to", 30), move("from", 40), move("from", 5), move("to", 2)];
@@ -286,6 +287,7 @@ class OnAPage(unittest.TestCase):
             self.assertNotIn("old", o["tiles"])
             self.assertEqual(o["tiles"]["period"][0], "Jun 26 - Nov 26, " + name)
         self.assertEqual(self.c["only mg"]["tips"]["2026-06"][2], "The old book has the MG and JBM shops together only.")
+        self.assertEqual(self.c["only mg"]["tips"]["2026-09"][2], "The Hub does not have this month.", "neither book has it")
         self.assertEqual(self.c["only shopee"]["tips"]["2026-06"][2], "Online sales before Oct 2026 are not in the Hub.")
         self.assertEqual(self.c["only shopee"]["tiles"]["month"][2], "Still running, so not compared with a whole month")
         self.assertEqual({c for v in self.c["only shopee"]["bars"].values() for c, _, _ in v}, {"var(--xbc-shopee)"})
@@ -345,6 +347,7 @@ class OnAPage(unittest.TestCase):
         for row, ym in ((m[1], "2026-11"), (m[2], "2026-10")):
             f = next(x for x in MAIN["feed"]["months"] if x["month"] == ym)
             self.assertEqual([self.cents(x) for x in row[1:]], [round(f["platforms"]["Shopee"]["sales"] * 100), round(f["platforms"]["Lazada"]["sales"] * 100), round(f["whole"]["sales"] * 100)])
+        self.assertEqual(self.c["market"]["tips"]["2026-06"][2], "Online sales before Oct 2026 are not in the Hub.")
         self.assertEqual(self.c["lazada"]["table"][0], ["Month", "Sales"])
         self.assertEqual((self.c["lazada"]["table"][2][1], self.c["lazada"]["chips"]), (m[2][2], 0))
 
@@ -405,6 +408,10 @@ class OnAPage(unittest.TestCase):
 
     def test_the_line_after_the_old_book_is_named_when_it_is_drawn(self):
         self.assertEqual(self.c["endOfBook"], [["Shops only, old book", "The old book ends here", "Only partly in the old book", "No figure"], 1])
+        self.assertEqual(self.c["partKeys"], ["Shops only, old book", "Only partly in the old book"], "the period ends with the old book, so no line is drawn")
+
+    def test_a_whole_month_is_not_compared_with_one_that_is_only_partly_in_the_old_book(self):
+        self.assertEqual(self.c["afterPart"], ["Jan 2026, shops only, old book", "S$100.00", "The month before is only partly in the old book, so not compared"])
 
 
 class AnotherBook(unittest.TestCase):
@@ -454,6 +461,9 @@ class AnotherBook(unittest.TestCase):
     def test_a_month_in_both_books_is_the_old_books_on_history_only(self):
         self.assertEqual(self.c["history"], {"row": ["Oct 2026", "-", "-", "-", "S$16,671,896.11"], "cuts": ["2026-11"]})
         self.assertEqual((self.c["all"]["row"][0], self.c["all"]["row"][-2:]), ("12 to 31 Oct 2026", ["S$100.00", "-"]))
+
+    def test_one_shop_alone_in_a_month_of_both_books_says_that_the_old_book_has_them_together(self):
+        self.assertEqual({shop: tip[2] for shop, tip in self.c["both"].items()}, dict.fromkeys(("mg", "jbm"), "The old book has the MG and JBM shops together only."))
 
     def test_a_handle_stops_at_the_other_one_and_the_line_between_them_moves(self):
         for where, r in self.r.items():

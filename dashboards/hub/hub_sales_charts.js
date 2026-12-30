@@ -114,7 +114,7 @@
       // The channel first: what has become of the old book is no reason for one that was never in it.
       if (ym < d.model.months[0] && inOld(shown) === "no") return none(before(d, shown));
       if (d.old && d.old.gaps.indexOf(ym) >= 0) return none("The old book has no report for this month.");
-      if (ym < d.model.months[0] && inOld(shown) === "together" && (i >= 0 || !d.old)) return none("The old book has the MG and JBM shops together only.");
+      if (inOld(shown) === "together" && (i >= 0 || ym < d.model.months[0] && !d.old)) return none("The old book has the MG and JBM shops together only.");
       if (ym < d.model.months[0] && d.oldState === "loading") return none("The old book is still loading.");
       if (ym < d.model.months[0] && d.oldState === "failed") return none("The old book could not be loaded.");
       return none("The Hub does not have this month.");

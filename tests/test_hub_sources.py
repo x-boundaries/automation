@@ -283,7 +283,7 @@ class TheStateFollowsTheFiles(Case):
         self.assertIn("Sales on Shopee and Lazada", got["margin"]["now"])
 
     def test_a_cost_that_moved_names_its_month(self):
-        got = self.page()
+        got = self.page(files=checked(figures.Files()))
         self.assertEqual(self.state(got, "cost"), ("ok", "Unchanged"))
         self.assertNotIn("Cost", got["states"]["margin"]["now"])
         got = self.page(feed=self.final(Sep=since(cost=1)))
@@ -403,6 +403,15 @@ class TheStateFollowsTheFiles(Case):
             for row in ("payout", "export"):
                 self.assertEqual(self.state(got, row), ("info", "Shopee's files missing"), row)
                 self.assertIn("Shopee's own files do not reach the end of " + ("Oct 2026." if to == "2026-09-30" else "Sep 2026 and Oct 2026."), got["states"][row]["now"])
+
+    def test_cost_and_stock_wait_for_shopees_own_files_while_the_weekly_file_is_in_use(self):
+        """A refund that only they show brings the goods back into stock and takes their cost out."""
+        got = node(self.good(shopee="2026-09-30"))[0]
+        for row in ("cost", "stock"):
+            self.assertEqual(self.state(got, row), ("info", "Shopee's files missing"), row)
+            self.assertIn("Shopee's own files do not reach the end of Oct 2026.", got["states"][row]["now"])
+        got = node(self.good(net=None, steps=False))[0]
+        self.assertEqual([self.state(got, row) for row in ("cost", "stock")], [("ok", "Unchanged"), ("ok", "Adds up")], "both are AutoCount's own then")
 
     def test_autocounts_own_figures_are_as_weak_as_the_nightly_sales(self):
         """Nothing of SiteGiant or Shopify is in use, so only the nightly files are behind the cost and the stock."""
@@ -558,7 +567,7 @@ class TheStateFollowsTheFiles(Case):
         got = self.page(**self.ten_days_on())
         self.assertEqual(self.state(got, "stock"), ("warn", "Late"))
         self.assertIn("SiteGiant's weekly figures", got["states"]["stock"]["now"])
-        self.assertEqual(self.state(self.page(at=dict(self.at, state=None)), "stock"), ("ok", "Adds up"), "without the stock history no page shows a stock from it")
+        self.assertEqual(self.state(self.page(files=checked(figures.Files()), at=dict(self.at, state=None)), "stock"), ("ok", "Adds up"), "without the stock history no page shows a stock from it")
 
     def test_a_suggestion_is_as_weak_as_its_own_files_only(self):
         for key, name in (("state", "Stock history"), ("purchasing", "Purchase orders"), ("itemDays", "Sales by item and day")):
@@ -579,6 +588,19 @@ class TheStateFollowsTheFiles(Case):
         self.assertEqual(self.state(got, "marketing"), ("warn", "Late"))
         self.assertIn("Not final yet: Oct 2026", got["states"]["marketing"]["now"])
         self.assertEqual(self.state(self.page(costs=None, **self.ten_days_on()), "marketing"), ("idle", "Not set up"), "no figure of it is shown")
+
+    def test_the_profit_after_marketing_does_not_wait_for_the_check_against_shopify(self):
+        """It is of Shopee and Lazada only. The cost of all channels does wait for it."""
+        for list_ in (self.shopify_list(made="2026-11-09T05:45:00+08:00"), self.shopify_list(to="2026-11-08")):
+            good, got = node(self.good(), self.good(shopify=list_))
+            self.assertNotEqual(got["states"]["cost"]["level"], "ok")
+            self.assertEqual(got["states"]["marketing"], good["states"]["marketing"])
+            self.assertEqual(self.state(got, "marketing"), ("idle", "Not compared"))
+        moved = self.good(shopify=self.shopify_list(made="2026-11-09T05:45:00+08:00"))
+        moved["feed"]["months"][1]["changed_since_final"] = since(cost=1)
+        got = node(moved)[0]
+        self.assertEqual(self.state(got, "marketing"), ("warn", "Moved"))
+        self.assertIn("The cost of Sep 2026 changed after the month was final.", got["states"]["marketing"]["now"])
 
     def test_units_are_as_good_as_the_orders_they_are_compared_with(self):
         got = self.page(at=dict(self.at, orders=None))["states"]["units"]
@@ -789,9 +811,9 @@ class EveryFileOfEveryFigure(Case):
     TRACE is the same list with the files of the figures inside, followed by hand from where the Hub makes each figure back to its files."""
     NIGHT, WEEK = {"feed", "itemDays"}, {"weekly", "shopeeFiles"}
     TRACE = {"shops": NIGHT, "market": NIGHT | WEEK, "fees": NIGHT | WEEK, "payout": NIGHT | WEEK | {"received"}, "export": WEEK, "shopify": NIGHT | {"shopify"},
-             "units": NIGHT | WEEK | {"shopify", "orders"}, "orders": NIGHT | WEEK | {"shopify", "orders"}, "cost": NIGHT | {"weekly", "received", "shopify"}, "margin": NIGHT | WEEK | {"received", "shopify"},
-             "stock": NIGHT | {"index", "weekly", "shopify", "state"}, "days": NIGHT | {"state"}, "po": {"purchasing"}, "suggest": {"itemDays", "state", "purchasing"}, "consign": {"consignment"}, "old": {"ac1Money"},
-             "marketing": NIGHT | WEEK | {"costs", "received", "shopify"}, "targets": {"targets"}}
+             "units": NIGHT | WEEK | {"shopify", "orders"}, "orders": NIGHT | WEEK | {"shopify", "orders"}, "cost": NIGHT | WEEK | {"received", "shopify"}, "margin": NIGHT | WEEK | {"received", "shopify"},
+             "stock": NIGHT | WEEK | {"index", "shopify", "state"}, "days": NIGHT | {"state"}, "po": {"purchasing"}, "suggest": {"itemDays", "state", "purchasing"}, "consign": {"consignment"}, "old": {"ac1Money"},
+             "marketing": NIGHT | WEEK | {"costs", "received"}, "targets": {"targets"}}
     GREEN = {"shops", "market", "fees", "payout", "export", "shopify", "units", "orders", "cost", "margin", "stock", "days", "consign", "old"}
     # Without these files the page shows other figures, or none: AutoCount's own ones, which the nightly check has, or no Buying page.
     STAYS = {("weekly", "missing"): {"cost", "stock"}, ("weekly", "damaged"): {"cost", "stock"}, ("received", "damaged"): {"cost", "stock"},
@@ -847,7 +869,7 @@ class EveryFileOfEveryFigure(Case):
 
 class ThePage(Case):
     def test_every_figure_of_the_picture_has_its_own_state_beside_it(self):
-        got = self.page(html=True, at=dict(self.at, state=None))
+        got = self.page(html=True, files=checked(figures.Files()), at=dict(self.at, state=None))
         lanes = re.findall(r'<li class="sr-lane">.*?</li>', got["html"], re.S)
         self.assertEqual(len(lanes), len(self.static["lanes"]))
         for lane, h in zip(self.static["lanes"], lanes):

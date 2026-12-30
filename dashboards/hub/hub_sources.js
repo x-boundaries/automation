@@ -129,7 +129,9 @@
   /* What is behind each figure. main: the file it cannot be without. files: the others that are always in it. made: the figures it is made of, with all
    * their files. inUse: files and figures (by row id) that are in it only while the Hub uses them: without them the pages show AutoCount's own figures,
    * or no stock on Buying. Not files of the night: received = SiteGiant's list of goods received back, which corrects the cost, and shopeeFiles =
-   * Shopee's own files, which show what it took back after the payout. The weekly file says how far both go. */
+   * Shopee's own files, which show what it took back after the payout: that also brings the goods back into stock and takes their cost out.
+   * The weekly file says how far both go. marketing is of Shopee and Lazada only, so it has the files of their cost and not the whole row Cost,
+   * which waits for the check against Shopify too; marketingState looks at a cost that moved. */
   var BEHIND = {
     shops: { main: "feed", files: ["itemDays"] },
     market: { files: ["weekly", "shopeeFiles", "feed", "itemDays"] },
@@ -139,15 +141,15 @@
     shopify: { files: ["shopify", "feed", "itemDays"] },
     units: { made: ALL_SALES.concat("orders") },
     orders: { main: "orders", made: ["market"], inUse: ["shopify"] },
-    cost: { main: "feed", files: ["itemDays"], inUse: ["weekly", "received", "shopify"] },
+    cost: { main: "feed", files: ["itemDays"], inUse: ["weekly", "received", "shopeeFiles", "shopify"] },
     margin: { made: ALL_SALES.concat("fees", "cost") },
-    stock: { main: "index", files: ["itemDays"], inUse: ["weekly", "shopify", "state"] },
+    stock: { main: "index", files: ["itemDays"], inUse: ["weekly", "shopeeFiles", "shopify", "state"] },
     days: { main: "state", made: ["shops"] },
     po: { main: "purchasing" },
     suggest: { files: ["itemDays", "state", "purchasing"] },
     consign: { main: "consignment" },
     old: { main: "ac1Money" },
-    marketing: { main: "costs", made: ["fees", "cost"] },
+    marketing: { main: "costs", files: ["received"], made: ["fees"] },
     targets: { main: "targets" }
   };
   var VIEWS = {
@@ -334,7 +336,7 @@
       parts.forEach(function (x) { if (x.from && from.indexOf(x.from) < 0) from.push(x.from); });
       (parts.every(function (x) { return x.final; }) ? final : part).push(HM.monthLabel(ym));
     });
-    return state("idle", "Not compared", !from.length ? "No month is in yet." : ["From " + and(from) + "."].concat(final.length ? "Final: " + and(final) + "." : [], part.length ? "Not final yet: " + and(part) + "." : []).join(" "));
+    return asWeak(state("idle", "Not compared", !from.length ? "No month is in yet." : ["From " + and(from) + "."].concat(final.length ? "Final: " + and(final) + "." : [], part.length ? "Not final yet: " + and(part) + "." : []).join(" ")), [costState(p)]);
   }
   var ORDER = ["ok", "info", "idle", "warn"];
   function weakest(s, ids) { return ids.reduce(function (w, i) { return ORDER.indexOf(s[i].level) > ORDER.indexOf(w.level) ? s[i] : w; }, s[ids[0]]); }
