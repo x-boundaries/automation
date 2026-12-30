@@ -91,8 +91,10 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     }
     dataTable(operation, given, limit, { table, filters }, item) {
       if (table !== this.stateTable) throw new Error('unknown table ' + table);
+      this.errorBeside = this.tableDown.includes(operation) && this.echo === 'beside';
+      if (this.errorBeside) return [{}];
       if (this.tableDown.includes(operation)) {
-        // n8n hands the input on as the result for some table errors, and an error item for others.
+        // n8n hands the input on as the result for some table errors, an error item for others, or an empty item with the error beside it.
         if (this.echo) return [copy(item.json)];
         throw new Error('data table not reachable');
       }

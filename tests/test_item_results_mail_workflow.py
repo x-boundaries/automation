@@ -231,7 +231,7 @@ class OnceEach(MailCase):
     def test_nothing_goes_without_the_state(self):
         first, _second = self.events_of_two_runs()
         for operation in ("get", "upsert"):
-            for echo in (False, True):
+            for echo in (False, True, "beside"):
                 with self.subTest(operation, echo=echo):
                     down, up = self.play(at(self.now), first, ["set", {"tableDown": [operation], "echo": echo}], RUN, ["set", {"tableDown": []}], RUN)
                     self.assertEqual(down["stopped_at"], "End Run As Failed")

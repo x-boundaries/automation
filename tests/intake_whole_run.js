@@ -216,7 +216,8 @@ function walker(workflow, world, settings) {
           else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
           else if (kind === 'httpRequest') answers.push(...[].concat(await http(node, item)));
           else if (kind === 'dataTable') answers.push(...world.dataTable(p.operation, work(p.operation === 'get' ? p.filters : p.columns.value, item, node.name), p.limit,
-            { table: p.dataTableId.value, filters: work(p.filters, item, node.name) }, item).map((json) => ({ json })));
+            { table: p.dataTableId.value, filters: work(p.filters, item, node.name) }, item)
+            .map((json) => (world.errorBeside ? { json: {}, error: { message: 'data table not reachable' } } : { json }))); // the third form of an error
           else throw new Error('step type not handled: ' + node.type);
         } catch (error) {
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
