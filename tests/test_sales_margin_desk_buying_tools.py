@@ -315,11 +315,11 @@ class BuyingToolsTests(unittest.TestCase):
 
     def test_sell_through_is_units_sold_over_opening_plus_received(self):
         rows = by_key(self.speed({"level": "item"})["rows"])
-        self.assertEqual(rows["FKC300-GRN-L"]["sellThrough"], {"sold": 200, "base": 300, "pct": 200 / 300})
+        self.assertEqual(rows["FKC300-GRN-L"]["sellThrough"], {"sold": 200, "notBack": 0, "base": 300, "pct": 200 / 300})
         # Received into wholesale, sold from e-sales after a transfer: the base is the whole company's.
-        self.assertEqual(rows["FKB200-BLK-M"]["sellThrough"], {"sold": 5, "base": 5, "pct": 1})
+        self.assertEqual(rows["FKB200-BLK-M"]["sellThrough"], {"sold": 5, "notBack": 0, "base": 5, "pct": 1})
         # 12 marketplace + 3 Shopify sold, over 10 + 20 (e-sales) + 4 (Shopify) held or received.
-        self.assertEqual(rows["FKA100-RED-S"]["sellThrough"], {"sold": 15, "base": 34, "pct": 15 / 34})
+        self.assertEqual(rows["FKA100-RED-S"]["sellThrough"], {"sold": 15, "notBack": 0, "base": 34, "pct": 15 / 34})
         # Nothing at go-live and nothing received: no percentage, never a division by zero.
         self.assertIsNone(rows["FKD400-ADJ-S"]["sellThrough"]["pct"])
 
