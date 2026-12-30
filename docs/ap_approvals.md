@@ -9,7 +9,8 @@ Status (27 Dec 2026): **set up, off**. In n8n, Add Row and Save Queue File are p
 Sync and Daily Notices are switched off. Since 27 Dec 2026 Save Queue File (14:55) and Add Row (17:14) are in their current
 versions, so **Add Row takes supplier bills** (nothing sends it any yet), and **Refresh Lists runs every hour** at :45 (switched on
 at 17:19). Sync and Daily Notices equalled the merged exports of 26 Dec 2026. The Sheet (with its version 2 tabs) and the queue folders are in
-the company shared drive since 24 Dec 2026, where a made-up bill passed the whole flow in dry run. The approval page is
+the company shared drive since 24 Dec 2026, where a made-up consignment invoice passed the whole flow in dry run. A supplier bill
+cannot yet: the poster does not read bills. The approval page is
 live in the shared dashboard design, with the supplier table, since 24 Dec 2026. No real bill has gone through. In this repository: five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
 own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
 `approval_rows` setting) and two new kinds in `XB Accounts Notice Email`. Every live step below needs its own owner
@@ -84,7 +85,7 @@ Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 | `NO_SUPPLIER`, note `Supplier found (...), but another sync wrote in the row while it was opened` | syncs ran at the same time (one of them very slow, or started by hand), and the row was open for a moment with codes that nobody had looked at, or with a tick that was refused already. Such a tick is never sent | clear **Approve** if it is ticked. The row opens again within two syncs, with the codes that stand in it |
 | `NO_SUPPLIER`, note `No matching supplier (creditor_missing)` | the supplier table sends the bill to a creditor that is not an active AutoCount creditor | ask accounts to create the creditor in AutoCount (it reaches the `Lists` tab within about an hour), or point the supplier-table row at the right creditor. Then as above |
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
-| `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
+| `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted. The approval stays: once posting is on, the poster posts it without a new tick | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
 | `HELD`, note `Held (...)` with `invoice_no_too_long` | the supplier invoice number has more than 30 characters, the most AutoCount takes, so the poster can never post it | ask accounts to key the bill into AutoCount by hand, then ask the automation owner to drop the row. Ticking again changes nothing |
 | `HELD`, note `Held (approved_file_unreadable)` | the poster could not read the approved file of this tick twice in a row, so nothing was posted. The row stays so when the file is then missing from the poster's folder. There was one alert, `AP_APPROVED_FILE_UNREADABLE` | nothing on the row: the poster tries again on every run and posts the invoice once it can read the file. The automation owner looks at Google Drive on the AutoCount server |
@@ -442,7 +443,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 5. **"OK AP approvals go-live"** (together with the poster's own switch-on, step 6 of its
    [ordered switch-on](../autocount-ap-poster/README.md#switch-on-in-order)): first read back that the live Sync, Daily
    Notices and `XB Accounts Notice Email` still match the merged exports (step 4.1); if an export changed since,
-   update that copy again the same way. When the notice code changed, update the notice email and Daily Notices
+   update that copy again the same way. Look for bills that were [ticked too early](#before-posting-is-switched-on-for-bills).
+   When the notice code changed, update the notice email and Daily Notices
    together, back to back and not around 09:00: a sender on one version refuses notices built by the other. Then
    share the Sheet and the page to the director and the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
    accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
@@ -462,13 +464,14 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
    to `Suppliers` with accounts (`handling` `post`), and the `consignment` rows (`handling` `consignment`). Read back
    the headers and protections. Safe on its own: v1 readers find columns by name and ignore the extra columns and
    tabs.
-2. **The poster (R4)**: its own switch-on steps; it must accept `xb.ap_posting.approved.v2` before any bill can be
-   ticked.
+2. **The poster (R4)**, not built yet: its own switch-on steps; it must accept `xb.ap_posting.approved.v2` before any bill can be
+   ticked. A bill that is ticked earlier is posted later without a new tick, so do [this check](#before-posting-is-switched-on-for-bills)
+   before posting is switched on for bills.
 3. **Done 24 Dec 2026. "OK AP approvals v2 page"**: republish the approval page from the merged source to the same link; open it as
    digital@ and check it reads all three tabs.
 4. **"OK AP approvals v2 workflows"**, in this order, each backed up first and read back after (private values,
    bindings and published state kept; Code nodes match the export):
-   1. **done, on since 27 Dec 2026, 17:19:** import AP Approvals - Refresh Lists inactive (after step AL1 of the AR/AP runbook: the export writes its files); fill in
+   1. **done, imported on 23 Dec 2026, on since 27 Dec 2026, 17:19:** import AP Approvals - Refresh Lists inactive (after step AL1 of the AR/AP runbook: the export writes its files); fill in
       its Approval Settings; bind the credential; set its error alert workflow id; run it once by hand and read
       back the `Lists` tab; then activate it;
    2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around
@@ -482,10 +485,38 @@ Rollback for v2: deactivate Refresh Lists, and stop the reader (R5) from calling
 Sheet stay; the v1 copies of Add Row, Sync, Daily Notices and the notice email (the step 4 backups) do not know
 `NO_SUPPLIER` or approved v2, so re-apply them only after the bill rows are finished.
 
+### Before posting is switched on for bills
+
+**A bill that is ticked too early is posted later without a new tick.** Sync writes its approved file, and the poster looks at that
+file on every run. Clearing **Approve** does not take it back. Until posting is on for bills, its row shows one of these:
+
+| The poster | The row of a ticked bill |
+| --- | --- |
+| does not read bills yet (the one in this repository now) | `HELD`, note `Held (approval_shape_invalid)` |
+| is older than the stock bills | `APPROVED`, with the alert `AP_RESULT_KEY_MISMATCH` on every run |
+| reads bills, in dry run | `DRY_RUN` |
+
+So check this first, each time posting is switched on for bills: before a poster that reads bills starts with posting on, and before
+the dry run ends.
+
+1. In the `Approvals` tab, look at every row whose `row_id` does not start with `consign-`. None may be `APPROVED`, `HELD` or
+   `DRY_RUN`, and none may be `WAITING` with **Approve** ticked.
+2. In the folder `approved/`, look at every file whose name does not start with `consign-` or `sb-` (`sb-` is a stock bill, with
+   [its own rules](stock_bills.md#a-tick-that-is-used-up)). There may be none, except for a row that is `POSTED` or `CANCELLED`. The
+   file counts, not the Sheet: the poster acts on it also when its row is gone.
+3. For each bill you find, a person looks at it again, with its PDF and its codes:
+   - **It may be posted:** leave it. The poster posts it by itself once its checks pass.
+   - **It may not, or nobody is sure:** when its row is still `WAITING`, clear **Approve** and look at the folder again after the next
+     sync. Otherwise [drop the row for good](../autocount-ap-poster/README.md#failure-and-recovery) ("Drop a row for good": its approved
+     file, then its row). When the bill is sent to Add Row again later, it gets a new row that needs its own tick.
+
+Never key such a bill into AutoCount by hand while its approved file is there: drop the row first.
+
 ### Update the live Sync and Refresh Lists (poster answers for bills, empty list files)
 
-One live step for two workflows. Do it **before the poster's step for bills** (step 2 above) and before Refresh Lists runs
-for the first time. What it brings:
+One live step for two workflows. **The update is done, the proof for Sync (5 below) is not.** Refresh Lists was imported on 23 Dec 2026,
+equalled the merged export on 26 Dec 2026 and has run every hour since 27 Dec 2026. Sync equalled it on 26 Dec 2026 and is off; newer
+changes come with step 4.1 of the live steps. Sync must have it **before the poster's step for bills** (step 2 above). What it brings:
 
 - **Sync** copies the poster's answers to an approved bill into its row. The older copy knows only approved v1, so each
   answer to a bill gives `AP_RESULT_KEY_MISMATCH`, the row stays `APPROVED` without its AutoCount number, and Undo does
@@ -510,7 +541,16 @@ for the first time. What it brings:
    the table equals the merged export, and nothing else differs from the backup.
 5. **Prove it.** Refresh Lists: its first run by hand (step 4.1 above) writes the three lists. Sync: with the poster that
    reads bills in **dry run**, one made-up bill ticked Approve turns `DRY_RUN` after the poster's run and the next sync, with
-   no alert; then clean up as in step 5 of [When the queue folders move](#when-the-queue-folders-move-into-a-shared-drive).
+   no alert. The poster alone is not enough. The bill also needs:
+   - Refresh Lists on, so that the `Lists` tab holds the codes ([v2](#v2-supplier-bills) step 4.1, done);
+   - the Add Row that takes bills ([v2](#v2-supplier-bills) step 4.3, done), called with the made-up bill as in [its own
+     step](#a-step-n8n-cannot-run-update-the-live-add-row);
+   - a row for it in the `Suppliers` tab, made before the bill is sent: `source` `ap_inbox`, `match_value` its made-up registration
+     number, `handling` `post`, and codes that are active in the `Lists` tab. Without that row the bill stays `NO_SUPPLIER` and
+     cannot be approved.
+
+   The owner's test (tick a made-up bill and see the answer in its row) needs the same. Then clean up as in step 5 of [When the queue
+   folders move](#when-the-queue-folders-move-into-a-shared-drive), and delete the made-up row in the `Suppliers` tab too.
    Until that poster is installed, only the read-back can be done.
 
 **Undo:** `PUT` the backup of the workflow concerned and read it back as in step 4 (activate it again only if it was on). With
@@ -572,10 +612,9 @@ sheet step every row would stop with `AP_SHEET_READ_FAILED`. Replace only the st
 6. **Clean up.** Delete the made-up row, move its file to the bin (that file only, by its id), and archive the throwaway
    workflow. Read back that the Sheet and `pending/` are empty of made-up data.
 
-The other AP workflows need no live step now. Sync is imported but off, and its copy is as old (its `Download Queue File`
-has the same reading fault, so it would take every queue file for an empty one): update it (step 4.1 of
-the live steps, after the v2 Sheet step) before it is switched on or its folders move. Refresh Lists is imported and off,
-and Daily Notices makes no Drive call.
+The other AP workflows need no step here. Sync is off and has had these fixes since its update of 26 Dec 2026; compare it with the
+merged export again before it is switched on (step 4.1 of the live steps). Refresh Lists, imported on 23 Dec 2026, equalled the merged
+export on 26 Dec 2026 and is on since 27 Dec 2026. Daily Notices makes no Drive call.
 
 **Undo:** `PUT` both backups and activate each again, Add Row first, then read back as in step 4. The older Save Queue
 File cannot save a file, so after this undo keep `approval_rows` `false` and Sync off.
@@ -700,7 +739,8 @@ rows as before, but only for consignment invoices: version 1 does not know suppl
 
 ### A step n8n cannot run: update Daily Notices and Refresh Lists
 
-Both are switched off. Do this before they are switched on (on 27 Dec 2026 Refresh Lists already had it). The older copies end well when their last check did
+Daily Notices is switched off: do this before it is switched on. Refresh Lists had it already when it was switched on, on 27 Dec 2026.
+The older copies end well when their last check did
 not run, and Daily Notices then says nothing about a notice nobody confirmed.
 
 | Workflow | New steps | New `parameters` |
