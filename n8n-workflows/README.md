@@ -372,7 +372,7 @@ Committing either file performs no import, activation, execution, Drive read or 
 
 ### xb_website_checks_same_day.workflow.json
 
-- Purpose: the website checks that must be known the same day (live name `XB Website Checks - Same Day`). The first one emails our own mailbox within the hour when a web order was cancelled because there was no stock: order, item, code, shop, and how many the website still offers. It keeps looking for 14 days after the cancellation, and emails again when an item goes back on sale.
+- Purpose: the no-stock check of the website checks (live name `XB Website Checks - Same Day`). It emails our own mailbox within the hour when a web order was cancelled because there was no stock: order, item, code, shop, and how many the website still offers. It keeps looking for 14 days after the cancellation, and emails again when an item goes back on sale.
 - Architecture: `Every Hour` (at 20 past) or `Manual Run` -> settings and dates -> a fresh Shopify access token -> cancelled orders of the last three days (paged) -> the list `xb_orders_no_stock` -> `Choose Orders To Read` -> new orders go on the list (`Put New Order On List`) -> items and stock of each order (paged) -> `Decide What To Do` -> one order at a time: write it down, send through `XB Ops Alert Email` (system `WEBSITE`), write down that it was told -> one row in `xb_website_check_runs`. One "did not run" email a day at most.
 - The two Code steps mark their result. A step that n8n could not run hands on its input, which has no mark, and the run is `did_not_run`. Everything after them works without a Code step.
 - Read only in Shopify; no query names a buyer's detail. `DRY_RUN` is on in this file. No executions are saved, because the access token is in the item data.
@@ -380,6 +380,16 @@ Committing either file performs no import, activation, execution, Drive read or 
 - Runbook: [website checks](../docs/website_checks.md) (codes, tables, the Shopify app, live steps with their undo).
 - Import, activation and any live use require separate approval. Committing this file performs no import, activation, execution or email send.
 - Focused offline coverage: [tests/test_xb_website_checks.py](../tests/test_xb_website_checks.py) and [tests/test_xb_website_checks_same_day.py](../tests/test_xb_website_checks_same_day.py), run by `.github/workflows/xb-website-checks-tests.yml`.
+
+### xb_website_checks_orders_checkouts.workflow.json
+
+- Purpose: two more website checks (live name `XB Website Checks - Orders And Checkouts`). It emails our own mailbox within the hour about an order of the last 14 days that Shopify marks as high risk, about a day with unusually many visitors at the checkout, and about two days in a row with checkouts but no order.
+- Architecture: `Every Hour` (at 40 past) or `Manual Run` -> settings and dates -> `High-Risk Orders On` -> token and orders: all of the last three days, and those of the last 14 days that are marked as high risk (paged) -> `Checkouts On` -> the second app's token and visitor counts per day and per country -> `Read Told Emails` (the log of `XB Ops Alert Email`) -> `Decide What To Tell` -> one email at a time through `XB Ops Alert Email` (system `WEBSITE`) -> one row per check in `xb_website_check_runs`. One "did not run" email a day for each check at most.
+- All visitors are counted, bots too, because card testing is done by bots. A test fails when a question leaves a kind of visitor out.
+- Two Shopify apps, each with one job: the app of the no-stock check reads orders, and a second app reads visitor counts only (`read_reports`). A fault in one check never stops the other.
+- The Code step marks its result; a step that n8n could not run gives `did_not_run`. `DRY_RUN` is on and the checkouts are switched off in this file. No executions are saved, because the access tokens are in the item data.
+- Shared code, runbook and offline tests: as for `xb_website_checks_same_day.workflow.json` above.
+- Import, activation and any live use require separate approval. Committing this file performs no import, activation, execution or email send.
 
 ### xb_kit_retagger.workflow.json
 

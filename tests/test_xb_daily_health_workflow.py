@@ -412,11 +412,11 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(tables, {"REPLACE_WITH_ALERT_LOG_TABLE_ID", "REPLACE_WITH_HEALTH_RUNS_TABLE_ID",
                                   "REPLACE_WITH_MONITOR_ERROR_LOG_TABLE_ID",
                                   "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID"})
-        # #325 row 49: the newest run of the hourly check for web orders cancelled without stock, read only.
+        # #325 row 49: the newest runs of all website checks, read only; the judge takes the newest one of each check.
         website = self.nodes["Read Website Checks"]["parameters"]
-        self.assertEqual(website, dict(failed, limit=1, dataTableId={
-            "__rl": True, "value": "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID", "mode": "id"}, filters={"conditions": [
-                {"keyName": "check_name", "condition": "eq", "keyValue": "no_stock"}]}))
+        self.assertEqual(website, {"resource": "row", "operation": "get", "dataTableId": {
+            "__rl": True, "value": "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID", "mode": "id"}, "returnAll": False,
+            "limit": 250, "orderBy": True, "orderByColumn": "id", "orderByDirection": "DESC"})
         # #288 option (c): the run monitor's failure rows, newest first, read only; the judge filters by workflow.
         error_log = self.nodes["Read Monitor Error Log"]["parameters"]
         self.assertEqual(error_log, {"resource": "row", "operation": "get", "dataTableId": {
@@ -1336,12 +1336,12 @@ class JudgeTests(unittest.TestCase):
                 ("ok", run(fresh), live, None),
                 ("found something", run(fresh, "found"), live, None),
                 ("three hours old", run("2026-11-18T20:30:00.000Z"), live, None),
-                ("older", run("2026-11-18T19:20:00.000Z"), live, "WARN | 19 Nov | No new run for 4 h (last 03:20)"),
-                ("never", [{}], live, "WARN | 19 Nov | It has never run"),
+                ("older", run("2026-11-18T19:20:00.000Z"), live, "WARN | 19 Nov | Orders without stock: no new run for 4 h (last 03:20)"),
+                ("never", [{}], live, "WARN | 19 Nov | Orders without stock: no run found"),
                 ("did not run", run(fresh, "did_not_run", "shop_busy"), live,
-                 "WARN | 19 Nov | Its last run could not check the web orders (shop_busy)"),
+                 "WARN | 19 Nov | The last run could not check orders without stock (shop_busy)"),
                 ("strange words", run(fresh, "fine", "A b"), live,
-                 "WARN | 19 Nov | Its last run could not check the web orders (unknown)"),
+                 "WARN | 19 Nov | The last run could not check orders without stock (unknown)"),
                 ("unreadable", {"raw": [{"json": {"error": "Data table not found"}}]}, live,
                  "WARN | 19 Nov | The list of its runs in n8n could not be read"),
                 ("input handed on", echoed, live, "WARN | 19 Nov | The list of its runs in n8n could not be read"),
@@ -1360,6 +1360,40 @@ class JudgeTests(unittest.TestCase):
         # Not switched on yet: an unreadable or empty table changes nothing.
         for website in ([{}], {"raw": [{"json": {"error": "x"}}]}):
             plan = judge_plan(checker_event(), judge_reads(website=website))
+            self.assertEqual((plan["row"]["verdict"], job_lines(plan, "Website checks")), ("OK", []))
+
+    def test_every_website_check_counts_once_its_workflow_is_bound(self):
+        """#325 row 49, PR 2: the order and checkout checks have their own workflow, which goes live on its own day."""
+        event = checker_event(expected=dict(settings()["expected"], website_checks="on"))
+        first, second = "wfWebsiteChk01", "wfWebsiteChk02"
+        live = WORKFLOWS_ALL + [{"id": name, "name": "fake", "active": True} for name in (first, second)]
+        bound = configured_workflow({**CONFIGURED, "REPLACE_WITH_ORDERS_CHECKOUTS_WORKFLOW_ID": second})
+        self.addCleanup(lambda: Path(bound).unlink(missing_ok=True))
+        fresh, old = "2026-11-18T23:20:00.000Z", "2026-11-18T19:20:00.000Z"
+
+        def rows(**checks):
+            return [{"id": 9 - i, "check_name": name, "ran_at": ran_at, "day": "2026-11-19", "result": result, "found": 0,
+                     "looked_at": 3, "code": code, "emailed": False} for i, (name, (ran_at, result, code)) in enumerate(checks.items())]
+
+        good = (fresh, "ok", "")
+        for name, website, workflows, wrong in [
+                ("all good", rows(no_stock=good, high_risk=good, checkouts=(fresh, "found", "")), live, None),
+                ("one switched off on purpose", rows(no_stock=good, high_risk=good, checkouts=(fresh, "off", "")), live, None),
+                ("one did not run", rows(no_stock=good, high_risk=good, checkouts=(fresh, "did_not_run", "no_visitors")), live,
+                 "WARN | 19 Nov | The last run could not check checkouts (no_visitors)"),
+                ("an older good row does not help", rows(no_stock=good, high_risk=(fresh, "did_not_run", "shop_busy"), checkouts=good) + rows(high_risk=good), live,
+                 "WARN | 19 Nov | The last run could not check high-risk orders (shop_busy)"),
+                ("only the first runs", rows(no_stock=good), live, "WARN | 19 Nov | High-risk orders: no run found; checkouts: no run found"),
+                ("only the second runs", rows(high_risk=good, checkouts=good, no_stock=(old, "ok", "")), live,
+                 "WARN | 19 Nov | Orders without stock: no new run for 4 h (last 03:20)"),
+                ("the second is switched off", rows(no_stock=good, high_risk=good, checkouts=good), live[:-1] + [dict(live[-1], active=False)],
+                 "FAIL | 19 Nov | Inactive: order and checkout checks")]:
+            with self.subTest(name):
+                plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=bound)
+                self.assertEqual(job_lines(plan, "Website checks"), [] if wrong is None else ["- Website checks | " + wrong])
+        # Until the second workflow is bound, its rows and its absence change nothing.
+        for website in (rows(no_stock=good), rows(no_stock=good, high_risk=(fresh, "did_not_run", "shop_busy"))):
+            plan = judge_plan(event, judge_reads(workflows=live, website=website))
             self.assertEqual((plan["row"]["verdict"], job_lines(plan, "Website checks")), ("OK", []))
 
     def test_since_for_n8n_jobs_comes_from_the_run_log(self):
