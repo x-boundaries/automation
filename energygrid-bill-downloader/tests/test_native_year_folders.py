@@ -23,6 +23,7 @@ from fixtures.synthetic_n8n import EB, FLAT, READER, TN
 from test_native_bridge import other_bytes, pdf, run_cli
 from test_native_daily import MONITOR, DailyBase
 
+TEMPLATE = Path(__file__).resolve().parents[1] / "runtime" / "scheduler" / "egdaily.ps1.template"
 EB_DEC, TN_DEC = ("EB Invoice 0012.pdf", "2026-12-01"), ("TN Invoice 0012.pdf", "2026-12-31")
 EB_JAN, TN_JAN, TN_FEB = (("EB Invoice 0013.pdf", "2027-01-01"), ("TN Invoice 0013.pdf", "2027-01-31"),
                           ("TN Invoice 0014.pdf", "2027-02-28"))
@@ -431,6 +432,100 @@ class PreCheckTests(YearBase):
                 change()
                 result = self.check()
                 self.assertEqual(holds, {key: result["checks"][key] for key in result["holds"]})
+
+    def test_it_holds_while_a_live_part_is_older_than_the_program_needs(self) -> None:
+        def old_email() -> None:
+            self.n8n.email_names_its_words = False
+
+        def old_verify() -> None:
+            self.n8n.verify_knows_years = False
+
+        def other_prefix() -> None:
+            self.n8n.prefix = "REPLACE_WITH_SUBJECT_PREFIX"
+
+        for name, change, holds in (
+                ("Owner Email without the words for a waiting bill", old_email, {"owner_email_words": "HOLD_OTHER_VERSION"}),
+                ("Owner Email with another subject prefix", other_prefix, {"owner_email_words": "HOLD_OTHER_VERSION"}),
+                ("Drive Verify without the folder of a year", old_verify, {"drive_verify_2027": "HOLD_EG_DAILY_VERIFY_UNAVAILABLE"})):
+            with self.subTest(name):
+                self.restart()
+                self.n8n.make_folder("2027")
+                self.day(EB_DEC, TN_DEC)
+                self.assertEqual("PASS", self.check()["outcome"])
+                change()
+                result = self.check()
+                self.assertEqual(holds, {key: result["checks"][key] for key in result["holds"]})
+
+    def test_the_daily_run_never_asks_for_the_words_so_an_older_owner_email_still_sends(self) -> None:
+        self.n8n.email_names_its_words = False
+        self.day(EB_DEC, TN_DEC)
+        self.assertEqual(2, len(self.filed()))
+
+    def test_it_holds_while_the_folder_of_the_year_is_not_on_the_pc(self) -> None:
+        folder = self.n8n.make_folder("2027", on_pc=False)
+        self.day(EB_DEC, TN_DEC)
+        result = self.check()
+        self.assertEqual({"synced_folder_2027": "HOLD_EG_NATIVE_SYNC_FOLDER_UNAVAILABLE"},
+                         {key: result["checks"][key] for key in result["holds"]})
+        self.n8n.local(folder).mkdir()
+        self.assertEqual("PASS", self.check()["outcome"])
+
+    def test_a_bill_filed_loose_before_the_install_is_moved_by_hand_and_then_it_passes(self) -> None:
+        folder = self.n8n.make_folder("2027")
+        new = self.cfg
+        self.cfg = self.make_config(drive=self.drive_settings(bills_in_parent_until_year="2027"))  # as the old copy files
+        self.day(EB_JAN, TN_DEC)
+        self.assertIn(name_of(EB, EB_JAN), self.n8n.inside(FLAT))
+        self.cfg = new
+        self.assertEqual(["google_sha256_EB_BILL", "synced_file_EB_BILL"], self.check()["holds"])
+        self.n8n.named(name_of(EB, EB_JAN))["parents"] = [folder]
+        (self.sync_dir / name_of(EB, EB_JAN)).rename(self.sync_dir / "2027" / name_of(EB, EB_JAN))
+        self.assertEqual("PASS", self.check()["outcome"])
+        self.day(EB_JAN, TN_DEC)
+        self.assertEqual((1, []), (self.n8n.names().count(name_of(EB, EB_JAN)), self.told()))
+
+    def runner(self, commit: str, settings: str) -> Path:
+        """`egdaily.ps1` as it is rendered for an install."""
+        path = self.root / "egdaily.ps1"
+        text = TEMPLATE.read_text(encoding="utf-8").replace("{{EG_HOME}}", str(self.root)).replace("{{PINNED_COMMIT}}", commit)
+        path.write_text(text.replace("native.daily.year-folders.json", settings), encoding="utf-8")
+        return path
+
+    def test_it_holds_while_the_runner_starts_another_copy_or_other_settings(self) -> None:
+        self.n8n.make_folder("2027")
+        self.day(EB_DEC, TN_DEC)
+        code = self.root / "app" / ("a" * 40) / "energygrid-bill-downloader"
+        settings = self.root / "runtime" / "config" / "native.daily.year-folders.json"
+        with mock.patch.object(daily, "CODE_ROOT", code):
+            for name, commit, file, outcome in (
+                    ("this copy with its settings", "a" * 40, settings.name, "PASS"),
+                    ("the copy before", "b" * 40, "native.daily.json", "HOLD_OTHER_VERSION"),
+                    ("this copy with the settings before", "a" * 40, "native.daily.json", "HOLD_OTHER_VERSION"),
+                    ("the copy before with these settings", "b" * 40, settings.name, "HOLD_OTHER_VERSION"),
+                    ("not filled in", "{{PINNED_COMMIT}}", settings.name, "HOLD_OTHER_VERSION")):
+                with self.subTest(name):
+                    result = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick(),
+                                             runner=self.runner(commit, file), config_path=settings)
+                    self.assertEqual(outcome, result["checks"]["runner"])
+                    self.assertEqual([] if outcome == "PASS" else ["runner"], result["holds"])
+            result = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick(), runner=self.root / "none.ps1",
+                                     config_path=settings)
+            self.assertEqual("HOLD_OTHER_VERSION", result["checks"]["runner"])
+        self.assertEqual("NOT_LOOKED_AT", self.check()["checks"]["runner"])
+
+    def test_the_command_refuses_the_settings_of_the_version_before_and_takes_the_runner(self) -> None:
+        raw = json.loads(self.config_file().read_text(encoding="utf-8"))
+        raw["drive"] = {"account": raw["drive"]["account"], "mode": "LOCAL_SYNC",
+                        "folder_ids": {EB: FLAT, TN: FLAT}, "sync_folders": {EB: str(self.sync_dir), TN: str(self.sync_dir)}}
+        old = self.root / "native.daily.json"
+        old.write_text(json.dumps(raw), encoding="utf-8")
+        with mock.patch.object(daily, "preflight", return_value=bridge._result("daily-preflight", "PASS", 0)) as looked:
+            code, _result, _printed = run_cli("daily-preflight", "--config", str(old))
+            self.assertEqual((64, 0), (code, looked.call_count))
+            current = self.config_file()
+            code, _result, _printed = run_cli("daily-preflight", "--config", str(current), "--runner", str(self.root / "egdaily.ps1"))
+        self.assertEqual(0, code)
+        self.assertEqual({"runner": self.root / "egdaily.ps1", "config_path": current}, looked.call_args.kwargs)
 
     def test_it_holds_while_an_upload_is_open(self) -> None:
         self.n8n.make_folder("2027")

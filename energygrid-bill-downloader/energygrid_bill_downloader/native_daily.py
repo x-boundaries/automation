@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +50,7 @@ PREFLIGHT_SCHEMA = "energygrid.native_daily.preflight.v1"
 RUN_DIR_FORMAT = "%Y%m%d-%H%M%S"
 MAX_STEPS = 40
 SUBMIT, WITHHELD = "SUBMIT", "WITHHELD"
+CODE_ROOT = Path(__file__).resolve().parents[1]  # this copy of the program, as egdaily.ps1 names it
 # drive_record / drive_adopt refusals that mean "not yet": the poll waits and asks again.
 _RETRY_REFS = frozenset({
     "EG_DRIVE_REMOTE_FILE_NOT_LISTED", "EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", "EG_NATIVE_DRIVE_READBACK_REQUIRED",
@@ -285,12 +288,12 @@ class DailyRun:
         self.withhold("EG_DAILY_STEP_LIMIT_REACHED")
 
 
-def probe_email(cfg: bridge.NativeConfig, client: Any) -> str:
-    """READY only when n8n is healthy, the Owner Email workflow answers the PROBE (no send) with the echoed
+def ask_owner_email(cfg: bridge.NativeConfig, client: Any) -> tuple[str, Any]:
+    """The PROBE of Owner Email: (verdict, answer). READY only when n8n is healthy, the Owner Email workflow answers the PROBE (no send) with the echoed
     nonce, its sender credential's account equals `gmail.account` and its fixed recipient hashes to the
     configured one. Otherwise a closed reference; nothing is sealed."""
     if not client.health():
-        return "EG_DAILY_N8N_UNHEALTHY"
+        return "EG_DAILY_N8N_UNHEALTHY", None
     nonce = bridge.new_nonce()
     answer = client.post(loopback.EMAIL_PATH, {"schema": notify.EMAIL_REQUEST_SCHEMA, "mode": "PROBE", "nonce": nonce},
                          loopback.EMAIL_TIMEOUT_SECONDS)
@@ -301,7 +304,27 @@ def probe_email(cfg: bridge.NativeConfig, client: Any) -> str:
           and body.get("nonce") == nonce and body.get("ready") is True
           and type(body.get("sender_account")) is str and body["sender_account"].lower() == cfg.gmail.account.lower()
           and body.get("recipient_sha256") == recipient)
-    return "READY" if ok else "EG_DAILY_EMAIL_PROBE_FAILED"
+    return "READY" if ok else "EG_DAILY_EMAIL_PROBE_FAILED", body
+
+
+def probe_email(cfg: bridge.NativeConfig, client: Any) -> str:
+    """The verdict of `ask_owner_email`. The daily run needs no more, so an older Owner Email still sends."""
+    return ask_owner_email(cfg, client)[0]
+
+
+def _runner_starts(runner: Path, code: Path, config: Path) -> bool:
+    """Whether a rendered `egdaily.ps1` starts the copy in `code` with the settings in `config`. Reads only."""
+    try:
+        text = runner.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    found = [re.findall(pattern + r"'([^'\r\n]+)'[ \t\r]*$", text, re.MULTILINE) for pattern in (
+        r"^\$EgHome = ", r"^\$Code = Join-Path \$EgHome ", r"^\$Config = Join-Path \$EgHome ")]
+    if any(len(values) != 1 for values in found):
+        return False
+    home, *named = (values[0].replace("\\", "/") for values in found)
+    return [os.path.normcase(os.path.realpath(Path(home) / name)) for name in named] == [
+        os.path.normcase(os.path.realpath(path)) for path in (code, config)]
 
 
 def _notice_states(cfg: bridge.NativeConfig) -> dict[str, tuple[str, str]]:
@@ -409,7 +432,8 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
                           status_outcome=status.get("outcome"))
 
 
-def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | None = None) -> dict:
+def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | None = None, runner: Path | None = None,
+              config_path: Path | None = None) -> dict:
     """Stateful cutover check (docs/native_daily_claude_free.md section 8). It does not latch, but it is not
     read-only: it may create the provenance remote-verification tables, writes one listing file and one
     `drive_remote_listing` row per folder it looks at, and runs live n8n executions (an Owner Email PROBE and one
@@ -417,7 +441,11 @@ def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | Non
 
     It proves that the settings name the folders in use: no upload is open, the last confirmed bill of each stream is
     where the settings say, in Google Drive (SHA-256 and the file id of its receipt) and on this PC, and the folder
-    for the bills of this year is ready."""
+    for the bills of this year is ready, in Google Drive and on this PC.
+
+    It also holds while a live part is older than this copy needs: Owner Email (its words for a waiting bill and its
+    subject prefix), Drive Verify (the question for a year) and, when `runner` names the installed or the rendered
+    `egdaily.ps1`, the copy and the settings (`config_path`) that it starts."""
     import sqlite3
 
     from .native_notify import store_path
@@ -459,8 +487,14 @@ def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | Non
             if state.intents_for_invoice(row["invoice_key"]).get("GMAIL_SEND", {}).get("state") == "PENDING"))
     checks["remote_policy_latched"] = "YES" if bridge.remote_policy_latched(cfg) else "NO"
     checks["n8n_health"] = "PASS" if client.health() else "HOLD_UNHEALTHY"
-    verdict = probe_email(cfg, client)
+    verdict, answer = ask_owner_email(cfg, client)
     checks["owner_email_probe"] = "PASS" if verdict == "READY" else "HOLD_" + verdict
+    if verdict == "READY":
+        # Else the email about a waiting bill would fail the render check and never go out.
+        checks["owner_email_words"] = ("PASS" if answer.get("waiting_emails") == notify.waiting_emails(cfg)
+                                       else "HOLD_OTHER_VERSION")
+    checks["runner"] = ("NOT_LOOKED_AT" if runner is None or config_path is None
+                        else "PASS" if _runner_starts(runner, CODE_ROOT, config_path) else "HOLD_OTHER_VERSION")
     # The folder the next bills need: of this year, or of the first year that has a folder of its own.
     until = cfg.drive.bills_in_parent_until_year
     this_year = str(max(datetime.fromtimestamp(now_ms / 1000).year, int(until) + 1 if until else 0))
@@ -472,6 +506,9 @@ def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | Non
         name = "drive_verify" if year is None else f"drive_verify_{year}"
         checks[name] = "PASS" if listings[year] is not None else "HOLD_" + str(
             problem.get("support_ref") or problem.get("http_status"))
+    if listings[this_year] is not None:
+        missing = bridge.sync_folder_problem(bridge.year_sync_folder(cfg, this_year))
+        checks[f"synced_folder_{this_year}"] = "PASS" if missing is None else "HOLD_" + missing
     for stream, (row, file_id) in latest.items():
         listing = listings[bridge.bill_folder_year(cfg, row)]
         if listing is not None:

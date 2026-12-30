@@ -426,6 +426,17 @@ def ceiling_incidents(store: NotificationStore, streams: list[str], period_key: 
     return created
 
 
+def _year_folder_status(cause: str, year: str) -> dict[str, str]:
+    return {"status_text": f"DRIVE_YEAR_{cause}_{year}", "support_ref": f"EG_DRIVE_YEAR_{cause}"}
+
+
+def waiting_emails(cfg: NativeConfig) -> dict[str, str]:
+    """The email of every cause for one sample bill, as Owner Email's PROBE names them (`waiting_emails`): the same
+    text that the render check compares. The daily cutover check alone asks for them."""
+    return {cause: "\n".join(message_for(cfg, {"kind": KIND_FAILURE, "stream": "EB_BILL", **_year_folder_status(cause, "2027")}))
+            for cause in YEAR_FOLDER_WORDS}
+
+
 def year_folder_incidents(store: NotificationStore, bills: list[tuple[dict, dict]], cause: str, year: str,
                           now_iso: str) -> int:
     """One FAILURE notification per waiting (invoice, Drive intent) and cause: the folder for `year` is not ready."""
@@ -434,8 +445,7 @@ def year_folder_incidents(store: NotificationStore, bills: list[tuple[dict, dict
         for invoice, intent in bills:
             created += store._insert(
                 conn, f"YEAR_FOLDER|{intent['intent_id']}|{cause}|{year}", now_iso, kind=KIND_FAILURE,
-                stream=invoice["stream"], status_text=f"DRIVE_YEAR_{cause}_{year}", support_ref=f"EG_DRIVE_YEAR_{cause}",
-                display_filename=invoice["display_filename"],
+                stream=invoice["stream"], display_filename=invoice["display_filename"], **_year_folder_status(cause, year),
             )
     return created
 

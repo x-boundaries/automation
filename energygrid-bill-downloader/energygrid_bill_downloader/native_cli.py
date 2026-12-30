@@ -229,7 +229,7 @@ def _dispatch(args) -> dict:
     if command == "daily-preflight":
         from . import native_daily
 
-        return native_daily.preflight(cfg)
+        return native_daily.preflight(cfg, runner=args.runner, config_path=Path(args.config))
     if command == "drive-verify":
         # Operator only: the folder for the bills of one year. Its listing is recorded as Core evidence for a
         # later command. "Not ready" records nothing.
@@ -255,8 +255,11 @@ def _dispatch(args) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="energygrid-native", add_help=True)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("init-uat", "acquire", "status", "daily", "daily-preflight"):
+    for name in ("init-uat", "acquire", "status", "daily"):
         sub.add_parser(name).add_argument("--config", required=True)
+    cutover = sub.add_parser("daily-preflight")
+    cutover.add_argument("--config", required=True)
+    cutover.add_argument("--runner", type=Path, help="egdaily.ps1: check that it starts this copy with these settings")
     verify = sub.add_parser("drive-verify")
     verify.add_argument("--config", required=True)
     verify.add_argument("--year", required=True, metavar="YYYY", help="the year of the bills whose folder is listed")

@@ -71,6 +71,8 @@ class FakeN8n:
         self.recipient = RECIPIENT
         self.prefix = PREFIX
         self.email_mode = "OK"
+        self.email_names_its_words = True  # False: an Owner Email from before the words for a waiting bill
+        self.verify_knows_years = True  # False: a Drive Verify from before the folder of a year
         self.claims: dict[str, str] = {}
         self.sent: list[dict] = []
         self.verify_calls = 0
@@ -181,7 +183,7 @@ class FakeN8n:
             self.asked.append(None)
             body = {"schema": bridge.LISTING_RESPONSE_SCHEMA, "nonce": doc["nonce"], "reader_account": self.reader,
                     **self._list(FLAT)}
-        elif doc == {"schema": bridge.YEAR_REQUEST_SCHEMA, "nonce": doc.get("nonce"), "year": doc.get("year")}:
+        elif self.verify_knows_years and doc == {"schema": bridge.YEAR_REQUEST_SCHEMA, "nonce": doc.get("nonce"), "year": doc.get("year")}:
             self.asked.append(doc["year"])
             found = self._find_year(doc["year"])
             body = {"schema": bridge.YEAR_RESPONSE_SCHEMA, "nonce": doc["nonce"], "year": doc["year"],
@@ -200,8 +202,12 @@ class FakeN8n:
             return loopback.Answer(loopback.NOT_SENT, support_ref="EG_N8N_UNREACHABLE")
         schema = notify.EMAIL_RESPONSE_SCHEMA
         if doc.get("mode") == "PROBE":
+            words = {} if not self.email_names_its_words else {"waiting_emails": {
+                cause: "\n".join(render(self.prefix, {"kind": "FAILURE", "stream": EB, "status_text": f"DRIVE_YEAR_{cause}_2027",
+                                                      "support_ref": f"EG_DRIVE_YEAR_{cause}"}))
+                for cause in notify.YEAR_FOLDER_WORDS}}
             return loopback.Answer(loopback.OK, status=200, body={
-                "schema": schema, "mode": "PROBE", "nonce": doc["nonce"], "ready": True, "sender_account": self.sender,
+                **words, "schema": schema, "mode": "PROBE", "nonce": doc["nonce"], "ready": True, "sender_account": self.sender,
                 "recipient_sha256": hashlib.sha256(self.recipient.lower().encode()).hexdigest()})
         ids = {"notification_id": doc["notification_id"], "dispatch_id": doc["dispatch_id"]}
         subject, body = render(self.prefix, doc)

@@ -251,6 +251,8 @@ email. Nobody has to do anything, and no folder for 2026 is asked for or made.
   (section 4.2), and the other bill type goes on. Every run looks again. Once the folder is ready, the bill is filed by
   itself, the oldest one first. A new cause is told once more. A newer bill behind the waiting one gets its own email,
   with the year of the folder that both wait for.
+- **File a waiting bill by hand only in the folder of its own year** (2026: the parent folder) and with its usual file
+  name, **or leave it to the program.** Anywhere else the program does not see it and files it again: two copies.
 - **A file that is written already is never written again,** also when its folder gets another name before Google has confirmed
   it. The owner is told once ([an upload that waits](#an-upload-that-waits)). When the folder has its old name again, the next
   run confirms the file.
@@ -266,7 +268,9 @@ The Core stays the only decider. For each PENDING notification:
    (case-insensitive; the workflow reads it from the sender credential's OpenID userinfo) and give
    `recipient_sha256` equal to the SHA-256 of the lower-cased configured recipient. The workflow's fixed
    recipient is therefore bound to the private config without the address leaving the PC. A failed probe
-   seals nothing: the notification stays PENDING and is offered again next run.
+   seals nothing: the notification stays PENDING and is offered again next run. The answer also names the emails about
+   a waiting bill (`waiting_emails`, one text per cause for a sample bill). Only `daily-preflight` compares them
+   (section 8); the daily run does not look at them, so an older Owner Email still sends the other emails.
 2. **Seal** (`seal_n8n`): a write-once outbox dispatch marker `<notification_id>.n8n-dispatch.json` is
    created exclusively, then in one transaction PENDING -> SEALED with `draft_id` set to a Core-minted
    dispatch id `egd-<32 hex>` and the seal-ledger row. A marker that already exists for a PENDING row
@@ -361,7 +365,7 @@ sources. Deliberate choices:
 - No workflow-level error workflow is set: every failure answers the Core, which is the single owner of
   owner visibility (section 5). An error workflow would add a second notifier.
 - Request validation and the template render stay in one Code node, as in this repository's other
-  exports: closed-vocabulary checks across many fields plus three templates are not a single expression.
+  exports: closed-vocabulary checks across many fields plus the templates are not a single expression.
   Small answer builders are expression-driven Respond nodes, and the render check is an IF node.
 - Data Table columns are camelCase (`notificationId`, `dispatchId`, `state`).
 - The claim lookup (`Find Existing Claim`) continues on its one regular output with Always Output Data,
@@ -522,7 +526,7 @@ exposure is a separate follow-up and is not changed here.
 | Command | Effect |
 |---|---|
 | `daily` | The whole run (section 1). One JSON line with `run_dir` and `monitor_report`. Exit 0 done, 10 retry later, 20 HOLD/uncertainty/withheld, 64 refused. |
-| `daily-preflight` | **Stateful** cutover check (it does not latch): config, latch state, notification invariants (section 4.3), n8n health, the email probe, and that the settings name the folders in use (below). |
+| `daily-preflight [--runner <egdaily.ps1>]` | **Stateful** cutover check (it does not latch): config, latch state, notification invariants (section 4.3), n8n health, the email probe, that the settings name the folders in use, and that no live part is older than this copy needs (both below). |
 | `drive-verify --year <YYYY>` | Operator: obtain and record one listing of the place where the bills of that year go; prints its nonce and counts, and whether the place is the folder of the year or the parent folder. Folder not ready: `NOT_READY` with the cause, exit 10, nothing recorded. Stateful in the same way. |
 
 **What `daily-preflight` proves about the folders.** It does not need a folder for 2026:
@@ -533,9 +537,21 @@ exposure is a separate follow-up and is not changed here.
 | `drive_verify`, `drive_verify_<year>` | Drive Verify answers for the place of the last confirmed bills (the parent folder for 2026), and the folder for the bills of this year is ready. Before 2027 it asks for 2027 |
 | `google_sha256_<stream>` | The last confirmed bill of that type is there once, with Google's SHA-256 **and the file id of its receipt**. The same file in another folder, or a copy of it, does not pass |
 | `synced_file_<stream>` | The same bill is at the new path on this PC, with the same bytes |
+| `synced_folder_<year>` | The folder for the bills of this year is on this PC too |
 
 Together they show that the parent folder in the new settings, the one in Drive Verify (both versions of the question) and the
 one on the PC are the folder the bills are filed in today.
+
+**An older live part does not pass:**
+
+| Live part | How it is caught |
+|---|---|
+| Owner Email | `owner_email_words`: its `waiting_emails` must be the texts of this copy, byte for byte. An older workflow names none. Another subject prefix is caught too: with it every email would be refused |
+| Drive Verify | `drive_verify_<year>`: an older workflow refuses the question for a year. Another parent folder or way down is refused as well |
+| Settings file | The settings of the version before are refused at the start (exit 64), and so are the new ones by the version before |
+| `egdaily.ps1` | `runner`, only with `--runner <file>`: the file must start this copy with the settings file of this command. Without `--runner` it says `NOT_LOOKED_AT` |
+
+The monitor and the task did not change for the year folders, so an older one cannot be in the way.
 
 `daily-preflight` is not a read-only command. Against a state it can:
 
@@ -817,7 +833,8 @@ its emails keep their words. It can go in before the December 2026 bill. The pro
    live `FOLDER_ID`, and fill in the two constants of **Plan Year Folder**. The drift check may also find this id different.
 3. **Owner Email:** the code of `Validate Email Request` and `Draw Email` and the note differ. The live subject prefix and
    recipient stand in the code of `Validate Email Request`: put them into the new code, then keep the table and logins. If an
-   export from before the program's change is live already, update it again: that one does not have the plain text.
+   export from before the program's change is live already, update it again: that one does not have the plain text. The new
+   answer to a `PROBE` has one more key (section 4.1). The installed program reads only the keys it knows, so it goes on.
 4. **Proof that nothing changed:** the operator command `drive-verify` of the **installed** copy ends with exit 0.
 5. **Proof of the new question:** one POST of version 2 on the server PC for 2027 (ready, with the list) and one for 2099
    (`FOLDER_MISSING`). Never print the token or the folder ids.
@@ -835,8 +852,9 @@ until the run of the day has ended. It needs the owner's OK, and an administrato
 that Drive Verify does not know, and an email about a missing folder is refused and never sent.
 
 1. **Both workflows are live** in the version of the same merged commit. Compare the live code of `Validate Email Request` with
-   the export: only the subject prefix and the recipient may differ. The pre-check cannot see an older Owner Email.
-2. **Folders:** the folder `2027` is in the parent folder, in Drive and on the server PC. The program never makes it.
+   the export: only the subject prefix and the recipient may differ. The pre-check of step 4 stops at an older one of either.
+2. **Folders:** the folder `2027` is in the parent folder, in Drive and on the server PC. The program never makes it. The
+   pre-check stops when it is missing in one of the two.
 3. **Copy** the merged commit beside the installed one, as in section 11.3 (steps 1 and 2). Write
    `runtime\config\native.daily.year-folders.json` with the locks of the file beside it: the live `native.daily.json` with only
    the key `drive` changed (section 2). `parent_folder_id` is the `folder_ids` value of today, `synced_parent_folder` the
@@ -844,8 +862,13 @@ that Drive Verify does not know, and an email about a missing folder is refused 
 4. **Check from the new copy, with the new settings:** `daily-preflight`. Go on only with exit 0 (section 8 says what it
    proves). Then `drive-verify` with `--year 2026` (`RECORDED`, `PARENT_FOLDER`), `--year 2027` (`RECORDED`,
    `FOLDER_OF_THE_YEAR`) and `--year 2099` (`NOT_READY`, `EG_DRIVE_YEAR_FOLDER_MISSING`).
+   - **A bill of January 2027 was filed before the install:** the installed copy put it loose in the parent folder, so
+     `google_sha256_<stream>` and `synced_file_<stream>` hold. Move that file in Google Drive into the folder `2027`. Move it,
+     do not copy or upload it: a moved file keeps its id. Wait until the PC shows it there, then run the pre-check again.
 5. **Switch, one file:** render `egdaily.ps1` from the template with the new commit. It may differ from the installed one only
    by the commit, by comments and by the one `$Config` line with the new settings file. Keep the old file and its SHA-256.
+   Then run the command of step 4 again with `--runner` and the installed `egdaily.ps1`: exit 0 and `runner` is `PASS`.
+   Otherwise the task would start the wrong copy or the wrong settings: put the old file back and look why.
 6. **First proof:** one run by hand on a day with nothing new, after the 11:30 run has reported: one step `IDLE`,
    `monitor_report` is `SUBMIT`, no email.
 7. **Second proof:** the first bill of 2027 (about 25 February 2027) is in the folder `2027` with Google's SHA-256, with one email.
@@ -860,6 +883,9 @@ that bill loose in the parent folder, or look for it there. From then on stop th
 
 **When:** once the newest filed bill of **both** types is of 2027 (after about 25 February 2027). From then on the program
 fetches no bill of 2026 any more (section 3.4). It is a live step of its own, with the owner's OK. Nothing is wrong if it waits.
+
+**If no EB Bill comes any more,** the newest one stays a bill of 2026, and this step never becomes possible. Then the setting
+stays `2026` and version 1 stays in Drive Verify. Nothing has to be done: the bills of later years are filed in their folders.
 
 1. Copy `native.daily.year-folders.json` to a check file with the same locks, with `"bills_in_parent_until_year": null`.
 2. Run `daily-preflight` of the installed copy with the check file. It holds as long as the newest filed bill of a type is of

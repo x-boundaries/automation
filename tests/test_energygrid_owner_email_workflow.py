@@ -356,7 +356,11 @@ class CodeNodeTests(unittest.TestCase):
 
     def test_probe_is_validated_and_carries_no_send_fields(self) -> None:
         out = self.validate([{"schema": notify.EMAIL_REQUEST_SCHEMA, "mode": "PROBE", "nonce": NONCE}])[0]
-        self.assertEqual({"route": "PROBE", "nonce": NONCE, "recipient_lower": RECIPIENT}, out)
+        self.assertEqual({"route": "PROBE", "nonce": NONCE, "recipient_lower": RECIPIENT,
+                          "waiting_emails": notify.waiting_emails(CFG)}, out)
+        # They are the emails that a SEND renders, byte for byte.
+        sends = self.validate([notify.email_request(CFG, {**source, "stream": "EB_BILL"}) for source in WAITING.values()])
+        self.assertEqual(out["waiting_emails"], {cause: sent["canonical"] for cause, sent in zip(WAITING, sends)})
 
     def test_proxy_marked_requests_are_not_found(self) -> None:
         request = notify.email_request(CFG, SUCCESS)
@@ -392,7 +396,7 @@ class CodeNodeTests(unittest.TestCase):
                                  (out["route"], out["response_code"], out["response"]["outcome"], out["response"]["reason"]))
 
     def test_probe_answer_binds_sender_and_recipient_hash(self) -> None:
-        refs = {"Validate Email Request": {"json": {"nonce": NONCE}},
+        refs = {"Validate Email Request": {"json": {"nonce": NONCE, "waiting_emails": {"SOME_CAUSE": "words"}}},
                 "Hash Recipient": {"json": {"recipient_sha256": hashlib.sha256(RECIPIENT.encode()).hexdigest()}}}
         inputs = [{"statusCode": 200, "body": {"email": "sender@example.com", "email_verified": True}},
                   {"statusCode": 401, "body": {}}, {"statusCode": 200, "body": {"email": "x@example.com"}}]
@@ -401,6 +405,7 @@ class CodeNodeTests(unittest.TestCase):
         self.assertEqual((200, True, "sender@example.com", hashlib.sha256(RECIPIENT.encode()).hexdigest()),
                          (good["response_code"], good["response"]["ready"], good["response"]["sender_account"],
                           good["response"]["recipient_sha256"]))
+        self.assertEqual({"SOME_CAUSE": "words"}, good["response"]["waiting_emails"])
         for out in bad:
             self.assertEqual((502, False), (out["response_code"], out["response"]["ready"]))
 

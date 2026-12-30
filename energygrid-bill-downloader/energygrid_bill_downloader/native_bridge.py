@@ -629,11 +629,16 @@ def bill_folder_year(cfg: NativeConfig, invoice: dict) -> str | None:
     return folder_year(cfg, invoice["invoice_date"][:4])
 
 
-def sync_folder(cfg: NativeConfig, invoice: dict) -> Path:
-    """The synced folder this bill belongs in. It is never made here: a person makes it in Google Drive."""
-    year = bill_folder_year(cfg, invoice)
+def year_sync_folder(cfg: NativeConfig, year: str | None) -> Path:
+    """The synced folder of a year, or the synced parent folder itself (None). It is never made here: a person makes
+    it in Google Drive."""
     parent = cfg.drive.synced_parent_folder
     return parent if year is None else parent.joinpath(*cfg.drive.year_folder_path.replace(YEAR_MARK, year).split("/"))
+
+
+def sync_folder(cfg: NativeConfig, invoice: dict) -> Path:
+    """The synced folder this bill belongs in."""
+    return year_sync_folder(cfg, bill_folder_year(cfg, invoice))
 
 
 def sync_path(cfg: NativeConfig, invoice: dict) -> Path:
