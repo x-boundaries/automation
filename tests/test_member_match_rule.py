@@ -89,10 +89,10 @@ class MatchRuleTestCase(base.OlderMemberTestCase):
     def not_same(self, n: int, member_no: str) -> None:
         self.assertTrue(self.ledger.dismiss_missed_match(self.question_ref(n, member_no), apply=True)["dismissed"])
 
-    def link_pair(self, n: int, member_no: str, *, apply=False, word=None, customer_ref=None, **settings) -> dict:
+    def link_pair(self, n: int, member_no: str, *, apply=False, word=None, reason=None, customer_ref=None, **settings) -> dict:
         refs = {**self.refs(n, member_no), **({"customer_ref": customer_ref} if customer_ref else {})}
         return sync.link_pair(self.ledger, base.make_config(**self.settings(**settings)), shopify=self.shopify, ac2=self.ac2, claims=self.claims(),
-                              **refs, apply=apply, owner_word=word)
+                              **refs, apply=apply, owner_word=word, reason=reason)
 
     def undo_pair(self, n: int, member_no: str) -> None:
         self.assertEqual(sync.undo_link_pair(self.ledger, claims=self.claims(), **self.refs(n, member_no), apply=True)["result"], "undone")
@@ -949,6 +949,101 @@ class LinkPairByRuleTests(MatchRuleTestCase):
         self.assert_no_pii(look)
         self.assertNotIn(number, json.dumps(look))
         self.assertEqual((self.links(), self.open()), ({gid(5): "L00777"}, set()))
+
+
+class LinkAgainTests(MatchRuleTestCase):
+    """#268 row 155: a person links a pair again on purpose after staff unlinked it in the member core (at ``T0``)."""
+
+    MISTAKE = "taken_apart_by_mistake"
+    VOIDED = ((gid(1), sg(1)),)
+
+    def setUp(self):
+        super().setUp()
+        self.member(sg(1))
+        self.sign_up(1)
+
+    def reasons(self) -> list[tuple]:
+        with closing(sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE)) as conn:
+            return conn.execute("SELECT customer_gid, member_no_key, word, reason FROM relink_reasons ORDER BY recorded_at").fetchall()
+
+    def test_nothing_links_it_again_without_the_act(self):
+        for _ in range(3):
+            self.next_day()
+        self.assertEqual(self.in_use(), {})
+        self.assert_nothing_made()
+
+    def test_a_word_and_a_reason_link_it_again_and_both_are_kept(self):
+        for how, code in (({}, "link_pair_needs_new_owner_word"), ({"reason": self.MISTAKE}, "link_pair_needs_new_owner_word"),
+                          ({"word": WORD}, "link_pair_reason_needed"), ({"word": WORD, "reason": "because"}, "link_pair_reason_invalid"),
+                          ({"word": WORD, "reason": self.MISTAKE, "match_rule_enabled": False}, "link_pair_owner_word_needs_match_rule"),
+                          ({"reason": self.MISTAKE, "match_rule_enabled": False}, "link_pair_owner_word_needs_match_rule")):
+            with self.subTest(how=how):
+                self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), apply=True, **how)), code)
+                self.assertEqual(self.in_use(), {})
+        dry = self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE)
+        self.assertEqual((dry["result"], dry["answered_before"], dry["owner_word"], dry["reason"]), ("would_link", "unlinked_by_staff", WORD, self.MISTAKE))
+        self.assert_no_pii(dry)
+        self.assertFalse((self.temp / sync.MISSED_MATCHES_FILE).exists())  # a dry run keeps nothing
+        self.assertEqual(self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)["result"], "linked")
+        self.assertEqual((self.in_use(), self.link_code(1)), ({gid(1): sg(1)}, sync.LINK_PAIR_CODE))
+        self.assertEqual(self.reasons(), [(gid(1), sg(1), WORD, self.MISTAKE)])
+        self.assertEqual(self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)["result"], "already_linked")
+        with closing(sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE)) as conn:
+            for change in ("UPDATE relink_reasons SET reason = 'other'", "DELETE FROM relink_reasons"):
+                with self.assertRaises(sqlite3.Error):
+                    conn.execute(change)
+
+    def test_it_is_not_asked_or_taken_apart_afterwards_and_an_undo_takes_a_new_word(self):
+        self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)
+        self.next_day()
+        self.assertEqual((self.in_use(), self.open()), ({gid(1): sg(1)}, set()))
+        self.undo_pair(1, sg(1))
+        self.now += MIN
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)), "link_pair_owner_word_used")
+        self.assertEqual(self.link_pair(1, sg(1), word=SECOND_WORD, reason="other", apply=True)["result"], "linked")
+        self.assertEqual([row[2:] for row in self.reasons()], [(WORD, self.MISTAKE), (SECOND_WORD, "other")])
+
+    def test_a_word_from_before_the_unlink_is_about_the_time_before_it(self):
+        self.now = T0 - timedelta(days=1)
+        self.ledger.record_owner_word(gid(1), sg(1), WORD, since=None)
+        self.now = T0 + timedelta(days=1)
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE)), "link_pair_owner_word_used")
+        self.assertEqual(self.link_pair(1, sg(1), word=SECOND_WORD, reason=self.MISTAKE)["result"], "would_link")
+
+    def test_a_link_of_the_sync_that_the_unlink_left_is_undone_first(self):
+        """The member core does not count it, so ``already_linked`` would tell the person that all is well."""
+
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(1), sg(1), "matched", sync.MATCH_RULE_LINK_CODE)
+        self.now += MIN
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)), "link_pair_undo_first")
+        self.undo_pair(1, sg(1))
+        self.now += MIN
+        self.assertEqual(self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)["result"], "linked")
+
+    def test_an_undone_pair_the_member_core_still_claims_can_be_linked_again(self):
+        self.tearDown()
+        self.VOIDED, self.CLAIMS = (), ((gid(1), sg(1)),)
+        self.setUp()
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(1), sg(1), "matched", sync.MATCH_RULE_LINK_CODE)
+        self.undo_pair(1, sg(1))
+        self.now += MIN
+        look = sync.match_look(self.ledger, base.make_config(**self.settings()), shopify=self.shopify, ac2=self.ac2, claims=self.claims(), last3=sg(1)[-3:])
+        self.assertEqual([row["member_ref"] for row in look["members"]], [self.refs(1)["member_ref"]])
+        self.assertEqual(self.link_pair(1, sg(1), word=WORD, apply=True)["result"], "linked")  # undone here: the reason may be given
+        self.assertEqual(self.in_use(), {gid(1): sg(1)})
+
+    def test_a_reason_is_only_for_a_pair_that_was_taken_apart(self):
+        self.tearDown()
+        self.VOIDED = ()
+        self.setUp()
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE)), "link_pair_reason_not_needed")
+
+    def test_the_two_must_still_be_one_person_by_the_rule(self):
+        self.run_sync("shopify_to_ac2")  # the sign-up is known
+        self.change(1, phone=None, email="other@example.com")
+        self.assertEqual(self.code(lambda: self.link_pair(1, sg(1), word=WORD, reason=self.MISTAKE, apply=True)), "link_pair_not_the_same_person")
 
 
 class SwitchTests(MatchRuleTestCase):

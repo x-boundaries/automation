@@ -448,7 +448,9 @@ MATCH_CODES = ("match_other_mobile", "match_near_mobile_other_name", "match_name
                "match_second_candidate", "match_record_not_active", "match_record_ours", "match_linked_record_gone")
 # #268 row 83: about one person, not a pair: a sign-up that got no member (the owner replies DONE).
 NO_MEMBER_CODE = "sign_up_without_member"
-MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE, *MATCH_CODES, NO_MEMBER_CODE)
+# #268 row 151: a linked member that is gone from AutoCount. Named in one email, never again on a Monday.
+GONE_MEMBER_CODE = "linked_member_deleted"
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE, *MATCH_CODES, NO_MEMBER_CODE, GONE_MEMBER_CODE)
 MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
 MISSED_ANNOUNCED_MAX = 5000
 REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}
@@ -582,7 +584,7 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
                      poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
     """(status, HTTP status). Never raises. New cases go out once, on the day each is found (the
     right number that takes a near number's place is a new case); on a Monday one reminder lists
-    every open case, once that day. A case leaves the state when it is no longer open (linked or
+    every open case, once that day, but for a deleted member that was emailed before (row 151). A case leaves the state when it is no longer open (linked or
     dismissed). No open case, no email. #268 row 74: after a POST without a 200 the email may still
     have gone out, and the sender answers 200 to a repeat within 60 minutes without mailing it. So
     the retry carries the same cases only; a case found since goes in the next email."""
@@ -619,16 +621,18 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
             return "output_dir_invalid", None
         state = read_missed_state(out_dir)
         new = [case for case in cases if case["case_ref"] not in state["announced"]]
-        monday = local.weekday() == 0 and state["monday"] != day
+        told = [case for case in cases if case["code"] == GONE_MEMBER_CODE and case not in new]
+        due = [case for case in cases if case not in told]
+        monday = local.weekday() == 0 and state["monday"] != day and any(case["code"] != GONE_MEMBER_CODE for case in due)
         if not new and not monday:
             return finish("none")
         if not settings["send"]["enabled"]:
             return finish("disabled")
-        pool, email = (cases, f"monday:{day}") if monday else (new, "new")
+        pool, email = (due, f"monday:{day}") if monday else (new, "new")
         before = state["unanswered"]["cases"] if state["unanswered"] and state["unanswered"]["email"] == email else []
         listed = [case for case in pool if case["case_ref"] in before] or pool[:MISSED_CASES_MAX]
         event = build_missed_event("monday" if monday else "new", listed, more=len(pool) - len(listed),
-                                   open_count=max(len(cases), int(open_cases["open_count"])), now=now)
+                                   open_count=max(len(cases), int(open_cases["open_count"])) - len(told), now=now)
         result, http_status = post_event(settings["send"], event, cred_reader, poster)
         refs = [case["case_ref"] for case in listed]
         if result == "sent":

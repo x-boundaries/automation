@@ -768,7 +768,8 @@ class CoreFacts:
     flagged: list[dict[str, Any]] = field(default_factory=list)  # applied receipts alerted refund_on_basis
     receipts_by_member: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # applied / no_change
     upgrade_writes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # order_gid -> writes (kind upgrade)
-    active_claims: set[tuple[str, str]] = field(default_factory=set)  # (customer_gid, member_no_key)
+    claims: list[sync.MemberLink] = field(default_factory=list)  # its claim links in use
+    unlinked: dict[sync.Pair, str] = field(default_factory=dict)  # the pairs staff unlinked there, with the last time
     # INT-AUT268-009: the core ledger was made under the member core's current
     # amount rule (its rule fingerprint), so its net_cents is today's amount.
     amount_rule_match: bool = False
@@ -810,8 +811,7 @@ def read_member_core(config: RemovalsConfig) -> CoreFacts:
             for row in conn.execute("SELECT write_id, order_gid, kind, member_no, from_type, to_type, new_expiry_local, state, "
                                     "post_last_modified_local FROM writes WHERE kind = 'upgrade' ORDER BY rowid"):
                 facts.upgrade_writes.setdefault(row["order_gid"], []).append(dict(row))
-            for row in conn.execute("SELECT customer_gid, member_no_key FROM active_claim_links"):
-                facts.active_claims.add((row["customer_gid"], row["member_no_key"]))
+            facts.claims, facts.unlinked = sync.read_member_core_claims(conn)
         finally:
             conn.execute("ROLLBACK")
         return facts
@@ -821,10 +821,10 @@ def read_member_core(config: RemovalsConfig) -> CoreFacts:
         conn.close()
 
 
-def load_sync_links(config: RemovalsConfig) -> mb.SyncLinks:
+def load_sync_links(config: RemovalsConfig) -> sync.SyncLinks:
     """The #155 links through the member core's own read-only loader."""
 
-    return mb.SyncLinks.load(config.core.member_sync_state_root, config.core)
+    return mb.load_sync_links(config.core.member_sync_state_root, config.core)
 
 
 # --------------------------------------------------------------------------
@@ -1079,7 +1079,7 @@ class RemovalsEngine:
     ``sync_links`` loads the #155 links (read only)."""
 
     def __init__(self, config: RemovalsConfig, ledger: RemovalsLedger, *, ac2: Any,
-                 core: Callable[[], CoreFacts] | None = None, sync_links: Callable[[], mb.SyncLinks] | None = None,
+                 core: Callable[[], CoreFacts] | None = None, sync_links: Callable[[], sync.SyncLinks] | None = None,
                  writer_probe: Callable[[int, str | None], str] = dl.probe_writer):
         self.config = config
         self.ledger = ledger
@@ -1308,20 +1308,11 @@ class RemovalsEngine:
                 saves += 1
 
     # -- revoke ---------------------------------------------------------------
-    def _link_active(self, receipt: Mapping[str, Any], core: CoreFacts, links: mb.SyncLinks) -> bool:
-        member_no, customer = receipt["member_no"], receipt["customer_gid"]
-        if receipt["link_source"] == "claim":
-            return (customer, sync.member_no_key(member_no)) in core.active_claims
-        if receipt["link_source"] == "sync155":
-            linked = links.by_gid.get(customer)
-            return linked is not None and sync.member_no_key(linked) == sync.member_no_key(member_no)
-        return False
-
     def _qualifies_now(self, receipt: Mapping[str, Any]) -> bool:
         return (receipt["financial_status"] in PAID_STATUSES and receipt["financial_status"] != "REFUNDED"
                 and isinstance(receipt["net_cents"], int) and receipt["net_cents"] >= self.config.qualify_threshold_cents)
 
-    def _revoke(self, core: CoreFacts, links: mb.SyncLinks, summary: RunSummary, *, run_id: str, write: bool) -> None:
+    def _revoke(self, core: CoreFacts, links: sync.SyncLinks, summary: RunSummary, *, run_id: str, write: bool) -> None:
         if not core.amount_rule_match:
             # INT-AUT268-009: the core ledger's amounts were measured under another amount rule (before the member core's
             # new start): none of its receipts is a revoke basis. Counted, not alerted: the member core itself refuses
@@ -1330,6 +1321,8 @@ class RemovalsEngine:
             summary.count("member_core_rule_changed")
             return
         saves = 0
+        # Linked by the member core's own answer (#268 row 154): through whichever ledger, and not when a person took the pair apart.
+        linked = {link.pair for link in sync.links_that_count(links, core.claims, core.unlinked)[0]}
         for receipt in core.flagged:
             order_gid, member_no = receipt["order_gid"], receipt["member_no"]
             ref = self.ledger.ref("o", order_gid)
@@ -1361,7 +1354,7 @@ class RemovalsEngine:
             if others:
                 summary.count("revoke_other_basis", ref, member_no)
                 continue
-            if not self._link_active(receipt, core, links):
+            if receipt["link_source"] is None or (receipt["customer_gid"], sync.member_no_key(member_no)) not in linked:
                 self._review(f"link:{order_gid}", "revoke_link_voided", summary, ref, member_no)
                 continue
             if not dl.MEMBER_NO_RE.fullmatch(member_no):

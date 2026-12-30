@@ -361,7 +361,7 @@ class Base(unittest.TestCase):
     def engine(self, book=None, **overrides) -> mr.RemovalsEngine:
         config = self.config(**overrides)
         ledger = self.open_ledger(config)
-        links = mb.SyncLinks(self.sync_by_gid, {sync.member_no_key(v): k for k, v in self.sync_by_gid.items()})
+        links = sync.SyncLinks(tuple(sync.MemberLink(gid, number, "matched", "test", "2026-01-01T00:00:00Z") for gid, number in self.sync_by_gid.items()))
         return mr.RemovalsEngine(config, ledger, ac2=book or self.book, sync_links=lambda: links, writer_probe=lambda pid, created: self.probe)
 
     def expire(self, *, apply: bool = False, book=None, **overrides) -> dict:
@@ -1000,6 +1000,29 @@ class RevokeTests(Base):
         self.sync_by_gid[customer_gid(1)] = no
         self.assertEqual(self.revoke(apply=True)["saves"], 1)
 
+    def test_a_pair_taken_apart_in_either_ledger_goes_to_a_person(self):
+        """#268 row 154: the member core's own answer decides, so a link that is left in the other ledger is no link."""
+
+        for source in ("claim", "sync155"):
+            for apart, again in (("sync", False), ("core", False), ("sync", True), ("core", True)):
+                with self.subTest(source=source, apart=apart, again=again):
+                    self.tearDown()
+                    self.doCleanups()
+                    self.setUp()
+                    no = self.book.add(1, expiry=BASIS + ".000", last_modified=UPGRADE_POST_LM)
+                    self.core.receipt(1, no, link_source=source)
+                    self.core.write(1, no)
+                    self.core.claim(1, no)
+                    if apart == "core":
+                        self.core.unlink(1)
+                    pair = customer_gid(1), sync.member_no_key(no)
+                    code, at = (sync.LINK_PAIR_CODE, "2026-11-21T00:00:01Z") if again else ("test", "2026-11-18T03:00:00Z")
+                    links = sync.SyncLinks((sync.MemberLink(pair[0], no, "matched", code, at),), {pair: "2026-11-21T00:00:00Z"} if apart == "sync" else {})
+                    engine = self.engine(revoke_write_enabled=True)
+                    engine._sync_links = lambda: links
+                    result = engine.run(("revoke",), apply=True, command="revoke")
+                    self.assertEqual((result["saves"], result["alerts"]), (1, []) if again else (0, ["revoke_link_voided"]))
+
     def test_v08_member_touched_since_the_upgrade(self):
         """Mutation target 10 (V6: staff renewal in store is invisible to the tool)."""
         self.refund_case(member_lm="2026-11-22T10:00:00.000")
@@ -1383,7 +1406,7 @@ class CliTests(Base):
         return code, out.getvalue()
 
     def factory(self):
-        links = mb.SyncLinks({}, {})
+        links = sync.SyncLinks()
         return lambda cfg, led: mr.RemovalsEngine(cfg, led, ac2=self.book, sync_links=lambda: links, writer_probe=lambda pid, created: "exited")
 
     def test_switch_off_refuses_before_any_ledger(self):

@@ -12,6 +12,7 @@ tables E3b) are checked as the sender builds them. Every value here is synthetic
 import base64
 import email
 import email.policy
+import itertools
 import json
 import re
 import shutil
@@ -561,6 +562,45 @@ class MissedMatchEmailTests(unittest.TestCase):
                 self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
                 self.assertEqual((result["sub"]["subject"], result["sub"]["render_code"]), (alert_subject("MEMBER-SYNC", title), ""))
                 self.assertIn("DONE " + ref, mail_parts(result["sub"]["raw"])[1])
+
+    def test_a_linked_member_that_was_deleted_is_named_and_is_never_a_pair_to_link(self):  # row 151
+        gone, other = (dict(mm_case(n, code="linked_member_deleted", member_created_day=None), signed_up_day=None) for n in (1, 2))
+        ref, alone, pair = gone["case_ref"], mm_case(3, code="sign_up_without_member"), mm_case(4, code="match_near_mobile")
+        do = "Do what the row says, or reply DONE with its code, or forward this email to Claude."
+        mix = "Do what each row says, or reply with the words and codes of its last column, or forward this email to Claude."
+        title, monday = "Member sync: linked member deleted in AutoCount", "Member sync: missed matches still open (Monday reminder)"
+        one = "A member that is linked to an online customer is gone from AutoCount."
+        maybe = "An online customer and an AutoCount member may be the same person. The sync did not link them."
+        no_member = "A sign-up got no member, because the mobile is on another member."
+        also = "Linked members gone from AutoCount: 1."
+        cases = [
+            (mm_event(cases=[gone]), title, one, do),
+            (mm_event(cases=[gone, other]), title, "2 members that are linked to an online customer are gone from AutoCount.", do),
+            (mm_event(cases=[alone, gone]), "Member sync: sign-up without a member", no_member + " " + also, do),
+            (mm_event(cases=[pair, gone]), "Member sync: maybe the same person, not linked", maybe + " " + also, mix),
+            (mm_event(cases=[pair, alone, gone]), "Member sync: maybe the same person, not linked", maybe + " Also: sign-ups without a member: 1, linked members gone from AutoCount: 1.", mix),
+            (mm_event("monday", [pair, gone]), monday,
+             "2 open: online customers and AutoCount members that may be the same person wait for your decision. " + also, mix),
+            (mm_event("monday", [alone, gone]), monday, "2 open: sign-ups without a member, because the mobile is on another member. " + also, do)]
+        for (body, title, headline, last), result in zip(cases, self.run_cases([body for body, *_ in cases])):
+            with self.subTest(codes=[c["code"] for c in body["cases"]], kind=body["kind"]):
+                self.assertTrue(result["ok"], result)
+                report = result["out"][0]["json"]["report"]
+                self.assertEqual((report["title"], report["headline"], report["next"]), (title, headline, last))
+                row = next(row for row in report["sections"][0]["rows"] if row["cells"][3].endswith(ref))
+                self.assertEqual((row["cells"], row["tag"]), ([
+                    "Member *******001, online ***001", "TO DO", "Deleted in AutoCount, or its number was changed. The customer is still linked to it",
+                    "Forward to Claude: the link goes to the record that was kept. No record kept: DONE " + ref], "linked_member_deleted"))
+                self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+                self.assertEqual((result["sub"]["subject"], result["sub"]["render_code"]), (alert_subject("MEMBER-SYNC", title), ""))
+
+    def test_no_mix_of_cases_makes_an_email_the_sender_refuses(self):  # row 151: one headline over 200 characters and nobody is told
+        kinds = ("memberno_exists_outside_window", "memberno_one_slip_away", "match_other_mobile", "sign_up_without_member", "linked_member_deleted")
+        events = [mm_event(kind, [mm_case(n, code=code) for n, code in enumerate((*mix * 5, *mix[:1] * 5)[:10], 1)], more=900000)
+                  for size in range(1, 6) for mix in itertools.combinations(kinds, size) for kind in ("new", "monday")]
+        for event, result in zip(events, self.run_cases(events)):
+            with self.subTest(kind=event["kind"], codes=sorted({c["code"] for c in event["cases"]})):
+                self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
 
     def test_the_last_line_asks_for_a_link_only_when_a_row_offers_one(self):  # row 98
         blocked = [mm_case(1, code="match_record_not_active"), mm_case(2, code="match_linked_record_gone")]

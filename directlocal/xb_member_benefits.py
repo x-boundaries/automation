@@ -1202,12 +1202,9 @@ class BenefitsLedger:
 
     def unlinked_pairs(self) -> dict[ef.Pair, str]:
         """Every (customer, MemberNo key) whose claim link was voided, with
-        the last time. The one reader of ``claim_links`` outside the schema: a
-        voided link is history, never an active link."""
+        the last time."""
 
-        return {(gid, key): at for gid, key, at in self.conn.execute(
-            "SELECT c.customer_gid, c.member_no_key, MAX(u.created_at) FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id "
-            "GROUP BY c.customer_gid, c.member_no_key")}
+        return sync.read_member_core_claims(self.conn)[1]
 
     def run_started(self, run_id: str) -> str | None:
         row = self.conn.execute("SELECT started_at FROM runs WHERE run_id = ?", (run_id,)).fetchone()
@@ -1308,53 +1305,40 @@ def payload_of(write: sqlite3.Row) -> dict[str, Any]:
 # #155 links (read only)
 # --------------------------------------------------------------------------
 
-class SyncLinks:
-    """The #155 sync ledger's ``links`` table, opened read-only (SQLite
-    ``mode=ro`` and ``query_only``), never copied, never written, and only
-    after its book, store and domain match this tool's."""
+def load_sync_links(root: str | Path, config: BenefitsConfig) -> sync.SyncLinks:
+    """What the #155 sync's files say about links: its ledger opened
+    read-only (SQLite ``mode=ro`` and ``query_only``), never copied, never
+    written, and only after its book, store and domain match this tool's."""
 
-    def __init__(self, by_gid: Mapping[str, str], by_key: Mapping[str, str], apart: Iterable[ef.Pair] = (),
-                 made_at: Mapping[str, str] | None = None, by_hand: Iterable[str] = ()):
-        self.by_gid = dict(by_gid)
-        self.by_key = dict(by_key)
-        self.apart = frozenset(apart)  # #268 row 80: the pairs a person took apart
-        self.made_at = dict(made_at or {})  # #268 row 152: customer GID -> when that link was made (as ``dl.ts``)
-        self.by_hand = frozenset(by_hand)  # the customers whose link a person made (``link-pair``)
-
-    @classmethod
-    def load(cls, root: str | Path, config: BenefitsConfig, *, for_claims: bool = False) -> "SyncLinks":
-        """``for_claims``: also the pairs whose link was undone or that the
-        owner called NOT SAME, for a caller that may link by itself."""
-
-        by_gid: dict[str, str] = {}
-        by_key: dict[str, str] = {}
-        made_at: dict[str, str] = {}
-        by_hand: set[str] = set()
-        with ef.open_sync_ledger(root, config.binding) as conn:
-            # #268 PR-B: the sync's own reader (a voided import link is out, a
-            # relink is in; no void sidecar = the links table as it is).
-            for gid, member_no, key, _origin, code, created_at in sync.read_effective_links(conn, root):
-                by_gid[gid] = member_no
-                by_key[key] = gid
-                made_at[gid] = created_at
-                if code == sync.LINK_PAIR_CODE:
-                    by_hand.add(gid)
-            # After the links: an undo made in between is then seen in one of the two.
-            return cls(by_gid, by_key, sync.read_answered_pairs(conn, root) if for_claims else (), made_at, by_hand)
+    path = Path(root) / sync.LEDGER_FILE
+    if not path.is_file():
+        raise dl.DirectLocalError("sync_ledger_missing")
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        meta = conn.execute("SELECT autocount_book, store_gid, shop_domain FROM meta WHERE id = 1").fetchone()
+        if meta is None or tuple(meta) != config.binding:
+            raise dl.DirectLocalError("sync_ledger_binding_mismatch")
+        return sync.read_sync_links(conn, root)
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+    finally:
+        conn.close()
 
 
-def link_conflicts(sync_links: SyncLinks, claims: Iterable[sqlite3.Row]) -> tuple[set[str], set[str]]:
+def link_conflicts(links: Iterable[sync.MemberLink]) -> tuple[set[str], set[str]]:
     """Customers and member keys that map to two partners across both
     ledgers. A conflict blocks any write for that member."""
 
     gid_to: dict[str, set[str]] = {}
     key_to: dict[str, set[str]] = {}
-    for gid, member_no in sync_links.by_gid.items():
-        gid_to.setdefault(gid, set()).add(sync.member_no_key(member_no))
-        key_to.setdefault(sync.member_no_key(member_no), set()).add(gid)
-    for row in claims:
-        gid_to.setdefault(row["customer_gid"], set()).add(row["member_no_key"])
-        key_to.setdefault(row["member_no_key"], set()).add(row["customer_gid"])
+    for gid, key in (link.pair for link in links):
+        gid_to.setdefault(gid, set()).add(key)
+        key_to.setdefault(key, set()).add(gid)
     bad_gids = {gid for gid, keys in gid_to.items() if len(keys) > 1}
     bad_keys = {key for key, gids in key_to.items() if len(gids) > 1}
     for gid in bad_gids:
@@ -1972,15 +1956,15 @@ class BenefitsEngine:
     and ``save``; ``sync_links`` loads the #155 links (read only)."""
 
     def __init__(self, config: BenefitsConfig, ledger: BenefitsLedger, *, shopify: Any, ac2: Any,
-                 sync_links: Callable[[], SyncLinks] | None = None,
+                 sync_links: Callable[[], sync.SyncLinks] | None = None,
                  writer_probe: Callable[[int, str | None], str] = dl.probe_writer):
         self.config = config
         self.ledger = ledger
         self.shopify = shopify
         self.ac2 = ac2
-        self._sync_links = sync_links or (lambda: SyncLinks.load(config.member_sync_state_root, config, for_claims=True))
+        self._sync_links = sync_links or (lambda: load_sync_links(config.member_sync_state_root, config))
         self.writer_probe = writer_probe
-        self.links: SyncLinks | None = None
+        self.links: sync.SyncLinks | None = None
         self.conflict_gids: set[str] = set()
         self.conflict_keys: set[str] = set()
         self.basis: dict[str, tuple[str, str]] = {}
@@ -2010,35 +1994,23 @@ class BenefitsEngine:
         return self.ac2.member(member_no, secrets.token_hex(16))
 
     def _load_links(self) -> None:
-        """The links of both ledgers, and which of them count: the one place
-        that says whose member a customer is (``basis``: MemberNo and source,
-        the sync's link first) and since when (``linked_at``: the first link
-        that counts). #268 row 152 (G2 M1): a pair a person took apart, in
-        either ledger, does not count through a link that is left in the other
-        one, only through a link a person made after that; a customer with
-        nothing else is in ``apart_only``. Conflicts are over every link."""
+        """The links of both ledgers, and which of them count
+        (``sync.links_that_count``): whose member a customer is (``basis``:
+        MemberNo and source, the sync's link first) and since when
+        (``linked_at``: the first link that counts). A customer whose every
+        link was taken apart is in ``apart_only``. Conflicts are over every
+        link."""
 
         self.links = self._sync_links()
-        claims = self.ledger.active_claims()
-        self.conflict_gids, self.conflict_keys = link_conflicts(self.links, claims)
-        unlinked = self.ledger.unlinked_pairs()
-        found = []
-        for gid, member_no in self.links.by_gid.items():
-            made_at = self.links.made_at.get(gid)
-            again = gid in self.links.by_hand and made_at > unlinked.get((gid, sync.member_no_key(member_no)), "")
-            found.append((gid, member_no, "sync155", made_at, again or not self._taken_apart(gid, member_no)))
-        found += [(row["customer_gid"], row["member_no"], "claim", row["created_at"], not self._taken_apart(row["customer_gid"], row["member_no"]))
-                  for row in claims]
-        self.basis, self.linked_at, apart = {}, {}, {}
-        for gid, member_no, source, made_at, counts in found:
-            if not counts:
-                apart[gid] = member_no
-                continue
-            self.basis.setdefault(gid, (member_no, source))
-            if made_at is not None:
-                made = dl.parse_ts(made_at)
-                self.linked_at[gid] = min(made, self.linked_at.get(gid, made))
-        self.apart_only = {gid: member_no for gid, member_no in apart.items() if gid not in self.basis}
+        claims, unlinked = sync.read_member_core_claims(self.ledger.conn)
+        self.conflict_gids, self.conflict_keys = link_conflicts([*self.links.links, *claims])
+        counting, apart = sync.links_that_count(self.links, claims, unlinked)
+        self.basis, self.linked_at = {}, {}
+        for link in counting:
+            gid, made = link.customer_gid, dl.parse_ts(link.created_at)
+            self.basis.setdefault(gid, (link.member_no, "claim" if link.origin == sync.CLAIM_ORIGIN else "sync155"))
+            self.linked_at[gid] = min(made, self.linked_at.get(gid, made))
+        self.apart_only = {link.customer_gid: link.member_no for link in apart if link.customer_gid not in self.basis}
 
     def _taken_apart(self, gid: str, member_no: str) -> bool:
         """A person took this customer and this member apart: here (``unlink``),
@@ -2426,9 +2398,14 @@ class BenefitsEngine:
                 record.close()
 
     def _email_links(self) -> ef.Links:
-        links, undone = ef.read_sync_links(self.config.member_sync_state_root, self.config.binding)
-        claims = [ef.Link(row["customer_gid"], row["member_no"], "claim", ef.CLAIM_LINK_CODE, row["created_at"]) for row in self.ledger.active_claims()]
-        return ef.Links.of(links + claims, [*undone, *((*pair, at) for pair, at in self.ledger.unlinked_pairs().items())])
+        """The links that count, by the same rule as ``_load_links`` (#268 row
+        154), and when each pair was last undone. Read again here, after the
+        run is on record: ``_undone_since_the_fill`` needs an undo made before
+        this read to be older than the run, or to show in it."""
+
+        links = self._sync_links()
+        claims, unlinked = sync.read_member_core_claims(self.ledger.conn)
+        return ef.Links.of(sync.links_that_count(links, claims, unlinked)[0], links.apart, links.voided, unlinked)
 
     def _email_step(self, settings: ef.Settings, record: ef.EmailRecord | None, summary: RunSummary, run_id: str, *, apply: bool = True,
                     named: bool = False) -> ef.EmailFill:
@@ -2686,7 +2663,7 @@ class BenefitsEngine:
             return None, member, "claim_member_not_in_scope"
         if self._taken_apart(customer.gid, member_no):
             return None, member, self._pair_apart(customer.gid, member_no, summary)
-        if customer.gid in self.links.by_gid or key in self.links.by_key or self.ledger.claim_for_gid(customer.gid) or self.ledger.claim_for_member(member_no):
+        if customer.gid in self.links.customers or key in self.links.member_keys or self.ledger.claim_for_gid(customer.gid) or self.ledger.claim_for_member(member_no):
             self._review(customer.gid, "claim_link_conflict", summary, ref, member_no)
             return None, member, "claim_link_conflict"
         if same_phone is None:
@@ -3136,7 +3113,7 @@ class BenefitsEngine:
         assert self.links is not None
         member_no = row["member_no"]
         key = sync.member_no_key(member_no)
-        if key in self.links.by_key or self.ledger.claim_for_member(member_no) is not None:
+        if key in self.links.member_keys or self.ledger.claim_for_member(member_no) is not None:
             summary.count("index_already_linked")
             return 0
         digits = member_no_phone(member_no)
@@ -3168,7 +3145,7 @@ class BenefitsEngine:
         read = MemberRead(True, member_no=member_no, member_type=member_type, name=row.get("name"))
         if not apply:
             name_ok = sync.full_name_matches(sync.shopify_full_name(customer.first_name, customer.last_name), read.name)
-            linked = customer.gid in self.links.by_gid or self.ledger.claim_for_gid(customer.gid) is not None
+            linked = customer.gid in self.links.customers or self.ledger.claim_for_gid(customer.gid) is not None
             summary.count("index_would_claim" if name_ok and not linked else "index_would_review", None)
             return 1
         self.claim(customer, summary, source="index", member=read, member_no=member_no, same_phone=same_phone)

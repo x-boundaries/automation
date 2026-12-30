@@ -6335,7 +6335,7 @@ class MemberCoreV2Tests(BackfillTestCase):
     def test_claims_hold_active_links_and_voided_pairs_apart(self):
         claims = self.core(claims=[(gid(31), "CLAIM31")], voided=[(gid(32), "CLAIM32")])
         self.assertEqual((dict(claims.by_gid), dict(claims.by_key)), ({gid(31): "claim31"}, {"claim31": gid(31)}))
-        self.assertEqual(claims.voided, frozenset({(gid(32), "claim32")}))
+        self.assertEqual(set(claims.voided), {(gid(32), "claim32")})
         self.assertEqual(repr(claims), "ClaimLinks()")
 
     def test_P1_a_customer_whose_only_claim_was_voided_follows_the_normal_rules(self):
@@ -6395,6 +6395,27 @@ class MemberCoreV2Tests(BackfillTestCase):
         self.assertEqual(report["shopify"]["classes"], {"linked": 1, "linked_claim_only": 1})
         self.assertEqual(report["ac2"]["classes"], {"linked_claim_only": 1, "linked_sync_only": 1})
         self.assertTrue(report["complete"])
+
+    def test_a_pair_only_one_ledger_undid_is_not_linked(self):
+        """#268 row 154: coverage gives the member core's own answer, and a person decides."""
+
+        for apart in ("in the member core", "in the sync"):
+            with self.subTest(apart):
+                self.setUp()
+                self.shopify.add(old_sign_up(49))
+                pair = gid(49), sync.member_no_key(sg(49))
+                with self.ledger.tx() as conn:
+                    self.ledger.add_link(conn, gid(49), sg(49), "matched", "test")
+                claims = sync.ClaimLinks(dict([pair]), {pair[1]: pair[0]})
+                self.assertEqual(self.report(claims)["ac2"]["classes"], {"linked_both": 1})
+                if apart == "in the sync":
+                    self.ledger.mark_undo_readers_ready()
+                    sync.undo_link_pair(self.ledger, claims=claims, customer_ref=self.ledger.ref("c", pair[0]), member_ref=self.ledger.ref("m", pair[1]),
+                                        apply=True)
+                else:
+                    claims = sync.ClaimLinks({}, {}, {pair: "2026-12-01T00:00:00Z"})
+                report = self.report(claims)
+                self.assertEqual((report["shopify"]["classes"], report["ac2"]["classes"], report["complete"]), ({"claim_unlinked_not_linked": 1}, {}, False))
 
     def test_a_voided_member_is_never_counted_as_linked_on_the_member_side(self):
         claims = self.core(voided=[(gid(48), "CLAIM48")])
@@ -7345,6 +7366,14 @@ class Bf2Fix1EmailTests(Bf2TestCase):
         for good in ("a.b+c_d'e@example.com", "M01@Example.com", "  m01@example.com  "):
             with self.subTest(good=good):
                 self.assertEqual(sync.usable_email(good), good.strip())
+        # #268 row 150: only the characters a domain can hold, as Shopify asks.
+        for domain in ("sub.exa-mple.com", "3m.example.com", "x.example.co", "a--b.example.com"):
+            self.assertEqual(sync.usable_email("m_01@" + domain), "m_01@" + domain)
+        for domain in ("my_shop.example.com", "example.c_m", "exam+ple.com", "example!.com", "-example.com", "example-.com", "example.com-", "example..com",
+                       ".example.com", "example.com.", "exa'mple.com", "[127.0.0.1]", "example,com.sg", "example"):
+            with self.subTest(domain=domain):
+                self.assertIsNone(sync.usable_email("m01@" + domain))
+                self.assertIsNone(sync.email_key("m01@" + domain))
         # BF2b (G2 LATER 7): only spaces are trimmed (the bridge's LTRIM/RTRIM);
         # a tab or line break around the email makes it unusable (fail closed).
         for bad in (" \tm01@example.com\n", "m01@example.com\t", "\nm01@example.com", "m01@example.com\r\n"):
@@ -9665,7 +9694,7 @@ class ImportCleanTableTests(ImportTestCase):
                             self.add("OTHER17", "Zulu Nobody")), {},
              ["bf2_customer_linked_elsewhere"]),
             ("B3", lambda: (self.add("IMP18", phone=plus(sg(18)), email=em(18), expiry=today), self.shop(18)),
-             {"claims": sync.ClaimLinks({}, {}, frozenset({(gid(18), "imp18")}))}, ["bf2_pair_answered"]),
+             {"claims": sync.ClaimLinks({}, {}, {(gid(18), "imp18"): "2026-11-01T00:00:00Z"})}, ["bf2_pair_answered"]),
             ("B4 emails agree", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19, email=" M19@Example.COM ")),
              {}, ["bf2_left_for_morning_look"]),
             ("B4 customer has no email", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19)), {},
@@ -9829,7 +9858,7 @@ class ImportMatchRuleTests(ImportTestCase):
                     self.assertTrue(self.ledger.dismiss_missed_match(ref, apply=True)["dismissed"])
                 self.held(code)
         self.world(online=apart)
-        self.held("bf2_pair_answered", claims=sync.ClaimLinks({}, {}, frozenset({(gid(1), "imm01")})))
+        self.held("bf2_pair_answered", claims=sync.ClaimLinks({}, {}, {(gid(1), "imm01"): "2026-11-01T00:00:00Z"}))
 
     def test_an_account_that_is_another_members_in_either_ledger_stops_the_create(self):
         for label, claims in (("the sync's", None), ("the member core's", sync.ClaimLinks({gid(1): "imm09"}, {"imm09": gid(1)}))):
@@ -9928,6 +9957,34 @@ class ImportMatchRuleTests(ImportTestCase):
                 with self.subTest(typed=ascii(typed), phone=phone):
                     self.world(email=typed, phone=phone)
                     self.held("bf2_email_stray_sign")
+
+    def test_an_email_shopify_would_refuse_is_shown_to_staff_and_the_import_goes_on(self):
+        """Row 150: the fake shop refuses such a domain, as Shopify did; a refused create stops the call."""
+
+        real = self.shopify.create_customer.__func__
+
+        def create(shop, customer_input):
+            if "_" in customer_input["email"].partition("@")[2]:
+                raise sync.ShopifyCreateRejected("shopify_create_rejected", "shopify_user_errors_email")
+            return real(shop, customer_input)
+
+        with mock.patch.object(type(self.shopify), "create_customer", create):
+            for phone in (plus(sg(1)), None):
+                with self.subTest(phone=phone):
+                    self.world(email="m01@my_shop.example.com", phone=phone)
+                    self.add("IMM02", "Bravo Other", phone=plus(sg(22)), email=em(2))
+                    dry = self.import_call()
+                    self.assertEqual((self.codes_for(dry, self.MEMBER), dry["counts"]["bf2_would_create"]), (["bf2_email_stray_sign"], 1))
+                    result = self.import_call(apply=True)
+                    self.assertEqual((self.codes_for(result, self.MEMBER), result["stopped"], result["complete"]), (["bf2_email_stray_sign"], None, True))
+                    self.assertEqual([c["email"] for c in self.shopify.created], [em(2)])
+
+    def test_somebody_online_who_fits_a_member_with_such_an_email_is_a_question(self):
+        """Row 150: an email that cannot be used is not "no email": the mobile and the name alone never link."""
+
+        member = sync.match_member(ac2m(sg(1), "Alpha Tester", phone=plus(sg(1)), email="m01@my_shop.example.com"))
+        (answer,) = member_match.decide([sync.match_customer(replace(customer(1, tags=(), email=em(1)), first_name="Alpha", last_name="Tester"))], [member])
+        self.assertEqual((answer.result, answer.question), (member_match.ASK, member_match.SAME_MOBILE_OTHER_EMAIL))
 
     def test_what_is_known_without_a_search_uses_up_no_search(self):
         self.world(email=None)
@@ -11990,7 +12047,7 @@ class LinkPairTests(SyncTestCase):
         self.assertEqual(self.code(), "link_pair_claim_linked")
         self.claims = sync.ClaimLinks({}, {sync.member_no_key(sg(20)): gid(99)})
         self.assertEqual(self.code(), "link_pair_claim_linked")
-        self.claims = sync.ClaimLinks({}, {}, frozenset({(gid(20), sync.member_no_key(sg(20)))}))
+        self.claims = sync.ClaimLinks({}, {}, {(gid(20), sync.member_no_key(sg(20))): "2026-11-01T00:00:00Z"})
         self.assertEqual(self.code(), "link_pair_unlinked_by_staff")
         self.claims = sync.ClaimLinks({}, {})
         with self.ledger.tx() as conn:
@@ -12117,13 +12174,16 @@ class LinkUndoTests(SyncTestCase):
     def test_undo_lists_a_claim_and_later_writes_for_a_hand_check(self):
         self.ledger.mark_undo_readers_ready()
         self.link(apply=True)
-        self.claims = sync.ClaimLinks({gid(20): sg(20)}, {})
+        self.claims = sync.ClaimLinks({gid(20): sync.member_no_key("OTHER1")}, {})
         with self.ledger.tx() as conn:
             conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
                          "VALUES ('w-9', 'ac2_to_shopify', ?, ?, ?, 'RESOLVED', NULL, ?, ?)",
                          (gid(20), sg(20), sync.member_no_key(sg(20)), dl.ts(self.now + timedelta(hours=1)), dl.ts(self.now)))
         dry = self.undo()
         self.assertEqual((dry["seen"], dry["tags_and_discount"]), ({"member_core_claim": True, "sync_writes_since_link": 1}, "kept_by_member_core_claim"))
+        # #268 row 154: a claim of this very pair does not count once it is undone here, so it keeps no tag.
+        self.claims = sync.ClaimLinks({gid(20): sync.member_no_key(sg(20))}, {})
+        self.assertEqual(self.undo()["tags_and_discount"], "come_off_at_next_tags_run")
 
     def test_the_sync_never_links_or_creates_an_undone_pair_by_itself(self):
         self.linked_and_undone()
@@ -13339,8 +13399,8 @@ class LinkPairCliTests(GoLiveTestCase):
         engine, seen = mock.MagicMock(), {}
         engine.shopify.create_enabled = True
 
-        def fake_link_pair(ledger, config, *, owner_word, **_kwargs):
-            seen["owner_word"] = owner_word
+        def fake_link_pair(ledger, config, *, owner_word, reason, **_kwargs):
+            seen.update(owner_word=owner_word, reason=reason)
             return {"status": "ok"}
 
         def fake_look(ledger, config, *, shopify, ac2, claims, last3):
@@ -13350,9 +13410,10 @@ class LinkPairCliTests(GoLiveTestCase):
         claims = sync.ClaimLinks({}, {})
         with mock.patch.object(sync, "build_real_engine", return_value=engine), mock.patch.object(sync, "load_claim_links", return_value=claims), \
                 mock.patch.object(sync, "link_pair", side_effect=fake_link_pair), mock.patch.object(sync, "match_look", side_effect=fake_look):
-            self.assertEqual(self.cli("link-pair", "--customer-ref", self.ref, "--member-ref", self.mref, "--owner-word", "INT-AUT268-901", config=self.config)[0], 0)
+            self.assertEqual(self.cli("link-pair", "--customer-ref", self.ref, "--member-ref", self.mref, "--owner-word", "INT-AUT268-901", "--reason", "other",
+                                      config=self.config)[0], 0)
             self.assertEqual(self.cli("match-look", "--last3", "123", config=self.config), (0, {"status": "ok", "members": []}))
-        self.assertEqual(seen, {"owner_word": "INT-AUT268-901", "last3": "123", "create_enabled": False, "claims": claims})
+        self.assertEqual(seen, {"owner_word": "INT-AUT268-901", "reason": "other", "last3": "123", "create_enabled": False, "claims": claims})
 
     def test_match_look_refuses_without_the_member_core_or_a_clean_ending(self):
         with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):
@@ -13377,7 +13438,7 @@ class LinkPairCliTests(GoLiveTestCase):
         engine.shopify.create_enabled = True
         seen = {}
 
-        def fake_link_pair(ledger, config, *, shopify, ac2, claims, customer_ref, member_ref, apply, owner_word):
+        def fake_link_pair(ledger, config, *, shopify, ac2, claims, customer_ref, member_ref, apply, owner_word, reason):
             seen.update(create_enabled=shopify.create_enabled, claims=claims, refs=(customer_ref, member_ref), apply=apply)
             return {"status": "ok", "mode": "dry_run"}
 

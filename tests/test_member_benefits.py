@@ -561,9 +561,10 @@ class Base(unittest.TestCase):
         self.links_made_at[customer_gid(n)] = at
         return member_no
 
-    def sync_links(self) -> bm.SyncLinks:
-        return bm.SyncLinks(self.links_by_gid, {sync.member_no_key(m): g for g, m in self.links_by_gid.items()}, made_at=self.links_made_at,
-                            by_hand=self.links_by_hand)
+    def sync_links(self) -> sync.SyncLinks:
+        return sync.SyncLinks(tuple(
+            sync.MemberLink(gid, number, "matched", sync.LINK_PAIR_CODE if gid in self.links_by_hand else "test", self.links_made_at.get(gid, LINKED_AT))
+            for gid, number in self.links_by_gid.items()))
 
     def engine(self, **overrides) -> bm.BenefitsEngine:
         cfg = self.cfg(**overrides)
@@ -1941,9 +1942,9 @@ class SyncLinkVoidTests(Base):
             uris.append(str(target))
             return real(target, *args, **kwargs)
         with mock.patch.object(bm.sqlite3, "connect", spy):
-            links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(2): sg(2), customer_gid(3): sg(1)})
-        self.assertEqual(links.by_key[sync.member_no_key(sg(1))], customer_gid(3))
+            links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(2), sg(2)), (customer_gid(3), sg(1))})
+        self.assertEqual((links.apart, set(links.voided)), ({}, {(customer_gid(1), sg(1))}))
         self.assertEqual(len(uris), 1)
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
@@ -1951,14 +1952,14 @@ class SyncLinkVoidTests(Base):
     def test_an_undone_hand_link_is_out(self):
         sidecar = make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
         before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-        links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(2): sg(2)})
-        self.assertNotIn(sync.member_no_key(sg(1)), links.by_key)
+        links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(2), sg(2))})
+        self.assertEqual((set(links.apart), links.voided), ({(customer_gid(1), sg(1))}, {}))
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
     def test_an_undone_older_member_link_is_out(self):  # #268 row 53
         make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
-        self.assertEqual(bm.SyncLinks.load(self.sync_root, self.cfg()).by_gid, {customer_gid(2): sg(2)})
+        self.assertEqual({link.pair for link in bm.load_sync_links(self.sync_root, self.cfg()).links}, {(customer_gid(2), sg(2))})
 
 
 class SyncLedgerReadOnlyTests(Base):
@@ -1973,8 +1974,8 @@ class SyncLedgerReadOnlyTests(Base):
     def test_links_are_read_without_any_write(self):
         path = self.make_sync_ledger()
         before = hashlib.sha256(path.read_bytes()).hexdigest()
-        links = bm.SyncLinks.load(self.sync_root, self.cfg())
-        self.assertEqual(links.by_gid, {customer_gid(1): sg(1)})
+        links = bm.load_sync_links(self.sync_root, self.cfg())
+        self.assertEqual({link.pair for link in links.links}, {(customer_gid(1), sg(1))})
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
 
     def test_later8_g29_the_sync_ledger_is_opened_read_only(self):
@@ -1986,15 +1987,15 @@ class SyncLedgerReadOnlyTests(Base):
             uris.append((str(target), kwargs.get("uri")))
             return real(target, *args, **kwargs)
         with mock.patch.object(bm.sqlite3, "connect", spy):
-            bm.SyncLinks.load(self.sync_root, self.cfg())
+            bm.load_sync_links(self.sync_root, self.cfg())
         self.assertEqual(len(uris), 1)
         self.assertTrue(uris[0][0].endswith(sync.LEDGER_FILE + "?mode=ro"))
         self.assertTrue(uris[0][1])
 
     def test_a_sync_ledger_for_another_store_or_book_is_refused(self):
         self.make_sync_ledger(store="gid://shopify/Shop/2")
-        self.assertEqual(self.code(lambda: bm.SyncLinks.load(self.sync_root, self.cfg())), "sync_ledger_binding_mismatch")
-        self.assertEqual(self.code(lambda: bm.SyncLinks.load(self.temp / "missing", self.cfg())), "sync_ledger_missing")
+        self.assertEqual(self.code(lambda: bm.load_sync_links(self.sync_root, self.cfg())), "sync_ledger_binding_mismatch")
+        self.assertEqual(self.code(lambda: bm.load_sync_links(self.temp / "missing", self.cfg())), "sync_ledger_missing")
 
 
 class FakeTransport:
@@ -4793,6 +4794,82 @@ class LinkedMemberTests(Base):
                             self.assertEqual((self.state()[0], again["alerts"]), ("held" if marked else "not_signed_up", []))
                             self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
 
+    def signed_up_in_the_sync(self) -> None:
+        """Customer 1 signs up, and the sync's own run links the same pair as the claim."""
+
+        from tests import test_member_sync as sync_tests  # not at the top: its test classes would run here again
+
+        config = sync_tests.make_config(match_rule_enabled=True, member_core_state_root=str(self.root),
+                                        shopify={**sync_tests.config_value()["shopify"], "store_gid": STORE_GID, "shop_domain": SHOP})
+        shop, book, when = sync_tests.FakeShopify(), sync_tests.Bf2Ac2(), sync_tests.T0
+        shop.add(sync.ShopifyCustomer(customer_gid(1), "Fake", "Member 1", "+" + sg(1), None, when, when, ("member-mg",), when, "2026-10-22", None))
+        book.add(sync.Ac2Member(sg(1), "FAKE MEMBER 1", None, member_type="GUEST", is_active="T"))
+        self.link_time = when + timedelta(minutes=30)
+        self.sync_ledger.mark_undo_readers_ready()
+        with self.sync_ledger.tx() as conn:
+            for mark in (sync.INITIAL_LINK_DONE_MARK, sync.LOOK_FIRST_MARK):
+                self.sync_ledger.set_watermark(conn, mark, dl.ts(self.link_time))
+        with mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(dl, "validate_state_root", Path):  # a temporary folder
+            sync.SyncEngine(self.sync_ledger, config, shopify=shop, ac2=book).run(direction="shopify_to_ac2")
+        self.assertEqual([(row["customer_gid"], row["member_no"], row["code"]) for row in self.sync_ledger.reader_links_with_source()],
+                         [(customer_gid(1), sg(1), sync.MATCH_RULE_LINK_CODE)])
+
+    def command(self, tool, raw_config, engine, *commands, **config) -> list[dict]:
+        """What a member tool prints for each command, on this test's two ledgers and with a new state folder of its own."""
+
+        root = Path(tempfile.mkdtemp(prefix="tool-", dir=self.temp))
+        path = root.with_suffix(".json")
+        path.write_text(json.dumps(raw_config(root, self.sync_root, self.root, **config)), encoding="utf-8")
+        printed: list[dict] = []
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}), \
+                mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(tool, "_emit", printed.append):
+            for args in (["init"], *commands):
+                self.assertEqual(tool.main([args[0], "--config", str(path), *args[1:]], clock=lambda: self.now, engine_factory=engine), 0, printed)
+        return printed[1:]
+
+    def test_a_pair_taken_apart_in_one_ledger_is_linked_in_no_other_tool(self):
+        """Row 154 on one pair of ledger files, with each tool's own command: an order's claim, the same person's sign-up,
+        one of the two links taken apart, then the tags, the birthday month and the XT till status. Whichever link staff
+        took apart, both tags come off, no birthday month is filled in and no receipt of that member counts."""
+
+        from tests import test_member_birthday_fill as birthday, test_xt_till_status as till  # not at the top, as above
+        tags, mt, bf, xt = birthday.tmt, birthday.mt, birthday.bf, till.xt
+
+        for how in ("not taken apart", *self.TAKEN_APART):
+            with self.subTest(how):
+                self.restart()
+                self.claimed(marked=True)
+                self.signed_up_in_the_sync()
+                linked = how == "not taken apart"
+                if not linked:
+                    self.link_time = self.now = dl.parse_ts("2026-11-18T05:00:00Z")
+                    self.take_apart(how)
+
+                self.now = tags.NOW
+                online, members = tags.FakeShopify(), tags.FakeBook()
+                online.add(1, [tags.TAG, tags.BDAY], birthday=tags.NOV)
+                members.add(sg(1))
+                runs = self.command(mt, tags.raw_config, lambda cfg, ledger, _write: mt.TagsEngine(cfg, ledger, shopify=online, ac2=members),
+                                    ["apply"], ["apply"], bday_tag_enabled=True)
+                self.assertEqual((online.tags(1), [run["alerts"] for run in runs]), ([tags.TAG, tags.BDAY] if linked else [], [[], []]))
+
+                self.now = birthday.NOW
+                fields, people = birthday.FakeShop(lambda: self.now), birthday.FakeBook()
+                fields.fields[customer_gid(1)] = None
+                people.add(sg(1), "1990-05-20")
+                client = bf.FillShopifyClient(fill_enabled=True, undo_enabled=True, shop_domain=SHOP, api_version="2026-10", transport=fields,
+                                              token_provider=direct.StaticTokenProvider("t" * 32), sleep=lambda s: None)
+                run, = self.command(bf, birthday.raw_config, lambda cfg, ledger: bf.FillEngine(cfg, ledger, shopify=client, ac2=people), ["run", "--apply"])
+                self.assertEqual((run["counts"].get("filled", 0), run["counts"].get("link_voided_or_undone", 0)), (1, 0) if linked else (0, 1))
+
+                self.now = till.NOW
+                codes, receipts = till.FakeShopify(), till.FakeBook()
+                codes.add(till.make_code(1))
+                receipts.members[sg(1)] = "GUEST"
+                receipts.receipt(sg(1), till.date(2026, 11, 20))
+                run, = self.command(xt, till.raw_config, lambda cfg, ledger, _write: xt.XtEngine(cfg, ledger, shopify=codes, book=receipts), ["observe"])
+                self.assertEqual((run["counts"].get("till_status:matched", 0), run["counts"]["in_store_uses"], run["alerts"]), (int(linked), int(linked), []))
+
     def test_a_pair_taken_apart_is_held_as_such_whatever_the_mobile_number_says_now(self):
         """Staff hear the real reason, once: not that a member is missing, or that there is no mobile number."""
 
@@ -4809,6 +4886,44 @@ class LinkedMemberTests(Base):
                     self.assertEqual((self.state(), out["alerts"]), (("held", "claim_pair_unlinked"), ["claim_needs_review"]))
                     self.assertEqual(self.run_at("2026-11-18T04:30:00Z")["alerts"], [])
                     self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
+
+    def test_a_person_links_a_pair_again_that_was_unlinked_by_mistake_and_the_held_order_is_followed(self):
+        """#268 row 155, end to end: the member core's own ``unlink``, the sync's own ``link-pair`` with a word and a
+        reason, and the core's next run. Without that act the order stays held."""
+
+        from tests import test_member_sync as sync_tests  # not at the top: its test classes would run here again
+
+        for linked_in_the_sync_too in (False, True):
+            for act in (False, True):
+                with self.subTest(linked_in_the_sync_too=linked_in_the_sync_too, act=act):
+                    self.restart()
+                    (self.linked_twice if linked_in_the_sync_too else self.claimed)(marked=True)
+                    self.take_apart("unlinked here")
+                    out = self.run_at("2026-11-18T04:15:00Z")
+                    self.assertEqual((self.state(), out["alerts"]), (("held", "claim_pair_unlinked"), ["claim_needs_review"]))
+                    self.sync_ledger.mark_undo_readers_ready()
+                    config = sync_tests.make_config(match_rule_enabled=True, member_core_state_root=str(self.root),
+                                                    shopify={**sync_tests.config_value()["shopify"], "store_gid": STORE_GID, "shop_domain": SHOP})
+                    shop, book = sync_tests.FakeShopify(), sync_tests.Bf2Ac2()
+                    shop.add(sync.ShopifyCustomer(customer_gid(1), "Fake", "Member 1", "+" + sg(1), None, self.now, self.now, ("member-mg",), None, None, None))
+                    book.add(sync.Ac2Member(sg(1), "FAKE MEMBER 1", None, member_type="GUEST", is_active="T"))
+                    refs = {"customer_ref": self.sync_ledger.ref("c", customer_gid(1)), "member_ref": self.sync_ledger.ref("m", sg(1))}
+
+                    def link_pair(**how) -> dict:
+                        return sync.link_pair(self.sync_ledger, config, shopify=shop, ac2=book, claims=sync.read_claim_links(self.root, config), **refs, **how)
+
+                    if act:
+                        yes = {"owner_word": "INT-AUT268-901", "reason": "taken_apart_by_mistake"}
+                        self.link_time = dl.parse_ts("2026-11-18T04:20:00Z")
+                        if linked_in_the_sync_too:  # its own link is still there, and does not count
+                            self.assertEqual(self.code(lambda: link_pair(apply=True, **yes)), "link_pair_undo_first")
+                            self.undo()
+                            self.link_time += timedelta(minutes=1)
+                        self.assertEqual(link_pair(apply=False, **yes)["result"], "would_link")
+                        self.assertEqual(link_pair(apply=True, **yes)["result"], "linked")
+                    out = self.run_at("2026-11-18T04:30:00Z")
+                    self.assertEqual((self.state(), self.receipt(1)["link_source"], out["saves"], out["alerts"]),
+                                     (("applied", "upgrade"), "sync155", 1, []) if act else (("held", "claim_pair_unlinked"), None, 0, []))
 
     def test_an_order_that_settles_at_once_after_its_link_went_names_no_member(self):
         self.unmarked()
