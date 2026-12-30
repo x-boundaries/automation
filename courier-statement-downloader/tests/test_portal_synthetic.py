@@ -380,7 +380,7 @@ class PortalSyntheticTests(unittest.TestCase):
 
     def test_invalid_file_files_nothing(self) -> None:
         _, result = self.run_case(Scenario(files={"summary-2026-11": fake_html()}))
-        self.assertEqual(result["code"], "LL_FILE_INVALID")
+        self.assertEqual((result["code"], result["detail"]), ("LL_FILE_INVALID", "not a valid summary file"))
         self.assertEqual(self.staged(), {})
         self.assertEqual(self.filed_rows(), [])
 
@@ -640,7 +640,7 @@ class PortalSyntheticTests(unittest.TestCase):
 
     def test_server_name_for_another_month_files_nothing(self) -> None:
         _, result = self.run_case(Scenario(blob_download=True, server_name_month="2026-10"))
-        self.assertEqual(result["code"], "LL_FILE_INVALID", result)
+        self.assertEqual((result["code"], result["detail"]), ("LL_FILE_INVALID", "statement month mismatch"), result)
         self.assertEqual(self.staged(), {})
 
     def test_server_name_ending_in_another_month_files_nothing(self) -> None:
@@ -683,6 +683,9 @@ class PortalSyntheticTests(unittest.TestCase):
             # Late twice, as on a busy PC: together over the download limit, each step well inside it.
             "asked late, then slow": (Scenario(ask_late_ms=4500, answer_late_ms={self.SUMMARY: 4500}),
                                       {"step_ms": 5000, "download_ms": 7500}),
+            # The click starts the page load itself: the click must not wait for the file under its own limit.
+            "loaded by the click itself": (Scenario(ask_in_click=True, answer_late_ms={self.SUMMARY: 4500}),
+                                           {"step_ms": 3500, "download_ms": 15000}),
         }
         for name, (scenario, timeouts) in cases.items():
             with self.subTest(case=name):
@@ -700,20 +703,29 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(len(self.staged()), 2)
 
     def test_a_file_that_does_not_come_in_time_is_a_failed_download_not_a_changed_page(self) -> None:
-        for name, blob in {"a file link": False, "made in the page": True}.items():
+        # "asked later": the request is still open when the wait since the click is over.
+        cases = {"a file link": (Scenario(), "file did not come"),
+                 "made in the page": (Scenario(blob_download=True), "request not answered"),
+                 "made in the page, asked later": (Scenario(blob_download=True, ask_late_ms=500),
+                                                   "request not answered")}
+        for name, (scenario, detail) in cases.items():
             with self.subTest(case=name):
                 self.fresh_root()
-                scenario = Scenario(blob_download=blob, answer_late_ms={self.SUMMARY: 20000})
-                _, result = self.run_case(scenario, timeouts={**NO_FILE, "download_ms": 1500})
-                self.assertEqual(result["code"], "LL_FILE_INVALID", result)
-                self.assertNotIn("drift", result)
+                scenario.answer_late_ms = {self.SUMMARY: 30000}
+                _, result = self.run_case(scenario, timeouts=NO_FILE)
+                self.assertEqual((result["code"], result.get("detail")), ("LL_FILE_INVALID", detail), result)
+                # Not known to be the file's own request: the page's counts say whether it still looks the same.
+                self.assertEqual("drift" in result, detail == "request not answered", result)
+                if "drift" in result:
+                    self.assertEqual(result["drift"]["key"], detail)
+                    self.assertEqual(result["drift"]["selectors"]["summary_download"], {"matched": 3, "visible": 3})
                 self.assertEqual(self.staged(), {})
                 self.assertEqual(self.filed_rows(), [])
                 self.assertIsNone(self.latch())
                 self.assertEqual(self.sender.payloads, [])
 
     def test_a_click_that_asks_for_no_file_is_a_changed_page(self) -> None:
-        portal, result = self.run_case(Scenario(), selectors={"summary_download": "td.month"}, timeouts=SHORT)
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "td.month"}, timeouts=NO_FILE)
         self.assertEqual((result["code"], result["drift"]["key"]),
                          ("LL_LAYOUT_DRIFT", "download did not start"), result)
         self.assertEqual(portal.count("GET", "/statements/files/"), 0)

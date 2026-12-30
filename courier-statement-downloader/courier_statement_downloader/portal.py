@@ -47,9 +47,12 @@ value itself is never kept or printed.
 
 A statement file may be slow. ``timeouts.download_ms`` counts from the last
 step of its download (see FileWait), and the requests the bot sends meanwhile
-may take that long too, not only one page step. A click after which the page
-asks for no file is LL_LAYOUT_DRIFT; a file that was asked for and does not
-come is LL_FILE_INVALID, because the page did its part.
+may take that long too, not only one page step. A file that was asked for and
+does not come is LL_FILE_INVALID, because the page did its part. So is a wait
+that ends while a request sent after the click has no answer: the page may need
+it for the file. That one keeps the selector counts, since it may also be a
+request of its own. A click after which the page asks for nothing is
+LL_LAYOUT_DRIFT.
 """
 
 from __future__ import annotations
@@ -197,6 +200,9 @@ class AccountAnswerCheck:
         return {"operation_seen": self._seen, "ret_zero": self._ret_zero, **self._shape}
 
 
+NOT_ANSWERED = "request not answered"
+
+
 class FileWait:
     """Owns the wait for one statement file: how long it may still last and what came of it.
 
@@ -209,6 +215,7 @@ class FileWait:
         self.download: Any = None
         self._clock = clock
         self._steps: set[str] = set()
+        self._open: set[Any] = set()   # the page's requests sent since the wait began, not ended yet
         self._lost = False
         self._deadline = clock() + limit_ms / 1000
 
@@ -226,8 +233,16 @@ class FileWait:
     def arrived(self) -> None:
         self._step("arrived")
 
+    def sent(self, request: Any) -> None:
+        """The page sent a request. It never makes the wait longer."""
+
+        self._open.add(request)
+
+    def ended(self, request: Any) -> None:
+        self._open.discard(request)
+
     def lost(self) -> None:
-        """A request of the page got no answer in time, so the file cannot be expected."""
+        """A request that the bot sent for the page got no answer in time."""
 
         self._lost = True
 
@@ -244,10 +259,16 @@ class FileWait:
     def error(self) -> CourierError:
         """Why there is no file: it was on its way and did not come, or the page never asked for one."""
 
-        if self.download is not None or self._lost or "asked" in self._steps:
-            return CourierError("LL_FILE_INVALID", "download failed")
+        if self.download is not None:
+            return CourierError("LL_FILE_INVALID", "download broke off")
+        if "asked" in self._steps:
+            return CourierError("LL_FILE_INVALID", "file did not come")
         if "clicked" not in self._steps:
             return CourierError("LL_LAYOUT_DRIFT", "download button not clicked")
+        # A request that is still open is as unanswered as one whose time ran out: which of the two it is
+        # depends only on how long after the click the page sent it.
+        if self._lost or self._open:
+            return CourierError("LL_FILE_INVALID", NOT_ANSWERED)
         return CourierError("LL_LAYOUT_DRIFT", "download did not start")
 
 
@@ -323,9 +344,20 @@ class PlaywrightPortal:
         context.route("**/*", self._on_route)
         context.route_web_socket(re.compile(r".*"), self._on_websocket)
         context.on("response", self._on_response)
+        context.on("request", self._on_request)
+        context.on("requestfinished", self._on_request_end)
+        context.on("requestfailed", self._on_request_end)
         context.on("page", self._on_page)
         for page in context.pages:  # the profile's first page exists before the "page" event
             self._on_page(page)
+
+    def _on_request(self, request: Any) -> None:
+        if self._file_wait:
+            self._file_wait.sent(request)
+
+    def _on_request_end(self, request: Any) -> None:
+        if self._file_wait:
+            self._file_wait.ended(request)
 
     @staticmethod
     def _is_main_navigation(request: Any) -> bool:
@@ -545,10 +577,11 @@ class PlaywrightPortal:
     # --- drift -----------------------------------------------------------
 
     def _note_drift(self, error: CourierError, keys: tuple[str, ...]) -> None:
-        """On a layout drift, add the drift key and count-only selector numbers
+        """On a layout drift, and on a wait that ends without an answer (the page
+        may have changed too), add the drift key and count-only selector numbers
         (matched, visible) so the next run can tell why. No text, no values."""
 
-        if error.code != "LL_LAYOUT_DRIFT" or error.drift is not None:
+        if error.drift is not None or (error.code != "LL_LAYOUT_DRIFT" and error.detail != NOT_ANSWERED):
             return
         error.drift = {"key": error.detail, "selectors": self._selector_counts(keys)}
 
@@ -774,7 +807,9 @@ class PlaywrightPortal:
         wait = self._file_wait = FileWait(self._config.download_ms)
         self._page.on("download", wait.started)
         try:
-            button.click()
+            # The wait below is for the file. Without no_wait_after, a click that starts the page load
+            # itself would wait for the file too, under its own shorter limit.
+            button.click(no_wait_after=True)
             wait.clicked()
             while not wait.over:
                 self._page.wait_for_timeout(POLL_MS)
@@ -785,7 +820,7 @@ class PlaywrightPortal:
             failure = download.failure()
             if failure:
                 self._check()
-                raise CourierError("LL_FILE_INVALID", "download failed")
+                raise wait.error()
             try:
                 with open(download.path(), "rb") as handle:
                     data = handle.read()

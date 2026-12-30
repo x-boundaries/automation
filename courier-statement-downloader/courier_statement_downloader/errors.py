@@ -61,8 +61,9 @@ class CourierError(Exception):
         # A short fixed hint chosen by this code, never portal text. For
         # LL_SIGN_IN_NEEDED it is the reason (one of SIGN_IN_REASONS).
         self.detail = detail
-        # Set by the portal on LL_LAYOUT_DRIFT only: the step that drifted (a
-        # fixed hint or a selector's config key) and, per selector key, how many
-        # elements matched and how many were visible. Counts only, never text.
+        # Set by the portal on LL_LAYOUT_DRIFT, and on LL_FILE_INVALID when a
+        # request got no answer: the step that drifted (a fixed hint or a
+        # selector's config key) and, per selector key, how many elements
+        # matched and how many were visible. Counts only, never text.
         self.drift: dict[str, object] | None = None
         super().__init__(code)

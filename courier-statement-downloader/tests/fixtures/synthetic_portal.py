@@ -85,8 +85,9 @@ class Scenario:
     file_store: dict[str, str] = field(default_factory=dict)  # kind -> file URL on another host (FakeFileStore)
     file_store_popup: bool = False              # open the file-store URL in a popup, not the same tab
     files: dict[str, bytes] = field(default_factory=dict)
-    freeze_ms: int = 0                          # the page freezes this long as the bot's mouse reaches a breakdown button
+    freeze_ms: int = 0                          # the page freezes this long as the bot's mouse first reaches a download button
     ask_late_ms: int = 0                        # after a click the page waits this long before it asks for the file
+    ask_in_click: bool = False                  # the click itself loads the file, not the page a moment later
     answer_late_ms: dict[str, int] = field(default_factory=dict)  # file ("summary-2026-11") -> the server's wait
 
     def wait_before_answer(self, name: str) -> None:
@@ -440,6 +441,7 @@ async function fetchFile(b) {{
     await fetch('/api/statements/export', {{method: 'POST', body: JSON.stringify({{f: b.dataset.f}})}}).catch(() => {{}});
   }}
   if (BLOB) {{
+    if ({delay}) await new Promise(go => setTimeout(go, {delay}));
     const r = await fetch('/api/statement-data/' + b.dataset.f);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(await r.blob());
@@ -452,7 +454,8 @@ async function fetchFile(b) {{
     setTimeout(() => {{ {"window.open(stored, '_blank')" if scenario.file_store_popup else "location.href = stored"}; }}, {delay});
     return;
   }}
-  setTimeout(() => {{ location.href = '/statements/files/' + b.dataset.f; }}, {delay});
+  const ask = () => {{ location.href = '/statements/files/' + b.dataset.f; }};
+  if ({"true" if scenario.ask_in_click else "false"}) ask(); else setTimeout(ask, {delay});
 }}
 document.addEventListener('click', e => {{
   const file = e.target.closest('button[data-f]');
@@ -462,7 +465,7 @@ document.addEventListener('click', e => {{
 }});
 let freeze = {scenario.freeze_ms};
 document.addEventListener('mouseover', e => {{
-  if (!freeze || !e.target.closest('button.dl-breakdown')) return;
+  if (!freeze || !e.target.closest('button[data-f]')) return;
   const end = Date.now() + freeze;
   freeze = 0;
   while (Date.now() < end);
@@ -598,12 +601,12 @@ class FakeFileStore:
 
 
 def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
-    """A config for the fake portal. It sets no time limits, so a run that should pass has the bot's own:
-    tighter ones would fail it whenever the test PC pauses for a few seconds. A case that ends in a stop
-    passes short ``timeouts``, so that it does not wait them out."""
-
     """A valid session-mode config for the loopback portal; overrides replace whole
-    sections, or update the guard, session, selectors or alert sections."""
+    sections, or update the guard, session, selectors or alert sections.
+
+    It sets no time limits, so a run that should pass has the bot's own: tighter ones
+    would fail it whenever the test PC pauses for a few seconds. A case that ends in a
+    stop passes short ``timeouts``, so that it does not wait them out."""
 
     import hashlib
 

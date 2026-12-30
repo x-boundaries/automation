@@ -160,8 +160,9 @@ order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
    then stages both. A file may be slow: `timeouts.download_ms` starts again
    when the click is done, when the page asks for the file and when the file has
    arrived. A file that was asked for and does not come ends the run with
-   `LL_FILE_INVALID`; a click after which the page asks for nothing is
-   `LL_LAYOUT_DRIFT`.
+   `LL_FILE_INVALID`, and so does a wait that ends while another request that
+   the page sent after the click has no answer. A click after which the page asks
+   for nothing is `LL_LAYOUT_DRIFT`.
 7. Staged files are never overwritten. A second copy of a month with different
    contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 8. `run` and `download` then copy every filed statement that the shared drive
@@ -183,8 +184,14 @@ not match, and `selectors` gives, for each selector in the config, how many
 elements `matched` and how many were `visible`. Only config key names and
 numbers are printed: never the selector text, page text or a screenshot. An
 `account_source` drift also holds the count-only `account_source` note (see
-"How the sign-in works"). The sign-in console's line holds the same block in
-`check`.
+"How the sign-in works").
+
+A `LL_FILE_INVALID` line gives the reason in `detail`: `file did not come`,
+`request not answered` (no file was asked for yet; this one also holds the
+`drift` block, since the page may have changed), `download broke off`,
+`not a valid summary file`, `not a valid breakdown file` or
+`statement month mismatch`. `run`, `keep-alive`, `list` and
+`download` print these blocks; `sign-in` prints plain lines only.
 
 ## The copy to the shared drive
 
@@ -324,7 +331,7 @@ of the host, for example
 | `LL_OK` / `LL_ALREADY_FILED` / `LL_NOTHING_DUE` | 0 | Done, or nothing to do | Nobody |
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody; the daily run tries again |
 | `LL_SIGN_IN_NEEDED` (with a `reason`) / `LL_WRONG_ACCOUNT` | 20 | The session ended or is for another account. Latched: one email, then no portal visit until a new sign-in | The owner double-clicks the shortcut and signs in |
-| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block; `LL_FILE_INVALID` is a file that did not come or is not a valid statement file | A builder looks before the next run |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block; `LL_FILE_INVALID` is a file that did not come or is not a valid statement file, with the reason in `detail` | A builder looks before the next run |
 | `LL_COPY_FAILED` | 30 | The portal step was fine, but a filed statement is not in the shared drive folder. One email; the next run tries again | Whoever gets the email: Google Drive on the PC, or a different file with the same name |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review` | A builder compares the copies |
 | `LL_CONFIG_INVALID`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | A builder fixes the config or browser |
