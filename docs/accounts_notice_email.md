@@ -1,9 +1,9 @@
 # Accounts notice email
 
-`XB Accounts Notice Email` ([`n8n-workflows/accounts_notice_email.workflow.json`](../n8n-workflows/accounts_notice_email.workflow.json)) is the shared n8n sub-workflow that emails staff about accounts and sends the weekly and monthly sales reports, the monthly stock issue email and the weekly restock email. It is the only route allowed to do that: `XB Ops Alert Email` stays the operations-only route and is not widened.
+`XB Accounts Notice Email` ([`n8n-workflows/accounts_notice_email.workflow.json`](../n8n-workflows/accounts_notice_email.workflow.json)) is the shared n8n sub-workflow that emails staff about accounts and sends the weekly and monthly sales reports, the monthly stock issue email, the weekly restock email and the item import email. It is the only route allowed to do that: `XB Ops Alert Email` stays the operations-only route and is not widened.
 
 - **What starts it:** another n8n workflow, through Execute Workflow. It has no webhook and no schedule.
-- **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Reports - Send** (the weekly and monthly sales reports, [sales_weekly.md](sales_weekly.md)), **Stock Issues Monthly - Send** (the monthly stock issue email, built, not live: [stock_issues_monthly.md](stock_issues_monthly.md); and the [weekly restock email](#weekly-restock-email-restock_weekly), built, not live), the Town Council notice intake and the SIMBA invoice intake (trial copies only, see [Intake trial copy](#intake-trial-copy-intake_trial)), and AP Approvals - Daily Notices ([AP approval notices](#ap-approval-notices-ap_approve-ap_posted)).
+- **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Reports - Send** (the weekly and monthly sales reports, [sales_weekly.md](sales_weekly.md)), **Stock Issues Monthly - Send** (the monthly stock issue email, built, not live: [stock_issues_monthly.md](stock_issues_monthly.md); and the [weekly restock email](#weekly-restock-email-restock_weekly), built, not live), **Item Import - Send Emails** ([the emails about new stock items](item_sheet_reader.md#the-emails), built, not live), the Town Council notice intake and the SIMBA invoice intake (trial copies only, see [Intake trial copy](#intake-trial-copy-intake_trial)), and AP Approvals - Daily Notices ([AP approval notices](#ap-approval-notices-ap_approve-ap_posted)).
 - **Status (24 Dec 2026):** live. `test_mode` is false and seven kinds are in `live_kinds`: the weekly AR/AP summary and the AP due reminder (real emails since 18 Dec 2026) and the five weekly sales reports (since 19 Dec 2026). The owner's mailbox stands in for every recipient role until the owner names the real ones. A kind that is not there goes only to `test_recipient`, the operations inbox; no consignment, AP approval, monthly sales, stock issue or restock kind is live yet. It was first imported at weekly sales step W2, in test mode. Each further live step below needs its own owner OK.
 
 ## The contract
@@ -12,7 +12,7 @@
 
 | Key | Rule |
 | --- | --- |
-| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `AP_APPROVE`, `AP_POSTED`, and the test-only `INTAKE_TRIAL`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`, `SALES_MONTHLY_ALL`. The stock family: `STOCK_ISSUES_MONTHLY`, `RESTOCK_WEEKLY`. |
+| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `AP_APPROVE`, `AP_POSTED`, and the test-only `INTAKE_TRIAL`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`, `SALES_MONTHLY_ALL`. The stock family: `STOCK_ISSUES_MONTHLY`, `RESTOCK_WEEKLY`, `ITEM_IMPORT`. |
 | `ref` | The caller's idempotency key, `^[A-Za-z0-9_:.+-]{1,80}$`. Examples: `week:2026-12-07`, `apdue:2026-12-09`, `consign:<supplier>-<invoice no>`, `apapprove:2026-12-11`, `trial:<source>-<Gmail message id>`. |
 | `short` | The subject tail: 1-100 printable ASCII characters, not blank. |
 | `lines` | The body: 1-40 strings of printable ASCII, each at most 300 characters, at most 6,000 characters joined. Rendered by the caller from fixed templates. Required even with a `report`: it is the text-only fallback. |
@@ -77,6 +77,7 @@ Recipients are roles, fixed per kind. Each role has one address, set only in the
 | `SALES_MONTHLY_ALL` | Monthly sales | DIRECTOR, SALES_LEAD | OWNER |
 | `STOCK_ISSUES_MONTHLY` | Monthly stock issues | OWNER | none |
 | `RESTOCK_WEEKLY` | Weekly restock | BUYING_LEAD | none |
+| `ITEM_IMPORT` | Item import | The addresses on [its list](#the-list-of-addresses-item_import), else OWNER | none |
 
 | Family | Reply-To | Small print in real mode (after `<kind> | <ref> | `) | Header band |
 | --- | --- | --- | --- |
@@ -85,6 +86,16 @@ Recipients are roles, fixed per kind. Each role has one address, set only in the
 | stock | OWNER | Replies go to the owner. | X-BOUNDARIES - STOCK |
 
 Reply-To never points at the mailbox of the account that sends (the existing n8n Gmail credential).
+
+### The list of addresses (`ITEM_IMPORT`)
+
+Only this kind has a list, so that people can be added without a change in n8n. The other kinds never read it.
+
+- **Where:** the Google Sheet of the setting `recipient_sheet`, tab `Recipients`, headings `notice` and `address`, each once in the first row. A row with `ITEM_IMPORT` under `notice` adds its address. Capital letters in an address do not matter.
+- **Checked:** only single addresses at the same domain as the `owner` setting, at most 20.
+- **The owner alone** gets the email while there is no list, when it cannot be read within two tries, when a heading is missing or there twice, and when no address on it can be used. The small print then says why.
+- **In test mode** the list is not read: the email goes to the operations inbox.
+- The input can still never name a recipient.
 
 ### Test mode and real mode
 
@@ -279,7 +290,7 @@ The job posts a held event only from the last try on Monday (12:15): until then 
 Settings in `Decide Send Or Hold`: `DEDUPE_DAYS = 30`, `KIND_CAP = 10`, `TOTAL_CAP = 25`.
 
 - A `sent` row with the same `<kind>:<ref>` in the last 30 days: `held` `NOTICE_DUPLICATE`, no email.
-- 10 `sent` of one kind, or 25 in all, in the last 24 hours: `held` `NOTICE_FLOOD`, no email.
+- 10 `sent` of one kind, or 25 in all, in the last 24 hours: `held` `NOTICE_FLOOD`, no email. `ITEM_IMPORT` has its own limit of 40 (`OWN_CAP`) and does not count in the 25: it sends one email for each run that made items.
 - Test mode logs as system `ACCOUNTS-TEST` and real mode as `ACCOUNTS`; each reads only its own rows, so test emails never hold back real ones.
 - The log read and the insert are not one atomic step: two calls in the same second can both send (one duplicate at worst). It reads the 500 newest rows of its system; more than 500 rows in 30 days could hide an older `sent` row.
 
@@ -321,6 +332,7 @@ Lines carry customer and supplier names and amounts. They exist only in the emai
 | `sales_lead` | `REPLACE_WITH_SALES_LEAD_EMAIL` | set when the first sales kind goes live |
 | `owner` | `REPLACE_WITH_OWNER_EMAIL` | set when the first sales or stock kind goes live |
 | `buying_lead` | `REPLACE_WITH_BUYING_LEAD_EMAIL` | set when `RESTOCK_WEEKLY` goes live |
+| `recipient_sheet` | `REPLACE_WITH_RECIPIENT_LIST_SPREADSHEET_ID` | optional: the sheet with the list of addresses for `ITEM_IMPORT`. Left as it is, empty or missing, the owner gets that email |
 
 The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the existing `xb_alert_email_log` (no new table, no schema change). Addresses and IDs are set in the local, git-ignored import copy under `.tmp/` or in the n8n editor, never in this repository, a PR, an issue or a mailbox file.
 
@@ -346,6 +358,10 @@ The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
     - Rollback: re-apply the backups, `Stock Issues Monthly - Send` first.
 13. **Wider emails in one design:** step D2 of [email_design.md](email_design.md#live-steps). Done 26 Dec 2026, 14:32.
 14. **No email without a checked result:** step D5 of [email_design.md](email_design.md#live-steps). It also brings step 12's change of this workflow.
+15. **Item import email** (step 1 of [item_sheet_reader.md](item_sheet_reader.md#live-steps)): back up the live copy with its sha256 and check it for drift. Update it from the merged export: the code of **Validate Notice Request**, **Decide Send Or Hold** and **Render Email**, the limit of 1,000 rows in **Read Recent Notices**, the three new steps **Kind Has A List**, **Read Recipient List** and **Choose Recipients** with their connections, and the two notes. Keep every private value, `test_mode`, `live_kinds` and the credentials. `recipient_sheet` may stay out: it is optional. Publish.
+    - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backup, and `ITEM_IMPORT` not in `live_kinds`. The next real notice of another kind arrives as before.
+    - It goes live with its own owner OK (step 7 there), the list of addresses with another one (step 8 there).
+    - Rollback: re-apply the backup, with **Item Import - Send Emails** switched off first, because the older sender refuses its kind.
 
 ## Rollback
 
@@ -356,4 +372,4 @@ The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 
 ## Tests
 
-[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `AP_APPROVE` and `AP_POSTED` (the table-first notices rebuilt from their facts, every refusal, the longest names, codes and page link, and the rendered email, in [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py)), the removed kinds `AP_NOT_KEYED` and `TC_MISSING` (refused, also in `live_kinds`), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the table-first report (`status`, `next`, badge columns, hostile strings shown as text only, the kind's subject and roles kept, the test banner, the one-line small print), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. [tests/test_stock_issues_monthly_send_workflow.py](../tests/test_stock_issues_monthly_send_workflow.py) sends the two restock examples above, and events outside that agreement, through the send workflow and on into this sender. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.
+[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `AP_APPROVE` and `AP_POSTED` (the table-first notices rebuilt from their facts, every refusal, the longest names, codes and page link, and the rendered email, in [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py)), the removed kinds `AP_NOT_KEYED` and `TC_MISSING` (refused, also in `live_kinds`), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the table-first report (`status`, `next`, badge columns, hostile strings shown as text only, the kind's subject and roles kept, the test banner, the one-line small print), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. [tests/test_stock_issues_monthly_send_workflow.py](../tests/test_stock_issues_monthly_send_workflow.py) sends the two restock examples above, and events outside that agreement, through the send workflow and on into this sender. [tests/test_item_results_mail_workflow.py](../tests/test_item_results_mail_workflow.py) sends the item import emails through it: the list of addresses, a list that cannot be used, and the limit of its own. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.

@@ -31,7 +31,7 @@ every day 09:00           --> AP Approvals - Daily Notices --> accounts: what wa
 | Export | Live name | Starts | Does |
 | --- | --- | --- | --- |
 | `n8n-workflows/ap_approvals_add_row.workflow.json` | AP Approvals - Add Row | called by the consignment check | checks the request against the poster's rules, saves `pending/<row_id>.json` (read back), writes the row under the last row (read back) |
-| `n8n-workflows/ap_approvals_save_queue_file.workflow.json` | AP Approvals - Save Queue File | called by Add Row and Sync | creates or replaces one queue file by name in its folder, reads it back (name, folder, size, SHA-256) |
+| `n8n-workflows/ap_approvals_save_queue_file.workflow.json` | AP Approvals - Save Queue File | called by Add Row and Sync, the [stock bills](stock_bills.md) workflows and the [item sheet reader](item_sheet_reader.md) | creates or replaces one JSON file of at most 20 MB by name in its folder, reads it back (name, folder, size, SHA-256) |
 | `n8n-workflows/ap_approvals_sync.workflow.json` | AP Approvals - Sync Ticks And Results | every 15 minutes, or by hand | turns ticks into queue files and the poster's results into row statuses |
 | `n8n-workflows/ap_approvals_daily_notices.workflow.json` | AP Approvals - Daily Notices | every day at 09:00, or by hand | sends `AP_APPROVE` and `AP_POSTED` through `XB Accounts Notice Email` |
 | `n8n-workflows/ap_approvals_refresh_lists.workflow.json` | AP Approvals - Refresh Lists | every hour at :45, or by hand | copies the AutoCount creditors, ordinary accounts and purchase tax codes from the AR/AP export folder into the `Lists` tab (read back) |

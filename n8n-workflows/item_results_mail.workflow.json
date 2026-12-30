@@ -1,0 +1,1422 @@
+{
+  "id": "itemResultsMail",
+  "name": "Item Import - Send Emails",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4546-8d02-000000000001",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "8,23,38,53 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000002",
+      "name": "Run Once By Hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000004",
+      "name": "Email Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000003",
+              "name": "results_folder_id",
+              "value": "REPLACE_WITH_ITEM_RESULTS_FOLDER_ID",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000005",
+      "name": "Find Results File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ \"name = 'item_results.json' and '\" + $('Email Settings').first().json.results_folder_id + \"' in parents and trashed = false\" }}"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,incompleteSearch,files(id,name)"
+            },
+            {
+              "name": "pageSize",
+              "value": "10"
+            },
+            {
+              "name": "corpora",
+              "value": "allDrives"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000006",
+      "name": "Pick Results File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// The item poster's results file. None is no error of this step: Plan Emails tells it once a day.\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken || answer.body.incompleteSearch === true) {\n  throw new Error('II_RESULTS_FIND: HTTP ' + (answer && answer.statusCode));\n}\nconst files = answer.body.files.filter((file) => file.name === 'item_results.json');\nif (files.length > 1) throw new Error('II_RESULTS_FIND: ' + files.length + ' files named item_results.json');\nreturn [{ json: { found: files.length === 1, file_id: files.length === 1 ? files[0].id : '' } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000008",
+      "name": "Results File Is There",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000007",
+              "leftValue": "={{ $json.found === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000009",
+      "name": "Download Results File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        -100
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/drive/v3/files/' + $json.file_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "alt",
+              "value": "media"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "body"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000010",
+      "name": "Read Email State",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        0
+      ],
+      "executeOnce": true,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "name",
+              "condition": "eq",
+              "keyValue": "item_import"
+            }
+          ]
+        },
+        "returnAll": true
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000011",
+      "name": "Plan Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// What to email of the poster's results file, and what to remember about it. Each event has a number that only goes up:\n// - the numbers after `emailed_no` are new; `sending_no` is where the email that is on its way ends. It is saved before the email\n//   goes, so a second try after a stop sends the same numbers under the same ref, and the sender knows it has them already;\n// - `alerted_no` is the same for the import's own problems, which go to operations;\n// - `told_file` says since when the results file is missing, damaged or old, so that this is told once a day.\nconst OLD_MINUTES = 45;\nconst AGAIN_HOURS = 24;\nconst ROWS_A_SECTION = 25;\nconst ROWS_AN_EMAIL = 50; // so many of the longest lines still fit the sender's 80,000 characters\nconst MAX_NEW_HELD = 300;\nconst OTHER_HELD = 25; // with the 20 items of a run they fit one email\n\n// ---- what was read\nconst picked = $('Pick Results File').first().json;\nif (typeof picked.found !== 'boolean') throw new Error('II_STEP_NOT_RUN: Pick Results File');\nconst read = $input.all();\nif (read.some((item) => item.error !== undefined || !item.json || (Object.keys(item.json).length && item.json.name !== 'item_import')) || read.length > 1) throw new Error('II_STATE_READ');\nconst saved = { series: '', emailed_no: 0, sending_no: 0, alerted_no: 0, told_file: '' };\nfor (const name of Object.keys(saved)) if (read[0] && read[0].json[name] !== undefined && read[0].json[name] !== null) saved[name] = read[0].json[name];\n\nconst isText = (value) => typeof value === 'string';\nconst isLine = (line) => line && isText(line.item_code) && isText(line.description) && isText(line.message) && Array.isArray(line.reasons) && Array.isArray(line.fields) && Number.isInteger(line.row);\nconst EVENTS = ['held', 'created', 'check', 'problem'];\nfunction readResults() {\n  const answer = $('Download Results File').first().json;\n  if (!answer || answer.statusCode !== 200 || !isText(answer.body)) throw new Error('II_RESULTS_DOWNLOAD: HTTP ' + (answer && answer.statusCode));\n  try {\n    const value = JSON.parse(answer.body);\n    // An event this version does not know is a problem, too: passing over it would hide it for good.\n    const good = value.schema === 'xb.item_results.v1' && Number.isFinite(Date.parse(value.written_at)) && isText(value.series) && value.series !== '' && ['ok', 'attention', 'stopped'].includes(value.result)\n      && Array.isArray(value.rows) && value.rows.every((line) => isLine(line) && isText(line.status)) && Array.isArray(value.events)\n      && value.events.every((event) => event && Number.isInteger(event.no) && event.no > 0 && Number.isFinite(Date.parse(event.at)) && typeof event.dry_run === 'boolean'\n        && EVENTS.includes(event.event) && isText(event.message) && Array.isArray(event.reasons) && (event.event === 'problem' || isLine(event)));\n    return good ? value : null;\n  } catch (error) {\n    return null;\n  }\n}\nconst results = picked.found ? readResults() : null;\nconst now = Date.now();\n\n// ---- plain text for an email\n// The senders take plain ASCII only: accents go, a sign without a plain form becomes a question mark.\nconst ascii = (text) => String(text).normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '').replace(/[^\\x20-\\x7E]+/g, '?').trim();\nconst cut = (text, length) => (text.length > length ? text.slice(0, length - 3) + '...' : text);\nconst count = (n, one, many) => n + ' ' + (n === 1 ? one : many);\nconst day = (at) => new Date(Date.parse(at) + 8 * 3600 * 1000);\nconst DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\nconst MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nconst when = (at) => DAYS[day(at).getUTCDay()] + ' ' + day(at).getUTCDate() + ' ' + MONTHS[day(at).getUTCMonth()] + ' ' + day(at).getUTCFullYear() + ', ' + day(at).toISOString().slice(11, 16) + ' SGT';\n\n// ---- the problems, for operations\nconst file = !picked.found ? 'missing' : !results ? 'damaged' : now - Date.parse(results.written_at) > OLD_MINUTES * 60000 ? 'old' : '';\nconst [toldWhat, toldAt] = saved.told_file.split(' ');\nconst tellFile = file !== '' && !(toldWhat === file && now - Date.parse(toldAt) < AGAIN_HOURS * 3600000);\nconst state = results && results.series !== saved.series ? { ...saved, series: results.series, emailed_no: 0, sending_no: 0, alerted_no: 0 } : saved;\nconst events = results ? [...results.events].sort((a, b) => a.no - b.no) : [];\nconst last = events.length ? events[events.length - 1].no : 0;\nconst problems = events.filter((event) => event.event === 'problem' && event.no > state.alerted_no);\nconst FILE_WORDS = {\n  missing: ['The results file of the item import is not in its folder.'],\n  damaged: ['The results file of the item import cannot be read, or this workflow does not know its form.'],\n  old: ['The item import has written no result since ' + (results ? when(results.written_at) : '') + '. It should write one every 15 minutes.', 'New rows of the stock master sheet do not become items until it runs again.'],\n};\nconst alert = !tellFile && !problems.length ? null : {\n  severity: tellFile || results.result !== 'ok' ? 'ERROR' : 'WARN',\n  key: 'item_import:mail:' + (tellFile ? 'results_' + file : 'poster_' + problems[problems.length - 1].reasons.join('.').toLowerCase().replace(/[^a-z0-9_.]/g, '_').slice(0, 80)),\n  short: 'item_import:results',\n  lines: [\n    ...(tellFile ? FILE_WORDS[file] : []),\n    ...problems.slice(-5).map((event) => when(event.at) + ': ' + cut(ascii(event.message), 250)),\n    ...(results ? ['The last run ended with: ' + results.result + '.'] : []),\n    'What to do: docs/item_sheet_reader.md, When it stops.',\n  ],\n};\n\n// ---- the emails\nconst to = state.sending_no > state.emailed_no ? state.sending_no : Math.max(last, state.emailed_no);\nconst fresh = events.filter((event) => event.no > state.emailed_no && event.no <= to && !event.dry_run);\nconst keyOf = (line) => line.item_code.replace(/ +$/, '').toLowerCase();\nconst rows = results ? results.rows : [];\nconst heldNow = rows.filter((line) => line.status === 'HELD');\nconst newlyHeld = new Set(fresh.filter((event) => event.event === 'held').map(keyOf));\n// What an item holds now is in `rows`; its event is the fallback for an item that is no longer there.\nconst nowOf = (event, status) => rows.find((line) => line.status === status && keyOf(line) === keyOf(event)) || event;\nconst created = fresh.filter((event) => event.event === 'created').map((event) => nowOf(event, 'CREATED'));\nconst check = fresh.filter((event) => event.event === 'check').map((event) => nowOf(event, 'CHECK'));\nconst imported = created.length + check.length > 0;\n// A run that stopped early knows no rows: what became of a held line is seen at the next good run.\nconst wait = !imported && newlyHeld.size > 0 && results.result === 'stopped' && !rows.length;\n// Every newly held line is told once. An import also shows what else is held at that moment.\nconst allNew = heldNow.filter((line) => newlyHeld.has(keyOf(line)));\nconst others = imported ? heldNow.filter((line) => !newlyHeld.has(keyOf(line))) : [];\nconst held = [...allNew.slice(0, MAX_NEW_HELD), ...others.slice(0, OTHER_HELD)];\nconst notShown = allNew.length + others.length - held.length;\n\nconst valueOf = (line, heading) => { const field = line.fields.find((one) => one.field === heading); return field && isText(field.sheet) ? field.sheet : ''; };\nconst money = (text) => (/^\\d{1,9}(\\.\\d{1,2})?$/.test(text) ? 'S$' + Number(text).toFixed(2).replace(/\\B(?=(\\d{3})+\\.)/g, ',') : ascii(text));\nconst codeCell = (line) => cut(ascii(line.item_code), 60) || '?';\nconst described = (line) => { const text = cut(ascii(line.description), 200); return text ? { sub: text } : {}; };\n// The reasons are whole sentences. Those that do not fit are counted, not cut.\nfunction reasonOf(line) {\n  const sentences = ascii(line.message).match(/[^.!?]+[.!?]+(?= |$)|\\S.*$/g) || ['No reason given.'];\n  let text = '';\n  for (let n = 0; n < sentences.length; n += 1) {\n    const next = (text + ' ' + sentences[n].trim()).trim();\n    if (next.length > 105) return text ? text + ' And ' + (sentences.length - n) + ' more.' : cut(next, 120);\n    text = next;\n  }\n  return text;\n}\nconst left = (label) => ({ label, align: 'left' });\n// One entry for each kind of line, in the order of the email. A new kind (an item whose fields changed, with the old value in\n// `before` and the new one in `sheet`) is one more entry here, one more name in EVENTS and one more list above.\nconst KINDS = [\n  { heading: 'New items in AutoCount', lines: created, columns: [left('Item code'), left('Brand'), { label: 'Retail price', align: 'right' }],\n    row: (line) => ({ cells: [codeCell(line), ascii(valueOf(line, 'ItemBrand')), money(valueOf(line, 'Price'))], ...described(line) }) },\n  { heading: 'Created, but look at them in AutoCount', lines: check, columns: [left('Item code'), left('What to look at')],\n    row: (line) => ({ cells: [codeCell(line), reasonOf(line)], tones: ['none', 'warn'], ...described(line) }) },\n  { heading: 'Held: not in AutoCount yet', lines: held, columns: [left('Item code'), left('What to correct in the sheet')],\n    row: (line) => ({ cells: [codeCell(line), reasonOf(line)], tag: 'row ' + line.row, tones: ['none', 'warn'], ...described(line) }) },\n];\nconst sections = KINDS.flatMap(({ heading, lines, columns, row }) => {\n  const parts = [];\n  for (let n = 0; n < lines.length; n += ROWS_A_SECTION) {\n    const some = lines.slice(n, n + ROWS_A_SECTION);\n    parts.push({ heading: heading + (lines.length > ROWS_A_SECTION ? ', ' + (n + 1) + ' to ' + (n + some.length) + ' of ' + lines.length : ''), kind: 'table', columns, rows: some.map(row) });\n  }\n  return parts;\n});\n\nconst emails = [];\nif (sections.length && !wait) {\n  const all = held.length + notShown;\n  const heldWords = imported ? count(all, 'held', 'held') : count(all, 'line held', 'lines held');\n  const title = [created.length && count(created.length, 'new item', 'new items'), check.length && check.length + ' to check', all && heldWords].filter(Boolean).join(', ');\n  const headline = [\n    created.length && count(created.length, 'item of the stock master sheet is', 'items of the stock master sheet are') + ' in AutoCount now.',\n    check.length && count(check.length, (created.length ? 'more' : 'item') + ' was created and needs', (created.length ? 'more' : 'items') + ' were created and need') + ' a look in AutoCount.',\n    all && count(all, 'line waits', 'lines wait') + ' for a correction in the sheet.',\n  ].filter(Boolean).join(' ');\n  const parts = [[]];\n  for (const section of sections) {\n    const rowsSoFar = parts[parts.length - 1].reduce((sum, one) => sum + one.rows.length, 0);\n    if (rowsSoFar + section.rows.length > ROWS_AN_EMAIL) parts.push([]);\n    parts[parts.length - 1].push(section);\n  }\n  const total = parts.length;\n  for (let part = 1; part <= total; part += 1) {\n    const shown = parts[part - 1];\n    const of = total > 1 ? ' (' + part + ' of ' + total + ')' : '';\n    const listed = shown.flatMap((section) => section.rows.map((row) => '- ' + row.cells.filter(Boolean).join(', ')));\n    const next = [check.length && 'Look at what was created first: nothing else goes in until it is cleared.',\n      all && 'Correct the held lines in the stock master sheet. They go in by themselves, about half an hour later.'].filter(Boolean).join(' ');\n    emails.push({\n      kind: 'ITEM_IMPORT', ref: state.series.replace(/[^A-Za-z0-9]/g, '').slice(0, 20) + '-' + to + '-' + part, short: title + of,\n      // The text for an email that cannot show its tables.\n      lines: [headline, ...listed.slice(0, 30).map((line) => cut(line, 150)), ...(listed.length > 30 ? ['And ' + (listed.length - 30) + ' more.'] : []), ...(next ? ['Next: ' + next] : [])],\n      report: { title: title + of, status: all || check.length ? 'TO DO' : 'OK', period: when(fresh[fresh.length - 1].at), headline, kpis: [], sections: shown, ...(next ? { next } : {}),\n        notes: notShown && part === total ? ['And ' + notShown + ' more held, not listed here.'] : [] },\n    });\n  }\n}\n\n// ---- what to remember, before the emails go and after\nconst before = { ...state, alerted_no: alert && problems.length ? problems[problems.length - 1].no : state.alerted_no, told_file: !file ? '' : tellFile ? file + ' ' + new Date(now).toISOString() : saved.told_file };\nif (!wait && results) Object.assign(before, emails.length ? { sending_no: to } : { sending_no: to, emailed_no: to });\nconst changed = Boolean(alert || emails.length || Object.keys(saved).some((name) => before[name] !== saved[name]));\n// An alert that did not go is told again at the next check.\nreturn [{ json: { changed, alert, emails, before, untold: { alerted_no: state.alerted_no, told_file: saved.told_file } } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000013",
+      "name": "Nothing New",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000012",
+              "leftValue": "={{ $json.changed === false }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000015",
+      "name": "Plan Is Ready",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000014",
+              "leftValue": "={{ $json.changed === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000017",
+      "name": "Any Problem To Tell",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000016",
+              "leftValue": "={{ $json.alert !== null }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000018",
+      "name": "Send Problem Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        2420,
+        -100
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "ITEM-IMPORT",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000019",
+      "name": "Save Before Sending",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        0
+      ],
+      "executeOnce": true,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "name",
+              "condition": "eq",
+              "keyValue": "item_import"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "name": "item_import",
+            "series": "={{ $('Plan Emails').first().json.before.series }}",
+            "emailed_no": "={{ $('Plan Emails').first().json.before.emailed_no }}",
+            "sending_no": "={{ $('Plan Emails').first().json.before.sending_no }}",
+            "alerted_no": "={{ ($('Plan Emails').first().json.alert && !($('Send Problem Alert').isExecuted && $('Send Problem Alert').first().json.ok === true) ? $('Plan Emails').first().json.untold : $('Plan Emails').first().json.before).alerted_no }}",
+            "told_file": "={{ ($('Plan Emails').first().json.alert && !($('Send Problem Alert').isExecuted && $('Send Problem Alert').first().json.ok === true) ? $('Plan Emails').first().json.untold : $('Plan Emails').first().json.before).told_file }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "series",
+              "displayName": "series",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "emailed_no",
+              "displayName": "emailed_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sending_no",
+              "displayName": "sending_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "alerted_no",
+              "displayName": "alerted_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "told_file",
+              "displayName": "told_file",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000021",
+      "name": "State Was Saved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000020",
+              "leftValue": "={{ $json.name === 'item_import' && $json.sending_no === $('Plan Emails').first().json.before.sending_no }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000023",
+      "name": "Any Email To Send",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3080,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000022",
+              "leftValue": "={{ $('Plan Emails').first().json.emails.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000024",
+      "name": "List Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3300,
+        -200
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "return $('Plan Emails').first().json.emails.map((json) => ({ json }));\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000025",
+      "name": "Send Item Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        3520,
+        -200
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "kind": "={{ $json.kind }}",
+            "ref": "={{ $json.ref }}",
+            "short": "={{ $json.short }}",
+            "lines": "={{ $json.lines }}",
+            "report": "={{ $json.report }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "ref",
+              "displayName": "ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "object",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000027",
+      "name": "All Emails Went",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3740,
+        -200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000026",
+              "leftValue": "={{ $('Send Item Email').all().every((item) => item.json.outcome === 'sent' || (item.json.outcome === 'held' && item.json.reason === 'NOTICE_DUPLICATE')) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000028",
+      "name": "Save After Sending",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3960,
+        -300
+      ],
+      "executeOnce": true,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "name",
+              "condition": "eq",
+              "keyValue": "item_import"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "name": "item_import",
+            "series": "={{ $('Plan Emails').first().json.before.series }}",
+            "emailed_no": "={{ $('Plan Emails').first().json.before.sending_no }}",
+            "sending_no": "={{ $('Plan Emails').first().json.before.sending_no }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "name",
+              "displayName": "name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "series",
+              "displayName": "series",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "emailed_no",
+              "displayName": "emailed_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sending_no",
+              "displayName": "sending_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "alerted_no",
+              "displayName": "alerted_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "told_file",
+              "displayName": "told_file",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000030",
+      "name": "Daily Limit Reached",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3960,
+        -100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000029",
+              "leftValue": "={{ $('Send Item Email').all().every((item) => item.json.outcome === 'sent' || (item.json.outcome === 'held' && ['NOTICE_DUPLICATE', 'NOTICE_FLOOD'].includes(item.json.reason))) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000032",
+      "name": "Build Error Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        4180,
+        260
+      ],
+      "executeOnce": true,
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4546-8d02-000000000031",
+              "name": "alert",
+              "value": "={{ (() => {\n  // Only a fixed code such as II_STATE_READ and the execution id reach the email: another error text may name a file or an account.\n  const err = $json.error;\n  const raw = $('Send Item Email').isExecuted && !err ? 'II_EMAIL_SEND' : $('State Was Saved').isExecuted && !$('Any Email To Send').isExecuted ? 'II_STATE_SAVE'\n    : String((err && typeof err === 'object' ? err.message : err) || $json.message || 'II_STEP_NOT_RUN');\n  const found = raw.match(/^II_[A-Z0-9_]{3,40}/);\n  return { severity: 'ERROR', key: 'item_import:mail:' + (found ? found[0].toLowerCase() : 'unexpected_error'), short: 'item_import:emails', lines: [\n    'The emails about the item import stopped: ' + (found ? found[0] : 'an unexpected error') + '.',\n    'The import itself goes on. Nothing is lost: the next check, 15 minutes later, sends what did not go.',\n    'What to do: docs/item_sheet_reader.md, When it stops. n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n  ] };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000033",
+      "name": "Send Ops Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        4400,
+        260
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "ITEM-IMPORT",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000034",
+      "name": "End Run As Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        4620,
+        260
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "The emails about the item import stopped: see the alert email."
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000035",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -700
+      ],
+      "parameters": {
+        "content": "## Item Import - Send Emails\nTells people what the item poster did with the new rows of the stock master sheet.\n\n**Starts:** every 15 minutes at :08, :23, :38 and :53 (Singapore time), or Run Once By Hand.\n**Reads:** item_results.json, which the poster writes on the AutoCount server after each run, and its own memory (Data Table xb_item_email_state, one row).\n**Emails (kind ITEM_IMPORT):** after a run that made items, one email with every new item and the held lines with their reason. A run that made nothing sends no email, except once for each newly held line. No cost prices.\n**Who gets them:** the list that XB Accounts Notice Email reads, or the owner.\n**Once each:** every event has a number. The numbers of an email are saved before it goes, so a second try sends the same email under the same name and the sender drops it.\n**Dry run:** nothing is emailed, only problems are told.\n**Alerts (ITEM-IMPORT, to operations):** the poster reports a problem, or its file is missing, damaged or older than 45 minutes (once a day).\n**Daily limit of the sender reached:** quiet, the next check tries again.\n**Keeps no runs:** the file holds cost prices.\nRunbook: docs/item_sheet_reader.md.",
+        "height": 500,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d02-000000000036",
+      "name": "Required manual configuration",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        800,
+        -700
+      ],
+      "parameters": {
+        "content": "## Required manual configuration\n- Email Settings: the poster's results folder.\n- Google Drive OAuth2 login of digital@ on Find Results File and Download Results File.\n- Read Email State, Save Before Sending, Save After Sending: the id of the Data Table xb_item_email_state. Columns: name, series, told_file (string); emailed_no, sending_no, alerted_no (number).\n- Send Item Email: the id of XB Accounts Notice Email, in the version that knows ITEM_IMPORT.\n- Send Problem Alert, Send Ops Alert: the id of XB Ops Alert Email, in the version that knows ITEM-IMPORT.\n- Switch on only with the owner's OK: docs/item_sheet_reader.md, Live steps.",
+        "height": 320,
+        "width": 620
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Email Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Once By Hand": {
+      "main": [
+        [
+          {
+            "node": "Email Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Settings": {
+      "main": [
+        [
+          {
+            "node": "Find Results File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Results File": {
+      "main": [
+        [
+          {
+            "node": "Pick Results File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Results File": {
+      "main": [
+        [
+          {
+            "node": "Results File Is There",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Results File Is There": {
+      "main": [
+        [
+          {
+            "node": "Download Results File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Read Email State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Results File": {
+      "main": [
+        [
+          {
+            "node": "Read Email State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Email State": {
+      "main": [
+        [
+          {
+            "node": "Plan Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Emails": {
+      "main": [
+        [
+          {
+            "node": "Nothing New",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nothing New": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Plan Is Ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Is Ready": {
+      "main": [
+        [
+          {
+            "node": "Any Problem To Tell",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Problem To Tell": {
+      "main": [
+        [
+          {
+            "node": "Send Problem Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Before Sending",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Problem Alert": {
+      "main": [
+        [
+          {
+            "node": "Save Before Sending",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Before Sending": {
+      "main": [
+        [
+          {
+            "node": "State Was Saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "State Was Saved": {
+      "main": [
+        [
+          {
+            "node": "Any Email To Send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Email To Send": {
+      "main": [
+        [
+          {
+            "node": "List Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Emails": {
+      "main": [
+        [
+          {
+            "node": "Send Item Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Item Email": {
+      "main": [
+        [
+          {
+            "node": "All Emails Went",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "All Emails Went": {
+      "main": [
+        [
+          {
+            "node": "Save After Sending",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Daily Limit Reached",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save After Sending": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Daily Limit Reached": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Ops Alert": {
+      "main": [
+        [
+          {
+            "node": "End Run As Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4546-8d02-000000009999",
+  "sourceWorkflowId": null
+}

@@ -298,6 +298,7 @@ const XB_NAMES = {
   'CONSIGN-INV': 'Consignment Check',
   'STOCK-BILLS': 'Stock Bills', // sent under CONSIGN-INV, see XB_KEY_WORDS
   WEBSITE: 'Website Checks',
+  'ITEM-IMPORT': 'Item Import',
   HEALTH: 'Daily Health',
   heartbeat: 'XB Heartbeat', // apps-script/xb_heartbeat_watch/Code.js looks for this exact subject
   AR_OVERDUE_WEEKLY: 'Accounts',
@@ -314,6 +315,7 @@ const XB_NAMES = {
   SALES_MONTHLY_ALL: 'Monthly Sales',
   STOCK_ISSUES_MONTHLY: 'Monthly Stock Issues',
   RESTOCK_WEEKLY: 'Weekly Restock',
+  ITEM_IMPORT: 'Item Import',
   SIMBA: 'SIMBA Bills',
   TC: 'Town Council Notices',
   CONSIGN: 'Consignment Check',
@@ -328,6 +330,12 @@ const XB_KEY_WORDS = [
   [/^stock_issues_monthly_held:/, 'STOCK_ISSUES_MONTHLY', 'email not sent'],
   [/^restock_weekly_held:/, 'RESTOCK_WEEKLY', 'email not sent'],
   [/^ap_approvals:/, 'AP_APPROVE', 'needs a check'],
+  [/^item_import:read:ii_headings/, '', 'sheet not read: a heading is missing or there twice'],
+  [/^item_import:read:/, '', 'reading the sheet stopped'],
+  [/^item_import:mail:results_old/, '', 'no new result for 45 minutes'],
+  [/^item_import:mail:results_/, '', 'result file missing or not readable'],
+  [/^item_import:mail:poster_/, '', 'the import has problems'],
+  [/^item_import:mail:/, '', 'email not sent'],
   [/^stock_bills:compare:/, 'STOCK-BILLS', 'hourly check has problems'],
   [/^stock_bills:/, 'STOCK-BILLS', 'finding new bills has problems'],
   [/^year_folder_(\d{4})_folder_missing/, '', 'not filed yet: the $1 folder is missing'],

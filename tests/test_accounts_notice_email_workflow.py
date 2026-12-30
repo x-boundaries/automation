@@ -45,6 +45,7 @@ SETTING_PLACEHOLDERS = {
     "sales_lead": "REPLACE_WITH_SALES_LEAD_EMAIL",
     "owner": "REPLACE_WITH_OWNER_EMAIL",
     "buying_lead": "REPLACE_WITH_BUYING_LEAD_EMAIL",
+    "recipient_sheet": "REPLACE_WITH_RECIPIENT_LIST_SPREADSHEET_ID",
 }
 INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
@@ -72,7 +73,11 @@ EXPECTED_EDGES = {
     (READ, 0, DECIDE),
     (DECIDE, 0, "Send It"),
     (DECIDE, 1, "Log Not Handled"),
-    ("Send It", 0, RENDER),
+    ("Send It", 0, "Kind Has A List"),
+    ("Kind Has A List", 0, "Read Recipient List"),
+    ("Kind Has A List", 1, RENDER),
+    ("Read Recipient List", 0, "Choose Recipients"),
+    ("Choose Recipients", 0, RENDER),
     (RENDER, 0, "Email Was Written"),
     (RENDER, 1, "Log Not Handled"),
     ("Email Was Written", 0, GMAIL),
@@ -112,6 +117,8 @@ KINDS = {
     "STOCK_ISSUES_MONTHLY": ("Monthly Stock Issues", "2026-12-07", ["OWNER"], []) + SALES,
     # The weekly restock email (#292): the buying lead only, replies to the owner.
     "RESTOCK_WEEKLY": ("Weekly Restock", "2026-12-07", ["BUYING_LEAD"], []) + SALES,
+    # The item import (#546): the owner, or the addresses on its list (tests/test_item_results_mail_workflow.py).
+    "ITEM_IMPORT": ("Item Import", "2026-12-07", ["OWNER"], []) + SALES,
 }
 SALES_KINDS = [k for k in KINDS if k.startswith("SALES_")]
 ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]
@@ -365,7 +372,11 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual({t for s, _, t in edges if s == "Return Rejected" or (s, _) == ("Request Was Refused", 0)}, {"Return Rejected"})
         self.assertEqual(reachable(edges, "Log Not Handled"), {"Return Internal Error"})
         # Gmail is reached only through the decision's "send" branch, then Render Email; again only after "no connection".
-        self.assertEqual([(s, i) for s, i, t in edges if t == RENDER], [("Send It", 0)])
+        # Between the two only a kind with a list of its own reads that list, and it goes on to Render Email in every case.
+        self.assertEqual({(s, i) for s, i, t in edges if t == RENDER}, {("Kind Has A List", 1), ("Choose Recipients", 0)})
+        self.assertEqual([(s, i) for s, i, t in edges if t == "Kind Has A List"], [("Send It", 0)])
+        for name in ("Read Recipient List", "Choose Recipients"):
+            self.assertEqual(self.nodes[name].get("onError"), "continueRegularOutput", name)
         self.assertEqual({(s, i) for s, i, t in edges if t == GMAIL}, {("Email Was Written", 0), ("Wait Before Next Try", 0)})
         send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
         self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
@@ -384,7 +395,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual(params["matchType"], "allConditions")
         self.assertEqual(params["filters"], {"conditions": [
             {"keyName": "system", "condition": "eq", "keyValue": "={{ $json.system }}"}]})
-        self.assertEqual((params["returnAll"], params["limit"]), (False, 500))
+        self.assertEqual((params["returnAll"], params["limit"]), (False, 1000))
         self.assertEqual((params["orderBy"], params["orderByColumn"], params["orderByDirection"]), (True, "id", "DESC"))
 
     def test_settings_node_holds_only_placeholders_and_starts_in_test_mode(self):
@@ -419,11 +430,14 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
             self.assertNotIn(key, node)
         senders = [n["name"] for n in self.workflow["nodes"]
                    if n["type"] in ("n8n-nodes-base.gmail", "n8n-nodes-base.httpRequest")]
-        self.assertEqual(senders, [GMAIL])
+        # The other call only reads: the list of addresses of a kind that has one.
+        self.assertEqual(senders, ["Read Recipient List", GMAIL])
+        self.assertEqual(self.nodes["Read Recipient List"]["parameters"]["method"], "GET")
         # Recipients, subject and body reach the message only through Render Email, which reads them from
         # Validate Notice Request (fixed by kind) and never from the report.
         render = self.nodes[RENDER]["parameters"]["jsCode"]
-        self.assertIn("xbBuildMime({ to: req.to, cc: req.cc, replyTo: req.reply_to, subject: mail.subject,", render)
+        self.assertIn("xbBuildMime({ to, cc: req.cc, replyTo: req.reply_to, subject: mail.subject,", render)
+        self.assertIn("const to = (list && list.to) || req.to;", render)
         self.assertNotIn("report.to", render)
 
     def test_every_accepted_outcome_is_logged_and_a_log_failure_never_blocks(self):
@@ -934,6 +948,15 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         del older["buying_lead"]
         (out,) = self.validate(request(), config=older)
         self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
+        # The list of addresses is optional: a live copy without that setting, or without a real id in it, works as before.
+        for listed in ({k: v for k, v in settings(test_mode=False).items() if k != "recipient_sheet"}, settings(test_mode=False, recipient_sheet=""),
+                       settings(test_mode=False, recipient_sheet="not an id")):
+            (out,) = self.validate(request(kind="ITEM_IMPORT"), config=listed)
+            self.assertEqual((out["valid"], out["to"], out["recipient_sheet"]), (True, ROLE_ADDRESS["OWNER"], ""))
+        listed = "made-up-recipient-list-0001"
+        for kind, mode, expected in (("ITEM_IMPORT", False, listed), ("ITEM_IMPORT", True, ""), ("RESTOCK_WEEKLY", False, "")):
+            (out,) = self.validate(request(kind=kind), config=settings(test_mode=mode, recipient_sheet=listed))
+            self.assertEqual(out["recipient_sheet"], expected, kind)
         # The committed settings themselves: test mode with the placeholder recipient is refused, not sent.
         committed = {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS}
         (out,) = self.validate(request(), config=committed)
@@ -1061,6 +1084,12 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertTrue(self.decide(other_kinds)["send"], "24 in all: the 25th is sent")
         plan = self.decide(other_kinds + [row(200, key="CONSIGN_REVIEW:r200")])
         self.assertEqual((plan["send"], plan["log_row"]["code"]), (False, "NOTICE_FLOOD"))
+        # The item import has a cap of its own, one email for each run that made items, and does not count in the total.
+        imports = [row(m, key="ITEM_IMPORT:r%d" % m) for m in range(1, 41)]
+        notice = accepted(kind="ITEM_IMPORT", ref="new")
+        self.assertTrue(self.decide(other_kinds + imports[:39] + [row(200, key="CONSIGN_REVIEW:r200")], notice)["send"])
+        self.assertEqual(self.decide(imports, notice)["log_row"]["code"], "NOTICE_FLOOD")
+        self.assertTrue(self.decide(other_kinds + imports)["send"], "24 others in all: the 25th is sent")
         # A kind that only shares a prefix is not the same kind.
         prefix = [row(m, key="AP_DUE_X:r%d" % m) for m in range(1, 11)]
         self.assertTrue(self.decide(prefix, accepted(kind="AP_DUE", ref="apdue:2026-12-09"))["send"])

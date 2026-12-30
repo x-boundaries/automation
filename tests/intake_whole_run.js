@@ -11,6 +11,7 @@
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
+const zlib = require('zlib');
 
 const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const runCodeStep = new Function('require', plan.runner + '; return runCodeStep;')(require);
@@ -98,7 +99,14 @@ function walker(workflow, world, settings) {
       const answer = world.http(node.name, request);
       if (answer.statusCode >= 400 && !reply.neverError) throw new Error('Request failed with status code ' + answer.statusCode);
       if (reply.responseFormat === 'file') {
-        return { json: {}, binary: { [reply.outputPropertyName]: { data: answer.file.toString('base64'), mimeType: 'application/pdf', fileName: 'x.pdf' } } };
+        const file = answer.file || Buffer.from(JSON.stringify(answer.body || {}));
+        return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {} } : {},
+          binary: { [reply.outputPropertyName]: { data: file.toString('base64'), mimeType: 'application/pdf', fileName: 'x.pdf' } } };
+      }
+      if (reply.responseFormat === 'text') {
+        if (!reply.fullResponse) throw new Error('text answer not handled');
+        return { json: { statusCode: answer.statusCode, headers: answer.headers || {},
+          [reply.outputPropertyName]: answer.file ? answer.file.toString('utf8') : JSON.stringify(answer.body) } };
       }
       return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {}, body: answer.body } : answer.body };
     }
@@ -137,6 +145,7 @@ function walker(workflow, world, settings) {
       const kind = node.type.split('.').pop();
       if (kind === 'noOp' || kind === 'executeWorkflowTrigger') return [items];
       if (kind === 'stopAndError') throw new Error(p.errorMessage);
+      if (kind === 'scheduleTrigger' || kind === 'manualTrigger') return [items];
       if (kind === 'set') {
         return [items.map((item) => ({ json: Object.assign({}, p.includeOtherFields ? item.json : {}, Object.fromEntries(
           p.assignments.assignments.map((one) => [one.name, one.name in settings ? settings[one.name] : work(one.value, item, node.name)]))) }))];
@@ -183,6 +192,13 @@ function walker(workflow, world, settings) {
       if (kind === 'crypto') {
         return [items.map((item) => ({ json: { ...item.json, [p.dataPropertyName]: crypto.createHash('sha256')
           .update(Buffer.from(item.binary[p.binaryPropertyName].data, 'base64')).digest('hex') } }))];
+      }
+      if (kind === 'compression') { // it goes by the file's ending; every unpacked file is an item's own (Compression.node.ts)
+        return [items.map((item) => {
+          const packed = item.binary[p.binaryPropertyName];
+          if (p.operation !== 'decompress' || packed.fileExtension !== 'gz') throw new Error('compression not handled');
+          return { json: item.json, binary: { [p.outputPrefix + '0']: { data: zlib.gunzipSync(Buffer.from(packed.data, 'base64')).toString('base64') } } };
+        })];
       }
       if (kind === 'extractFromFile') {
         // A made-up .xlsx file is a zip's first four bytes and then its rows as JSON; a made-up PDF is its own text.

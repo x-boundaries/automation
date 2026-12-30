@@ -1,0 +1,854 @@
+{
+  "id": "itemSheetReader",
+  "name": "Item Import - Read Stock Master Sheet",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4546-8d01-000000000001",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "3,18,33,48 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000002",
+      "name": "Run Once By Hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000008",
+      "name": "Reader Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4546-8d01-000000000003",
+              "name": "spreadsheet_id",
+              "value": "REPLACE_WITH_STOCK_MASTER_SPREADSHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4546-8d01-000000000004",
+              "name": "sheet_tab",
+              "value": "REPLACE_WITH_STOCK_MASTER_TAB_NAME",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4546-8d01-000000000005",
+              "name": "rows_folder_id",
+              "value": "REPLACE_WITH_ITEM_ROWS_FOLDER_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4546-8d01-000000000006",
+              "name": "item_list_folder_id",
+              "value": "REPLACE_WITH_AC2_STOCK_BALANCE_FOLDER_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4546-8d01-000000000007",
+              "name": "by_hand_scope",
+              "value": "new",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000009",
+      "name": "Read Heading Row",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Reader Settings').first().json.spreadsheet_id + '/values/' + encodeURIComponent(\"'\" + $('Reader Settings').first().json.sheet_tab.replace(/'/g, \"''\") + \"'!\" + '1:1') + '?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING&majorDimension=ROWS' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000010",
+      "name": "Find Item Columns",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// Finds the 18 AutoCount columns by their exact headings: staff may move the columns, and a guess could read a wrong price.\n// ItemCode must be on the sheet once. The others count from ItemCode on: UOM and Rate are also in the staff's own part before it.\nconst HEADINGS = ['ItemCode', 'Description', 'Desc2', 'ItemGroup', 'ItemType', 'ItemBrand', 'ItemCategory', 'ItemClass', 'LeadTime',\n  'StockControl', 'UOM', 'Rate', 'Price', 'Cost', 'UDF_StockColour', 'UDF_StockSize', 'UDF_StockGender', 'UDF_UOM_AutoSync'];\nconst FILES = { new: 'item_rows.json', all: 'item_rows_all.json' };\n\n// Only a run by hand may read every row, for the poster's compare. It has its own file, so a run of the poster never meets it.\nconst scope = $('Run Once By Hand').isExecuted ? $('Reader Settings').first().json.by_hand_scope : 'new';\nif (!Object.keys(FILES).includes(scope)) throw new Error('II_SETTINGS: by_hand_scope is neither new nor all');\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body) throw new Error('II_SHEET_READ: HTTP ' + (answer && answer.statusCode));\nconst cells = (answer.body.values || [])[0] || [];\n\nfunction columnLetters(index) {\n  let letters = '';\n  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;\n  return letters;\n}\nconst placesOf = (heading, from) => cells.flatMap((cell, index) => (cell === heading && index >= from ? [index] : []));\nconst codes = placesOf('ItemCode', 0);\n// Without one ItemCode nothing can be said about the others.\nconst places = codes.length === 1 ? HEADINGS.map((heading) => placesOf(heading, codes[0])) : [codes];\nconst named = (wrong) => HEADINGS.filter((heading, n) => places[n] && wrong(places[n].length)).join(', ');\nconst missing = named((count) => count === 0);\nconst twice = named((count) => count > 1);\nif (missing || twice) throw new Error('II_HEADINGS: ' + [missing && 'Missing: ' + missing + '.', twice && 'There twice: ' + twice + '.'].filter(Boolean).join(' '));\n\n// The time of the reading is taken before the rows are read, in Singapore time: a reading is never younger than it says.\nconst readAt = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';\nreturn [{ json: { headings: HEADINGS, columns: places.map(([place]) => columnLetters(place)), scope, file_name: FILES[scope], read_at: readAt } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000011",
+      "name": "Read Item Columns",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Reader Settings').first().json.spreadsheet_id + '/values:batchGet?' + $('Find Item Columns').first().json.columns.map((column) => 'ranges=' + encodeURIComponent(\"'\" + $('Reader Settings').first().json.sheet_tab.replace(/'/g, \"''\") + \"'!\" + column + ':' + column)).join('&') + '&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING&majorDimension=COLUMNS' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000012",
+      "name": "Find Item List",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ \"name = 'stock_item_index.json.gz' and '\" + $('Reader Settings').first().json.item_list_folder_id + \"' in parents and trashed = false\" }}"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,incompleteSearch,files(id,name)"
+            },
+            {
+              "name": "pageSize",
+              "value": "10"
+            },
+            {
+              "name": "corpora",
+              "value": "allDrives"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000013",
+      "name": "Pick Item List",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// Exactly one: AutoCount's item list, which the stock export writes every hour.\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken || answer.body.incompleteSearch === true) {\n  throw new Error('II_ITEM_LIST_FIND: HTTP ' + (answer && answer.statusCode));\n}\nconst files = answer.body.files.filter((file) => file.name === 'stock_item_index.json.gz');\nif (files.length !== 1) throw new Error('II_ITEM_LIST_FIND: ' + files.length + ' files named stock_item_index.json.gz');\nreturn [{ json: { file_id: files[0].id } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000014",
+      "name": "Download Item List",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/drive/v3/files/' + $json.file_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "alt",
+              "value": "media"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "file",
+              "outputPropertyName": "file"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000015",
+      "name": "Name As Packed File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// The unpacking step goes by the file's ending. A download that is no packed file (an error page) stops here.\nconst [item] = $input.all();\nif (!item || item.json.statusCode !== 200 || !item.binary || !item.binary.file) throw new Error('II_ITEM_LIST_DOWNLOAD: HTTP ' + (item && item.json.statusCode));\nconst bytes = await this.helpers.getBinaryDataBuffer(0, 'file');\nif (bytes[0] !== 0x1f || bytes[1] !== 0x8b) throw new Error('II_ITEM_LIST_DOWNLOAD: not a packed file');\nreturn [{ json: {}, binary: { file: { ...item.binary.file, fileName: 'stock_item_index.json.gz', fileExtension: 'gz', mimeType: 'application/gzip' } } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000016",
+      "name": "Unpack Item List",
+      "type": "n8n-nodes-base.compression",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "operation": "decompress",
+        "binaryPropertyName": "file",
+        "outputPrefix": "plain_"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000017",
+      "name": "Build Rows File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// ==== BEGIN xb_ap_approvals.js block \"hash\" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====\n// SHA-256 in plain JavaScript (n8n Code nodes have no crypto module), and the canonical JSON of the AP poster's\n// file contract: keys sorted at every level, no whitespace, UTF-8. Every string the approval files carry is\n// printable ASCII, so this equals Python's json.dumps(sort_keys=True, separators=(',', ':'), ensure_ascii=False).\nfunction apSha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, c, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\nconst apSha256Text = (text) => apSha256Hex(Buffer.from(String(text), 'utf8'));\nfunction apCanonical(value) {\n  if (value === null || typeof value === 'boolean') return JSON.stringify(value);\n  if (typeof value === 'string') return JSON.stringify(value);\n  if (Array.isArray(value)) return '[' + value.map(apCanonical).join(',') + ']';\n  if (typeof value === 'object') {\n    return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + apCanonical(value[key])).join(',') + '}';\n  }\n  throw new Error('AP_CANONICAL_TYPE: ' + typeof value);\n}\n// Now in Singapore time, whole seconds, as ISO 8601 with +08:00 (the file contract wants a time zone).\nconst apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';\n// ==== END xb_ap_approvals.js block \"hash\" ====\n// The rows file of the item poster (docs/autocount2-automation/item_poster_runbook.md, \"The rows file\"): every row with a code that\n// AutoCount's item list lacks. The poster judges the rows: unfinished, doubled and wrong ones are sent as they are.\nconst MAX_ROWS = { new: 5000, all: 100000 };\nconst MAX_TEXT = 1000;\nconst plan = $('Find Item Columns').first().json;\n\n// AutoCount's item codes. A list that cannot be read stops the run: without it every row would look new.\nlet list = null;\ntry {\n  list = JSON.parse((await this.helpers.getBinaryDataBuffer(0, 'plain_0')).toString('utf8'));\n} catch (error) {\n  throw new Error('II_ITEM_LIST_READ: the file is no JSON');\n}\nconst place = list && list.schema === 'xb.ac2.stock_item_index' && Array.isArray(list.item_fields) ? list.item_fields.indexOf('code') : -1;\nif (place < 0 || !Array.isArray(list.items) || !list.items.length || !list.items.every((item) => Array.isArray(item) && typeof item[place] === 'string')) {\n  throw new Error('II_ITEM_LIST_READ: no item codes in it');\n}\n// AutoCount sees no difference between capital and small letters, or in a blank at the end of a code.\nconst keyOf = (code) => code.replace(/ +$/, '').toLowerCase();\nconst known = new Set(list.items.map((item) => keyOf(item[place])));\n\nconst answer = $('Read Item Columns').first().json;\nconst ranges = answer && answer.statusCode === 200 && answer.body ? answer.body.valueRanges : null;\nif (!Array.isArray(ranges) || ranges.length !== plan.headings.length) throw new Error('II_SHEET_READ: HTTP ' + (answer && answer.statusCode));\nconst columns = ranges.map((range) => (range && Array.isArray(range.values) && range.values[0]) || []);\nif (columns.some((column, n) => column[0] !== plan.headings[n])) throw new Error('II_SHEET_CHANGED: a column moved while the sheet was read');\n\n// The cell's own value as plain text: a point and at most 8 decimals, never 1.2E+9. An error in the sheet is its text (#REF!).\nfunction textOf(value) {\n  if (value === undefined || value === null) return '';\n  if (typeof value === 'number') return value.toFixed(8).replace(/\\.?0+$/, '').replace(/^-0$/, '0');\n  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';\n  // Half a character is no text. A text longer than the file takes is cut: far beyond any field of AutoCount, so the poster holds it.\n  return [...String(value).replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, '\\uFFFD')].slice(0, MAX_TEXT).join('');\n}\n// A code typed as a number has lost its last digits from 16 digits on: it goes as 1.2e+19, which the poster knows and holds.\nconst codeOf = (value) => (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value) ? value.toExponential() : textOf(value));\n\nconst rows = [];\nfor (let n = 1; n < columns[0].length; n += 1) {\n  const code = codeOf(columns[0][n]);\n  if (/^[\\s\\x1c-\\x1f\\x85]*$/.test(code) || (plan.scope === 'new' && known.has(keyOf(code)))) continue;\n  rows.push({ kind: 'new', row: n + 1, values: [code, ...columns.slice(1).map((column) => textOf(column[n]))] });\n}\nif (rows.length > MAX_ROWS[plan.scope]) throw new Error('II_TOO_MANY_ROWS: ' + rows.length + ' rows have a code that AutoCount lacks, at most ' + MAX_ROWS[plan.scope] + ' are handed over');\n\n// The keys stand in alphabetical order, so this is the canonical JSON that the poster checks the SHA-256 of.\nconst payload = { headings: plan.headings, read_at: plan.read_at, rows, scope: plan.scope };\nconst file = { payload, payload_sha256: apSha256Hex(Buffer.from(JSON.stringify(payload), 'utf8')), schema: 'xb.item_rows.v1' };\n// The step that saves the file takes plain ASCII; \\uXXXX reads back as the same letter.\nconst content = JSON.stringify(file).replace(/[\\u007f-\\uffff]/g, (letter) => '\\\\u' + letter.charCodeAt(0).toString(16).padStart(4, '0'));\nreturn [{ json: { folder_id: $('Reader Settings').first().json.rows_folder_id, file_name: plan.file_name, content } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000018",
+      "name": "Save Rows File",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        2420,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "folder_id": "={{ $json.folder_id }}",
+            "file_name": "={{ $json.file_name }}",
+            "content": "={{ $json.content }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "folder_id",
+              "displayName": "folder_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "file_name",
+              "displayName": "file_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "content",
+              "displayName": "content",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000020",
+      "name": "Rows File Was Saved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d01-000000000019",
+              "leftValue": "={{ $json.outcome === 'saved' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000022",
+      "name": "Build Error Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2640,
+        260
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4546-8d01-000000000021",
+              "name": "alert",
+              "value": "={{ (() => {\n  // A step that stops by itself says why: a fixed code such as II_HEADINGS and a sentence of its own, without any value of the sheet.\n  // Every other error text stays here: it may name the sheet or an account.\n  const err = $json.error;\n  const raw = $('Save Rows File').isExecuted ? 'II_ROWS_FILE_SAVE: ' + String($json.reason || 'the step that saves it did not run')\n    : String((err && typeof err === 'object' ? err.message : err) || $json.message || '');\n  const found = raw.replace(/ \\[line \\d+[^\\]]*\\]$/, '').match(/^(II_[A-Z0-9_]{3,40})(?:: ([\\x20-\\x7E]{1,250}))?/);\n  const lines = {\n    II_HEADINGS: 'Put the heading back exactly as it was, small and capital letters and blanks too. Only the columns from ItemCode on count.',\n    II_TOO_MANY_ROWS: 'Look for a wrong paste in the item code column of the sheet.',\n  };\n  return { severity: 'ERROR', key: 'item_import:read:' + (found ? found[1].toLowerCase() : 'unexpected_error'), short: 'item_import:sheet_reader', lines: [\n    'The stock master sheet was not read: ' + (found ? found[1] : 'an unexpected error') + '.',\n    ...(found && found[2] ? [found[2]] : []),\n    ...(found && lines[found[1]] ? [lines[found[1]]] : []),\n    'No new item is handed to AutoCount until a reading works. It tries again every 15 minutes.',\n    'What to do: docs/item_sheet_reader.md, When it stops. n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n  ] };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000023",
+      "name": "Send Ops Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        2860,
+        260
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "ITEM-IMPORT",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000024",
+      "name": "End Run As Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        260
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "The stock master sheet was not read: see the alert email."
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000025",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -640
+      ],
+      "parameters": {
+        "content": "## Item Import - Read Stock Master Sheet\nHands the new rows of the stock master sheet to the item poster on the AutoCount server, which makes AutoCount items of them.\n\n**Starts:** every 15 minutes at :03, :18, :33 and :48 (Singapore time), or Run Once By Hand. The poster reads the file at :12, :27, :42 and :57.\n**Reads:** the sheet's heading row, the 18 AutoCount columns, and AutoCount's item list (stock_item_index.json.gz, hourly).\n**Finds a column** by its exact heading, never by its place. ItemCode once on the sheet, the other 17 once from ItemCode on.\n**Writes:** item_rows.json in the poster's queue: every row whose code AutoCount lacks, also unfinished and doubled ones. Never the sheet.\n**A row that just changed** waits in the poster, until two readings show it the same.\n**The whole sheet, for the poster's compare:** set by_hand_scope to all and run by hand. It writes item_rows_all.json, which no run reads. The timer always writes the new rows only.\n**Stops:** a heading missing or there twice, a sheet, list or folder it cannot read, or more than 5,000 new rows -> no file, one ITEM-IMPORT alert (an hour apart), the run ends as failed.\n**Keeps no runs:** the rows hold cost prices.\nRunbook: docs/item_sheet_reader.md.",
+        "height": 460,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d01-000000000026",
+      "name": "Required manual configuration",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        800,
+        -640
+      ],
+      "parameters": {
+        "content": "## Required manual configuration\n- Reader Settings: the sheet, its tab, the poster's rows folder, and the folder with stock_item_index.json.gz. by_hand_scope stays new.\n- Google Drive OAuth2 login of digital@ on Read Heading Row, Read Item Columns, Find Item List and Download Item List.\n- Save Rows File: the id of AP Approvals - Save Queue File, in the version that takes files up to 20 MB.\n- Send Ops Alert: the id of XB Ops Alert Email, in the version that knows ITEM-IMPORT.\n- Switch on only with the owner's OK: docs/item_sheet_reader.md, Live steps.",
+        "height": 300,
+        "width": 620
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Reader Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Once By Hand": {
+      "main": [
+        [
+          {
+            "node": "Reader Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reader Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Heading Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Heading Row": {
+      "main": [
+        [
+          {
+            "node": "Find Item Columns",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Item Columns": {
+      "main": [
+        [
+          {
+            "node": "Read Item Columns",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Item Columns": {
+      "main": [
+        [
+          {
+            "node": "Find Item List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Item List": {
+      "main": [
+        [
+          {
+            "node": "Pick Item List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick Item List": {
+      "main": [
+        [
+          {
+            "node": "Download Item List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Item List": {
+      "main": [
+        [
+          {
+            "node": "Name As Packed File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Name As Packed File": {
+      "main": [
+        [
+          {
+            "node": "Unpack Item List",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unpack Item List": {
+      "main": [
+        [
+          {
+            "node": "Build Rows File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Rows File": {
+      "main": [
+        [
+          {
+            "node": "Save Rows File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Rows File": {
+      "main": [
+        [
+          {
+            "node": "Rows File Was Saved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rows File Was Saved": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Ops Alert": {
+      "main": [
+        [
+          {
+            "node": "End Run As Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4546-8d01-000000009999",
+  "sourceWorkflowId": null
+}

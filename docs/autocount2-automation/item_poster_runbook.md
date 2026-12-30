@@ -8,10 +8,10 @@ Tool: `autocount-item-poster/xb_item_poster.py`, its rules `xb_item_rows.py` and
 
 Every 15 minutes, on the AutoCount server:
 
-1. The **sheet reader** (built separately, not there yet) reads the product sheet and leaves one file, `rows\item_rows.json`, in a shared folder.
+1. The **[sheet reader](../item_sheet_reader.md)** (n8n on the server PC, built, switched off) reads the product sheet and leaves one file, `rows\item_rows.json`, in a shared folder.
 2. This tool reads the file and AutoCount, and decides for each row: create it, wait, or hold it with a reason.
 3. It creates the items through AutoCount's own API, one at a time, and reads each one back.
-4. It writes `results\item_results.json`. The sheet reader's side sends the emails from that file.
+4. It writes `results\item_results.json`. A second n8n workflow sends [the emails](../item_sheet_reader.md#the-emails) from that file.
 
 - **Who starts it:** Task Scheduler, `\XB\XB-ItemPoster`, at :12, :27, :42 and :57.
 - **What it writes:** new items, the results file, and its own private state folder.
@@ -172,11 +172,11 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 2. Email every event with a higher `no`, then remember the new number.
 3. When `series` is another one, start again from 0.
 
-**Held rows go with an import, not with their event.** A sheet run that imports nothing sends no email. So take the held rows for an email from `rows` at the moment of the import: they are the ones that are held then. An email for each `held` event would write on days when nothing went in.
+**Held rows:** the email after an import lists the lines that are held at that moment, from `rows`. A run that imports nothing sends no email, except once for each newly held line: that is its `held` event. The line itself is read from `rows` then, too, so one that was put right meanwhile is not told.
 
 An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A row that stays held gives no second event, one with another reason does. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again.
 
-**The sheet reader's side should also warn when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
+**The email workflow also warns when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
 
 ## Settings
 
@@ -239,7 +239,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
 ### On the live book
 
-7. **Compare, reads only (OK, it opens the live book for reading).** New settings for the live book: `dry_run` `true`, its own state folder and the real queue folder. The sheet reader writes one file with `scope` `all`:
+7. **Compare, reads only (OK, it opens the live book for reading).** New settings for the live book: `dry_run` `true`, its own state folder and the real queue folder. The sheet reader writes one file with `scope` `all`, `item_rows_all.json`, when it is [run by hand](../item_sheet_reader.md#the-sheet-reader):
 
    ```powershell
    python $p compare --rows C:\example\all_rows.json --since 2026-08-01 --settings $s
