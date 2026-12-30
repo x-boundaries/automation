@@ -204,6 +204,13 @@ ALERT_TITLES = {
         "Web order #9001: item still on the website": "[ Website Checks ] Web Order #9001: Item Still on the Website",
         "Web order #9001: Shopify no longer shows it": "[ Website Checks ] Web Order #9001: Shopify No Longer Shows It",
         "No-stock check did not run": "[ Website Checks ] No-stock Check Did Not Run",
+        "Web order #9001: high risk, do not send yet": "[ Website Checks ] Web Order #9001: High Risk, Do Not Send Yet",
+        "Web order #9001: high risk, already sent": "[ Website Checks ] Web Order #9001: High Risk, Already Sent",
+        "Unusual checkouts on 28 Dec 2026": "[ Website Checks ] Unusual Checkouts on 28 Dec 2026",
+        "Two days with checkouts but no order": "[ Website Checks ] Two Days with Checkouts but No Order",
+        "High-risk order check did not run": "[ Website Checks ] High-risk Order Check Did Not Run",
+        "Checkout check did not run": "[ Website Checks ] Checkout Check Did Not Run",
+        "Order and checkout checks did not run": "[ Website Checks ] Order and Checkout Checks Did Not Run",
     },
 }
 

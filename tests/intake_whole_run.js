@@ -165,6 +165,10 @@ function walker(workflow, world, settings) {
         delete loops[node.name];
         return [done, []];
       }
+      if (kind === 'splitOut') { // one list of objects, no other field kept (SplitOut.node.ts)
+        if (p.include !== 'noOtherFields') throw new Error('split out not handled: ' + p.include);
+        return [items.flatMap((item) => (item.json[p.fieldToSplitOut] || []).map((json) => ({ json: { ...json } })))];
+      }
       if (kind === 'code') {
         world.codeRuns[node.name] = (world.codeRuns[node.name] || 0) + 1;
         if (world.runner && ['every step', node.name].includes(world.runner.step) && world.codeRuns[node.name] === (world.runner.nth || 1)) {
@@ -235,7 +239,7 @@ function walker(workflow, world, settings) {
       const place = (one) => nodes[one.name].position;
       stack.unshift(...next.sort((a, b) => place(a)[1] - place(b)[1] || place(a)[0] - place(b)[0]));
     }
-    return { steps, stopped_at: null, message: '', answer };
+    return { steps, stopped_at: null, message: '', answer, ...(world.show ? { shown: copy(ran[world.show].at(-1)[0]).map((item) => item.json) } : {}) };
   };
 }
 
