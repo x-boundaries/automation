@@ -26,7 +26,7 @@ Each task on the AC2 server runs its code from its own **pinned clone** (`C:\XB\
 | [Trip discount codes](#x-trekkers-trip-codes) | Server PC n8n | Every 15 minutes, 09:00 to 21:45 SGT | #355 |
 | [Trip codes used in the shops (XT till status)](#x-trekkers-trip-codes) | AC2 server, Task Scheduler `\XB\` | Hourly, 10:20 to 22:20 SGT | XT trip codes |
 | [Shopify kit re-tagger](#shopify-kit-re-tagger) | Server PC n8n | Daily 03:00 SGT | #269 |
-| [Courier statements: daily sign-in check only](#courier-statements) | Server PC, Task Scheduler `\XB\` | Daily 09:30 SGT | Courier statements |
+| [Courier statements](#courier-statements) | Server PC, Task Scheduler `\XB\` | Daily 09:30 SGT | Courier statements |
 | [AutoCount AP poster: dry run, posts nothing](#built-waiting-for-a-live-step) | AC2 server, Task Scheduler `\XB\` | Every 15 minutes | Supplier invoices |
 | [Error alerts by email](#error-alerts-and-daily-health-check) | Server PC n8n (`XB Ops Alert Email`) | When a job reports an error | #288 |
 | [Daily health check](#error-alerts-and-daily-health-check) | Server PC, Task Scheduler `\XB\` + n8n | Daily 07:30 SGT | #325 |
@@ -196,13 +196,13 @@ Keeps the "Pack for this trip" gear-kit tags on the Shopify store in line with t
 
 ### Courier statements
 
-Will file the courier's monthly statement for accounts. Today it only keeps the sign-in alive; the monthly download is not switched on.
+Downloads the courier's monthly statement (PDF and Excel) and files it for accounts on the shared drive, in 03 Utilities.
 
 - **Where it runs:** the server PC, task `\XB\Courier Statements`, daily 09:30 SGT since 17 Dec 2026.
 - **How it signs in:** the owner signs in by hand with a desktop shortcut; the PC reuses that sign-in and visits once a day. It never signs in by itself and never answers a human check: it stops instead.
-- **State:** `keep_alive_only` is on, so it downloads nothing. November 2026's statement was filed by a supervised test run on 17 Dec 2026. The runs of 23 and 24 Dec 2026 stopped at the tool's own page guard, because the portal's page now sends one more token request. The task moved to a version that refuses that request without stopping on 24 Dec 2026; its first run is 25 Dec, 09:30.
+- **State:** daily downloading is on since 26 Dec 2026. It visits every day, downloads last month's statement from the 2nd, and copies it to the shared drive. Every month the portal listed is there: January 2025 to November 2026.
 - **Sign-in email (live since 24 Dec 2026):** one "please sign in again" email (system `COURIER`) when the portal has ended the owner's sign-in.
-- **Not live yet:** the monthly download from the 2nd of each month, planned before 2 Jan 2027, and the copy of each statement into the shared drive's Finance folder (built, off), each with the owner's OK. Until then files stay in a folder on the server PC.
+- **Not yet proven:** a download by the daily task itself. The first is due from 2 Jan 2027, for December 2026.
 - **Watched by:** the daily health check's "Courier statements" row (since 17 Dec 2026).
 - **Runbook:** [courier statements](docs/courier_statement_runbook.md).
 
@@ -250,7 +250,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 
 - [#268](https://github.com/x-boundaries/automation/issues/268) member journey: member types, discounts and tags (the online discounts go live only on the partner's and the owner's say).
 - [#292](https://github.com/x-boundaries/automation/issues/292) buying analysis: the nightly analysis files feed the XB Performance Hub's buying tools (the separate stock dashboard page was retired on 9 Dec 2026).
-- Courier statements: the monthly download, then the copy to the accounts Drive (see [Courier statements](#courier-statements)).
+- Courier statements: proving the first download by the daily task itself, due from 2 Jan 2027 (see [Courier statements](#courier-statements)).
 - Sales reporting: one weekly All channels email and the monthly email (see [Weekly sales email](#weekly-sales-email)).
 - Gear kits, second part: the trip discount code (waiting on partner input).
 - Dashboards in the shared design: the Hub, the AR AP Tracker and the AP Approvals pages are live in their new design since 24 Dec 2026 ([the two pages](docs/arap_pages.md)).

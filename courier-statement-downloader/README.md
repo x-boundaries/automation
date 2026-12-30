@@ -3,10 +3,10 @@
 Downloads the courier's monthly statement (a PDF summary and an Excel
 breakdown) from the courier's business portal and files it in a local staging
 folder on the server PC. Each filed statement is then copied by itself into the
-shared drive's Finance folder, once `paths.drive_dir` names that folder (see
-"The copy to the shared drive"). The daily run is a Windows scheduled task, installed disabled
-(see the [runbook](../docs/courier_statement_runbook.md)); nothing here runs
-on its own.
+shared drive folder that `paths.drive_dir` names (see "The copy to the shared
+drive"). The daily run is a Windows scheduled task; the installer makes it
+disabled, and switching it on is a step of its own. The
+[runbook](../docs/courier_statement_runbook.md) says what is on now.
 
 ## How the sign-in works
 
@@ -157,7 +157,12 @@ order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
    name carries the statement's dates, both must be in the month asked for, or
    the run ends with `LL_FILE_INVALID`. It checks the files are a real PDF and
    a real Excel workbook (no macros), checks the guard refused nothing, and only
-   then stages both.
+   then stages both. A file may be slow: `timeouts.download_ms` starts again
+   when the click is done, when the page asks for the file and when the file has
+   arrived. A file that was asked for and does not come ends the run with
+   `LL_FILE_INVALID`, and so does a wait that ends while another request that
+   the page sent after the click has no answer. A click after which the page asks
+   for nothing is `LL_LAYOUT_DRIFT`.
 7. Staged files are never overwritten. A second copy of a month with different
    contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 8. `run` and `download` then copy every filed statement that the shared drive
@@ -180,6 +185,13 @@ elements `matched` and how many were `visible`. Only config key names and
 numbers are printed: never the selector text, page text or a screenshot. An
 `account_source` drift also holds the count-only `account_source` note (see
 "How the sign-in works").
+
+A `LL_FILE_INVALID` line gives the reason in `detail`: `file did not come`,
+`request not answered` (no file was asked for yet; this one also holds the
+`drift` block, since the page may have changed), `download broke off`,
+`not a valid summary file`, `not a valid breakdown file` or
+`statement month mismatch`. `run`, `keep-alive`, `list` and
+`download` print these blocks; `sign-in` prints plain lines only.
 
 ## The copy to the shared drive
 
@@ -297,6 +309,8 @@ paths, and a config with a password login (schema v1).
   shared drive folder (optional, default `null`: no copy). `drive_dir` may not
   be inside or around the profile, state or staging folder or the repository
   clone. `check-config` shows only whether it is set.
+- `timeouts` (optional): `step_ms`, one page step (default 30 seconds), and
+  `download_ms`, one step of a statement file's download (default 60 seconds).
 - `selectors`: `logged_in`, `signed_out`, `captcha_marker`,
   the statement row and its parts. `year_picker` (optional) names the statement
   page's year control; for a picker that is not a `<select>`, `year_option`
@@ -317,7 +331,7 @@ of the host, for example
 | `LL_OK` / `LL_ALREADY_FILED` / `LL_NOTHING_DUE` | 0 | Done, or nothing to do | Nobody |
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody; the daily run tries again |
 | `LL_SIGN_IN_NEEDED` (with a `reason`) / `LL_WRONG_ACCOUNT` | 20 | The session ended or is for another account. Latched: one email, then no portal visit until a new sign-in | The owner double-clicks the shortcut and signs in |
-| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block | A builder looks before the next run |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block; `LL_FILE_INVALID` is a file that did not come or is not a valid statement file, with the reason in `detail` | A builder looks before the next run |
 | `LL_COPY_FAILED` | 30 | The portal step was fine, but a filed statement is not in the shared drive folder. One email; the next run tries again | Whoever gets the email: Google Drive on the PC, or a different file with the same name |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review` | A builder compares the copies |
 | `LL_CONFIG_INVALID`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | A builder fixes the config or browser |
@@ -370,6 +384,9 @@ file, a staged file or an alert event. They show:
   (no call, a non-zero `ret`, too large, a missing field, a field that is an
   object, the field only in another operation's answer), with the count-only
   note and neither account name anywhere in the output;
+- statement files that come late: one slower than a page step is still filed, a
+  page that freezes for some seconds as the bot clicks is waited for, a file that
+  never comes is `LL_FILE_INVALID`, and a click that asks for no file is a drift;
 - the year picker, server-named downloads, invalid files and drift counts;
 - the sign-in console end to end: a plain Chromium window (headless in the
   test, and without Chrome's sandbox, which fails now and then on the hosted

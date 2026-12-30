@@ -132,9 +132,9 @@ class StatementRun:
                         result["alert"] = self._latch(store, code, reason)
                     if code == "LL_SIGN_IN_NEEDED":
                         result["reason"] = reason
-                    elif code == "LL_STATE_ERROR" and reason:
+                    elif code in ("LL_STATE_ERROR", "LL_FILE_INVALID") and reason:
                         result["detail"] = reason
-                    if error.drift is not None:  # LL_LAYOUT_DRIFT from the portal: key + counts only
+                    if error.drift is not None:  # from the portal: key + counts only
                         result["drift"] = error.drift
                     if code == "LL_NOT_YET_AVAILABLE":
                         result["alert_due"] = alert_due(self._today)
@@ -305,7 +305,7 @@ class StatementRun:
                     try:
                         extension = validate_statement(kind, data)
                     except FileInvalid as exc:
-                        raise CourierError("LL_FILE_INVALID", kind) from exc
+                        raise CourierError("LL_FILE_INVALID", f"not a valid {kind} file") from exc
                     downloaded[(fetch_month, kind)] = (
                         statement_filename(fetch_month, kind, self._config.label, extension), data,
                         server_month_checked)
