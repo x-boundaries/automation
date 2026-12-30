@@ -297,6 +297,8 @@
     var busy = false, tell = false, tried = 0, lost = false;      // reading now; the person asked for it; when we last tried; it did not get through
     // whole: the look that is running reads the list too. away: the person is in another window or tab. next: the look that is still owed.
     var FOLDER = 1, LIST = 2, whole = false, away = false, next = 0;
+    // before: the folder as it was before the look. follows: the next look belongs to the last one, so it counts from the same folder.
+    var before = null, follows = false;
     var pressed = "", up = false, owed = [], timer = 0;           // pressed: what is down, or waits for its click; up: the button or finger is up again
 
     // A page that is drawn again under a finger or a mouse button loses the click. So every drawing that no click asked for waits here.
@@ -413,14 +415,15 @@
       if (old() && !drawnOld) paintSoon();
       if (was) return;
       whole = listToo; next = 0;
-      var s, before = seen.here, line = lineNow(), limit = timeLimit();
+      if (!follows) before = seen.here;
+      var s, line = lineNow(), limit = timeLimit();
       mark();
       try {
         if (listToo) { await readList(limit); said = lost ? "The list could not be read again just now, so this is still the one from before. Try again in a minute." : ""; }
         s = env.source();
         if (s.status === "ready") { await folder(s.list, limit); if (tell && !said && !seen.trouble && !seen.denied) said = "Looked again " + when(env.now(), env.now()) + (before && seen.here && seen.here.length > before.length ? ": a new file is in the folder." : "."); }
         else seen = {};
-      } finally { busy = false; if (!next) tell = false; mark(); after(line); }
+      } finally { busy = false; follows = !!next; if (!follows) tell = false; mark(); after(line); }
     }
     // The reader may be on another page by now: this page, or the one with a line from here, follows.
     function after(line) {

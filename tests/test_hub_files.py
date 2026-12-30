@@ -417,6 +417,39 @@ class ThePage(unittest.TestCase):
         self.assertEqual((got["asked"].count("list"), got["now"]["busy"]), (1, 0))
         self.assertIn("Looked again today at 10:41 am.", got["now"]["text"])
 
+    TAB = """    let shown = "visible", end; Object.defineProperty(document, "visibilityState", { get: () => shown, configurable: true }); const tab = () => { for (shown of ["hidden", "visible"]) document.dispatchEvent(new Event("visibilitychange")); };
+    const n = (what) => world.asked.filter((a) => a.startsWith(what)).length, was = world.files, slow = async () => { world.files = new Promise((r) => { end = r; }); dispatchEvent(new Event("focus")); await settle(); }; world.now = "2027-02-05T10:41:20+08:00";
+"""
+
+    def after_the_upload(self, steps):
+        """The old file is replaced under the same name while the person is away. What the folder says then, how often it and the list were read, and the words after a press."""
+        late = "2027-02-05T02:41:20Z"
+        got = on_the_page(self.TAB + steps.replace("NEW", json.dumps([drive("sales.csv", "", late, late)])) + """
+    await pause(150); await settle(); await settle(); out.now = [look().folder.map((f) => f[0]), n("files"), n("list"), words(view.querySelector(".in-said"))];""",
+                          list=changed(lambda d: d.update(loose=[loose("sales.csv", "A", "have_it", HAVE)])), files=[drive("sales.csv", "A")])
+        self.assertEqual(got[1280]["now"], got[375]["now"])
+        return got[375]["now"]
+
+    CHECKED_AGAIN = [GONE[0], "Arrived, being checked"]
+
+    def test_a_return_that_the_browser_tells_by_the_tab_alone_reads_the_folder(self):
+        """As on a phone."""
+        self.assertEqual(self.after_the_upload("    world.files = NEW; tab();"), [self.CHECKED_AGAIN, 2, 0, ""])
+
+    def test_a_tab_that_goes_away_while_the_page_looks_is_a_return_of_its_own(self):
+        self.assertEqual(self.after_the_upload("    await slow(); tab(); world.files = NEW; end(was);"), [self.CHECKED_AGAIN, 3, 0, ""])
+
+    def test_a_return_does_not_take_back_the_look_at_the_list_that_a_press_asked_for(self):
+        steps = """    await slow(); find("Looking\u2026").click(); dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")); world.files = NEW; end(was);"""
+        self.assertEqual(self.after_the_upload(steps), [self.CHECKED_AGAIN, 3, 1, "Looked again today at 10:41 am."])
+
+    def test_a_new_file_is_still_named_after_the_second_of_two_looks(self):
+        """The press on Look again brings the window back, so the folder is read twice. The words are about both; those of the next press are not."""
+        steps = """    const said = () => words(view.querySelector(".in-said")); world.files = world.files.concat({ title: "export (9).csv", createdTime: "2027-02-05T02:41:00Z" });
+    dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")); find("Looking\u2026").click(); await settle(); await settle(); out.both = [said(), world.asked.filter((a) => a.startsWith("files")).length]; await press("look"); out.next = said();"""
+        for width, got in on_the_page(steps).items():
+            self.assertEqual((got["both"], got["next"]), (["Looked again today at 10:41 am: a new file is in the folder.", 3], "Looked again today at 10:41 am."), width)
+
     def test_look_again_is_answered_also_while_a_look_from_another_page_is_running(self):
         """Home reads the list only, and here it gets no answer. The person opens this page meanwhile and presses."""
         steps = """    const n = () => world.asked.filter((a) => a.startsWith("files")).length; let go; await press("look"); out.n = [n()];
