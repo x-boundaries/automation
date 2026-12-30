@@ -4794,6 +4794,82 @@ class LinkedMemberTests(Base):
                             self.assertEqual((self.state()[0], again["alerts"]), ("held" if marked else "not_signed_up", []))
                             self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
 
+    def signed_up_in_the_sync(self) -> None:
+        """Customer 1 signs up, and the sync's own run links the same pair as the claim."""
+
+        from tests import test_member_sync as sync_tests  # not at the top: its test classes would run here again
+
+        config = sync_tests.make_config(match_rule_enabled=True, member_core_state_root=str(self.root),
+                                        shopify={**sync_tests.config_value()["shopify"], "store_gid": STORE_GID, "shop_domain": SHOP})
+        shop, book, when = sync_tests.FakeShopify(), sync_tests.Bf2Ac2(), sync_tests.T0
+        shop.add(sync.ShopifyCustomer(customer_gid(1), "Fake", "Member 1", "+" + sg(1), None, when, when, ("member-mg",), when, "2026-10-22", None))
+        book.add(sync.Ac2Member(sg(1), "FAKE MEMBER 1", None, member_type="GUEST", is_active="T"))
+        self.link_time = when + timedelta(minutes=30)
+        self.sync_ledger.mark_undo_readers_ready()
+        with self.sync_ledger.tx() as conn:
+            for mark in (sync.INITIAL_LINK_DONE_MARK, sync.LOOK_FIRST_MARK):
+                self.sync_ledger.set_watermark(conn, mark, dl.ts(self.link_time))
+        with mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(dl, "validate_state_root", Path):  # a temporary folder
+            sync.SyncEngine(self.sync_ledger, config, shopify=shop, ac2=book).run(direction="shopify_to_ac2")
+        self.assertEqual([(row["customer_gid"], row["member_no"], row["code"]) for row in self.sync_ledger.reader_links_with_source()],
+                         [(customer_gid(1), sg(1), sync.MATCH_RULE_LINK_CODE)])
+
+    def command(self, tool, raw_config, engine, *commands, **config) -> list[dict]:
+        """What a member tool prints for each command, on this test's two ledgers and with a new state folder of its own."""
+
+        root = Path(tempfile.mkdtemp(prefix="tool-", dir=self.temp))
+        path = root.with_suffix(".json")
+        path.write_text(json.dumps(raw_config(root, self.sync_root, self.root, **config)), encoding="utf-8")
+        printed: list[dict] = []
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}), \
+                mock.patch.object(dl, "verify_private_state", lambda root: None), mock.patch.object(tool, "_emit", printed.append):
+            for args in (["init"], *commands):
+                self.assertEqual(tool.main([args[0], "--config", str(path), *args[1:]], clock=lambda: self.now, engine_factory=engine), 0, printed)
+        return printed[1:]
+
+    def test_a_pair_taken_apart_in_one_ledger_is_linked_in_no_other_tool(self):
+        """Row 154 on one pair of ledger files, with each tool's own command: an order's claim, the same person's sign-up,
+        one of the two links taken apart, then the tags, the birthday month and the XT till status. Whichever link staff
+        took apart, both tags come off, no birthday month is filled in and no receipt of that member counts."""
+
+        from tests import test_member_birthday_fill as birthday, test_xt_till_status as till  # not at the top, as above
+        tags, mt, bf, xt = birthday.tmt, birthday.mt, birthday.bf, till.xt
+
+        for how in ("not taken apart", *self.TAKEN_APART):
+            with self.subTest(how):
+                self.restart()
+                self.claimed(marked=True)
+                self.signed_up_in_the_sync()
+                linked = how == "not taken apart"
+                if not linked:
+                    self.link_time = self.now = dl.parse_ts("2026-11-18T05:00:00Z")
+                    self.take_apart(how)
+
+                self.now = tags.NOW
+                online, members = tags.FakeShopify(), tags.FakeBook()
+                online.add(1, [tags.TAG, tags.BDAY], birthday=tags.NOV)
+                members.add(sg(1))
+                runs = self.command(mt, tags.raw_config, lambda cfg, ledger, _write: mt.TagsEngine(cfg, ledger, shopify=online, ac2=members),
+                                    ["apply"], ["apply"], bday_tag_enabled=True)
+                self.assertEqual((online.tags(1), [run["alerts"] for run in runs]), ([tags.TAG, tags.BDAY] if linked else [], [[], []]))
+
+                self.now = birthday.NOW
+                fields, people = birthday.FakeShop(lambda: self.now), birthday.FakeBook()
+                fields.fields[customer_gid(1)] = None
+                people.add(sg(1), "1990-05-20")
+                client = bf.FillShopifyClient(fill_enabled=True, undo_enabled=True, shop_domain=SHOP, api_version="2026-10", transport=fields,
+                                              token_provider=direct.StaticTokenProvider("t" * 32), sleep=lambda s: None)
+                run, = self.command(bf, birthday.raw_config, lambda cfg, ledger: bf.FillEngine(cfg, ledger, shopify=client, ac2=people), ["run", "--apply"])
+                self.assertEqual((run["counts"].get("filled", 0), run["counts"].get("link_voided_or_undone", 0)), (1, 0) if linked else (0, 1))
+
+                self.now = till.NOW
+                codes, receipts = till.FakeShopify(), till.FakeBook()
+                codes.add(till.make_code(1))
+                receipts.members[sg(1)] = "GUEST"
+                receipts.receipt(sg(1), till.date(2026, 11, 20))
+                run, = self.command(xt, till.raw_config, lambda cfg, ledger, _write: xt.XtEngine(cfg, ledger, shopify=codes, book=receipts), ["observe"])
+                self.assertEqual((run["counts"].get("till_status:matched", 0), run["counts"]["in_store_uses"], run["alerts"]), (int(linked), int(linked), []))
+
     def test_a_pair_taken_apart_is_held_as_such_whatever_the_mobile_number_says_now(self):
         """Staff hear the real reason, once: not that a member is missing, or that there is no mobile number."""
 

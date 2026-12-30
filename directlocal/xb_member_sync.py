@@ -6369,12 +6369,27 @@ class EverybodyLook:
         look, twice = self.desk.look_everybody(customers, members)
         for member in twice:
             self._alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
-        keys = {member_no_key(member.member_no) for member in members}
-        self.gone = list({link.pair: link for link in self.desk.links_in_use() if link.customer_gid in customers and link.pair[1] not in keys}.values())
+        self.gone = self._gone(customers, {member_no_key(member.member_no) for member in members})
         if len(self.gone) > LOOK_MAX_GONE:
             self._alert("match_everybody_too_many_members_gone")
         self.engine.summary.counts.update({"match_everybody_members_read": len(members), "match_everybody_customers_read": len(customers)})
         return look, round(self.timer() - begun)
+
+    def _gone(self, customers: Collection[str], keys: Collection[str]) -> list[MemberLink]:
+        """The links in use of these customers to a member that is not in the
+        list. A pair is named once only, so AutoCount is first asked for those
+        numbers, all in one read: a member that answers is there, and a read
+        that fails stops the look like any other. Not asked for more than
+        ``LOOK_MAX_GONE``: none of them is named."""
+
+        gone = list({link.pair: link for link in self.desk.links_in_use() if link.customer_gid in customers and link.pair[1] not in keys}.values())
+        if not 0 < len(gone) <= LOOK_MAX_GONE:
+            return gone
+        there = {member_no_key(member.member_no) for member in self.engine.ac2.lookup(None, [link.member_no for link in gone])}
+        still = [link for link in gone if link.pair[1] not in there]
+        if len(still) < len(gone):
+            self.engine.summary.counts["linked_member_not_in_list"] = len(gone) - len(still)
+        return still
 
     def links(self, look: MatchLook) -> list[tuple[str, Ac2Member]]:
         """The sure pairs that nothing in the ledgers holds back."""

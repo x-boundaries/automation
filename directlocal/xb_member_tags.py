@@ -347,9 +347,6 @@ def customer_number(gid: str) -> int:
 # Inputs: the two link ledgers (read only, design 1.1)
 # --------------------------------------------------------------------------
 
-LINK_CONFLICT_CODES = ("link_conflict_customer", "link_conflict_member", "link_voided_pair_active_in_sync")
-
-
 def open_read_only(path: Path) -> sqlite3.Connection:
     """Another tool's ledger: SQLite ``mode=ro`` plus ``query_only``, never
     copied, never written; the caller closes it after the read."""
@@ -398,15 +395,16 @@ def read_inputs(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[s
     """``(sync_links, active_claims, voided_pairs)`` for ``build_links``: this
     tool, the birthday fill and the XT till status all start here. Which pairs
     are linked is the member core's own answer (``sync.links_that_count``,
-    #268 row 154). A claim of a pair that was taken apart in the sync is left
-    out, so both tags come off, and the discount with them; a pair that a
-    person linked again is not voided any more."""
+    #268 row 154). A pair that a person took apart in either ledger is left
+    out, also when the other still links it, so both tags come off, and the
+    discount with them; a pair that a person linked again is not voided any
+    more."""
 
     links = read_sync_links(config)
     claims, unlinked = read_member_core(config)
     linked = {link.pair for link in sync.links_that_count(links, claims, unlinked)[0]}
-    return ([(link.customer_gid, link.member_no) for link in links.links], [(claim.customer_gid, claim.member_no) for claim in claims if claim.pair in linked],
-            [pair for pair in {**links.apart, **unlinked} if pair not in linked])
+    ours, core = ([(link.customer_gid, link.member_no) for link in rows if link.pair in linked] for rows in (links.links, claims))
+    return ours, core, [pair for pair in {**links.apart, **unlinked} if pair not in linked]
 
 
 def read_member_core(config: TagsConfig) -> tuple[list[sync.MemberLink], dict[sync.Pair, str]]:
@@ -463,10 +461,10 @@ class LinkSet:
 
 def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[str, str]], voided: Iterable[tuple[str, str]]) -> LinkSet:
     """``basis = sync links + active claims`` (keys normalised with
-    ``sync.member_no_key``); a pair in both is one clean link. A voided pair
-    is never a basis. The three lists: ``read_inputs``."""
+    ``sync.member_no_key``); a pair in both is one clean link. The three
+    lists: ``read_inputs``, which leaves every voided pair out of the first
+    two."""
 
-    voided_pairs = {(gid, sync.member_no_key(key)) for gid, key in voided}
     pairs: dict[tuple[str, str], dict[str, Any]] = {}
     for source, rows in (("sync155", sync_links), ("claim", claims)):
         for gid, member_no in rows:
@@ -477,20 +475,14 @@ def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[st
     for gid, key in pairs:
         gid_keys.setdefault(gid, set()).add(key)
         key_gids.setdefault(key, set()).add(gid)
-    conflicts: dict[str, str] = {}
-    for (gid, key), entry in pairs.items():
-        if "sync155" in entry["sources"] and (gid, key) in voided_pairs:
-            conflicts[gid] = "link_voided_pair_active_in_sync"  # staff unlinked it in the member core only: left alone, and an alert
-    for gid, keys in gid_keys.items():
-        if len(keys) > 1:
-            conflicts.setdefault(gid, "link_conflict_customer")
+    conflicts = {gid: "link_conflict_customer" for gid, keys in gid_keys.items() if len(keys) > 1}
     for key, gids in key_gids.items():
         if len(gids) > 1:
             for gid in gids:
                 conflicts.setdefault(gid, "link_conflict_member")
     basis = {gid: (entry["member_no"], "sync155" if "sync155" in entry["sources"] else "claim")
              for (gid, _key), entry in pairs.items() if gid not in conflicts}
-    return LinkSet(basis, conflicts, {gid for gid, _key in voided_pairs})
+    return LinkSet(basis, conflicts, {gid for gid, _key in voided})
 
 
 # --------------------------------------------------------------------------

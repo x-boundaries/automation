@@ -363,6 +363,61 @@ class DeletedMemberTests(EverybodyTestCase):
         self.at(5)
         self.assertEqual(self.gone(), self.named(1))
 
+    @contextlib.contextmanager
+    def asked(self, *, missing=(), fails=False):
+        """The member list leaves out ``missing``, as one that was cut short; yields what AutoCount was asked by number."""
+
+        asked, scan, lookup = [], self.ac2.member_scan, self.ac2.lookup
+
+        def by_number(phone_digits, member_nos, *, email=None):
+            if phone_digits is None and email is None:
+                asked.append(sorted(member_nos))
+                if fails:
+                    raise dl.BridgeError("bridge_read_timeout")
+            return lookup(phone_digits, member_nos, email=email)
+        with base.mock.patch.object(self.ac2, "member_scan", lambda after: [m for m in scan(after) if m.member_no not in missing]), \
+                base.mock.patch.object(self.ac2, "lookup", by_number):
+            yield asked
+
+    def test_a_member_that_answers_by_its_number_is_not_gone(self):
+        """A list cut short: the one that is there is not named, now or later; the one that is gone is."""
+
+        self.delete(sg(1))
+        with self.asked(missing=[sg(2)]) as asked:
+            result = self.at(5)
+        self.assertEqual((asked, self.gone(), result["alerts"]), ([[sg(1), sg(2)]], self.named(1), []))
+        self.assertEqual((result["counts"][self.GONE], result["counts"]["linked_member_not_in_list"]), (1, 1))
+        self.assert_no_pii(result)
+        self.delete(sg(2))  # deleted later: named then
+        self.at(5)
+        self.assertEqual(sorted(self.gone()), sorted(self.named(1, 2)))
+
+    def test_a_number_that_cannot_be_asked_names_nobody_and_the_look_is_not_complete(self):
+        self.delete(sg(1))
+        with self.asked(fails=True) as asked:
+            result = self.at(5)
+        self.assertEqual((len(asked), self.gone(), result["alerts"]), (1, [], [NOT_COMPLETE]))
+        self.assertNotIn("match_everybody_done", result["counts"])
+        self.at(5, 15, days=0)  # the next run tries again
+        self.assertEqual(self.gone(), self.named(1))
+
+    def test_autocount_is_asked_once_for_at_most_twenty_numbers(self):
+        with self.asked() as asked:
+            self.at(5)
+        self.assertEqual(asked, [])  # nobody is missing
+        for n in range(30, 50):
+            self.account(n)
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), sg(n), "matched", "test_link")
+        with self.asked() as asked:
+            self.at(5)
+        self.assertEqual(([len(numbers) for numbers in asked], len(self.gone())), ([20], 20))
+        self.assertLessEqual(sync.LOOK_MAX_GONE, sync.PENDING_LOOKUP_BATCH)  # one read takes them all
+        self.delete(sg(1))
+        with self.asked() as asked:
+            self.assertEqual(self.at(5)["alerts"], ["match_everybody_too_many_members_gone"])
+        self.assertEqual(asked, [])
+
     def test_more_than_twenty_at_once_is_an_alert_and_names_nobody(self):
         """A member list that is short although it was read to its end looks like this."""
 

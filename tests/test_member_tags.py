@@ -1003,12 +1003,47 @@ class InputLedgerTests(Base):
         self.assertEqual(links.basis, {customer_gid(2): (sg(5), "sync155")})
         self.assertEqual(links.conflicts, {})
 
-    def test_m2_p3_the_voided_pair_reappearing_in_the_sync_is_left_alone(self):
+    def test_m2_p3_a_pair_staff_unlinked_is_voided_also_while_the_sync_still_links_it(self):
+        """#268 row 154: no conflict, so the tags come off. Staff can undo the sync's link now; they could not before."""
+
         self.make_core([(1, sg(1))], unlinks=[1])
         self.make_sync([(1, sg(1))])
         links = self.links()
-        self.assertEqual(links.conflicts, {customer_gid(1): "link_voided_pair_active_in_sync"})
-        self.assertEqual(links.basis, {})
+        self.assertEqual((links.basis, links.conflicts, links.voided), ({}, {}, {customer_gid(1)}))
+
+    def test_a_link_that_does_not_count_makes_no_conflict_for_anybody(self):
+        self.make_core([(1, sg(1)), (3, sg(3))], unlinks=[1])
+        self.make_core([(1, sg(9))])  # the customer's right member
+        self.make_sync([(1, sg(1)), (2, sg(2))])
+        links = self.links()
+        self.assertEqual(links.basis, {customer_gid(1): (sg(9), "claim"), customer_gid(2): (sg(2), "sync155"), customer_gid(3): (sg(3), "claim")})
+        self.assertEqual(links.conflicts, {})
+
+    def changing(self, times: int):
+        """The sync links one more customer while the links are read, that many times: customers 2, 3, 4 ..."""
+
+        real, seen = sync.read_voided_pairs, []
+
+        def read(conn, root):
+            if len(seen) < times:
+                seen.append(1)
+                self.make_sync([(1 + len(seen), sg(1 + len(seen)))])
+            return real(conn, root)
+        return mock.patch.object(sync, "read_voided_pairs", read)
+
+    def test_links_that_change_while_they_are_read_are_read_again_and_refused_after_five_times(self):
+        self.make_core()
+        for times in (1, 4, 5):
+            with self.subTest(times=times):
+                (self.sync_root / sync.LEDGER_FILE).unlink(missing_ok=True)
+                self.make_sync([(1, sg(1))])
+                everybody = {customer_gid(n): (sg(n), "sync155") for n in range(1, times + 2)}
+                with self.changing(times):
+                    if times < 5:
+                        self.assertEqual(self.links().basis, everybody)
+                    else:
+                        self.assertEqual(self.code(self.links), "sync_links_changing")
+                self.assertEqual(self.links().basis, everybody)  # the next run
 
     def test_m2_p4_voided_then_a_newer_active_claim_the_active_one_is_the_basis(self):
         self.make_core([(1, sg(1))], unlinks=[1])
@@ -1810,11 +1845,12 @@ class DecisionTableTests(EngineBase):
         self.assertEqual(self.shopify.writes, [])
         self.assertEqual(result["counts"]["link_conflict_member"], 2)
 
-    def test_row01_voided_pair_active_in_sync(self):
+    def test_row13_a_pair_staff_unlinked_goes_off_also_while_the_sync_still_links_it(self):
         self.make_core([(1, sg(1))], unlinks=[1])
-        self.member(1, member_type="GUEST", tags=[TAG])
+        self.member(1, tags=[TAG])
         result = self.run_tool()
-        self.assertEqual((self.shopify.writes, result["alerts"]), ([], ["link_voided_pair_active_in_sync"]))
+        self.assertEqual((self.shopify.writes, result["alerts"]), ([("remove", customer_gid(1), [TAG])], []))
+        self.assertEqual(result["counts"]["untag_reason:link_voided"], 1)
 
     def test_row02_customer_not_found(self):
         self.member(1)

@@ -125,6 +125,7 @@ Refusal codes of slice B1 (exit 2, nothing recorded):
 - `observe`, `apply`: `benefits_rule_settings_changed` (section 3, the rule fingerprint).
 - Every command that opens the ledger: `benefits_ledger_not_recognised` (a ledger made by older code; section 7, B0).
 - `release-held`: `release_arguments_invalid`, `benefit_uncertain_unresolved`, `writer_may_be_live`, `release_no_held_write` (no unreleased `HELD` write for that ref), `release_member_mismatch`, `release_finding_not_proven` (the AutoCount read does not show what `--finding` says), a `bridge_read_failed:...` code, `ledger_locked_by_another_owner`.
+- Every member tool that reads links: `sync_links_changing`. The sync's links changed five times while they were read, so nothing was decided on half an answer. The next run tries again; nothing to do unless it comes back run after run. The email step reports it as `email_fill_failed`, XT till status as `links_unreadable`.
 - `unlink`: `unlink_arguments_invalid` (also both or neither of `--order-ref` and `--customer-ref`, and from slice B2 a malformed ref of either kind), `unlink_not_a_claim_link` (no active claim link for that ref: a well-formed `o-` ref that names no receipt, a receipt with no customer, or a customer with no active claim link; also the answer for a customer linked by #155 only), `unlink_member_mismatch`, `benefit_uncertain_unresolved`, `unlink_member_write_held` (release that write first), `unlink_receipt_needs_repair` (run `observe` once), `unlink_has_applied` (needs `--accept-applied`), `ledger_locked_by_another_owner`.
 - `claim-links` (slice B2), as `digest`: `benefits_ledger_missing`, `benefits_ledger_unreadable`, `benefits_ledger_not_recognised`, `benefits_ledger_not_initialised`, `benefits_ledger_binding_mismatch`.
 
@@ -161,6 +162,8 @@ Use it for a claim link this tool made (by an order or by the index) that is wro
 
 The void row and its `runs` row are the record. A mistaken unlink is put right with the next command.
 
+**When the sync holds a link of the same pair too** (an order made the claim, and the sign-up linked the pair later), that link stays in the sync's ledger. It no longer counts in any tool: no upgrade, no email, and the tags tool takes both tags off. But until it is undone as well (the sync's `link-pair --undo`), neither that customer nor that member can be linked to anybody else. `links --last3 <last 3>` of the sync shows whether there is one.
+
 ### Link a pair again that was taken apart by mistake (the sync's `link-pair --reason`)
 
 For a pair that `unlink` took apart here, when it was one person after all. Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
@@ -174,7 +177,7 @@ For a pair that `unlink` took apart here, when it was one person after all. With
 
    The other reasons are `confirmed_same_person` and `other`; the decision record holds the words.
 3. The same with `--apply`. It must say `linked`. The reason is kept beside the decision record in `missed_matches.sqlite3` (table `relink_reasons`, never changed or deleted).
-4. The next run of this tool looks at the held order again (`claim_pair_unlinked` goes back to `ready`) and decides it like any other; the time of the new link decides whether the order counts ("Whose order counts", section 1).
+4. The next run of this tool looks at the held order again (`claim_pair_unlinked` goes back to `ready`) and decides it like any other. An order held this way is of a customer with the sign-up mark, so the time of the **sign-up** decides whether it counts, not the time of the new link: linked again days later, it is still upgraded ("Whose order counts", section 1).
 
 - **`link_pair_undo_first`:** the sync still has its own old link of this pair, which does not count any more. Undo it first (`link-pair --undo`), then link the pair again.
 - **To take it back:** `link-pair --undo` with the same two refs. A customer is linked again at most once this way after an undo in the sync.
@@ -263,8 +266,8 @@ Before the online discounts start and before the email step (section 11) is swit
 | Step | What | Read back | Undo |
 |---|---|---|---|
 | 1 | n8n, server PC, **first**: dated backup of the live `Member Sync - Error Alert`, then import the updated `member_sync_error_alert.workflow.json` over it. An older one refuses the new notice | The live Code node lists `linked_member_deleted`; path, sub-workflow ID and active state as before | Re-import the backup, only before step 2 or while no `linked_member_deleted` line is open |
-| 2 | One new pinned clone at the chosen commit, then each of the five tasks re-pointed and switched on again, one at a time ([pinned clones](vm_pinned_clones_runbook.md)); the sync's error alert runs from the same clone. Write down today's clones first | Each task's next run ends with no new refusal. The member core: `rule_fingerprint` as before, `stop_file_present` true, `writes` the same. The tags: an `observe` first; read every `would_untag` before its next `apply` | Re-point the tasks back with the lines the re-point printed |
-| 3 | The next morning: read the sync's first run after 05:00 | `match_everybody_done`. A member that is linked and was deleted is counted as `linked_member_deleted` and named in one email; more than 20 is the alert `match_everybody_too_many_members_gone` and none is named | None needed: it writes nothing in AutoCount or Shopify and changes no link |
+| 2 | One new pinned clone at the chosen commit, then each of the five tasks re-pointed and switched on again, one at a time ([pinned clones](vm_pinned_clones_runbook.md)); the sync's error alert runs from the same clone. Write down today's clones first | Each task's next run ends with no new refusal. The member core: `rule_fingerprint` as before, `stop_file_present` true, `writes` the same. The tags: an `observe` first; read every `would_untag` before its next `apply`. A customer whom staff unlinked earlier, while the sync still links the pair, shows there now: both tags come off, within the caps per run | Re-point the tasks back with the lines the re-point printed |
+| 3 | The next morning: read the sync's first run after 05:00 | `match_everybody_done`. A member that is linked and was deleted is counted as `linked_member_deleted` and named in one email, after AutoCount was asked for its number; more than 20 is the alert `match_everybody_too_many_members_gone` and none is named | None needed: it writes nothing in AutoCount or Shopify and changes no link |
 | 4 | Only when a pair was taken apart by mistake: "Link a pair again", section 4 | As there | `link-pair --undo` |
 
 **Going back after step 4:** a version from before this one holds the order of such a pair again (`claim_pair_unlinked`) and upgrades nobody for it. Nothing in the files has to be put back.

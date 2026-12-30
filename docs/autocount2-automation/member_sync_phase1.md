@@ -1334,6 +1334,11 @@ discount, no upgrade. The look names it, as
 - **Which:** every link in use of either ledger whose customer is still online
   and whose member is not in the full AutoCount list. An inactive record is
   there, so it is not named. A pair that somebody took apart is not named.
+- **Asked again first:** the look asks AutoCount for those member numbers, all
+  in one read. A member that answers is there and is not named (the count
+  `linked_member_not_in_list`). When that read fails, nobody is named and the
+  look is not complete (`match_everybody_not_complete`): the next run tries
+  again.
 - **Once:** one email, with the last 3 digits of the member number and of the
   online customer. It goes out with the first run that can send it and is not on the
   Monday list. `missed-matches` lists it until it closes.
@@ -1353,8 +1358,10 @@ What to do (Claude, on the AutoCount server, from the forwarded email):
 
 1. `links --last3 <member's last 3>` gives the refs of the old link. Ask staff
    which record was kept for this person.
-2. Undo the old link (`link-pair --undo`, dry run first). When it is a claim
-   link of the member core, `unlink` it there instead.
+2. Take the old link away wherever it is, dry run first: `link-pair --undo`
+   for the sync's link, `unlink` in the member core for a claim link. When
+   both hold the pair, do both, or step 3 is refused
+   (`link_pair_claim_linked`, or `link_pair_customer_linked`).
 3. `match-look --last3 <kept record's last 3>` gives its ref. Link the customer
    to it: `link-pair --owner-word INT-AUT268-...`, dry run first.
 4. No record was kept: `dismiss-missed-match --customer-ref c-...` with the
