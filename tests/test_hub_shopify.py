@@ -23,7 +23,7 @@ DRIVER = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
 const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HB = hub('hub_brands'), HF = hub('hub_figures'), OS = hub('hub_orders'), HS = hub('hub_shopify');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), day = HM.dayNum;
-const ui = { esc, charts: require(process.argv[1] + '/shared/xb_charts.js'), styles: () => [], words: { whole: '', alone: () => '' }, tbar: (t, r) => '<h3>' + t + '</h3>' + (r || ''), moreBtn: () => '', moreCls: () => '', shortCls: () => '', allBtn: () => '', isAll: () => true, cls: (v) => (v < 0 ? ' neg' : ''), arrow: String, seg: () => '', guide: () => '' };
+const ui = { esc, charts: require(process.argv[1] + '/shared/xb_charts.js'), styles: () => [], grids: () => '', words: { whole: '', alone: () => '' }, tbar: (t, r) => '<h3>' + t + '</h3>' + (r || ''), moreBtn: () => '', moreCls: () => '', shortCls: () => '', allBtn: () => '', isAll: () => true, cls: (v) => (v < 0 ? ' neg' : ''), arrow: String, seg: () => '', guide: () => '' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), full = HM.parseItemDays(job.days), cut = FD.cut(job.feed, job.days), given = JSON.stringify(cut);
   const read = job.net ? HN.items(job.net, HN.parse(job.net)) : { block: null, why: 'missing', detail: '' }, docs = job.docs ? OS.read(job.docs, job.days, full) : null;
@@ -45,7 +45,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         case 'table': return HM.channelGroupTable(f.model, c.month).rows;
         case 'top': { const p = c.from ? span(c) : month(c.month); return TS.buildView(f.ts, null, Object.assign(p, { channels: c.channels || ['shopify'], groupBy: 'category', query: '' })); }
         case 'view': return view(c);
-        case 'html': return HB.html(view(c), { tab: c.tab || 'items', open: c.open }, ui);
+        case 'html': return HB.html(view(c), { tab: c.tab || 'items', open: c.open }, Object.assign({}, ui, { charts: Object.assign({}, ui.charts, { view: () => 'table', away: () => '' }) }));
         case 'file': { const v = view(c); return v.file('items', {}); }
         case 'snapshot': { const v = view(c); return HB.snapshot(v, HB.itemRows(v, {}), 50); }
         case 'find': return find(c.query).map((x) => x.at === undefined ? 'feed' : [f.rows.docs.orders[+String(x.at).slice(1)].number, x.month]);

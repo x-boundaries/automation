@@ -24,7 +24,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 HUB = ROOT / "dashboards" / "hub"
 DRIVER = r"""
 const [,, ...m] = process.argv; const HM = require(process.argv[1]), B = require(process.argv[2]), at = (n) => require(process.argv[2].replace('hub_brands', n)), N = at('hub_notes'), M = at('hub_marketplace'), W = at('hub_words'), TS = at('../sales_margin_desk/top_sellers');
-const ui = { charts: at('../shared/xb_charts'), styles: TS.styles, words: TS.WORDS, esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), tbar: (t, r) => '<h3>' + t + '</h3>' + r, moreBtn: (k) => '<button data-more="' + k + '">',
+// The list of items as its table, where a row opens; the brands and Top sellers as their chart until a row is open. chart: true asks for the chart.
+const asTable = (c, sel) => !c.chart && (c.fn === 'topHtml' ? !!Object.keys(sel.openP || {}).length || !!Object.keys(sel.open || {}).length : sel.tab !== 'brands'), show = (ui, table) => !table ? ui : Object.assign({}, ui, { charts: Object.assign({}, ui.charts, { view: (id) => id === 'itemSteps' ? ui.charts.view(id) : 'table', away: (id) => id === 'itemSteps' ? ui.charts.away(id) : '' }) });
+const ui = { charts: at('../shared/xb_charts'), styles: TS.styles, grids: TS.grids, words: TS.WORDS, esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), tbar: (t, r) => '<h3>' + t + '</h3>' + r, moreBtn: (k) => '<button data-more="' + k + '">',
   moreCls: () => '', shortCls: () => '', isAll: () => false, guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), allBtn: () => '<button data-showall>', cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   // No SiteGiant figures here: the views as they are with a weekly file from before that key.
@@ -35,7 +37,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
       if (c.fn === 'channels') return B.channels(model, job.feed.platforms);
       if (c.fn === 'tiles') return HM.homeTiles(model, HM.parseMarginFeed(job.feed), { month: c.month, channels: c.channels || [] }).tiles[0];
       const v = B.view({ model, rows, shared, catalogue: cat, raw: job.feed, month: c.month, channel: c.channel, compare: c.compare !== false });
-      if (c.fn === 'html') return B.html(v, c.sel || {}, ui);
+      if (c.fn === 'html') return B.html(v, c.sel || {}, show(ui, asTable(c, c.sel || {})));
       if (c.fn === 'items') return B.itemRows(v, c.sel);
       if (c.fn === 'snapshot') return B.snapshot(v, B.itemRows(v, {}), c.cap || 50);
       return Object.assign({ notes: B.notes(v), names: B.brandNames(v) }, v);
@@ -267,6 +269,8 @@ class RealBuilder(unittest.TestCase):
 ITEM_DRIVER = r"""
 const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require(D + '/hub/hub_brands.js'), M = require(D + '/hub/hub_marketplace.js'), OS = require(D + '/hub/hub_orders.js'), N = require(D + '/hub/hub_notes.js'), W = require(D + '/hub/hub_words.js'), TS = require(D + '/sales_margin_desk/top_sellers.js'), XC = require(D + '/shared/xb_charts.js');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// The list of items as its table, where a row opens; the brands and Top sellers as their chart until a row is open. chart: true asks for the chart.
+const asTable = (c, sel) => !c.chart && (c.fn === 'topHtml' ? !!Object.keys(sel.openP || {}).length || !!Object.keys(sel.open || {}).length : sel.tab !== 'brands'), show = (ui, table) => !table ? ui : Object.assign({}, ui, { charts: Object.assign({}, ui.charts, { view: (id) => id === 'itemSteps' ? ui.charts.view(id) : 'table', away: (id) => id === 'itemSteps' ? ui.charts.away(id) : '' }) });
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
   const read = job.net === 'missing' || job.net === 'failed' ? { block: null, why: job.net } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
@@ -274,7 +278,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   // The nightly file of the other channels' orders comes in after the page has opened. full = the item file before the unfinished day was cut off.
   const full = job.full || job.days;
   if (job.docs) HB.join(rows, job.docs.why ? job.docs : OS.read(job.docs, full, HM.parseItemDays(full)));
-  const ui = { esc, charts: XC, styles: TS.styles, words: TS.WORDS, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
+  const ui = { esc, charts: XC, styles: TS.styles, grids: TS.grids, words: TS.WORDS, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
   const top = (c) => TS.buildView(ts, ix, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: c.query || '' });
   const inTop = (v) => ({ from: v.from, to: v.to, picked: !!v.query, keep: (r) => v.channels.indexOf(r.channel) >= 0 });
@@ -288,11 +292,11 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'find') return HB.findOrders(rows, sh, OS.find(job.feed, c.query), c.query).map((x) => x.at === undefined ? ['AutoCount', x.order.mp_order_id, x.month] : typeof x.at === 'string' ? ['Other', rows.docs.orders[+x.at.slice(1)].number, x.month] : ['SiteGiant', sh.orders[x.at].number, x.month]);
     if (c.fn === 'top') return top(c);
     if (c.fn === 'topSnap') return TS.chatSnapshot(top(c), ts, {});
-    if (c.fn === 'topHtml') { const v = top(c); return TS.html(v, Object.assign({ groupBy: 'category', sort: 'units', dir: -1, open: {}, openP: {}, channels: 'All' }, c.sel), Object.assign({}, ui, { under: () => HB.under(HB.facts(rows, sh, inTop(v)), ui), panel: (p) => HB.panel(rows, sh, Object.assign(inTop(v), { codes: p.skus.map((x) => x.code), id: 'top|' + p.key, order: c.order, channels: HB.channels(model, job.feed.platforms) }), ui) })); }
+    if (c.fn === 'topHtml') { const v = top(c), of = show(ui, asTable(c, c.sel || {})); return TS.html(v, Object.assign({ groupBy: 'category', sort: 'units', dir: -1, open: {}, openP: {}, channels: 'All' }, c.sel), Object.assign({}, of, { under: () => HB.under(HB.facts(rows, sh, inTop(v)), ui), panel: (p) => HB.panel(rows, sh, Object.assign(inTop(v), { codes: p.skus.map((x) => x.code), id: 'top|' + p.key, order: c.order, channels: HB.channels(model, job.feed.platforms) }), ui) })); }
     if (c.fn === 'topFile') { const v = top(c); return HB.fileParts(rows, sh, Object.assign(inTop(v), { codes: v.groups.flatMap((g) => g.products.flatMap((p) => p.skus.map((x) => x.code))) })); }
     if (c.fn === 'guide') return N.guide(W.GUIDES.itemMargin, 'itemGuide');
     const v = HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: c.month, channel: c.channel, compare: true });
-    if (c.fn === 'html') return HB.html(v, c.sel || {}, ui);
+    if (c.fn === 'html') return HB.html(v, c.sel || {}, show(ui, asTable(c, c.sel || {})));
     if (c.fn === 'products') return HB.productRows(v, c.sel || {});
     if (c.fn === 'productSnap') return HB.snapshot(v, HB.productRows(v, {}), 60);
     if (c.fn === 'file') return v.file(c.table, c.sel || {});
