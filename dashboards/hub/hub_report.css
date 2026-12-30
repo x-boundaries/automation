@@ -17,13 +17,15 @@
 .rs-box.end .xbc-key { outline: 1px solid var(--on-navy-muted); } .rs-box.open { background: var(--warn-soft); border-color: var(--warn); }
 /* In the order of the sum; where there are two columns, the many fees have the second one. */
 .rs-lines { display: grid; grid-template: auto 1fr / repeat(2, minmax(0, 1fr)); gap: 18px 28px; align-items: start; } .rs-lines > div { min-width: 0; } .rs-lines > :nth-child(2) { grid-area: 1 / 2 / 3; }
-.rs-lines table.report tr:not(.total) > td.n:last-child { font-weight: 600; }
+.rs-lines table.report tr:not(.total) > :is(td:first-child, td.n:last-child) { font-weight: 600; }
+/* A part without a figure yet has the band of a table's heading (xb_headings.css), and its words under it. */
+.rs-lines .rs-band { padding: 7px 10px 7px 8px; background: var(--accent-soft); border-left: 4px solid var(--accent); border-bottom: 2px solid var(--accent); } .rs-lines .rs-band + p { margin: 0; padding: 8px 10px 0 12px; font-size: .88rem; color: var(--muted); }
 .rtable { gap: 0; } .rtable h3 { font-size: 1.15rem; } .report-body > .rtable + .rtable { margin-top: 6px; }
 /* The plain line of a cost, and its bar beside the largest one of the fees and the marketing costs. */
 table.report .says { display: block; margin-top: 2px; color: var(--muted); font-size: .82rem; line-height: 1.35; font-weight: 400; white-space: normal; overflow-wrap: break-word; }
 .fee-bar { display: block; height: 6px; margin-top: 5px; } .fee-bar i { display: block; height: 100%; min-width: 2px; background: var(--xbc-fees); border-radius: 0 3px 3px 0; } .fee-bar.spend i { background: var(--xbc-spend); } .fee-bar.back i { background: var(--ok); }
 /* Month by month: what is left and the marketing costs in one bar, each cost by its name. */
-.rs-months { list-style: none; margin: 0; padding: 0; } .rs-months > li { display: grid; grid-template-columns: 8.4rem minmax(0, 1fr) 9.5rem; gap: 2px 14px; align-items: center; padding: 9px 10px; border-top: 1px solid var(--line); font-size: .88rem; }
+.rs-months { list-style: none; margin: 0; padding: 0; } .rs-months > li { display: grid; grid-template-columns: 8.4rem minmax(0, 1fr) 12rem; gap: 2px 14px; align-items: center; padding: 9px 10px; border-top: 1px solid var(--line); font-size: .88rem; }
 .rs-months > li[aria-current] { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); } .rs-bar { display: flex; gap: 2px; height: 20px; } .rs-bar i { min-width: 2px; }
 .rs-n { text-align: right; font-variant-numeric: tabular-nums; } .rs-n b { display: block; font-size: 1.05rem; } .rs-n b.neg { color: var(--crit); } .rs-parts { grid-column: 2 / -1; margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; } .rs-parts b { color: var(--ink); font-weight: 600; }
 @media (max-width: 860px) { .rs-lines { grid-template: none / minmax(0, 1fr); } .rs-lines > :nth-child(2) { grid-area: auto; } .rs-sum { grid-template-columns: minmax(0, 1fr); } .rs-sign { line-height: 1.1; } }

@@ -344,6 +344,37 @@ class SizesOnAPhone(unittest.TestCase):
                     self.assertEqual(r["names"], ["row"])
 
 
+PARTS = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --accent: #0f1e3d; --ink: #111; --muted: #555; --line: #ddd; --surface: #fff; } * { box-sizing: border-box; } body { margin: 0; font: 16px/1.5 Verdana, sans-serif; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
+  const C = window.XBCharts, view = document.getElementById("view"), out = window.__xbt_result = [], bars = [["Shopee and Lazada fees", 16], ["Fees", 17], ["Marketing", 14], ["Left before marketing", 28], ["Left", 3]];
+  for (const [name, share] of bars) for (const px of [280, 300, 375, 459, 560, 639, 640, 676, 1166]) {
+    view.innerHTML = '<div style="width:' + px + 'px">' + C.split({ items: [{ name: "Cost", v: 100 - share, c: "cost", text: "S$18,956.66" }, { name, v: share, c: "fees", text: name === "Fees" ? "S$3,528.17" : share + ".0" }] }) + "</div>";
+    const span = [...view.querySelectorAll(".xbc-parts span")], on = getComputedStyle(span[0]).display !== "none", under = getComputedStyle(view.querySelector(".xbc-legend"));
+    // A range ends where the words end, also when the part cuts them.
+    const cut = on && span.some((s) => { const r = document.createRange(), part = s.parentNode.getBoundingClientRect(); return [s.firstChild, s.querySelector("b").firstChild].some((n) => { r.selectNodeContents(n); return r.getBoundingClientRect().right > part.right; }); });
+    out.push({ name, share, px, on, cut, under: under.position !== "absolute", slant: getComputedStyle(span[0]).fontStyle }); }
+  window.__xbt_done = true; })();
+</script>"""
+
+
+class PartsOfASum(unittest.TestCase):
+    """#292 row 254: the words stand in the bar only where all of them fit, and once: in it or under it."""
+
+    def test_no_word_is_cut_and_none_is_missing(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            page = PARTS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8"))
+            got = run_chrome(page, tmp, [("parts", 1280, 700)], "parts")[0]["result"]
+        self.assertEqual(len(got), 45)
+        for r in got:
+            self.assertFalse(r["cut"], r)
+            self.assertEqual(r["under"], not r["on"], r)
+            self.assertEqual(r["slant"], "normal")
+        self.assertTrue(all(r["on"] for r in got if r["px"] == 1166 and r["share"] > 13 and len(r["name"]) < 22), "a wide bar has its words in it, as drawn")
+        self.assertTrue(next(r for r in got if (r["name"], r["px"]) == ("Fees", 676))["on"])
+        self.assertFalse(any(r["on"] for r in got if r["share"] == 3), "3 percent has no room for words")
+
+
 class Files(unittest.TestCase):
     def test_colours_stand_only_in_the_list_on_top_and_both_modes_have_all_of_them(self):
         text = re.sub(r"/\*.*?\*/", "", CSS.read_text(encoding="utf-8"), flags=re.S)
@@ -359,7 +390,7 @@ class Files(unittest.TestCase):
 
     def test_the_part_is_small_and_asks_for_nothing_from_outside(self):
         text = JS.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
-        self.assertLess(len(text.encode("utf-8")), 58000)
+        self.assertLess(len(text.encode("utf-8")), 59000)
         self.assertEqual(re.findall(r"https?:|fetch\(|XMLHttpRequest|@import|url\(", text), [])
 
 

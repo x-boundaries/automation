@@ -76,7 +76,7 @@ class ConsignmentFile(unittest.TestCase):
 class ChannelRows(unittest.TestCase):
     def test_one_short_row_for_each_channel_that_sold(self):
         row = lambda key, sales, share, change: {"key": key, "now": None, "totals": {"sales": sales}, "share": share, "change": change}  # noqa: E731
-        got = node("rows", table={"rows": [row("esales", 1234550, .755, .101), row("mg", 400000, .245, None), row("jbm", 0, 0, -1), row("other", -5000, -.003, -.5)], "total": row("all", 1629550, 1, .05)})
+        got = node("rows", table={"rows": [row("other", -5000, -.003, -.5), row("mg", 400000, .245, None), row("jbm", 0, 0, -1), row("esales", 1234550, .755, .101)], "total": row("all", 1629550, 1, .05)})
         cells = [re.sub(r"<[^>]+>", "|", r).strip("|") for r in re.findall(r"<tr[^>]*>(.*?)</tr>", got.split("<tbody>")[1])]
         self.assertEqual([re.sub(r"\|+", "|", c) for c in cells], ["Name of esales|S$12,346|75.5%|up 10.1", "Name of mg|S$4,000|24.5%", "Name of other|-S$50|-0.3%|down 50.0", "All channels|S$16,296|100.0%|up 5.0"])
         self.assertNotIn("calm-mix-bar", got)

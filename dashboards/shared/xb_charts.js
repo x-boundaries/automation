@@ -31,7 +31,7 @@
  *   sides(root, id, side(list), draw)       takes the presses of a beside() part, and of its Chart / Table buttons. An id can have the name of its list after a colon ("lines:brands"): side(list) gets it.
  *   bring(root, id)                         scrolls to the open line of it and gives it the focus.
  *   fold(id, side, key, text, html())       a part of the panel that a press opens and shuts.
- * split({ items: [{ name, v, c, text }], over })   one amount and where it goes: a bar in parts, each with its name and text in it, or under the bar where the smallest has no room. A part without c is not
+ * split({ items: [{ name, short, v, c, text }], over })   one amount and where it goes: a bar in parts, each with its name (short: a shorter one) and text in it, or under the bar where one has no room. A part without c is not
  *                                           known: a dashed box. A loss (loss: true) is no part: only its words. over: { at, text }: the amount itself, marked when the parts are more.
  * sizes({ caption, cols, rows: [{ name, cells: [{ v, left } or null] }] })   a grid: v large, left small under it, red with its words when none is left. Its heading stands in the first column, in the line of the sizes.
  * legend([{ text, c, look }])               look: "part", "none", "line" or "pace"; without it a full box.
@@ -54,7 +54,7 @@
   "use strict";
   var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old", "one", "soft", "cost", "fees", "spend", "left"];     // the names in xb_charts.css
   var KEEP = "xb-charts-view-v1", APART = 0.16, EVERY = [1, 2, 4, 12], STEPS = [1, 2, 2.5, 5, 10];
-  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", FIRST = 5, NONE_LEFT = "none left", NARROW = "(max-width: 820px)", ROOMY = [["w", 560, 76], ["n", 300, 62]], views = null, tip = null, held = null;
+  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", FIRST = 5, NONE_LEFT = "none left", NARROW = "(max-width: 820px)", ROOMY = [["w", 640, 15.2, 16], ["n", 300, 14, 12]], views = null, tip = null, held = null;
 
   var SAFE = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return SAFE[c]; }); }
@@ -234,15 +234,18 @@
     var on = !!(side.more && side.more[key]);
     return '<div class="xbc-fold">' + doing(id, key, text, ' aria-expanded="' + on + '"') + (on ? '<div class="xbc-more">' + html() + "</div>" : "") + "</div>";
   }
-  // Room for the words in the smallest part of a bar of this width: "w" in a wide box, "n" also in a narrow one (xb_charts.css).
+  // Room for the words of every part in a bar of this width, each class with its width, letter size and padding as in xb_charts.css. Rather too wide than cut.
   function roomy(items, most) {
-    var least = Math.min.apply(null, items.map(function (it) { return it.v / most; }));
-    return ROOMY.filter(function (r) { return least * r[1] >= r[2]; }).map(function (r) { return " " + r[0]; }).join("");
+    var ems = function (text) { return String(text).replace(/[ .,'il]/g, "").length * .62 + (String(text).match(/[ .,'il]/g) || []).length * .3; };
+    return ROOMY.filter(function (r) {
+      return items.every(function (it) { return it.v / most * r[1] - 2 >= Math.max(ems(shortOf(it)) * .87, ems(it.text)) * r[2] + r[3]; });
+    }).map(function (r) { return " " + r[0]; }).join("");
   }
+  function shortOf(it) { return it.short || it.name; }
   function split(p) {
     var sum = p.items.reduce(function (n, it) { return n + Math.max(0, number(it.v)); }, 0), most = Math.max(sum, p.over ? number(p.over.at) : 0);
     var bars = p.items.filter(function (it) { return it.v > 0; });
-    return '<div class="xbc-split' + (sum && bars.length === p.items.length && !p.over ? roomy(bars, most) : "") + '">' + (sum ? '<div class="xbc-parts" aria-hidden="true">' + bars.map(function (it) { return '<i class="' + (it.c ? "xbc-bar" + (it.c === "cost" ? " ink" : "") : "xbc-none") + '" style="width:' + pct(it.v / most) + (it.c ? ";" + colour(it.c) : "") + '"><span>' + esc(it.name) + "<b>" + esc(it.text) + "</b></span></i>"; }).join("") +
+    return '<div class="xbc-split' + (sum && bars.length === p.items.length && !p.over ? roomy(bars, most) : "") + '">' + (sum ? '<div class="xbc-parts" aria-hidden="true">' + bars.map(function (it) { return '<i class="' + (it.c ? "xbc-bar" + (it.c === "cost" ? " ink" : "") : "xbc-none") + '" style="width:' + pct(it.v / most) + (it.c ? ";" + colour(it.c) : "") + '"><span>' + esc(shortOf(it)) + "<b>" + esc(it.text) + "</b></span></i>"; }).join("") +
       (p.over ? '<i class="xbc-mark" style="left:' + pct(p.over.at / most) + '"></i>' : "") + "</div>" : "") + '<div class="xbc-legend">' + p.items.map(function (it) { return it.loss ? '<span class="bad">' + esc(it.name) + " <b>" + esc(it.text) + "</b></span>" : '<span><i class="xbc-key ' + (it.c ? "" : "none") + '"' + (it.c ? ' style="' + colour(it.c) + '"' : "") + "></i>" + esc(it.name) + " <b>" + esc(it.text) + "</b></span>"; }).join("") +
       (p.over ? '<span><i class="xbc-key line"></i>' + esc(p.over.text) + "</span>" : "") + "</div></div>";
   }

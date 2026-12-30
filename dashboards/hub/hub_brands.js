@@ -539,7 +539,7 @@
   // What one amount goes to: cost, fees, and what is left of it. A loss has no part of its own: the mark says where the net sale ends.
   function goes(t, ui) {
     var fees = -(t.fees || 0), left = t.net - t.cost - fees, share = t.fees === null ? t.margin : t.marginAfterFees, says = t.net > 0 ? "" : cameBack(t) ? "No sales are left after returns." : "All of it was given away.";
-    var none = { name: "Shopee and Lazada fees", v: 0, text: "none here" }, fee = t.fees === null ? none : { name: "Shopee and Lazada fees", v: fees, c: "fees", text: s(fees) };
+    var none = { name: "Shopee and Lazada fees", v: 0, text: "none here" }, fee = t.fees === null ? none : { name: "Shopee and Lazada fees", short: "Fees", v: fees, c: "fees", text: s(fees) };
     var parts = t.without ? [fee, { name: "Cost and what is left", v: Math.max(0, t.net - fees), text: "not known: no cost in AutoCount" }]
       : [{ name: "Cost", v: t.cost, c: "cost", text: s(t.cost) }, fee, left < 0 ? { name: "Loss", v: 0, loss: true, text: s(left) + (share === null ? "" : ", " + pct(share)) } : { name: "Left", v: left, c: "left", text: s(left) + (share === null ? "" : ", " + pct(share)) }];
     if (says) parts.forEach(function (p) { p.v = 0; });

@@ -98,7 +98,7 @@
     // most: the largest cost of the report, for the bars of the lines behind the sum.
     function tableHtml(t, most) {
       var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (row) { return HM.isFigure(row.cells[j - 1]); }); }), last = t.columns.length - 1;
-      var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3>' + esc(t.title) + "</h3>";
+      var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3' + (most !== undefined && !t.rows.length ? ' class="rs-band"' : "") + ">" + esc(t.title) + "</h3>";
       if (t.note) out += '<p class="note">' + esc(t.note) + "</p>";
       if (t.text) out += "<p>" + esc(t.text) + "</p>";
       if (t.rows.length) {

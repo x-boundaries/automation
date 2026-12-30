@@ -161,6 +161,9 @@ table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-stro
 /* The names under the band's edge keep clear of it, and the rows line up with them, also in the narrow tables of a phone. */
 #view .scroll > table:not(.pin2) > thead > tr > :first-child, #view .scroll > table:not(.pin2, .in) > tbody > tr:not(.opened, .prod, .sku, .pstep, .sub) > :first-child { padding-left: 10px; }
 
+/* On a phone the way to the report has a line of its own, so its height does not push the sentence apart. */
+@media (max-width: 640px) { [data-endline] button { display: block; } }
+
 /* Where the round button has no room beside the page's column (a phone, a tablet, a small laptop), Ask Claude is a narrow tab
  * at the screen's edge, beside the figures and never over them. */
 @media (max-width: 1400px) {

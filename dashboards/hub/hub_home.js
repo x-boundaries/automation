@@ -11,7 +11,7 @@
  *   consignmentAt(c)        -> that time for the consignment files. c = { list: XBHubConsignment.months(), read: { month key: { model } or
  *                              { code } }, asOf: the time of the night's list }, or empty while they load. A night that failed, a final
  *                              month without its file and a month file that could not be read all count as not read.
- *   channelRows(table, name, ui) -> "Where sales came from", one short row per channel, from HM.channelGroupTable
+ *   channelRows(table, name, ui) -> "Where sales came from", one short row per channel, the most sales first, from HM.channelGroupTable
  *   topSellers(view, index, purchasing) -> the best sellers of a Top sellers view with their stock, as Home counts them
  *   topSellersHtml(list, sel, ui) -> the Top 20 way to look at Top sellers: those that need a look first
  *   FEES                    -> which fees "Margin after fees" has, for its card and for its explanation
@@ -41,7 +41,7 @@
 
   // Where sales came from: a line for each channel with its bar, and the sum of them all. ui: { esc, arrow, parts(key, cents): what a channel's bar is made of, [{ v, c }] }
   function channelRows(table, name, ui) {
-    var esc = ui.esc, rows = table.rows.filter(function (r) { return r.share !== null && r.totals.sales !== 0; }), most = Math.max.apply(null, rows.map(function (r) { return r.totals.sales; }));
+    var esc = ui.esc, rows = table.rows.filter(function (r) { return r.share !== null && r.totals.sales !== 0; }).sort(function (a, b) { return b.totals.sales - a.totals.sales; }), most = Math.max.apply(null, rows.map(function (r) { return r.totals.sales; }));
     if (!rows.length) return "";
     var cells = function (r) { return '<td class="n">' + esc(HM.wholeDollars(r.totals.sales)) + '</td><td class="n">' + esc(r.share === null ? "n/a" : HM.formatPct(r.share, 1)) + '</td><td class="n">' + (r.change === null ? "" : ui.arrow(r.change)) + "</td></tr>"; };
     var bar = function (r) { return '<span class="from-bar" aria-hidden="true">' + ui.parts(r.key, r.totals.sales).filter(function (p) { return p.v > 0; }).map(function (p) { return '<i class="xbc-bar" style="width:' + (p.v / most * 100).toFixed(2) + "%;--c:var(--xbc-" + p.c + ')"></i>'; }).join("") + "</span>"; };
