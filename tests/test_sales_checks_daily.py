@@ -779,14 +779,14 @@ class ReadingTest(ChecksCase):
     def test_an_action_the_job_does_not_know(self):
         self.assert_stays("shopify_unknown_line", lambda: self.shop.event("#9001", "2026-12-20", product("SKU-A", 1, 100, "UNKNOWN")))
 
-    CHANGED = "2026-09-11T03:00:00Z"  # somebody changed an old order, and nothing was sold or refunded on it
+    CHANGED = "2026-10-05T03:00:00Z"  # somebody changed an old order, and nothing was sold or refunded on it
 
     def left_out(self):
         return self.list()["counts"]["left_out_before_first_day"]
 
     def test_a_tip_counts_as_nothing(self):
         """On an old order, on the first day that is compared, and when it is paid back."""
-        self.shop.order("#8001", "2021-12-03", product("SKU-A", 1, 10000), sale("TIP", "ORDER", 205, gst=False), changed=self.CHANGED)
+        self.shop.order("#8001", "2022-03-08", product("SKU-A", 1, 10000), sale("TIP", "ORDER", 400, gst=False), changed=self.CHANGED)
         self.sold("#9403", str(FIRST_DAY), ("SKU-A", 1, 10000, 4000))
         self.shop.event("#9403", str(FIRST_DAY), sale("TIP", "ORDER", 300, gst=False))
         self.shop.event("#9403", "2026-12-20", sale("TIP", "RETURN", -300, gst=False))
@@ -797,11 +797,11 @@ class ReadingTest(ChecksCase):
 
     def test_an_unknown_line_from_before_autocounts_first_day_is_left_out_and_said(self):
         """A refund of today on such an order still counts. An order with more lines than a page has is read twice and its line counted once."""
-        self.shop.order("#8001", "2021-12-03", product("SKU-A", 1, 10000), sale("DUTY", "ORDER", 700), changed=self.CHANGED)
-        self.shop.order("#8002", "2021-12-04", *(product(f"SKU-{n}", 1, 1000) for n in range(checks.LINES_ON_A_PAGE)), sale("DUTY", "ORDER", 800),
+        self.shop.order("#8001", "2022-03-08", product("SKU-A", 1, 10000), sale("DUTY", "ORDER", 700), changed=self.CHANGED)
+        self.shop.order("#8002", "2022-03-09", *(product(f"SKU-{n}", 1, 1000) for n in range(checks.LINES_ON_A_PAGE)), sale("DUTY", "ORDER", 800),
                         sale("NEW_KIND_2", "UNKNOWN", 900), changed=self.CHANGED)
         self.shop.event("#8002", "2026-12-20", product("SKU-1", -1, -1000, "RETURN"))
-        self.shop.order("#8003", "2021-12-05", sale("DUTY", "ORDER", 600), changed=self.CHANGED)
+        self.shop.order("#8003", "2022-03-10", sale("DUTY", "ORDER", 600), changed=self.CHANGED)
         self.assertEqual(self.lines(self.checked()["#8002"]), [("2026-12-20", "SKU-1", -1, -1000, None)])
         self.assertEqual(self.left_out(), {"DUTY": 3, "NEW_KIND_2": 1})
         said = "Left out from before 2026-08-01, of a type this job does not know: DUTY 3, NEW_KIND_2 1."
@@ -812,9 +812,9 @@ class ReadingTest(ChecksCase):
 
     def test_an_unknown_line_of_an_order_that_never_counts_is_not_said(self):
         """A test order, and one that the question for another order's number brought along."""
-        self.shop.order("#8001", "2021-12-03", sale("DUTY", "ORDER", 700), test=True, changed=self.CHANGED)
+        self.shop.order("#8001", "2022-03-08", sale("DUTY", "ORDER", 700), test=True, changed=self.CHANGED)
         self.sold("#9002", "2026-12-10", ("SKU-A", 1, 10000, 4000))
-        self.shop.order("#90022", "2021-12-03", sale("DUTY", "ORDER", 700))
+        self.shop.order("#90022", "2022-03-08", sale("DUTY", "ORDER", 700))
         self.shop.hidden = {"#9002"}
         self.assertEqual(self.checked(), {})
         self.assertEqual(self.left_out(), {})
@@ -835,7 +835,7 @@ class ReadingTest(ChecksCase):
         """An answer without a type is broken, and an unknown action on a known line can change on which item a refund stands."""
         for line in (sale(None, "ORDER", 700), sale("", "ORDER", 700), sale("a buyer", "ORDER", 700), product("SKU-A", 1, 100, "UNKNOWN"), sale("TIP", "UNKNOWN", 100)):
             self.shop.orders = self.shop.orders[:1]
-            self.shop.order("#8001", "2021-12-03", line, changed=self.CHANGED)
+            self.shop.order("#8001", "2022-03-08", line, changed=self.CHANGED)
             self.stops("shopify_unknown_line")
             self.assertNotIn("buyer", self.said)
 
