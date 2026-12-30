@@ -324,7 +324,7 @@
     var cut = first.indexOf("net_sales"), band = function (a, b) { return '<tr class="book"><td colspan="' + n + '">' + a + " <span>" + b + "</span></td></tr>"; };
     return ui.tbar("From payout to margin, " + v.label) + '<div class="scroll"><table id="netWay" class="pay" data-box="payGuide"><thead><tr><th data-nosort>Step</th>' + v.parts.map(function (p) { return '<th class="n" data-nosort>' + ui.esc(p.platform) + "</th>"; }).join("") + "</tr></thead><tbody>" +
       band("With GST", "as in SiteGiant's report, S$") + v.lines.slice(0, cut).map(function (l) { return draw(l); }).join("") + band("Without GST", "as on Home, S$") + v.lines.slice(cut).map(function (l) { return draw(l); }).join("") + "</tbody></table></div>" +
-      (v.margin.on && !v.noCost ? "" : '<p class="facts">' + ui.esc(v.margin.on ? noCost(v) : "The margin is not here: " + MARGIN_OFF[v.margin.why] + ".") + "</p>");
+      (v.margin.on && !v.noCost ? "" : '<p class="facts" data-keep>' + ui.esc(v.margin.on ? noCost(v) : "The margin is not here: " + MARGIN_OFF[v.margin.why] + ".") + "</p>");
   }
   // SiteGiant changes the order of Lazada's columns from month to month, so those stand A to Z; Shopee's stand as in the report.
   function columnsOf(p) {
@@ -366,7 +366,7 @@
   function html(v, sel, ui) {
     var none = !v.parts.length, says = notIn(v);
     if (none && !v.missing.length) return '<p class="empty">No marketplace net sales for ' + ui.esc(v.label) + " in this file. Pick another month.</p>";
-    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(gone(v)) + "</strong></p>" : "") + (none ? "" : '<p class="facts">' + ui.esc(monthSays(v)) + "</p>" + (sel.tab === "columns" ? columnsHtml : wayHtml)(v, sel, ui) + '<p class="facts"><strong>' + says[0] + "</strong> " + ui.esc(says[1]) + "</p>") + (elsewhere(v) ? '<p class="note">' + ui.esc(elsewhere(v)) + "</p>" : "") + (none ? "" : ui.guide());
+    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(gone(v)) + "</strong></p>" : "") + (none ? "" : '<p class="facts" data-keep>' + ui.esc(monthSays(v)) + "</p>" + (sel.tab === "columns" ? columnsHtml : wayHtml)(v, sel, ui) + '<p class="facts"><strong>' + says[0] + "</strong> " + ui.esc(says[1]) + "</p>") + (elsewhere(v) ? '<p class="note" data-keep>' + ui.esc(elsewhere(v)) + "</p>" : "") + (none ? "" : ui.guide());
   }
 
   // ---- The Excel file: every step open, every column, and every order with all its columns.

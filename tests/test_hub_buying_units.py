@@ -250,7 +250,7 @@ class WhoseUnits(unittest.TestCase):
     def shows(self, got, want):
         """A stand-in is in plain sight, once, on each page."""
         for page in ("speedPage", "sizesPage"):
-            self.assertEqual([html.unescape(x) for x in re.findall(r'<p class="facts" data-standin>(.*?)</p>', got[page])], [want] if want else [], page)
+            self.assertEqual([words(x) for x in re.findall(r"<div data-standin>(.*?)</div>", got[page])], [want] if want else [], page)
             self.assertEqual(words(got[page]).count(want) if want else 0, 1 if want else 0, page)
         self.assertEqual(want in got["said"]["notes"], bool(want))
 

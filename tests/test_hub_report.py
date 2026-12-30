@@ -733,9 +733,9 @@ class EmailTests(ReportCase):
         v = self.view()
         self.assertEqual([s["state"] for s in v["status"]], ["final", "provisional"])
         html = self.call(fn="email", view=v, opts={"heading": "x"})["html"]
-        self.assertEqual(re.findall(r">(FINAL|PROVISIONAL)</span>.*?(Shopee|Lazada)", html), [("FINAL", "Shopee"), ("PROVISIONAL", "Lazada")])
-        self.assertIn("Final: Shopee", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
-        self.assertIn("Provisional: Lazada", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
+        self.assertEqual(re.findall(r">(FINAL|PROVISIONAL|NOT IN YET)</span> (Shopee|Lazada|Marketing)", html), [("NOT IN YET", "Marketing"), ("FINAL", "Shopee"), ("PROVISIONAL", "Lazada")])
+        sub = self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"]
+        self.assertEqual([tuple(re.split(r"[:,] ?", s)[:2]) for s in sub[1:4]], [("Not in yet", "Marketing"), ("Final", "Shopee"), ("Provisional", "Lazada")])
 
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
@@ -774,11 +774,18 @@ class ExcelTests(ReportCase):
 
 
 class PdfTests(ReportCase):
+    """The page hands the PDF the report as it is laid out for a file, never the raw one."""
+
     def pdf(self, view, **opts):
         return self.call(fn="pdf", view=view, opts=opts)
 
+    def laid(self, change=lambda v: None):
+        v = self.view()
+        change(v)
+        return self.call(fn="layout", view=v, forFile=True)
+
     def test_text_and_rules_use_brand_colours_only(self):
-        pdf = self.pdf(self.view(), heading="x")["pdf"]
+        pdf = self.pdf(self.laid(), heading="x")["pdf"]
         used = set(re.findall(r"(\d*\.?\d+) (\d*\.?\d+) (\d*\.?\d+) (?:rg|RG)(?![A-Za-z])", pdf))
         self.assertTrue(used, "no colours found")
         for c in used:
@@ -787,7 +794,7 @@ class PdfTests(ReportCase):
                             "PDF colour %s is not a brand colour" % " ".join(c))
 
     def test_a_valid_file_with_every_figure_in_order(self):
-        v = self.view()
+        v = self.laid()
         out = self.pdf(v, heading="Current figures", made="Made 11 Dec 2026, 10:20 SGT from XB Performance Hub")
         pdf = out["pdf"]
         self.assertTrue(pdf.startswith("%PDF-1.4\n"))
@@ -814,22 +821,23 @@ class PdfTests(ReportCase):
         self.assertEqual(out["replaced"], 0)
 
     def test_numbers_line_up_on_the_right(self):
-        v = self.view()
+        v = self.laid()
         texts = pdf_texts(self.pdf(v)["pdf"])
-        summary = [t for t in v["tables"] if t["key"] == "summary"][0]
-        figs = set(c for r in summary["rows"] for c in r["cells"])
+        summary = v["tables"][0]
+        self.assertEqual(summary["key"], "summary")
+        figs = set(c for r in summary["rows"] for c in r["cells"] if c)
         names = [t[5] for t in texts]
-        a, b = names.index(summary["title"]), names.index("Marketing spend")
+        a, b = names.index(summary["title"]), names.index(v["tables"][1]["title"])
         drawn = [t for t in texts[a:b] if t[5] in figs]
-        self.assertEqual(len(drawn), 21)
+        self.assertEqual(len(drawn), sum(bool(c) for r in summary["rows"] for c in r["cells"]))
+        self.assertGreater(len(drawn), 20)
         widths = self.call(fn="widths", items=[{"text": t[5], "bold": t[1] == "F2", "size": t[2]} for t in drawn])
         rights = sorted(set(round(t[3] + w, 1) for t, w in zip(drawn, widths)))
-        self.assertEqual(len(rights), 3, "three right edges: Shopee, Lazada, Whole month (%s)" % rights)
+        self.assertEqual(len(rights), 3, "three right edges: Shopee, Lazada, Total (%s)" % rights)
 
     def test_a_long_report_runs_onto_more_pages_with_the_header_again(self):
-        v = self.view()
-        items = [t for t in v["tables"] if t["key"] == "items"][0]
-        items["rows"] = [{"id": "ZZ%03d" % i, "label": "ZZ%03d Fake item %d" % (i, i), "cells": [str(i), "1.00", "1.00%"], "total": False} for i in range(120)]
+        items = lambda v: [t for t in v["tables"] if t["key"] == "items"][0]  # noqa: E731
+        v = self.laid(lambda v: items(v).update(rows=[{"id": "ZZ%03d" % i, "label": "ZZ%03d Fake item %d" % (i, i), "cells": [str(i), "1.00", "1.00%"], "total": False} for i in range(120)]))
         out = self.pdf(v)
         self.assertGreaterEqual(out["pages"], 3)
         texts = pdf_texts(out["pdf"])
@@ -838,9 +846,7 @@ class PdfTests(ReportCase):
         self.assertTrue(all(t[4] >= 52 for t in texts if not t[5].startswith("Page ")), "nothing drawn in the bottom margin")
 
     def test_characters_outside_the_pdf_fonts_print_as_a_question_mark_and_say_so(self):
-        v = self.view()
-        [t for t in v["tables"] if t["key"] == "brands"][0]["rows"][0]["label"] = "ZZ 山 Alpha (Café)"
-        out = self.pdf(v)
+        out = self.pdf(self.laid(lambda v: [t for t in v["tables"] if t["key"] == "brands"][0]["rows"][0].update(label="ZZ 山 Alpha (Café)")))
         texts = [t[5] for t in pdf_texts(out["pdf"])]
         self.assertEqual(out["replaced"], 1)
         self.assertIn("ZZ ? Alpha (Café)", texts)

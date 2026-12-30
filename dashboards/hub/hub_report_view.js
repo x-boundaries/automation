@@ -115,17 +115,17 @@
     // ---- The sum (hub_report_sum.js): the end figure, S$100 of sales, the four boxes, the lines behind them, then the months.
     function whole(cells) { return cells[cells.length - 1]; }
     function topHtml(r, v) {
-      var o = v.sum, line = o.main.line, m = RS.status(o);
+      var o = v.sum, line = o.main.line, m = RS.state(o);
       return '<div class="rs-top"><div><h2>' + esc(v.title) + '</h2><p class="rs-big">' + esc(RS.money(whole(line.cells))) + " <span>" + esc(whole(line.pct) + " of S$" + whole(o.sales) + " sales") + '</span></p><div class="rs-state">' +
-        "<p>" + pill(m.final, m.final === null ? "Not in yet" : "Not final yet") + "<span>Marketing: " + esc(m.text) + (o.done ? "" : " The end figure stays open until then.") + "</span></p>" + statusHtml(r) +
+        "<p>" + pill(m.final, m.name) + "<span>" + esc(m.text) + "</span></p>" + statusHtml(r) + v.faults.map(function (t) { return '<p class="facts" data-keep>' + esc(t) + "</p>"; }).join("") +
         '<div class="rs-from"><span class="muted">' + esc(v.unit + ". " + heading(r)) + ".</span>" + versionsHtml(r) + "</div></div></div>" +
         '<div class="rs-each">' + o.names.slice(0, -1).map(function (n, i) { return "<div><span>" + esc(n) + "</span><b>" + esc(line.cells[i]) + "</b><span>" + esc(line.pct[i]) + "</span></div>"; }).join("") + "</div></div>";
     }
     function hundredHtml(o) {
       var parts = RS.hundred(o);
       if (parts.some(function (p) { return p.v === null; })) return "";
-      return '<div class="rs-hundred" role="group" aria-label="Of every S$100 sold: ' + parts.map(function (p) { return p.name + " " + p.v.toFixed(1); }).join(", ") + '"><h3>Where S$100 of sales goes</h3>' +
-        env.split({ items: parts.map(function (p) { return { v: p.v, c: p.key, name: p.name, text: p.v.toFixed(1), loss: p.v < 0 }; }) }) + "</div>";
+      return '<div class="rs-hundred" role="group" aria-label="Of every S$100 sold: ' + parts.map(function (p) { return p.name + " " + p.text; }).join(", ") + '"><h3>Where S$100 of sales goes</h3>' +
+        env.split({ items: parts.map(function (p) { return { v: p.v, c: p.key, name: p.name, text: p.text, loss: p.v < 0 }; }) }) + "</div>";
     }
     function boxesHtml(o) {
       var each = function (l) { return o.names.slice(0, -1).map(function (n, i) { return '<div class="rs-of"><span>' + shop(n) + "</span><b>" + esc(l.cells[i]) + "</b><em>" + esc(l.pct[i] === RS.NOT_IN ? "" : l.pct[i]) + "</em></div>"; }).join(""); };
@@ -151,12 +151,12 @@
       var most = Math.max.apply(null, [1].concat(list.map(function (m) { return RS.cents(whole(m.o.after.cells)); })));
       var bar = function (cls, c, cents) { return cents > 0 ? '<i class="xbc-bar' + cls + '" style="width:' + (cents / most * 100).toFixed(1) + "%;--c:var(--xbc-" + c + ')"></i>' : ""; };
       return "<h2>Month by month</h2>" + '<div class="xbc-legend"><span>' + key("left") + esc(RS.END) + "</span><span>" + key("spend") + "Marketing</span></div>" + '<ul class="rs-months">' + list.map(function (m) {
-        var o = m.o, rows = o.marketing ? o.marketing.rows : [], after = RS.cents(whole(o.after.cells)), end = RS.cents(whole(o.end.cells)), final = RS.status(o).final;
+        var o = m.o, rows = o.marketing ? o.marketing.rows : [], after = RS.cents(whole(o.after.cells)), end = RS.cents(whole(o.end.cells)), state = RS.state(o);
         var parts = !rows.length ? "" : '<p class="rs-parts">' + o.names.slice(0, -1).map(function (n, i) {
           var own = rows.filter(function (x) { return x.says && RS.cents(x.cells[i]) !== null; });
           return esc(n) + " marketing <b>" + esc(o.spend.cells[i]) + "</b>" + (own.length ? " (" + own.map(function (x) { return esc(x.label) + (own.length > 1 ? " " + esc(RS.turn(x.cells[i])) : ""); }).join(", ") + ")" : "");
         }).join(" \u00b7 ") + "</p>";
-        return "<li" + (m.month === month ? ' aria-current="true"' : "") + "><div><strong>" + esc(HM.monthLabel(m.month)) + "</strong>" + (rows.length ? "<br>" + pill(final, "Not final yet") : "") + "</div>" +
+        return "<li" + (m.month === month ? ' aria-current="true"' : "") + "><div><strong>" + esc(HM.monthLabel(m.month)) + "</strong>" + "<br>" + pill(state.final, state.name) + "</div>" +
           '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div>" +
           '<div class="rs-n">' + (o.done ? "<b" + (end < 0 ? ' class="neg"' : "") + ">" + esc(whole(o.end.cells)) + '</b><span class="muted">marketing ' + esc(whole(o.spend.cells)) + "</span>" : '<b>open</b><span class="muted">' + esc(whole(o.after.cells)) + " before marketing</span>") + "</div>" + parts + "</li>";
       }).join("") + "</ul>" + '<p class="facts">S$ without GST, Shopee and Lazada together. A striped bar is the profit before marketing: the costs of that month are not all in yet.</p>';
@@ -201,11 +201,11 @@
       return '<div class="banner" role="status">The latest figures of ' + esc(ms.map(HM.monthLabel).join(" and ")) + " could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: " +
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
-    /* html({ view, old (the version on screen, or null), list (versions()), days ("1 to 29 Dec" of a month that still runs), asOf, readOn (the day of SiteGiant's figures, or none), own (the platforms' own files that the month is from, or none), moved { platform: [ISO] }, ready, canRead,
+    /* html({ view, old (the version on screen, or null), list (versions()), days ("1 to 29 Dec" of a month that still runs), asOf, readOn (the day of SiteGiant's figures, or none), own (the platforms' own files that the month is from, or none), faults (what is missing in the figures of the month, a sentence each: they stand under the state), moved { platform: [ISO] }, ready, canRead,
      * trouble (code), open, all, notKept (keeper's failed()), months: [{ month, view }] or none }) -> the page's parts, one after the other: the sum, the months, the lists.
      * A kept version without the tables of the sum shows the tables it has. */
     function html(r) {
-      var v = RO.layout(r.view, false, r.old ? "" : r.days), behind = ["before", "expenses", "marketing"];
+      var v = RO.layout(r.view, false, r.old ? "" : r.days, r.old ? [] : r.faults), behind = ["before", "expenses", "marketing"];
       var said = (r.old ? '<div class="banner verbar" role="status"><span>You are reading the version of ' + esc(nameOf(r.old, r.list)) + ', not the latest figures.</span><button type="button" data-ver="">Back to the latest</button></div>' : "") + notKeptHtml(r.notKept);
       if (!v.sum) {
         v.tables[0].how = v.notes.concat(v.tables[0].how);   // one box, under the first table

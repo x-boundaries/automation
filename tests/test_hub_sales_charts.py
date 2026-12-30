@@ -91,7 +91,7 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const tiles = () => Object.fromEntries(all("[data-sc-tile]").map((t) => [t.getAttribute("data-sc-tile"), [...t.children].map((c) => c.textContent.replace(/\\s+/g, " ").trim())])), tips = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-said > *")].map((e) => e.textContent)]));
     const bars = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-bar")].map((b) => [b.style.getPropertyValue("--c").trim(), b.className.includes("part"), Math.round(box(b).height * 10) / 10])]));
     const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; if (l.value !== ym) throw new Error("the list of the " + end + " month does not offer " + ym); l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
-    const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all("details .note").map((e) => e.textContent);
+    const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all("details .note").map((e) => e.textContent), kept = () => all("p[data-keep]").filter((e) => !e.closest("details")).map((e) => e.textContent);
     S.mount(view);
     const truth = (ym, keys) => { const p = HM.monthPeriod(model, ym); return HM.totals(model, p.from, p.to, keys || HM.groupOptions(model)).sales; };
     out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money((feed.months.find((m) => m.month === ym) || { platforms: { [p]: { sales: 0 } } }).platforms[p].sales)])),
@@ -104,18 +104,18 @@ __STEPS__
 </script>"""
 
 
-STEPS = r"""    show("summary"); out.first = { lines: lines(), say: say(), table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), notes: notes(), how: text($("details")) + " " + $("details").textContent, own: $("table").hasAttribute("data-own-period"), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
+STEPS = r"""    show("summary"); out.first = { lines: lines(), say: say(), table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), notes: notes(), kept: kept(), how: text($("details")) + " " + $("details").textContent, own: $("table").hasAttribute("data-own-period"), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
       line: view.querySelector('[data-xbc-key="sales-summary|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
     out.sizes = { handles: all("[data-sc-end]").map((h) => box(h).height), buttons: all(".sc-chip, [data-sc-last], [data-xbc-view]").map((b) => box(b).height), thumbs: (() => { const l = box($(".sc-line")), h = all("[data-sc-end]"); return h.map((e) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max, l.top + 22); return x && x.getAttribute("data-sc-end"); }); })() };
     // The table and the chart hold the same, and both follow a channel that is pressed.
     await press('[data-xbc-view="sales-summary|table"]'); out.asTable = { table: table("summary"), charts: all(".sc-charts").length, seen: getComputedStyle($(".scroll td")).visibility }; await press('[data-xbc-view="sales-summary|chart"]');
-    for (const c of ["shopee", "mg", "other"]) { await press('[data-sc-only="summary|' + c + '"]'); out["only " + c] = { table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), pressed: all("[data-sc-only]").filter((b) => b.getAttribute("aria-pressed") === "true").map(text), notes: notes() }; }
+    for (const c of ["shopee", "mg", "other"]) { await press('[data-sc-only="summary|' + c + '"]'); out["only " + c] = { table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), pressed: all("[data-sc-only]").filter((b) => b.getAttribute("aria-pressed") === "true").map(text), notes: notes(), kept: kept() }; }
     await press('[data-sc-only="summary|other"]'); out.back = { table: table("summary"), held: s.held };
     // A month opens with its channels; the same press closes it.
     await press('[data-xbc-key="sales-summary|2026-10"]'); out.month = [text($("[data-sc-month] h4")), all("[data-sc-month] .xbc-val").map(text), $('[data-xbc-key="sales-summary|2026-10"]').getAttribute("aria-expanded")];
     await press('[data-xbc-key="sales-summary|2026-07"]'); out.oldMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-summary|2026-09"]'); out.noMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-summary|2026-09"]'); out.closed = all("[data-sc-month]").length;
     // The period: buttons, lists and handles are one thing, on every chart, and it stays.
-    await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("summary"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes() };
+    await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("summary"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes(), kept: kept() };
     await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-summary")["2026-03"]; out.lists = { lines: lines(), say: say(), tiles: tiles(), table: table("summary"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
     const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("summary").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
     out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("summary").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
@@ -132,7 +132,7 @@ STEPS = r"""    show("summary"); out.first = { lines: lines(), say: say(), table
     show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores"); await press('[data-sc-only="stores|marketplace"]'); out.storesOwn = { table: table("stores"), tips: tips("sales-stores"), sub: all('[data-tkey="sales-stores"] [data-xsub="Whose figure"]').map((e) => e.textContent) }; await press('[data-sc-only="stores|shopify"]');
     show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
     // The old book is still on its way, then failed, then in.
-    s.old = null; s.oldState = "loading"; show("summary"); out.loading = { tips: tips("sales-summary"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-summary"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("summary");
+    s.old = null; s.oldState = "loading"; show("summary"); out.loading = { tips: tips("sales-summary"), notes: notes(), kept: kept(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-summary"), notes: notes(), kept: kept() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("summary");
     // Only one month: its bar still stands.
     await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-summary"), tiles: tiles() };
     await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); out.partKeys = all(".xbc-legend span").map(text); await pick("to", "2026-08"); out.endOfBook = [all(".xbc-legend span").map(text), all(".xbc-cut").length]; await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines(); await pick("from", "2025-12"); await pick("to", "2026-01"); out.afterPart = tiles().month;
@@ -148,9 +148,9 @@ SECOND = r"""    const keys = () => all(".xbc-legend span").map(text), cuts = ()
     out.why = {}; await pick("from", "2024-02");
     for (const state of ["in", "loading", "failed"]) {
       s.old = state === "in" ? old : null; s.oldState = state;
-      for (const c of ["", "mg", "shopify", "shopee", "other"]) { S.refresh(); if (c) await press('[data-sc-only="summary|' + c + '"]'); const t = tips("sales-summary"); out.why[state + " " + c] = { gap: t["2025-03"], held: t["2025-04"], notes: notes() }; if (c) await press('[data-sc-only="summary|' + c + '"]'); }
-      s.channels = ["mg", "shopify"]; show("summary"); out.why[state + " mg+shopify"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() };
-      s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() }; s.channels = []; show("summary");
+      for (const c of ["", "mg", "shopify", "shopee", "other"]) { S.refresh(); if (c) await press('[data-sc-only="summary|' + c + '"]'); const t = tips("sales-summary"); out.why[state + " " + c] = { gap: t["2025-03"], held: t["2025-04"], notes: notes(), kept: kept() }; if (c) await press('[data-sc-only="summary|' + c + '"]'); }
+      s.channels = ["mg", "shopify"]; show("summary"); out.why[state + " mg+shopify"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes(), kept: kept() };
+      s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes(), kept: kept() }; s.channels = []; show("summary");
     }
     s.old = old; s.oldState = "in"; show("history"); out.history = { row: table("history").find((r) => r[0].includes("Oct 2026")), cuts: cuts() };
     out.both = {}; for (const shop of ["mg", "jbm"]) { show("history"); await press('[data-sc-only="history|' + shop + '"]'); out.both[shop] = tips("sales-history")["2026-10"]; await press('[data-sc-only="history|' + shop + '"]'); }
@@ -382,10 +382,11 @@ class OnAPage(unittest.TestCase):
 
     def test_until_the_old_book_is_in_its_months_say_so(self):
         self.assertEqual(self.c["loading"]["tips"]["2026-06"][2], "The old book is still loading.")
-        self.assertTrue(any("show by themselves" in n for n in self.c["loading"]["notes"]))
+        self.assertEqual(self.c["loading"]["kept"], ["The old book is still loading: its months show by themselves when it is in."], "in plain sight, not behind a press")
         self.assertNotIn("old", self.c["loading"]["tiles"])
         self.assertEqual(self.c["failed"]["tips"]["2026-06"][2], "The old book could not be loaded.")
-        self.assertIn("The old book could not be loaded. Reference: MADE-UP.", self.c["failed"]["notes"])
+        self.assertEqual(self.c["failed"]["kept"], ["The old book could not be loaded. Reference: MADE-UP."], "in plain sight, not behind a press")
+        self.assertEqual(self.c["first"]["kept"], [], "nothing is said when all is in")
         self.assertEqual(self.c["in"], self.c["first"]["table"])
 
     def test_one_month_alone_still_has_its_bar(self):
@@ -465,11 +466,11 @@ class AnotherBook(unittest.TestCase):
                 got = w[state + " " + channel]
                 self.assertEqual((got["gap"][2], got["held"][2]), (gap if state == "in" else together, together), state + ", " + channel)
             for channel in ("mg", "shopify", "shopee", "other", "mg+shopify"):
-                self.assertFalse(any("old book" in n for n in w[state + " " + channel]["notes"]), state + ", " + channel + ": no note on a book it is never in")
+                self.assertFalse(any("old book" in n for n in w[state + " " + channel]["notes"] + w[state + " " + channel]["kept"]), state + ", " + channel + ": no note on a book it is never in")
             for channel in ("", "mg+jbm"):
                 got = w[state + " " + channel]
                 self.assertEqual(got["gap"][2], gap if state == "in" else states[state], state + ", " + channel)
-                self.assertTrue(any("old book" in n for n in got["notes"]), state + ", " + channel)
+                self.assertTrue(any("old book" in n for n in got["notes" if state == "in" else "kept"]), state + ", " + channel)
 
     def test_the_line_between_the_books_stands_where_the_old_book_ends(self):
         self.assertEqual((self.c["all"]["cuts"], "The old book ends here" in self.c["all"]["keys"]), (["2026-10"], True))

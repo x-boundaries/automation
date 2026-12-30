@@ -126,7 +126,7 @@ class NoFigureIsLost(Case):
                      "Shopee marketing 10.00 (Shopee ads 10.00, Shopee campaign packages 0.00) \u00b7 Lazada marketing not in yet"):
             self.assertIn(part, page)
         self.assertRegex(page, r"Nov 2026 Not final yet open [\d.,-]+ before marketing")
-        self.assertRegex(page, r"Aug 2026 open [\d.,-]+ before marketing", "a month without any cost is open, not 0")
+        self.assertRegex(page, r"Aug 2026 Not in yet open [\d.,-]+ before marketing", "a month without any cost says so, and is open, not 0")
         self.assertLess(page.index("Nov 2026"), page.index("Oct 2026"), "the newest first")
         self.assertEqual(self.page("2026-10").count('aria-current="true"'), 1)
 
@@ -175,6 +175,25 @@ class TheSum(Case):
         shown = words(page.split("Where S$100 of sales goes")[1].split("rs-sum")[0])
         for name, figure in re.findall(r"([A-Z][a-z ]+) (-?[\d.]+)", label.split(": ", 1)[1]):
             self.assertIn("%s %s" % (name, figure), shown)
+
+    def test_the_parts_as_they_are_shown_add_up_to_100_on_the_page_and_in_the_files(self):
+        """Rounded one by one, a month's four parts gave 100.1."""
+        lose = [[c if c != "1,200.00" else "9,200.00" for c in r] for r in ROWS]
+        alone, months = 0, [(m, ROWS) for m in MONTHS] + [("2026-10", ROWS[:1]), ("2026-10", lose)]
+        for n in range(1, 13):                     # the same month with other marketing costs, so that the tenths fall differently
+            months.append(("2026-09", [[c if c != "120.50" else "%d.%02d" % (101 + 97 * n, 7 * n) for c in r] for r in ROWS]))
+        for month, rows in months:
+            v = self.view(month, rows=rows)
+            got, page, laid = fees.one(fn="sum", view=v), self.page(month, rows=rows), fees.one(fn="layout", view=v, file=True)
+            label = re.search(r'aria-label="Of every S\$100 sold: ([^"]+)"', page).group(1)
+            shown, filed = [re.search(r"-?[\d.]+$", p).group() for p in label.split(", ")], fees.table(laid, "hundred")["rows"][0]["cells"]
+            exact = [p["v"] for p in got["hundred"]]
+            self.assertEqual(shown, filed, month)
+            self.assertEqual(round(sum(float(x) for x in shown) * 10), 1000, (month, shown))
+            for text, v_ in zip(shown, exact):
+                self.assertLess(abs(float(text) - v_), .1, "no part is moved by a whole tenth")
+            alone += round(sum(round(x, 1) for x in exact) * 10) != 1000
+        self.assertGreater(alone, 0, "at least one of these months does not add up when each part is rounded alone")
 
     def test_a_loss_reads_as_a_loss(self):
         rows = [[c if c != "1,200.00" else "9,200.00" for c in r] for r in ROWS]
@@ -228,6 +247,46 @@ class TheFiles(Case):
             for k in ("before", "fees", "spend", "after", "end"):
                 for cells in (o[k]["cells"], o[k]["pct"]):
                     self.assertIn(cells, [r["cells"] for r in laid["tables"][0]["rows"]], (month, k))
+
+    def test_the_files_say_under_the_end_figure_how_far_the_marketing_costs_are(self):
+        """The end figure of a month whose costs are not final can still change: the reader of a file sees it without the page."""
+        for month, rows, name in (("2026-09", ROWS, "Final"), ("2026-10", ROWS, "Not final yet"), ("2026-11", ROWS, "Not final yet"), ("2026-10", ROWS[:1], "Not in yet"), ("2026-08", ROWS, "Not in yet")):
+            v = self.view(month, rows=rows)
+            laid, mail, book, pdf = fees.node(*[{"fn": f, "view": v, "file": True} for f in ("layout", "email", "book", "pdf")])
+            texts = [re.sub(r"\\([()\\])", r"\1", t) for t in re.findall(r"\(((?:\\.|[^\\)])*)\) Tj", pdf)]
+            self.assertEqual((laid["states"][0]["name"], laid["states"][0]["text"][:11]), (name, "Marketing: "), month)
+            self.assertIn("%s. Marketing: " % name, mail["plain"].split("Where S$100")[0].split(END if laid["sum"]["done"] else AFTER)[0], month)
+            top = words(mail["html"].split(laid["answer"])[1].split("Where S$100")[0])
+            self.assertIn(name.upper() + " Marketing: ", top, month)
+            self.assertTrue(book["sheets"][0]["sub"][1].startswith(name + ": Marketing: "), month)
+            self.assertLess(texts.index(laid["answer"]), texts.index(name.upper()))
+            self.assertLess(texts.index(name.upper()), texts.index("Where S$100 of sales goes"))
+            self.assertIn("Marketing: ", " ".join(texts[texts.index(laid["answer"]):texts.index("Where S$100 of sales goes")]))
+
+    def test_the_words_and_the_sums_of_a_file_fit_the_tables_it_shows(self):
+        """A file shows the fees as plain figures under "Platform fees" and a column "Total": its How sheet says the same, and each sum is true as it is written."""
+        A, checked, back = r"-?[\d,]+\.\d\d", 0, 0
+        for feed, month in [(self.feed, m) for m in MONTHS] + [(self.autocount, "2026-10")]:
+            v = fees.one(fn="view", feed=feed, month=month, rows=ROWS)
+            laid, book, mail = fees.node(*[{"fn": f, "view": v, "file": True} for f in ("layout", "book", "email")])
+            how = [h for t in laid["tables"] for h in t["how"]] + laid["how"]
+            shown = " ".join(how + laid["notes"] + [t.get("note") or "" for t in laid["tables"]])
+            for text in (shown, words(mail["html"]), mail["plain"], json.dumps(book["sheets"])):
+                self.assertNotRegex(text, r"(?i)whole month|total expenses|expense table|a cost is a minus", month)
+            names = {r["label"] for t in laid["tables"] for r in t["rows"]}
+            self.assertIn("Platform fees together", names)
+            figures_shown = {c for t in laid["tables"] for r in t["rows"] for c in r["cells"]}
+            for h in how:
+                rule, _, sums = h.partition(" Here: ")
+                if not re.match(r"(Platform fees together|Each fee line's Total|Profit after fees) = ", rule):
+                    continue
+                for left, end in re.findall(r"((?:\(?%s\)?(?: [+-] )?)+) = (%s)" % (A, A), sums):
+                    self.assertAlmostEqual(eval(left.replace(",", "")), float(end.replace(",", "")), places=2, msg=(month, left, end))   # our own made-up figures
+                    self.assertIn(end, figures_shown, (month, h))
+                    checked += 1
+                    back += "(-" in left
+        self.assertGreater(checked, 40)
+        self.assertGreater(back, 0, "money back is in one of them")
 
     def test_a_file_says_which_minus_is_money_back(self):
         v = self.view("2026-09")

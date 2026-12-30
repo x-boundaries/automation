@@ -543,8 +543,13 @@ class ExcelFile(unittest.TestCase):
                            ({"fn": "file", "month": "2026-10", "channel": "all", "table": "brandsAll"}, {"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "brands"}}),
                            ({"fn": "topFile", "from": "2026-10-01", "to": "2026-10-31"}, {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31"})):
             got, h = self.fx.run(call, page)
-            under = [html.unescape(re.sub(r"<[^>]*>", "", p)) for p in re.findall(r"<p>(.*?)</p>", h.split('<div class="under-total">')[1].split("</div>")[0])]
-            self.assertEqual(got["notes"], under, call["fn"])
+            plain = lambda t: html.unescape(re.sub(r"<[^>]*>", "", t))  # noqa: E731
+            under = [plain(p) for p in re.findall(r"<p>(.*?)</p>", h.split('<div class="under-total">')[1].split("</div>")[0])]
+            faults = [plain(p) for p in re.findall(r'<p class="facts" data-keep>(.*?)</p>', h.split('<div class="under-total">')[0].rsplit("</table>", 1)[1])]
+            self.assertTrue(faults and under, call["fn"])
+            self.assertEqual(sorted(" ".join(got["notes"]).split()), sorted(" ".join(faults + under).split()), call["fn"] + ": the file has every word of the page")
+            for t in faults:
+                self.assertTrue(any(n.startswith(t) for n in got["notes"]), t)
             self.assertTrue(any("SiteGiant's figures were read on 9 Nov 2026" in n for n in got["notes"]))
 
     def test_the_orders_behind_the_items_add_up_to_the_total(self):
@@ -801,7 +806,7 @@ class WhatThePageSays(unittest.TestCase):
                     self.assertEqual("goods received back" in said, any(times))
         self.assertNotIn(tool, self.both(ym="2026-08", net=self.key(**cases["a list with a warning"][0]))[0], "nothing here comes from SiteGiant")
         page, _, claude = self.both(net=self.key(stock_receives_warning="Older than <b>7</b> days."))
-        self.assertIn("<p>Older than &lt;b&gt;7&lt;/b&gt; days.</p>", page, "text on a line of its own, with one full stop")
+        self.assertIn('<p class="facts" data-keep>Older than &lt;b&gt;7&lt;/b&gt; days.</p>', page, "text on a line of its own, in plain sight, with one full stop")
         self.assertIn("Older than <b>7</b> days.", claude)
         for bad in ({"stock_receives_read_on": "last week"}, {"stock_receives_warning": 7}):
             self.assertEqual(self.fx.run({"fn": "state"}, net=self.key(**bad))[0]["why"], "refused", bad)
@@ -1040,8 +1045,8 @@ class ItemMarginPages(unittest.TestCase):
         for h in (page, picked):
             self.assertEqual(h.count(said), 1)
             self.assertNotIn("such as a lost parcel", h)
-        self.assertIn("Not in the total: S$15.00 charged for 1 order that came back whole. With that, the total is S$30.00 net sale and S$2.75 profit. "
-                      "What orders that came back whole were charged counts in the profit only.", page)
+        self.assertIn('<p class="facts" data-keep>Not in the total: S$15.00 charged for 1 order that came back whole.</p>', page)
+        self.assertIn("<p>With that, the total is S$30.00 net sale and S$2.75 profit. What orders that came back whole were charged counts in the profit only.</p>", page)
         self.assertIn("S$15.00 was charged for 1 order that came back whole. It is not in the total.", picked)
         self.assertIn("Sold and came back whole: 3 units, S$109.00 with GST, and the same went back. Lazada charged S$16.35 with GST for it.", card)
         self.assertIn("Sold and came back whole: 1 unit, S$54.50 with GST, and the same went back.", plain)

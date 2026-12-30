@@ -33,7 +33,7 @@
   /* models(figures, days) -> { demand, stock }. figures = XBHubFigures.of(), days = AutoCount's own item file on the same finished days.
    * demand: what buyers paid for and kept, for every Buying figure. stock: AutoCount's own units, for BT.applyAdjustRule, which weighs
    * AutoCount's own stock corrections against AutoCount's own sales. */
-  function models(figures, days) { return { demand: BT.parseItemDays(figures.sg.days, Object.assign({ leaveOut: NO_ITEM }, HF.units(figures))), stock: BT.parseItemDays(days) }; }
+  function models(figures, days) { var u = HF.units(figures); return { demand: Object.assign(BT.parseItemDays(figures.sg.days, Object.assign({ leaveOut: NO_ITEM }, u)), { faults: u.faults, faultsRest: u.rest }), stock: BT.parseItemDays(days) }; }
 
   // The orders of Clear speed: [key, button, what the line under the title says].
   var SORTS = [["speed", "Fastest first", "Fastest first."], ["slowest", "Slowest first", "Slowest first: what is in stock now, then what is gone."], ["units", "Most units first", "Most units first."],
@@ -214,7 +214,7 @@
   function make(ui) {
     var esc = ui.esc, cls = ui.cls, pct = ui.pct, tbar = ui.tbar, segHtml = ui.segHtml, moreBtn = ui.moreBtn, moreCls = ui.moreCls, allBtn = ui.allBtn, howBox = ui.howBox, notesList = ui.notesList;
     // What stands in for a missing file, in plain sight; the notes on the page then do not say it again.
-    function standInHtml(d) { return d.btModel.standIn ? '<p class="facts" data-standin>' + esc(d.btModel.standIn) + "</p>" : ""; }
+    function standInHtml(d) { var m = d.btModel; return !m.standIn ? "" : '<div data-standin>' + HF.kept(m.faults, esc) + (m.faultsRest ? '<p class="facts">' + esc(m.faultsRest) + "</p>" : "") + "</div>"; }
     function notesBut(notes, said) { return notesList(notes.filter(function (x) { return said.indexOf(x) < 0; })); }
     function filterOf(s) { var f = {}; ["brand", "gender", "category", "style"].forEach(function (k) { if (s[k]) f[k] = s[k]; }); return f; }
     function sizeFilter(s, skip) {
@@ -346,7 +346,7 @@
     /* speedHtml(d, s) -> the Clear speed view. */
     function speedHtml(d, s) {
       var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), (s.show === "soldOut" ? "Only products that sold " + HM.DEFAULTS.soldOutMin + " or more, ran out fast and are still out, with a sound stock record. " : "What sells fastest while it is in stock. ") + (s.col ? "" : SORTS.filter(function (o) { return o[0] === s.sort; })[0][2]));
-      if (days.note) head += '<p class="facts" data-dates>' + esc(days.note) + "</p>";
+      if (days.note) head += '<p class="facts" data-dates data-keep>' + esc(days.note) + "</p>";
       head += standInHtml(d);
       if (!days.held) return head + '<p class="empty">Pick dates with sales and stock data.</p>';
       var r = speedResult(d, s), shown = r.rows.slice(0, MAX_ROWS), lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
@@ -366,7 +366,7 @@
         '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", SORTS, s.col ? "" : s.sort, "Order") + "</div>" + tbar("", moreBtn("bSpeed")) +
         (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n" data-nosort>#</th>' + th("name", esc(lv), "") + th("units", "Units without free gifts", "n") + th("speed", "Sold per day", "n") + th("qtyNow", "Stock now", "n") + th("onOrder", "On order", "n") + '<th data-nosort>Look at</th>' + th("inStockDays", "Days in stock", "n x") + th("outDays", "Days without stock", "n x") + th("soldOutOn", "Sold out on", "x") + th("lostUnits", "Sales missed", "x") + th("sellThrough", "Sell-through", "n x") + '<th class="x" data-nosort>Checks</th></tr></thead><tbody>' +
           body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + notBackHtml(t.notBack) + '</td><td class="x"></td></tr></tbody></table></div>' +
-          (r.rows.length > MAX_ROWS ? '<p class="note">The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them. Use the filters to see the rest.</p>" : "")
+          (r.rows.length > MAX_ROWS ? '<p class="note" data-keep>The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them. Use the filters to see the rest.</p>" : "")
           : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : s.sort === "missed" ? '<p class="empty">Nothing sold out fast and is still out.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
         howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesBut(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]), [d.btModel.standIn]);
     }

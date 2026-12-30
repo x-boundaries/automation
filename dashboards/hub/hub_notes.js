@@ -156,8 +156,8 @@
   }
 
   /* tuck(view): the lines of text that stand open between the figures of a view go under "How this is worked out": the next box of the
-   * same part, else the one before it, else one of a part in it, else a new one at its end. A line that reports something missing or wrong has <strong> words, a
-   * status or data-keep, and stays where it is; so does the line beside a title, and all text of a form, a box or a table. */
+   * same part, else the one before it, else one of a part in it, else a new one at its end. A line that reports something missing or wrong, or a figure that leaves something
+   * out, is marked data-keep where it is made, has <strong> words or is a status, and stays where it is; so does the line beside a title, and all text of a form, a box or a table. */
   function near(p, part, own) {
     var next = null, last = null;
     // A chart's part (.sc) is drawn anew by itself, so only its own lines go into its box.

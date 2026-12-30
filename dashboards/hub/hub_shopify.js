@@ -187,10 +187,10 @@
     });
     return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return Math.abs(b.net) - Math.abs(a.net) || (a.why < b.why ? -1 : 1); });
   }
-  /* says(list, inside) -> { line, more }: what Shopify's figures of these days are, in one line, and the rest for "How this is worked out". */
+  /* says(list, inside) -> { line, more, fault: no check can be used, so line says what stands in }: what Shopify's figures of these days are, in one line, and the rest for "How this is worked out". */
   function says(l, inside) {
     var NOT = " Shopify uses AutoCount's sales until ";
-    if (!l.on) return { more: [], line:
+    if (!l.on) return { fault: true, more: [], line:
       l.why === "missing" ? "The nightly check against Shopify is not in the folder." + NOT + "it is." :
       l.why === "failed" ? "The nightly check against Shopify could not be loaded." + NOT + "it is." + (l.ref ? " Reference: " + l.ref + "." : "") :
       l.why === "old" ? "Shopify was last checked up to " + dayText(l.to) + ", too long ago to use." + NOT + "there is a new check." :

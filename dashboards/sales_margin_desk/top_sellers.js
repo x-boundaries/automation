@@ -743,14 +743,14 @@
   function about(t) { return [figure(t, "sales"), t.without ? "no cost in AutoCount" : pct(t.marginPct) + " margin before fees"].join(", "); }
   function big(t) { return { value: figure(t, "units"), sub: t.stockNow === null ? "" : t.stockNow.toLocaleString("en-SG") + " in stock", bad: t.stockNow !== null && t.stockNow <= 0 }; }
   function html(view, sel, ui) {
-    var esc = ui.esc, flat = view.groupBy === "product", word = LINES[view.groupBy], cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], un = view.unallocated, iss = view.issues;
+    var esc = ui.esc, flat = view.groupBy === "product", word = LINES[view.groupBy], cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], open = [], un = view.unallocated, iss = view.issues;
     var prev = "Change against " + (view.prevPeriod ? view.prevPeriod.fromIso + " to " + view.prevPeriod.toIso : "the previous period, which starts before the data");
     if (sel.reloadFailed) chips.push('<span class="pill crit">Last reload failed: showing the earlier files</span>');
     if (view.provisional.length) says.push("Marketplace provisional. " + view.provisional.map(function (m) { return m.month + ": " + m.provisional.map(function (p) { return p.reason; }).join("; "); }).join(". ") + ".");
     if (view.clamped) chips.push('<span class="pill">Period trimmed to the days in the data</span>');
-    if (sel.note) says.push(sel.note);
+    if (sel.note) open.push(sel.note);     // the item list could not be read
     if (flat && view.stockAvailable) says.push(WORDS.whole);
-    if (un.discounts || un.fees) says.push("Vouchers and fees on no item, " + un.months.join(", ") + ": S$" + money(un.discounts) + " and S$" + money(un.fees) + ". They are in the month's sales and fees but in no row here.");
+    if (un.discounts || un.fees) open.push("Vouchers and fees on no item, " + un.months.join(", ") + ": S$" + money(un.discounts) + " and S$" + money(un.fees) + ". They are in the month's sales and fees but in no row here.");
     if (un.otherCharges) says.push("Other charges, such as Shopify shipping: S$" + money(un.otherCharges) + ". Not sales and not fees.");
     function head(sorts, first) {
       return "<thead><tr>" + [["label", first || word[0]]].concat(cols).map(function (c) {
@@ -806,16 +806,16 @@
         foot: XC.fold(CHART, side, "whole", "Every figure of this " + word[1], function () { return figures(g.label, g, 0, ""); }) };
     }
     var body = sorted(view.groups, sel).map(function (g, i) { return line(g, i >= LONG ? " older" : "", drawn); }).join("");
-    if (iss.notInIndex.length && !view.stockAvailable) says.push("The item list is not here, so every size has a line of its own.");
+    if (iss.notInIndex.length && !view.stockAvailable) open.push("The item list is not here, so every size has a line of its own.");
     else if (view.alone) says.push(WORDS.alone(view.alone));
     if (drawn) says.push(WORDS.sizes);
     var issues = iss.splitStyles.length + iss.notInIndex.length;
-    return '<div class="panel-head"><div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + (drawn ? " \u00b7 " + esc(chart.says) : "") + (view.provisional.length ? " \u00b7 Marketplace provisional" : "") + '</p></div><div class="picks">' + ui.seg("data-tgroup", ui.groups || GROUPS, view.groupBy, "Group by") + (chart.items.length ? XC.viewSwitch(CHART) : "") + "</div></div>" + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
+    return '<div class="panel-head"><div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + (drawn ? " \u00b7 " + esc(chart.says) : "") + (view.provisional.length ? " \u00b7 Marketplace provisional" : "") + '</p></div><div class="picks">' + ui.seg("data-tgroup", ui.groups || GROUPS, view.groupBy, "Group by") + (chart.items.length ? XC.viewSwitch(CHART) : "") + "</div></div>" + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + open.map(function (t) { return '<p class="facts" data-keep>' + esc(t) + "</p>"; }).join("") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
       (drawn ? '<div class="xbc-view">' + XC.beside({ id: CHART, label: "Best sellers", items: chart.items, side: side, stack: flat, panel: picked }) + "</div>" : "") +
       ui.tbar("", (drawn ? "" : view.groups.length > LONG ? ui.allBtn("top", view.groups.length, word[2]) : "") + (drawn ? "" : ui.moreBtn("top"))) +
       '<div class="scroll cx' + ui.moreCls("top") + ui.shortCls("top") + (drawn ? XC.away(CHART) : "") + '"><table class="top" data-ttitle="Top sellers" data-box="itemGuide">' + head(true) + "<tbody>" + (body || '<tr><td colspan="' + n + '" class="empty">No sales in this period for these channels' + (view.query ? " and this search" : "") + ".</td></tr>") +
       '<tr class="total"><td>Total</td>' + cellsOf(Object.assign({ prev: view.prevTotal }, view.total), cols, ui) + "</tr></tbody></table></div>" + ui.under() +
-      '<p class="facts">' + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
+      '<p class="facts"' + (view.stockAvailable ? "" : " data-keep") + ">" + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
       (issues ? '<details class="issues"><summary>Data issues in this view (' + issues + ")</summary>" +
         (iss.splitStyles.length ? '<p class="note">Products whose sizes sit in more than one ' + word[1] + " (shown under each):</p><ul>" + iss.splitStyles.map(function (s) { return "<li>" + esc(s.product) + ": " + esc(s.groups.join(", ")) + "</li>"; }).join("") + "</ul>" : "") +
         (iss.notInIndex.length ? '<p class="note" data-raw>Items sold but not in the item list, so each is its own product with no stock figure (' + iss.notInIndex.length + "): " + esc(iss.notInIndex.slice(0, 40).join(", ")) + (iss.notInIndex.length > 40 ? " \u2026" : "") + "</p>" : "") + "</details>" : "") + ui.guide();
