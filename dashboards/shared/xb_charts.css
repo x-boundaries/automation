@@ -103,7 +103,7 @@ button.xbc-m { cursor: pointer; }
 /* Side by side: the lines on the left stay in view while the page scrolls, the picked one's part stands on the right. The lines have one
  * height (--row), so each can hold its own place under the others: --n is its place, --of how many there are, --xbc-top what stands
  * at the top of the window. The part comes right after its line in the page, so a phone shows it there. */
-.xbc-beside { --row: 3.1rem; margin-top: 6px; } .xbc-beside + .tbar { margin-top: 10px; } .xbc-beside.stack { --row: 3.7rem; }
+.xbc-beside { --row: 3.1rem; margin: 6px 0 10px; } .xbc-beside.stack { --row: 3.7rem; }
 .xbc-beside .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--of), var(--row)) 1fr; gap: 0 18px; }
 .xbc-beside .xbc-row { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); } .xbc-beside { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); }
 .xbc-beside .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--of) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
