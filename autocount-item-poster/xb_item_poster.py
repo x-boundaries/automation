@@ -75,13 +75,16 @@ PROBLEMS = {
     "ac2_rights_differ": "The tool's AutoCount user has other rights than expected, so nothing is created.",
     ap.LOGIN_REFUSED: "AutoCount refused the login. The next runs try again, after three refusals once a night.",
     "three_failures_in_a_row": "Three items in a row could not be saved, so the run stopped there.",
-    "check_first": "An item reads back different from the sheet. Nothing more is created until a person has looked at it.",
+    "check_first": "An item reads back different from the sheet, or was saved and is not there. Nothing more is created until a person has looked at it.",
 }
 
 
 class Stopped(Exception):
     """The STOP file is there."""
 
+
+# Exceptions from below AutoCount that say that a value is wrong. Any other one (a time-out, a broken connection) says nothing about the row.
+VALUE_FAULTS = ("System.ArgumentException", "System.FormatException", "System.InvalidCastException", "System.Data.ConstraintException", "System.Data.NoNullAllowedException")
 
 # --------------------------------------------------------------------------
 # Settings
@@ -178,13 +181,17 @@ class ItemReader(ap.SqlReader):
         "items_since": "SELECT %s FROM Item WHERE CreatedTimeStamp >= ? ORDER BY ItemCode" % ", ".join(_columns("Item")),
         "units_since": "SELECT %s FROM ItemUOM WHERE ItemCode IN (SELECT ItemCode FROM Item WHERE CreatedTimeStamp >= ?)" % ", ".join(_columns("ItemUOM")),
         "all_items": "SELECT ItemCode AS code FROM Item",
+        "made_by": "SELECT ItemCode AS code FROM Item WHERE CreatedUserID = ?",
         "all_barcodes": "SELECT DISTINCT BarCode AS code FROM ItemUOM WHERE BarCode <> ''",
         "known_UOM": "SELECT DISTINCT UOM AS code FROM ItemUOM WHERE UOM <> ''",
         **{"known_" + t: f"SELECT {t} AS code FROM {t} WHERE {t} <> ''" for t in ip.MASTERS},
     }
 
-    def _codes(self, name: str) -> dict[str, str]:
-        return {ip._key(r["code"]): str(r["code"]).rstrip(" ") for r in self._rows(name)}
+    def _codes(self, name: str, *params: str) -> dict[str, str]:
+        return {ip._key(r["code"]): str(r["code"]).rstrip(" ") for r in self._rows(name, *params)}
+
+    def made_by(self, user: str) -> dict[str, str]:
+        return self._codes("made_by", user)
 
     def facts(self) -> rows.BookFacts:
         sizes = {(r["t"], r["c"]): r["size"] for r in self._rows("columns")}
@@ -269,6 +276,8 @@ class Made:
     tries: int = 0
     reasons: list[str] = field(default_factory=list)
     kind: str = rows.NEW
+    others: frozenset[str] = frozenset()  # database keys of the user's items that were there before the save and are not in the audit
+    said_saved: bool = False  # AutoCount's own answer to the save
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
 
@@ -281,7 +290,7 @@ class Audit:
         self.path, self.clock = path, clock
         self.book: str | None = None
         self.made: dict[str, Made] = {}
-        self.older: set[str] | None = None  # None: nobody has listed the rows from before the start
+        self.older: set[str] | None = None  # by match_key: another spelling of an old row is still that row. None: nobody has listed the rows from before the start
         self.refused_logins: list[datetime] = []  # since the last login that worked
         for raw in path.read_bytes().splitlines(keepends=True) if path.exists() else ():
             try:
@@ -312,20 +321,26 @@ class Audit:
         if kind == "opened":
             self.book = e["book"]
         elif kind == "older_rows":
-            self.older = (self.older or set()) | {ip._key(c) for c in e["codes"]}
+            self.older = (self.older or set()) | {rows.match_key(c) for c in e["codes"]}
         elif kind == "older_rows_released":
-            self.older = (self.older or set()) - {ip._key(c) for c in e["codes"]}
+            self.older = (self.older or set()) - {rows.match_key(c) for c in e["codes"]}
         elif kind == "create_intent":
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
-            self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"])
+            self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
+                                  others=frozenset(ip._key(c) for c in e["others"]))
+        elif kind == "said_saved":
+            self.made[key].said_saved = True
+        elif kind == "saved_but_not_found":
+            made = self.made[key]
+            made.status, made.reasons, made.saved_at = "check", ["saved_but_not_found"], e["at"]
         elif kind == "created":
             made = self.made[key]
             made.status, made.reasons, made.saved_at, made.holds = "check" if e["reasons"] else "created", list(e["reasons"]), e["at"], e["holds"]
         elif kind == "not_created":
             made = self.made[key]
             made.status, made.reasons, made.tries = "failed", list(e["reasons"]), made.tries + (1 if e["counts"] else 0)
-        elif kind == "resolved" and self.made[key].status == "check":
+        elif kind == "resolved" and self.made[key].status == "check" and self.made[key].holds:  # the item is there
             self.made[key].status = "created"
         elif kind in ("resolved", "made_by_someone_else"):
             del self.made[key]
@@ -481,7 +496,7 @@ class Poster:
             return self._already_there(row, book.items[key]) or Verdict(row, WAITING, ["seen_once"])
         if made and made.status == "created":
             return Verdict(row, HELD, ["made_before_and_gone"])
-        if key in (self.audit.older or ()):
+        if rows.match_key(row.code) in (self.audit.older or ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing:
             late = self.read_at - datetime.fromisoformat(seen["missing_since"]) >= self.settings.wait
@@ -565,13 +580,15 @@ class Poster:
         fields = self._rules.to_write(row)
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
         self.audit.append("create_intent", item_code=row.code, kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
-                          fence=fence, deadline=deadline.isoformat())
+                          fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
             answer = bridge.create(fence, deadline, {"book": self.settings.book, "fields": fields}, self.settings.state_root / "claims")
         except ap.BridgeOutcomeUnknown as exc:
             unknown = {"code": str(exc), **(exc.detail or {})}
             self.problem(str(exc))
+        if answer and answer.get("saved") is True:  # kept before SQL is asked: if that fails, the next run still knows it
+            self.audit.append("said_saved", item_code=row.code)
         if self.audit.refused_logins and ap.passed_login(answer, unknown):
             self.audit.append("login_ok")
         self._settle(self.audit.made[key], answer, unknown)
@@ -594,6 +611,10 @@ class Poster:
     def _now(verdict: Verdict, outcome: Verdict) -> None:
         verdict.status, verdict.reasons, verdict.fields = outcome.status, outcome.reasons, outcome.fields
 
+    def _not_ours(self, user: str) -> dict[str, str]:
+        """Items that carry the tool's AutoCount user, but no code the tool ever saved."""
+        return {key: code for key, code in self.reader.made_by(user).items() if key not in self.audit.made}
+
     def _settle_open(self) -> None:
         """Saves that an earlier run started and never finished."""
         for made in [m for m in self.audit.made.values() if m.status == "open"]:
@@ -607,23 +628,31 @@ class Poster:
         detail = {**({"refusal": refusal} if (refusal := ip.clean_refusal(answer.get("refusal"))) else {}), **ap.failure_detail(answer), **({"unknown": unknown} if unknown else {})}
         item, units = self.reader.item(code)
         if item is not None:
-            if answer.get("saved") is True or ip._key(item["CreatedUserID"]) == ip._key(made.user):
+            if made.said_saved or ip._key(item["CreatedUserID"]) == ip._key(made.user):
                 self.audit.append("created", item_code=code, reasons=["reads_back_different:" + h for h in differences(made.fields, item, units)],
                                   holds=held_values(item, units), **detail)
             else:
                 self.audit.append("made_by_someone_else", item_code=code, **detail)
             return
+        elsewhere = [c for key, c in sorted(self._not_ours(made.user).items()) if key not in made.others]
+        if made.said_saved or elsewhere:  # one more save could make one more wrong item
+            self.audit.append("saved_but_not_found", item_code=code, other_codes=elsewhere, **detail)
+            return
+        fault = answer.get("error")
+        if refusal and refusal["code"] == "ac2_call_failed" and refusal.get("exception_type") not in VALUE_FAULTS:
+            fault = refusal["code"]
         if ap.is_login_refusal(answer):
             self.audit.append("login_refused")
             self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=False)
+        elif fault:
+            self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=True, **detail)
+            self.problem(fault)
         elif not_taken := [h for h in rows.HEADINGS if h in (answer.get("not_taken") or ())]:
             self.audit.append("not_created", item_code=code, reasons=["not_taken:" + h for h in not_taken], counts=True, **detail)
         elif refusal:
             self.audit.append("not_created", item_code=code, reasons=["refused_by_autocount"], counts=True, **detail)
-        elif "error" in answer or self.clock() > datetime.fromisoformat(made.deadline):
+        elif self.clock() > datetime.fromisoformat(made.deadline):
             self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=True, **detail)
-            if "error" in answer:
-                self.problem(answer["error"])
         # else: no answer, and the save may still be under way until its deadline. It stays open, and nothing else is saved meanwhile.
 
     # telling ------------------------------------------------------------
@@ -684,14 +713,14 @@ class Poster:
                 codes = [line.strip() for line in Path(release).read_text(encoding="utf-8-sig").splitlines() if line.strip()]
             except (OSError, ValueError):
                 raise ap.PosterError("release_file_unreadable") from None
-            if not codes or {ip._key(c) for c in codes} - (self.audit.older or set()):
+            if not codes or {rows.match_key(c) for c in codes} - (self.audit.older or set()):
                 raise ap.PosterError("release_file_has_other_codes")
             if write:
                 self.audit.append("older_rows_released", codes=codes)
             return {"released" if write else "would_release": len(codes)}
         reading, book = self.reading(), self.reader.facts()
         listed = self.audit.older or set()
-        codes = sorted({r.code for r in reading.rows if not book.has_item(r.code) and ip._key(r.code) not in listed})
+        codes = sorted({r.code for r in reading.rows if not book.has_item(r.code) and rows.match_key(r.code) not in listed})
         if write:
             self.audit.append("older_rows", codes=codes)
         return {"listed_before": len(listed), "listed_now" if write else "would_list": len(codes)}
@@ -753,7 +782,10 @@ class Poster:
             if not all(ip.ITEM_CODE_RE.match(values["ItemCode"]) for _row, values in made):
                 raise ap.PosterError("rows_file_is_not_the_example")
         else:
-            known = {name: next(iter(sorted(codes.values())), "") for name, codes in self.reader.facts().known.items()}
+            rules = self.rules(self.reader.facts())
+            known = {name: rules.first_good(name) for name in rows.KNOWN_IN_BOOK}
+            if None in known.values():
+                raise ap.PosterError("example_rows_no_good_code")
             made = rows.example_rows(known, int(f"{self.started.astimezone(SGT):%Y%m%d%H%M%S}"))
         if self.audit.older is None:
             self.audit.append("older_rows", codes=[])

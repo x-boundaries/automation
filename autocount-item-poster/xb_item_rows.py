@@ -31,7 +31,8 @@ HEADINGS = tuple(name for name, spec in ip.FIELDS.items() if spec.sheet)
 KNOWN_IN_BOOK = (*ip.MASTERS, "UOM")  # AutoCount must already know the code
 FLAGS = ("StockControl", "UDF_UOM_AutoSync")
 # What settings.may_be_empty may name. The rest is needed for any item.
-CAN_BE_OPTIONAL = ("Desc2", "ItemType", "ItemBrand", "ItemCategory", "ItemClass", "LeadTime", "UDF_StockColour", "UDF_StockSize", "UDF_StockGender")
+# Not the group, the type and the unit: AutoCount fills in an empty one by itself, with a value nobody chose.
+CAN_BE_OPTIONAL = ("Desc2", "ItemBrand", "ItemCategory", "ItemClass", "LeadTime", "UDF_StockColour", "UDF_StockSize", "UDF_StockGender")
 
 NUMBER_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,8})?\Z")  # AutoCount keeps 8 decimals
 ROUNDED_CODE_RE = re.compile(r"\A[0-9](?:\.[0-9]+)?[eE]\+?[0-9]+\Z")
@@ -62,6 +63,7 @@ REASONS = {
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
     "save_failed": "The item could not be saved this time. The next run tries again, three times in all.",
     "refused_by_autocount": "AutoCount refused this item. Correct the row; a changed row is tried again.",
+    "saved_but_not_found": "AutoCount saved an item, but no item has this code. A person must look for it: it may be there under another code, or in another book.",
     "not_taken": "AutoCount did not take {field}, so nothing was saved.",
     "could_not_save": "The item could not be saved in three tries.",
     "made_before_and_gone": "This tool made the item before and somebody deleted it in AutoCount. It is not made again.",
@@ -79,8 +81,8 @@ def message(reason: str) -> str:
 
 
 def match_key(value: Any) -> str:
-    """A code in the one form that look-alikes share: capitals, blanks around it and, when it is all digits, zeros in front make no difference."""
-    text = str(value if value is not None else "").strip().casefold()
+    """A code in the one form that look-alikes share: capitals, blanks and, when it is all digits, zeros in front make no difference."""
+    text = "".join(str(value if value is not None else "").split()).casefold()
     return (text.lstrip("0") or "0") if text.isascii() and text.isdigit() else text
 
 
@@ -252,6 +254,10 @@ class RowRules:
         # The database counts a character outside the basic plane (an emoji) as two.
         limit = self.book.lengths.get(name)
         return ["too_long:" + name] if limit is not None and len(value.encode("utf-16-le")) // 2 > limit else []
+
+    def first_good(self, name: str) -> str | None:
+        """The first code of that AutoCount list which a row may carry as it stands. None: the list has none."""
+        return next((c for c in sorted(self.book.known[name].values()) if c == c.strip() and not SHEET_ERROR_RE.match(c) and not self._value(name, c)), None)
 
     def to_write(self, row: SheetRow) -> dict[str, str]:
         """What AutoCount is given: the sheet's values, with AutoCount's own spelling of the codes it knows."""

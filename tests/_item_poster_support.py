@@ -90,11 +90,12 @@ class FakeBridge:
     """AutoCount behind the bridge, over the SQLite book. `on(fields)` may answer instead, or raise."""
 
     def __init__(self, book: Book, on=None, user: str = USER, lose=()):
-        self.book, self.on, self.user, self.lose, self.saved = book, on, user, lose, []
+        self.book, self.on, self.user, self.lose, self.saved, self.deadlines = book, on, user, lose, [], []
 
     def create(self, fence, deadline, payload, claims):
         fields = payload["fields"]
         self.saved.append(fields["ItemCode"])
+        self.deadlines.append(deadline)
         answer = self.on(fields) if self.on else None
         return answer if answer is not None else self.save(fields)
 
@@ -105,6 +106,11 @@ class FakeBridge:
 
 def refusal(code="ac2_refused_other", hints="none", **over) -> dict:
     return {"saved": False, "fields": {}, "refusal": {"code": code, "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": hints, **over}}
+
+
+def fault(exception="System.Data.SqlClient.SqlException", **over) -> dict:
+    """A save or a setter that failed with an exception that is not AutoCount's own."""
+    return {**refusal("ac2_call_failed"), **over, "refusal": {"code": "ac2_call_failed", "exception_type": exception, "call": "ItemDataAccess.SaveData", "hints": "none"}}
 
 
 def settings(tmp: Path, **over) -> dict:

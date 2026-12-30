@@ -7,6 +7,7 @@ test_autocount_item_poster_bridge_ps.py). Fake data only.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import unittest
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _item_poster_support import GOOD, LENGTHS, NOW, OTHER_USER, RIGHTS, ROOT, SGT, USER, PosterCase, ap, code, ip, poster, refusal, row, rows, rows_file, settings  # noqa: E402
+from _item_poster_support import GOOD, LENGTHS, NOW, OTHER_USER, RIGHTS, ROOT, SGT, USER, PosterCase, ap, code, fault, ip, poster, refusal, row, rows, rows_file, settings  # noqa: E402
 
 BOTH_READ = timedelta(minutes=15)
 LOGIN_REFUSED = {"error": ap.LOGIN_FAILED_CODE, "step": ap.LOGIN_STEP, "stage": "before_save"}
@@ -305,6 +306,103 @@ class NeverTwice(PosterCase):
         self.run_twice(row(1))
         self.assertEqual(self.status(1), ("CREATED", []))
 
+    def ends_in_a_check(self, exit_code=2):
+        """One save, then nothing more for anybody, however many runs follow."""
+        self.assertEqual((self.exit, self.status(1), self.status(2)[0]), (exit_code, ("CHECK", ["saved_but_not_found"]), "READY"))
+        for _ in range(4):
+            self.later()
+            self.put(row(1), row(2))
+            self.main("run")
+        self.assertEqual((self.bridge.saved, self.status(1)), ([code(1)], ("CHECK", ["saved_but_not_found"])))
+        self.assertEqual(([p["code"] for p in self.result()["problems"]], len(self.events("check"))), (["check_first"], 1))
+        self.assertEqual({f["autocount"] for f in self.events("check")[0]["fields"]}, {None})
+
+    def test_saved_but_not_found_is_never_tried_again_and_stops_everything(self):
+        self.bridge.on = lambda _fields: {"saved": True, "not_taken": [], "refusal": None}
+        self.run_twice(row(1), row(2))
+        self.ends_in_a_check()
+        # A person looked: the row is judged afresh, and one more such save stops everything again.
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+        self.bridge.on = None
+        self.main("run")
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+
+    def test_a_save_under_another_code_is_seen_whatever_autocount_answered(self):
+        def lost():
+            raise ap.BridgeOutcomeUnknown("bridge_timeout")
+
+        for name, answer in (("a database fault", fault), ("a refusal", refusal), ("an error", lambda: {"error": "ac2_call_failed", "stage": "save"}), ("no answer", lost)):
+            with self.subTest(name):
+                self.setUp()
+
+                def on(fields):
+                    self.book.add({**fields, "ItemCode": "AUTO-1"}, by=USER)
+                    return answer()
+
+                self.bridge.on = on
+                self.run_twice(row(1), row(2))
+                self.ends_in_a_check()
+                self.assertEqual([e["other_codes"] for e in self.audit() if e["event"] == "saved_but_not_found"], [["AUTO-1"]])
+
+    def test_an_item_the_user_made_before_is_not_taken_for_the_save(self):
+        self.book.add({**row(50), "ItemCode": "BY-HAND-1"}, by=USER)
+        self.bridge.on = lambda _fields: refusal()
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["refused_by_autocount"]))
+        self.bridge.on = None
+        self.later()
+        self.run_twice(row(2), row(3))  # the tool's own items are in the audit already, so they are not listed again
+        self.assertEqual([e["others"] for e in self.audit() if e["event"] == "create_intent"], [["BY-HAND-1"]] * 3)
+
+    def test_a_stop_after_the_save_does_not_forget_that_autocount_said_saved(self):
+        self.bridge.on = lambda _fields: {"saved": True, "not_taken": [], "refusal": None}
+        real = poster.ItemReader.item
+
+        def broken(reader, item_code):
+            if self.bridge.saved:
+                raise ap.PosterError("sql_read_failed")
+            return real(reader, item_code)
+
+        with patch.object(poster.ItemReader, "item", broken):
+            self.run_twice(row(1), row(2))
+        self.assertEqual([p["code"] for p in self.result()["problems"]], ["sql_read_failed"])
+        self.later()
+        self.put(row(1), row(2))
+        self.exit = self.main("run")[0]
+        self.ends_in_a_check()
+
+    def test_a_save_that_ran_out_of_time_is_not_started_again_before_its_deadline(self):
+        self.run_twice(row(1))
+        seconds = settings(self.tmp)["ac2"]["bridge_timeout_seconds"]
+        self.assertGreater(self.bridge.deadlines[0], self.now + timedelta(seconds=seconds))
+
+    def test_every_line_of_the_audit_is_on_the_disk_before_the_save(self):
+        synced, real = [], os.fsync
+        audit = self.tmp / "state" / "audit.jsonl"
+
+        def fsync(fd):
+            real(fd)
+            synced.append(audit.stat().st_size)
+
+        def on(_fields):
+            self.assertEqual((synced[-1], self.audit()[-1]["event"]), (audit.stat().st_size, "create_intent"))
+
+        self.bridge.on = on
+        with patch.object(poster.os, "fsync", fsync):
+            self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_an_open_save_cannot_be_resolved(self):
+        self.crash(saves=False)
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (2, {"ok": False, "error": "item_code_not_waiting"}))
+        self.main("run")
+        self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["save_not_confirmed"]), [code(1)]))
+
+    def test_an_item_autocount_says_it_saved_is_ours_whatever_name_it_carries(self):
+        self.bridge.on = lambda fields: self.book.add(fields, by="SERVICE") or {"saved": True}
+        self.run_twice(row(1))
+        self.assertEqual((self.status(1), len(self.events("created"))), (("CREATED", []), 1))
+
     def test_an_item_staff_made_at_the_same_moment_is_not_ours(self):
         def on(fields):
             self.book.add(fields, by=OTHER_USER)
@@ -426,6 +524,48 @@ class Brakes(PosterCase):
         self.run_twice(row(1, Price="140"))
         self.assertEqual(self.status(1), ("CREATED", []))
 
+    def test_a_passing_fault_is_a_failed_save_and_tried_again(self):
+        for n, answer in enumerate((fault(), fault("System.TimeoutException"), fault(not_taken=["ItemGroup"])), start=1):
+            with self.subTest(n=n):
+                self.bridge.on = lambda _fields: dict(answer)
+                self.run_twice(row(n))
+                self.assertEqual(self.status(n), ("WAITING", ["save_failed"]))
+                self.bridge.on = None
+                self.later()
+                self.put(row(n))
+                self.main("run")
+                self.assertEqual(self.status(n), ("CREATED", []))
+                self.later()
+
+    def test_a_fault_that_stays_is_held_after_three_tries_without_blaming_the_row(self):
+        self.bridge.on = lambda _fields: fault()
+        self.run_twice(row(1))
+        for _ in range(4):
+            self.later()
+            self.put(row(1))
+            self.main("run")
+        self.assertEqual((self.status(1), len(self.bridge.saved)), (("HELD", ["could_not_save"]), 3))
+
+    def test_a_value_that_is_refused_without_autocounts_own_exception_is_still_a_refusal(self):
+        for n, (answer, reason) in enumerate(((fault("System.Data.NoNullAllowedException"), "refused_by_autocount"),
+                                              (fault("System.ArgumentException", not_taken=["UDF_StockSize"]), "not_taken:UDF_StockSize")), start=1):
+            self.bridge.on = lambda _fields: answer
+            self.run_twice(row(n))
+            self.assertEqual(self.status(n), ("HELD", [reason]))
+            self.later()
+
+    def test_a_good_login_ends_the_count_of_refused_ones(self):
+        for refused in (True, True, False, True, True):
+            self.bridge.on = (lambda _fields: dict(LOGIN_REFUSED)) if refused else None
+            n = 1 if len(self.bridge.saved) < 3 else 2
+            self.run_twice(row(n)) if n not in self.__dict__.setdefault("seen", set()) else (self.later(), self.put(row(n)), self.main("run"))
+            self.seen.add(n)
+        self.bridge.on = None
+        self.later()
+        self.put(row(2))
+        self.main("run")  # only two refusals in a row, so this run may try
+        self.assertEqual(self.status(2), ("CREATED", []))
+
     def test_a_field_this_autocount_does_not_take_is_named(self):
         self.bridge.on = lambda _fields: {"saved": False, "not_taken": ["LeadTime", "something else"], "refusal": None}
         self.run_twice(row(1))
@@ -532,10 +672,61 @@ class DryRunAndStart(PosterCase):
         self.assertEqual(self.main("older-rows", "--release", str(release), "--write"), (2, {"ok": False, "error": "release_file_has_other_codes"}))
         release.write_text(code(2) + "\n", encoding="utf-8")
         self.assertEqual(self.main("older-rows", "--release", str(release))[1], {"ok": True, "would_release": 1})
+        self.main("run")  # without --write nothing was taken off the list
+        self.assertEqual(self.status(2)[0], "OLDER_ROW")
         self.main("older-rows", "--release", str(release), "--write")
         self.later()
         self.run_twice(row(1), row(2))
         self.assertEqual([self.status(n)[0] for n in (1, 2)], ["OLDER_ROW", "CREATED"])
+
+    def test_an_older_row_stays_one_when_its_code_is_spelled_another_way(self):
+        self.put({**row(1), "ItemCode": "20 01"}, {**row(2), "ItemCode": "2002"})
+        self.main("older-rows", "--write")
+        self.later()
+        again = {**row(1), "ItemCode": "2001"}, {**row(2), "ItemCode": "02002"}
+        self.run_twice(*again)
+        self.assertEqual(([r["status"] for r in self.result()["rows"]], self.bridge.saved), (["OLDER_ROW"] * 2, []))
+        self.assertEqual(self.main("older-rows")[1], {"ok": True, "listed_before": 2, "would_list": 0})
+        release = self.tmp / "release.txt"
+        release.write_text("02002\n", encoding="utf-8")
+        self.assertEqual(self.main("older-rows", "--release", str(release), "--write")[1], {"ok": True, "released": 1})
+        self.run_twice(*again)
+        self.assertEqual(self.bridge.saved, ["02002"])
+
+    def test_the_example_rows_use_codes_that_the_rules_let_through(self):
+        for column, odd in (("ItemCategory", "#REF!"), ("ItemClass", " OLD-1"), ("ItemBrand", "\u200bBRAND"), ("ItemType", "0" * 31)):
+            with self.subTest(column):
+                self.setUp()
+                self.book.conn.execute(f"INSERT INTO {column} ({column}) VALUES (?)", (odd,))
+                self.main("example-rows", dry_run=True)
+                self.main("run", dry_run=True)
+                self.later()
+                self.main("example-rows", "--again", dry_run=True)
+                self.main("run", dry_run=True)
+                self.assertEqual(self.result()["counts"], {"WOULD_CREATE": 21, "HELD": 7, "WAITING": 1})
+
+    def test_the_steps_on_the_test_book_work_in_the_order_of_the_runbook(self):
+        def again(**over):
+            self.main("example-rows", "--again", **over)
+            self.main("run", **over)
+            return self.result()["counts"]
+
+        self.main("example-rows", dry_run=True)  # step 3
+        self.main("run", dry_run=True)
+        self.later()
+        self.assertEqual(again(dry_run=True), {"WOULD_CREATE": 21, "HELD": 7, "WAITING": 1})
+        again()  # step 4
+        self.later()
+        self.assertEqual(again(), {"CREATED": 21, "HELD": 7, "WAITING": 1})
+        self.later(90)  # step 5, over an hour later
+        self.main("run", new_item_class="send")
+        self.assertEqual([p["code"] for p in self.result()["problems"]], ["rows_file_too_old"])
+        self.assertEqual(again(new_item_class="send"), {"CREATED": 22, "HELD": 6, "WAITING": 1})
+
+    def test_a_list_without_one_good_code_makes_no_example_rows(self):
+        self.book.conn.execute("DELETE FROM ItemCategory")
+        self.book.conn.execute("INSERT INTO ItemCategory (ItemCategory) VALUES ('#REF!')")
+        self.assertEqual(self.main("example-rows"), (2, {"ok": False, "error": "example_rows_no_good_code"}))
 
     def test_the_example_rows_prove_the_rules_on_the_test_book(self):
         self.assertEqual(self.main("example-rows"), (0, {"ok": True, "rows": 29}))
@@ -772,6 +963,8 @@ class SettingsAndSource(PosterCase):
         cases = (({"book": "AED_OTHER"}, "settings_book_not_allowed"), ({"book": ap.LIVE_BOOK}, "settings_live_book_needs_live_ok"),
                  ({"live_ok": True}, "settings_live_ok_only_for_live_book"), ({"extra": 1}, "settings_keys_invalid"), ({"max_new_items_per_run": 101}, "settings_max_new_items_per_run_invalid"),
                  ({"settle_minutes": 0}, "settings_settle_minutes_invalid"), ({"may_be_empty": ["Price"]}, "settings_may_be_empty_invalid"),
+                 # AutoCount fills these in by itself when they are empty: a value nobody chose.
+                 *(({"may_be_empty": [h]}, "settings_may_be_empty_invalid") for h in ("ItemGroup", "ItemType", "UOM")),
                  ({"new_item_class": "yes"}, "settings_new_item_class_invalid"), ({"ac2": {"assembly_pins": {}}}, "settings_ac2_assembly_pins_required"),
                  ({"ac2": {"expected_rights": []}}, "settings_ac2_expected_rights_required"), ({"dry_run": "no"}, "settings_dry_run_invalid"))
         for over, error in cases:

@@ -54,12 +54,12 @@ class WholeRun(PosterCase, StandInCase):
         return self.run_twice(*items)
 
     def test_every_value_of_a_row_reaches_autocount_and_reads_back(self):
-        result = self.create(row(1), row(2, ItemType="", UDF_StockGender=""), row(3, StockControl="F", Description='A "quoted" $name `tick` 100% caf\u00e9'))
+        result = self.create(row(1), row(2, ItemBrand="", UDF_StockGender=""), row(3, StockControl="F", Description='A "quoted" $name `tick` 100% caf\u00e9'))
         self.assertEqual(result["counts"], {"CREATED": 2, "WAITING": 1}, result)
         self.assertEqual(self.book.codes(), [code(1), code(3)])
-        self.over["may_be_empty"] = ["ItemType", "UDF_StockGender"]
+        self.over["may_be_empty"] = ["ItemBrand", "UDF_StockGender"]
         self.later()
-        self.run_twice(row(2, ItemType="", UDF_StockGender=""))
+        self.run_twice(row(2, ItemBrand="", UDF_StockGender=""))
         self.assertEqual(self.status(2), ("CREATED", []))
 
     def test_an_item_autocount_already_has_is_refused_there_too(self):

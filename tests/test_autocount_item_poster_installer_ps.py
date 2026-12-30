@@ -110,6 +110,18 @@ class InstallerTests(unittest.TestCase):
         self.assert_refused("refused by check-config")
         self.assert_refused("PythonExe must be the full path", python="python.exe")
 
+    def test_a_task_that_is_there_is_never_replaced(self):
+        # The guard's own lines, run with a task found: nothing of Task Scheduler is called or stood in for.
+        source = INSTALLER.read_text(encoding="utf-8")
+        lookup = source.index("$existing = Get-ScheduledTask -TaskName $TaskName")
+        guard = source[source.index("\n", lookup):source.index("# Password logon", lookup)]
+        self.assertLess(source.index("# Password logon"), source.index("Register-ScheduledTask -TaskName"))
+        for found, ends in (("'a task'", False), ("$null", True)):
+            proc = subprocess.run([powershell(), "-NoProfile", "-NonInteractive", "-Command", f"$ErrorActionPreference = 'Stop'; $TaskPath = '\\XB\\'; $existing = {found}\n{guard}\n'went on'"],
+                                  capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual("went on" in proc.stdout, ends, proc.stderr)
+            self.assertEqual("already exists" in proc.stderr, not ends)
+
     def test_registering_from_a_folder_that_is_no_pinned_clone_is_refused(self):
         # This checkout is never a pinned clone, so the run ends at that check, before Task Scheduler is asked anything.
         code, out = self.install("-Register")
