@@ -53,7 +53,9 @@ __CSS__</style><p id="far">Far from the top</p><div id="view"></div><p id="end">
     q("#a1").click(); await tick(); out.order = now(); out.rows = [q("#a1").getBoundingClientRect().bottom, q("#a2").getBoundingClientRect().top]; close(); await tick(); await tick(); out.orderShut = Object.assign(now(), { order: st.order });
     q("details.own summary").click(); await tick(); out.own = [q("details.own").open, all("dialog").length]; q("details.own summary").click();
     st.stays = true; q("#oct").click(); await tick(); out.stays = [all("dialog").length, words(q(".month p"))]; q("#oct").click(); st.stays = false;
-    q("#oct").click(); await tick(); const d = q("dialog"), ev = (t, x, y) => d.dispatchEvent(new PointerEvent(t, { clientX: x, clientY: y, bubbles: true })); out.closedby = d.getAttribute("closedby"); st.month = ""; draw(); await tick(); out.gone = now();
+    q("#oct").click(); await tick(); const d = q("dialog"), ev = (t, x, y) => d.dispatchEvent(new PointerEvent(t, { clientX: x, clientY: y, bubbles: true })); out.closedby = d.getAttribute("closedby"); st.month = ""; draw(); await tick(); await tick(); out.gone = now();
+    // To another page from inside a pop-up: a box of the same name there stays shut, and Back leads to the page before.
+    history.replaceState({ page: "first" }, ""); q("details.how summary").click(); await tick(); layer.shut(true); out.moved = now(); history.replaceState({ page: "second" }, ""); draw(); await tick(); await tick(); out.still = all("dialog").length; await back(); out.before = [history.state && history.state.page, all("dialog").length];
   } catch (e) { out.error = String(e.stack || e); }
   out.errors = errors; window.__xbt_done = true;
 })();</script>"""
@@ -120,7 +122,11 @@ class OnAPage(unittest.TestCase):
 
     def test_it_goes_with_the_part_when_the_page_leaves(self):
         for _, r in self.each():
-            self.assertEqual((r["gone"]["open"], r["closedby"]), (0, "any"))
+            self.assertEqual((r["gone"]["open"], r["gone"]["entry"], r["closedby"]), (0, False, "any"))
+
+    def test_from_a_pop_up_to_another_page_and_back(self):
+        for _, r in self.each():
+            self.assertEqual((r["moved"]["open"], r["moved"]["entry"], r["still"], r["before"]), (0, False, 0, ["first", 0]))
 
 
 class Files(unittest.TestCase):

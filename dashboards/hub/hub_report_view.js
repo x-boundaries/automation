@@ -142,7 +142,7 @@
       var t = {}, most = 0, all = 0;
       v.tables.forEach(function (x) { t[x.key] = x; if (x.key === "expenses" || x.key === "marketing") told(x).forEach(function (row) { all++; most = Math.max(most, size(row)); }); });
       if (all < 2) most = 0;     // one cost alone has nothing to compare with
-      return '<div class="rs-lines"><div>' + tableHtml(bare(t.before), 0) + (t.marketing ? tableHtml(bare(t.marketing), most) : "") + "</div><div>" + tableHtml(bare(t.expenses), most) + "</div></div>";
+      return '<div class="rs-lines"><div>' + tableHtml(bare(t.before), 0) + "</div><div>" + tableHtml(bare(t.expenses), most) + "</div>" + (t.marketing ? "<div>" + tableHtml(bare(t.marketing), most) + "</div>" : "") + "</div>";
     }
     function bare(t) { return Object.assign({}, t, { note: "", how: [] }); }
     /* The months, newest first, the picked one always among them. months: [{ month, view }], the views as the report takes them. */

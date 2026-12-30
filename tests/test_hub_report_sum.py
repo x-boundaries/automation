@@ -161,6 +161,11 @@ class TheSum(Case):
             self.assertIn("profit after fees, before marketing", got["line"])
             self.assertIn("The marketing costs are not in yet.", got["line"])
 
+    def test_while_the_costs_load_or_when_they_are_refused_the_line_says_that(self):
+        for text, said in (("The marketing costs are still loading from Google Drive.",) * 2, ("The marketing costs could not be loaded. Press Reload. Reference: MADE-UP.", "The marketing costs could not be loaded.")):
+            v = fees.one(fn="view", feed=self.feed, month="2026-10", waiting=text)
+            self.assertTrue(fees.one(fn="sum", view=v)["line"].endswith("of sales. " + said), text)
+
     def test_of_a_hundred_dollars_every_part_is_named_and_they_add_up(self):
         for month in MONTHS:
             parts = fees.one(fn="sum", view=self.view(month))["hundred"]
@@ -241,13 +246,15 @@ class OnScreen(Case):
         <script>(async () => { while (!frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
         const d = document, box = (n) => n.getBoundingClientRect(), all = (s) => [].slice.call(d.querySelectorAll(s));
         window.__xbt_result = { wide: d.documentElement.scrollWidth, tables: all('.scroll').map((n) => n.scrollWidth - n.clientWidth), tops: all('.rs-box').map((n) => Math.round(box(n).top)), cut: all('.rs-of > *, .rs-n b').filter((n) => n.scrollWidth > n.clientWidth + 1).length,
-          lines: all('.rs-lines table').map((n) => Math.round(box(n).left)), bars: all('.rs-bar i').map((n) => Math.round(box(n).width)), big: parseFloat(getComputedStyle(d.querySelector('.rs-big')).fontSize) };
+          lines: all('.rs-lines table').map((n) => Math.round(box(n).left)), down: all('.rs-lines table').map((n) => [n.dataset.tkey, Math.round(box(n).top)]), bars: all('.rs-bar i').map((n) => Math.round(box(n).width)), big: parseFloat(getComputedStyle(d.querySelector('.rs-big')).fontSize) };
         window.__xbt_done = true; })();</script></body></html>""" % (tokens, css, self.page("2026-09"))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             wide, phone = (r["result"] for r in run_chrome(page, tmp, [("wide", 1280, 900), ("phone", 375, 800)], "report"))
         self.assertEqual(len(set(wide["tops"])), 1, "the four boxes stand in one line")
         self.assertEqual(phone["tops"], sorted(set(phone["tops"])), "and under each other on a phone")
         self.assertEqual((len(set(wide["lines"])), len(set(phone["lines"]))), (2, 1), "the lines in two columns, in one on a phone")
+        self.assertEqual([k for k, _ in sorted(phone["down"], key=lambda x: x[1])], ["rpt-before", "rpt-expenses", "rpt-marketing"], "on a phone in the order of the sum")
+        self.assertLess(wide["down"][2][1] - wide["down"][0][1], 400, "on a computer the marketing costs follow under the first part")
         for got, width in ((wide, 1280), (phone, 375)):
             self.assertLessEqual(got["wide"], width)
             self.assertTrue(all(x <= 0 for x in got["tables"]), got["tables"])

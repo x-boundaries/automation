@@ -53,8 +53,9 @@
       .concat(o.done ? [part("spend", "Marketing", o.spend.cells, 1)] : [], [part("left", o.done ? "Left" : "Left before marketing", o.main.line.cells, 1)]);
   }
   function line(o) {
+    var why = /^The marketing costs (are still loading|could not be) [^.]*\./.exec(status(o).text);
     return HM.monthLabel(o.month) + ", Shopee and Lazada: " + money(whole(o.main.line.cells)) + " " + (o.done ? "profit after fees and marketing" : "profit after fees, before marketing") + ", " + whole(o.main.line.pct) + " of sales." +
-      (o.done ? "" : " The marketing costs are not in yet.");
+      (o.done ? "" : " " + (why ? why[0] : "The marketing costs are not in yet."));
   }
   // The status words of the marketing costs without what the table says about its signs: { final: true, false or null, text }.
   function status(o) {

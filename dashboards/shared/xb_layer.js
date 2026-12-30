@@ -6,7 +6,8 @@
  *
  *   var layer = XBLayer.make({ root, boxes: "details.how-box, ...", parts: [{ is: ".sc-month", opener: function (e) { return button; }, title: function (e) { return "Oct 2026"; }, when: function () { return true; } }] });
  *   layer.sync();   after every drawing of the page, before the focus is put back: what was open is shown again, as it was
- *   layer.shut();   shuts the open one, for example before another page
+ *   layer.shut();   shuts the open one. layer.shut(true) before the page goes on to another one: its own entry in the history becomes that page's, so Back
+ *                   leads to the page the pop-up stood on
  *
  * boxes: closed <details> of the page: their line opens them as a pop-up, named by it or by its data-title; only their words are read, nothing is drawn again.
  * parts: what the page itself draws once its opener was pressed (an order, a month, a product). It is there: the pop-up opens. A close
@@ -70,11 +71,12 @@
       if (was.part) { e = was.part.opener(was.host); if (e) { e.focus({ preventScroll: true }); e.click(); } return; }
       was.host.open = false; lineOf(was.host).focus({ preventScroll: true });
     }
-    function shut() {
+    function shut(moving) {
       if (!open) return;
       leave();
-      if (ours()) win.history.back();
+      if (moving === true) unmark(); else if (ours()) win.history.back();
     }
+    function unmark() { try { if (ours()) win.history.replaceState(null, ""); } catch (e) { /* no history */ } }
 
     function boxAt(b) { return all(o.boxes).filter(function (x) { return words(lineOf(x)) === b.words; })[b.at] || null; }
     function openBox(box, still) {
@@ -96,6 +98,7 @@
       open = null;
       if (was && was.box && (now = boxAt(was.box))) openBox(now, true);
       else if ((now = partNow())) { enter(); show(now.host, now.part.title(now.host), { part: now.part }, !!was); }
+      else if (was && ours()) win.history.back();     // it went with its part, so Back has nothing of it left to shut
       if (open && was) { open.top = top; open.body.scrollTop = top; }
     }
 
