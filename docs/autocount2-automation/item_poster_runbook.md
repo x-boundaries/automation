@@ -165,7 +165,7 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 
 | Status | `fields` |
 | --- | --- |
-| `CREATED`, `CHECK` | All 18, as written and as read back (`saved_but_not_found` and `also_under_another_code`: `autocount` `null`) |
+| `CREATED`, `CHECK` | All 18, as written and as read back. `autocount` is `null` where the tool read no item of its own back: always for `saved_but_not_found`, and for `also_under_another_code` when somebody else made the row's item |
 | `WOULD_CREATE`, `READY` | All 18, with `autocount` `null` |
 | `DIFFERS` | Only the fields that differ |
 | Any other | Empty: the reason says why nothing went in |
@@ -197,7 +197,7 @@ Written after the results, for the daily health check. It holds no item, no code
 }
 ```
 
-- `result` is the same as in the results file. `code` is the first problem of the run, or `null`. A code in no known form is `unknown`.
+- `result` is the same as in the results file, unless that file could not be written (`results_not_written`). `code` is the first problem of the run, or `null`. A code in no known form is `unknown`.
 - A run that breaks off leaves the old file, and the health check tells by its age.
 
 ## Settings
@@ -308,7 +308,10 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
   3. Only when the cause is gone: `resolve` as above. The row is then judged again, and the tool makes the item again if AutoCount still lacks it.
 - **`CHECK`, `also_under_another_code`:** AutoCount has the item of the row, and one more item of the tool's user appeared under another code at that moment. `other_codes` in the last lines of `audit.jsonl` names it.
   1. **Compare that other item with the row** as above. Delete it only when it is the same product a second time; keep it when it is another product whose code staff changed.
-  2. Then `resolve` as above. The row is judged again: `EXISTS`, or `DIFFERS` with the fields to correct by hand.
+  2. Then `resolve` as above. The row is judged again:
+     - **The tool made both:** the item's values were read back, so they are in `fields`. The row becomes `CREATED`.
+     - **Somebody else made the row's item:** `autocount` is `null` in `fields`. The row becomes `EXISTS`.
+     - **Either way** it becomes `DIFFERS` when AutoCount holds another value than the sheet. It names the fields to correct by hand.
 - **`could_not_save`, `refused_by_autocount`, `not_taken`:** a time-out or a broken connection is `could_not_save` after three tries, and says nothing about the row. The reason is in `audit.jsonl` in the state folder (codes and field names, never AutoCount's own message). A changed row is tried again by itself; the same row after `resolve`.
 - **`ac2_login_refused`:** no free licence, or a wrong password. Every run tries once; after three refusals in a row only the 00:12 run does.
 - **`autocount_build_not_qualified`:** AutoCount was updated. Run the probe on the test book again, then put the new hashes in.

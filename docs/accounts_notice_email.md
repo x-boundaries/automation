@@ -335,7 +335,7 @@ Lines carry customer and supplier names and amounts. They exist only in the emai
 | `buying_lead` | `REPLACE_WITH_BUYING_LEAD_EMAIL` | set when `RESTOCK_WEEKLY` goes live |
 | `recipient_sheet` | `REPLACE_WITH_RECIPIENT_LIST_SPREADSHEET_ID` | optional: the sheet with the list of addresses for `ITEM_IMPORT`. Left as it is, empty or missing, the owner gets that email |
 
-The five Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the existing `xb_alert_email_log` (no new table, no schema change). Addresses and IDs are set in the local, git-ignored import copy under `.tmp/` or in the n8n editor, never in this repository, a PR, an issue or a mailbox file.
+The six Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the existing `xb_alert_email_log` (no new table, no schema change). Addresses and IDs are set in the local, git-ignored import copy under `.tmp/` or in the n8n editor, never in this repository, a PR, an issue or a mailbox file.
 
 ## Live steps (each needs its own owner OK through the Controller)
 
