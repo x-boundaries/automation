@@ -18,11 +18,13 @@ What one run does (``observe`` or ``apply``)
    purchase lines count, shipping does not), minus refunded and removed
    units, minus the amount paid by gift card, never below zero (config;
    owner decision INT-AUT268-009, 22 Dec 2026: the S$300 is net).
-3. Decides per receipt: the customer carries the #155 sign-up marker (tag
-   ``member-mg`` and the ``membership.start_date`` metafield time) and the
-   order's Singapore date is on or after the sign-up date (or the same
-   Singapore day, config). It finds the AC2 member through the #155 ledger's
-   links (read only, never copied) or the tool's own claim links.
+3. Decides per receipt (``signup_status``): the customer carries the #155
+   sign-up marker (tag ``member-mg`` and the ``membership.start_date``
+   metafield time) or is linked to an AC2 member, whichever way, and signed up
+   or was linked before the sign-up wait of the order (48 hours) ended (owner
+   decisions INT-AUT268-056 and -058, 30 Dec 2026). It finds the
+   AC2 member through the #155 ledger's links (read only, never copied) or the
+   tool's own claim links.
 4. Reads that AC2 member and decides: ``GUEST`` -> ``MEMBER`` with
    ``ExpiryDate`` = order date + 24 months (``would_upgrade``). A ``MEMBER``
    still valid on the order date is left as it is
@@ -182,6 +184,9 @@ ORDER_NO_LONGER_QUALIFIES = "order_no_longer_qualifies"
 # receipts_decided_code trigger). ``order_past_read_window`` is used from
 # slice B2 on; it is listed now so B2 needs no schema change.
 ORDER_PAST_READ_WINDOW = "order_past_read_window"
+# INT-AUT268-056 (#268 row 152): the code of a ``ready`` receipt that counts
+# because its customer is linked to an AutoCount member, not by the sign-up mark.
+LINKED_MEMBER = "linked_member"
 # Slice B1 (G0 1.5): the terminal code of a ready receipt whose HELD write was
 # released with the finding not_as_intended (staff upgrade by hand if due).
 HELD_WRITE_RELEASED = "held_write_released"
@@ -267,7 +272,6 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "amount_exclude_gift_cards": False,
     "gift_card_gateways": ["gift_card"],  # OrderTransaction.gateway names, lower case
     "amount_count_sale_items": True,  # only true: an order line records no sale price
-    "same_day_signup_counts": True,
     "waiting_member_alert_hours": 48,
     # G2 B2: a waiting_member receipt (no AC2 member yet) is re-checked at
     # most once per this many hours, unless a link for its customer appears.
@@ -322,7 +326,6 @@ class BenefitsConfig:
     amount_exclude_gift_cards: bool
     gift_card_gateways: tuple[str, ...]
     amount_count_sale_items: bool
-    same_day_signup_counts: bool
     waiting_member_alert_hours: int
     waiting_member_recheck_hours: int
     signup_wait_hours: int
@@ -371,7 +374,7 @@ class BenefitsConfig:
             "amount_include_tax": self.amount_include_tax, "amount_exclude_shipping": self.amount_exclude_shipping,
             "amount_exclude_gift_cards": self.amount_exclude_gift_cards, "gift_card_gateways": list(self.gift_card_gateways),
             "amount_count_sale_items": self.amount_count_sale_items,
-            "same_day_signup_counts": self.same_day_signup_counts, "expiry_months": EXPIRY_MONTHS, "target_type": TARGET_TYPE,
+            "expiry_months": EXPIRY_MONTHS, "target_type": TARGET_TYPE,
             "type_move_lock": self.type_move_state_root is not None,
             "ac2_credential": "credential_manager" if self.ac2_credential_target else "owner_console_environment",
             "ac2_login_mode": self.ac2_login_mode,
@@ -417,7 +420,7 @@ def parse_config(value: Any) -> BenefitsConfig:
         raise dl.DirectLocalError(exc.code.replace("sync_config_", "benefits_config_", 1)) from None
     flags = {key: _bool(merged[key], key) for key in (
         "benefits_write_enabled", "amount_before_discounts", "amount_include_tax", "amount_exclude_shipping",
-        "amount_exclude_gift_cards", "amount_count_sale_items", "same_day_signup_counts")}
+        "amount_exclude_gift_cards", "amount_count_sale_items")}
     for key in _ONLY_TRUE:
         if not flags[key]:
             # Not computable from an order today; see the runbook.
@@ -788,23 +791,31 @@ def money_refund_unattributed(order: Order) -> bool:
     return order.refunded_cents is not None and order.refunded_cents > refunded_unit_cents(order) + rounding
 
 
-def signup_status(customer: Customer | None, order: Order, config: BenefitsConfig) -> str:
-    """``signed_up``, ``pending`` (marker without its time yet, or sign-up
-    not seen yet but the wait is still open) or ``not_signed_up``.
+def joined_in_time(joined_at: datetime | None, order_created_at: datetime, config: BenefitsConfig) -> bool:
+    """INT-AUT268-056 and -058: a sign-up or a link counts for an order when it
+    was there ``signup_wait_hours`` (48) after the order at the latest. Its own
+    time decides, never the time of the run, so a late run gives the same
+    answer, and what is made later (an import, the daily look) never reaches
+    back to an old order. The one date rule for every way of joining."""
 
-    The #155 marker: tag ``member-mg`` and the time of the
-    ``membership.start_date`` metafield. The order counts when its Singapore
-    date is on or after the sign-up's Singapore date; an order placed before
-    the sign-up counts only when both fall on the same Singapore day
-    (``same_day_signup_counts``)."""
+    return joined_at is not None and joined_at <= order_created_at + timedelta(hours=config.signup_wait_hours)
 
-    if customer is None or REGISTRATION_TAG not in customer.tags or customer.registration_at is None:
+
+def signup_status(customer: Customer | None, order: Order, config: BenefitsConfig, linked_at: datetime | None = None) -> str:
+    """``signed_up``, ``linked_member`` or ``not_signed_up`` (the callers keep
+    the last one open until the sign-up wait ends).
+
+    Signed up: the #155 marker, tag ``member-mg`` and the time of the
+    ``membership.start_date`` metafield. Linked: ``linked_at`` is when the
+    customer's first link that counts was made, None without one. Each only
+    in time (``joined_in_time``)."""
+
+    if customer is None:
         return "not_signed_up"
-    order_day, signup_day = sg_date(order.created_at), sg_date(customer.registration_at)
-    if customer.registration_at <= order.created_at:
+    if REGISTRATION_TAG in customer.tags and joined_in_time(customer.registration_at, order.created_at, config):
         return "signed_up"
-    if order_day == signup_day and config.same_day_signup_counts:
-        return "signed_up"
+    if joined_in_time(linked_at, order.created_at, config):
+        return LINKED_MEMBER
     return "not_signed_up"
 
 
@@ -1302,10 +1313,13 @@ class SyncLinks:
     ``mode=ro`` and ``query_only``), never copied, never written, and only
     after its book, store and domain match this tool's."""
 
-    def __init__(self, by_gid: Mapping[str, str], by_key: Mapping[str, str], apart: Iterable[ef.Pair] = ()):
+    def __init__(self, by_gid: Mapping[str, str], by_key: Mapping[str, str], apart: Iterable[ef.Pair] = (),
+                 made_at: Mapping[str, str] | None = None, by_hand: Iterable[str] = ()):
         self.by_gid = dict(by_gid)
         self.by_key = dict(by_key)
         self.apart = frozenset(apart)  # #268 row 80: the pairs a person took apart
+        self.made_at = dict(made_at or {})  # #268 row 152: customer GID -> when that link was made (as ``dl.ts``)
+        self.by_hand = frozenset(by_hand)  # the customers whose link a person made (``link-pair``)
 
     @classmethod
     def load(cls, root: str | Path, config: BenefitsConfig, *, for_claims: bool = False) -> "SyncLinks":
@@ -1314,14 +1328,19 @@ class SyncLinks:
 
         by_gid: dict[str, str] = {}
         by_key: dict[str, str] = {}
+        made_at: dict[str, str] = {}
+        by_hand: set[str] = set()
         with ef.open_sync_ledger(root, config.binding) as conn:
             # #268 PR-B: the sync's own reader (a voided import link is out, a
             # relink is in; no void sidecar = the links table as it is).
-            for gid, member_no, key, *_rest in sync.read_effective_links(conn, root):
+            for gid, member_no, key, _origin, code, created_at in sync.read_effective_links(conn, root):
                 by_gid[gid] = member_no
                 by_key[key] = gid
+                made_at[gid] = created_at
+                if code == sync.LINK_PAIR_CODE:
+                    by_hand.add(gid)
             # After the links: an undo made in between is then seen in one of the two.
-            return cls(by_gid, by_key, sync.read_answered_pairs(conn, root) if for_claims else ())
+            return cls(by_gid, by_key, sync.read_answered_pairs(conn, root) if for_claims else (), made_at, by_hand)
 
 
 def link_conflicts(sync_links: SyncLinks, claims: Iterable[sqlite3.Row]) -> tuple[set[str], set[str]]:
@@ -1964,7 +1983,9 @@ class BenefitsEngine:
         self.links: SyncLinks | None = None
         self.conflict_gids: set[str] = set()
         self.conflict_keys: set[str] = set()
-        self.linked_gids: set[str] = set()
+        self.basis: dict[str, tuple[str, str]] = {}
+        self.linked_at: dict[str, datetime] = {}
+        self.apart_only: dict[str, str] = {}
         self._read_state: tuple[datetime, bool, str | None] | None = None
         self.reads = 0
 
@@ -1989,10 +2010,35 @@ class BenefitsEngine:
         return self.ac2.member(member_no, secrets.token_hex(16))
 
     def _load_links(self) -> None:
+        """The links of both ledgers, and which of them count: the one place
+        that says whose member a customer is (``basis``: MemberNo and source,
+        the sync's link first) and since when (``linked_at``: the first link
+        that counts). #268 row 152 (G2 M1): a pair a person took apart, in
+        either ledger, does not count through a link that is left in the other
+        one, only through a link a person made after that; a customer with
+        nothing else is in ``apart_only``. Conflicts are over every link."""
+
         self.links = self._sync_links()
         claims = self.ledger.active_claims()
         self.conflict_gids, self.conflict_keys = link_conflicts(self.links, claims)
-        self.linked_gids = set(self.links.by_gid) | {row["customer_gid"] for row in claims}
+        unlinked = self.ledger.unlinked_pairs()
+        found = []
+        for gid, member_no in self.links.by_gid.items():
+            made_at = self.links.made_at.get(gid)
+            again = gid in self.links.by_hand and made_at > unlinked.get((gid, sync.member_no_key(member_no)), "")
+            found.append((gid, member_no, "sync155", made_at, again or not self._taken_apart(gid, member_no)))
+        found += [(row["customer_gid"], row["member_no"], "claim", row["created_at"], not self._taken_apart(row["customer_gid"], row["member_no"]))
+                  for row in claims]
+        self.basis, self.linked_at, apart = {}, {}, {}
+        for gid, member_no, source, made_at, counts in found:
+            if not counts:
+                apart[gid] = member_no
+                continue
+            self.basis.setdefault(gid, (member_no, source))
+            if made_at is not None:
+                made = dl.parse_ts(made_at)
+                self.linked_at[gid] = min(made, self.linked_at.get(gid, made))
+        self.apart_only = {gid: member_no for gid, member_no in apart.items() if gid not in self.basis}
 
     def _taken_apart(self, gid: str, member_no: str) -> bool:
         """A person took this customer and this member apart: here (``unlink``),
@@ -2004,13 +2050,13 @@ class BenefitsEngine:
 
     def _reopen_claim_holds(self, summary: RunSummary) -> None:
         """G2 B2: a receipt held by a claim outcome goes back to ``ready``
-        once a #155 link or a claim link for its customer exists."""
+        once a #155 link or a claim link that counts for its customer exists."""
 
         marks = ",".join("?" for _ in CLAIM_HOLD_CODES)
         rows = self.ledger.conn.execute(f"SELECT * FROM receipts WHERE state = 'held' AND code IN ({marks})",
                                         tuple(sorted(CLAIM_HOLD_CODES))).fetchall()
         for row in rows:
-            if row["customer_gid"] not in self.linked_gids:
+            if row["customer_gid"] not in self.basis:
                 continue
             ref = self.ledger.ref("o", row["order_gid"])
             if not self._still_qualifies_as_last_read(row):
@@ -2209,6 +2255,10 @@ class BenefitsEngine:
             # The watermark overlap replays an order every run: a replay that
             # still qualifies keeps the receipt waiting (and its back-off, G2 B2).
             state, code = "waiting_member", existing["code"]
+        if state == "ready" and existing is not None and existing["state"] == "not_signed_up" and existing["customer_gid"] == order.customer.gid:
+            # #268 rows 152 and 153: an order settled without a member stays settled for
+            # that customer: reading it again (fulfilled, a note) grants nothing.
+            state, code = "not_signed_up", existing["code"]
         if state == "below_threshold" and net is None:
             summary.count("below_threshold_payments_unread")  # slice B2 (B2-7): the goods alone are below the threshold
         customer = order.customer.gid if order.customer else None
@@ -2271,15 +2321,16 @@ class BenefitsEngine:
         if money_refund_unattributed(order):
             # G2 B1 (Controller: hold, never net by money): staff decide.
             return "held", REFUND_UNATTRIBUTED
-        status = signup_status(order.customer, order, self.config)
+        status = signup_status(order.customer, order, self.config, self.linked_at.get(order.customer.gid))
         if status == "signed_up":
             return "ready", None
+        if status == LINKED_MEMBER:
+            return "ready", LINKED_MEMBER
         if REGISTRATION_TAG in order.customer.tags and order.customer.registration_at is None:
             return "pending_signup", "signup_time_missing"
-        # Re-checked while the sign-up wait is open (Q7: a same-day sign-up
+        # Re-checked while the sign-up wait is open (Q7: a sign-up or a link
         # may still arrive); settled as not_signed_up after it.
-        if self.now() - order.created_at < timedelta(hours=self.config.signup_wait_hours) and status == "not_signed_up" and (
-                order.customer.registration_at is None):
+        if self.now() - order.created_at < timedelta(hours=self.config.signup_wait_hours):
             return "pending_signup", "not_signed_up_yet"
         return "not_signed_up", None
 
@@ -2337,6 +2388,7 @@ class BenefitsEngine:
                 # Slice B2 (B2-3): a read that ended at the page cap may not
                 # have reached this order's newest facts; re-open next time.
                 summary.count("claim_reopen_deferred")
+            self._recheck_links(summary)
             self._recheck_signups(summary)
             # #268 row 57: before any upgrade, so an upgrade's own save stays
             # the record's last change (member removals can then undo it).
@@ -2517,19 +2569,47 @@ class BenefitsEngine:
         marks = ",".join("?" for _ in states)
         return self.ledger.conn.execute(f"SELECT * FROM receipts WHERE state IN ({marks}) ORDER BY order_created_at, order_gid", tuple(states)).fetchall()
 
+    def _recheck_links(self, summary: RunSummary) -> None:
+        """#268 row 152, after the orders were read: a ``ready`` receipt that
+        counts only by its link goes back to ``pending_signup`` when that link
+        no longer counts. Otherwise the claim path would link a customer who
+        never signed up. And (G2 L2) no order that is still open, or settled
+        without a member, keeps the member or what was seen of them once its
+        customer's link is another one or gone; this is the one place that
+        clears them. A receipt with a write on record is left to that write."""
+
+        for row in self._pending(("ready", "pending_signup", "not_signed_up")):
+            by_link = row["state"] == "ready" and row["code"] == LINKED_MEMBER
+            if not by_link and row["member_no"] is None:
+                continue
+            if self.ledger.write_landed_or_open(row["order_gid"]):
+                continue
+            changes: dict[str, Any] = {}
+            if by_link and not joined_in_time(self.linked_at.get(row["customer_gid"]), dl.parse_ts(row["order_created_at"]), self.config):
+                changes.update(state="pending_signup", code="not_signed_up_yet")
+                summary.count("linked_member_gone", self.ledger.ref("o", row["order_gid"]))
+            now_linked = self.basis.get(row["customer_gid"])
+            if row["member_no"] is not None and (now_linked is None or sync.member_no_key(now_linked[0]) != sync.member_no_key(row["member_no"])):
+                changes.update(member_no=None, link_source=None, observed=None, observed_at=None, checked_at=None)
+            if changes:
+                self.ledger.update_receipt(row["order_gid"], **changes)
+
     def _recheck_signups(self, summary: RunSummary) -> None:
         """``pending_signup`` receipts: re-read the customer (bounded) until
-        the sign-up is seen or the wait ends."""
+        the sign-up or a link in time is seen, or the wait ends."""
 
         for row in self._pending(("pending_signup",))[: self.config.max_customer_rechecks_per_run]:
             customer = self.shopify.customer(row["customer_gid"]) if row["customer_gid"] else None
             created = dl.parse_created_at(row["order_created_at"])
             probe = Order(row["order_gid"], created, created, False, False, "PAID", True, CURRENCY, customer, (), True, (), True, 0, (), True)
-            status = signup_status(customer, probe, self.config)
+            status = signup_status(customer, probe, self.config, self.linked_at.get(row["customer_gid"]))
             ref = self.ledger.ref("o", row["order_gid"])
             if status == "signed_up":
                 self.ledger.update_receipt(row["order_gid"], state="ready", code=None)
                 summary.count("signup_seen", ref)
+            elif status == LINKED_MEMBER:
+                self.ledger.update_receipt(row["order_gid"], state="ready", code=LINKED_MEMBER)
+                summary.count("linked_member_seen", ref)
             elif self.now() - created >= timedelta(hours=self.config.signup_wait_hours):
                 self.ledger.update_receipt(row["order_gid"], state="not_signed_up", code=row["code"])
                 if row["code"] == "signup_time_missing":
@@ -2545,7 +2625,7 @@ class BenefitsEngine:
         # cannot spend the read budget before the ones that can be decided.
         def rank(row: sqlite3.Row) -> int:
             if row["state"] == "ready":
-                return 0 if row["customer_gid"] in self.linked_gids else 1
+                return 0 if row["customer_gid"] in self.basis else 1
             return 2
         for row in sorted(self._pending(("waiting_member", "ready")), key=rank):
             if apply and summary.saves >= self.config.max_upgrades_per_run:
@@ -2562,12 +2642,10 @@ class BenefitsEngine:
         receipt (G2 B2); ``None`` with no MemberNo means no AC2 member yet."""
 
         gid = row["customer_gid"]
-        assert self.links is not None
-        if gid in self.links.by_gid:
-            return self.links.by_gid[gid], "sync155", None, None
-        claim = self.ledger.claim_for_gid(gid)
-        if claim is not None:
-            return claim["member_no"], "claim", None, None
+        if gid in self.basis:
+            return *self.basis[gid], None, None
+        if gid in self.apart_only:
+            return None, None, None, self._pair_apart(gid, self.apart_only[gid], summary)
         customer = self.shopify.customer(gid)
         member_no, read, code = self.claim(customer, summary, source="order")
         return member_no, ("claim" if member_no else None), read, code
@@ -2607,11 +2685,7 @@ class BenefitsEngine:
             summary.count("claim_member_not_in_scope", ref, member_no)
             return None, member, "claim_member_not_in_scope"
         if self._taken_apart(customer.gid, member_no):
-            # Slice B1 (G0 1.6): a voided pair is never linked again by the
-            # tool; its own review subject, so an earlier review of the same
-            # customer does not swallow the alert.
-            self._review("unlinked:" + customer.gid, "claim_pair_unlinked", summary, ref, member_no)
-            return None, member, "claim_pair_unlinked"
+            return None, member, self._pair_apart(customer.gid, member_no, summary)
         if customer.gid in self.links.by_gid or key in self.links.by_key or self.ledger.claim_for_gid(customer.gid) or self.ledger.claim_for_member(member_no):
             self._review(customer.gid, "claim_link_conflict", summary, ref, member_no)
             return None, member, "claim_link_conflict"
@@ -2627,9 +2701,17 @@ class BenefitsEngine:
             self._review(customer.gid, "claim_name_mismatch", summary, ref, member_no)
             return None, member, "claim_name_mismatch"
         self.ledger.add_claim(customer.gid, member_no, source, "phone_and_name_match")
-        self.linked_gids.add(customer.gid)
+        self.basis[customer.gid] = (member_no, "claim")
         summary.count("claim_linked", ref, member_no)
         return member_no, member, None
+
+    def _pair_apart(self, gid: str, member_no: str, summary: RunSummary) -> str:
+        """Slice B1 (G0 1.6): a pair taken apart is never linked again by the
+        tool, and staff hear of it once; its own review subject, so an earlier
+        review of the same customer does not swallow the alert."""
+
+        self._review("unlinked:" + gid, "claim_pair_unlinked", summary, self.ledger.ref("c", gid), member_no)
+        return "claim_pair_unlinked"
 
     def _review(self, subject: str, code: str, summary: RunSummary, ref: str, member_no: str | None = None) -> None:
         summary.count(code, ref, member_no)
@@ -2693,7 +2775,7 @@ class BenefitsEngine:
         if not apply and row["state"] == "ready" and row["observed_at"] and self.now() - dl.parse_created_at(row["observed_at"]) < OBSERVE_REREAD:
             summary.count(row["observed"] or "observed_recently")
             return False
-        if (row["state"] == "waiting_member" and gid not in self.linked_gids and row["checked_at"]
+        if (row["state"] == "waiting_member" and gid not in self.basis and row["checked_at"]
                 and self.now() - dl.parse_created_at(row["checked_at"]) < timedelta(hours=self.config.waiting_member_recheck_hours)):
             # G2 B2: back off; a #155 link or claim link for the customer
             # makes it due at once.

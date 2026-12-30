@@ -1577,7 +1577,10 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   with no mobile number, cannot be made again this way.
 - **The member core leaves the pair alone too:** a later order of S$300 or
   more is held for staff (`claim_pair_unlinked`, one `claim_needs_review`
-  alert) until somebody links the pair again with `link-pair`. The customer may
+  alert) until somebody links the pair again with `link-pair`. That is so for a
+  customer who signed up, also when the member core still has a claim for the
+  pair. Without the sign-up mark the order is not held: it counts for nobody
+  and settles as `not_signed_up`. The customer may
   still be claimed to another member, and the member to another customer.
 - **A pair called NOT SAME is held in the same way, but `link-pair` does not
   simply take it back.** With `match_rule_enabled` off it refuses a same-number
