@@ -86,7 +86,7 @@ One row in the n8n Data Table `xb_item_email_state`. It holds numbers and times 
 | `sending_no` | number | Where the email that is on its way ends. The same as `emailed_no` when none is |
 | `alerted_no` | number | The poster's problems up to this event were told |
 | `told_file` | string | Since when a missing, damaged or old results file was told, such as `old 2027-01-11T02:12:00.000Z`. Empty: the file is fine |
-| `checked_at` | string | When the workflow last ran through, such as `2027-01-11T02:12:00.000Z`. It is saved at every run, also without an email. The [daily health check](daily_health_check.md#item-poster-and-item-import-546) reads it |
+| `checked_at` | string | When the workflow last ran through, such as `2027-01-11T02:12:00.000Z`. It is saved at every run, also without an email. The [daily health check](daily_health_check.md#item-poster-and-item-import) reads it |
 
 **A lost row** is no disaster: the items of the last 14 days are told once more, in one email.
 
@@ -146,7 +146,7 @@ Each step needs the owner's OK. They belong between steps 6 and 11 of the [item 
 8. **The list of people**, when the Hub's settings page keeps it: share that sheet with the login, set `recipient_sheet` in the live copy and bind the Google login to **Read Recipient List**.
    - **Read back:** the next email goes to exactly the people on the list, and its small print names no problem.
    - **Undo:** set `recipient_sheet` back to empty. The owner alone gets the email again.
-9. **The daily health check**, after step 6: [its own live steps](daily_health_check.md#item-poster-and-item-import-546). It is the only one that tells that n8n does not start these workflows at all. Until then its email says `not live yet` for both rows.
+9. **The daily health check**, after step 6: [its own live steps](daily_health_check.md#item-poster-and-item-import). It is the only one that tells that n8n does not start these workflows at all. Until then its email says `not live yet` for both rows.
 
 ## Tests
 

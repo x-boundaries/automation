@@ -675,7 +675,7 @@ The event changes again (**29** jobs) and the settings gain one `expected` key, 
 | HW2 | On the day the workflow is switched on ([website_checks.md](website_checks.md#live-steps), step W9), server only: back up the settings (sha256); set `"website_checks": "on"`; `check-settings`. The next 07:30 email counts it among the OK jobs. | part of that step | Restore the settings backup; `check-settings`. |
 | HW3 | On the day `XB Website Checks - Orders And Checkouts` is switched on ([website_checks.md](website_checks.md#live-steps), step C4), or on the day of HW2 when that comes later. **n8n only:** backup, drift check, private import copy with that workflow's ID in the `WATCH` list, PUT only if `versionId` is unchanged, `/activate`, read back `Read Website Checks` and `Judge And Build Email`. The next 07:30 email counts the website checks among the OK jobs. Until this step the row says nothing about high-risk orders and checkouts | the owner's OK for the live update | Put the backup back |
 
-### Item poster and item import (#546)
+### Item poster and item import
 
 The [item poster](autocount2-automation/item_poster_runbook.md) makes AutoCount items of the finished rows of the stock master sheet. [Three n8n workflows](item_sheet_reader.md) bring it the rows, email what went in and tell when a run breaks off. They tell their own problems within the hour. These two rows say what they cannot say themselves:
 

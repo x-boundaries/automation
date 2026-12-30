@@ -12,7 +12,7 @@ Every 15 minutes, on the AutoCount server:
 2. This tool reads the file and AutoCount, and decides for each row: create it, wait, or hold it with a reason.
 3. It creates the items through AutoCount's own API, one at a time, and reads each one back.
 4. It writes `results\item_results.json`. A second n8n workflow sends [the emails](../item_sheet_reader.md#the-emails) from that file.
-5. It writes `status\last_run_status.json`, in codes only. The [daily health check](../daily_health_check.md#item-poster-and-item-import-546) reads it every morning.
+5. It writes `status\last_run_status.json`, in codes only. The [daily health check](../daily_health_check.md#item-poster-and-item-import) reads it every morning.
 
 - **Who starts it:** Task Scheduler, `\XB\XB-ItemPoster`, at :12, :27, :42 and :57.
 - **What it writes:** new items, the results file, the status file, and its own private state folder.
