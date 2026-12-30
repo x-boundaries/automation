@@ -179,8 +179,16 @@ class Ledger:
         earlier = [line for line in self.lines if line.day < day]
         if earlier:
             return earlier[-1].after
-        first = self.lines[0] if self.lines else None
-        return None if first is None or first.after is None else first.after - first.cents
+        return self._start(self.lines[0]) if self.lines else None
+
+    def balance_from(self, day):
+        """The same, told by the first line from `day` on. It differs from the line before only when one between them is missing."""
+        later = [line for line in self.lines if line.day >= day]
+        return self._start(later[0]) if later else self.balance_before(day)
+
+    @staticmethod
+    def _start(line):
+        return None if line.after is None else line.after - line.cents
 
 
 @dataclass(frozen=True)
