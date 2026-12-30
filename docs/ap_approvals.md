@@ -505,8 +505,9 @@ the dry run ends.
    [its own rules](stock_bills.md#a-tick-that-is-used-up)). There may be none, except for a row that is `POSTED`,
    `UNDO_REQUESTED` or `CANCELLED`: leave those alone, with their files. The file counts, not the Sheet: the poster acts on it also
    when its row is gone.
-3. For each bill you find, a person looks at it again, with its PDF and the codes in its approved file. The poster posts with those;
-   the row may show others by now. A wrong code there means: drop the row.
+3. For each bill you find, a person looks at it again, with its PDF and the codes in its approved file (no file yet:
+   the codes in its row). The poster posts with those in the file; the row may show others by now. A wrong code there means: drop
+   the row.
    - **It may be posted:** leave it. The poster posts it by itself once its checks pass.
    - **It may not, or nobody is sure:** when its row is still `WAITING`, clear **Approve** and look at the folder again after the next
      sync. Otherwise [drop the row for good](../autocount-ap-poster/README.md#failure-and-recovery) ("Drop a row for good": its approved
