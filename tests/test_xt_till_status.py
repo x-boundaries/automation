@@ -835,6 +835,35 @@ class EngineTests(Base):
         self.assertEqual(result["counts"]["till_status:link_conflict"], 1)
         self.assertIn("link_conflict", result["alerts"])
 
+    def test_a_member_staff_took_the_customer_apart_from_is_not_found_by_mobile(self):
+        """#268 row 162: neither by the Shopify mobile nor by the phone on the code, in either form of the number. Only
+        that customer and that member: the same mobile still finds the member for somebody else, and the customer the
+        other record that has the mobile."""
+
+        self.voided.append((customer_gid(1), sg(1)))
+        self.voided.append((customer_gid(3), " " + local(3)))
+        for n in (1, 2, 3):
+            self.book.members[local(n) if n == 3 else sg(n)] = "GUEST"
+            self.book.receipt(local(n) if n == 3 else sg(n), date(2026, 11, 20))
+        for by_code, phone in ((False, "phone_n"), (True, "code_phone")):
+            for customer, number, status in ((1, 1, "pair_taken_apart"), (2, 1, "matched"), (1, 2, "matched"), (3, 3, "pair_taken_apart")):
+                with self.subTest(phone, customer=customer, number=number):
+                    self.shopify.store.clear()
+                    code = self.shopify.add(make_code(1, customer_n=customer, **{phone: sg(number) if by_code else number}))
+                    result = self.run_engine(code_phone_enabled=by_code)
+                    counts = result["counts"]
+                    self.assertEqual(([key for key in counts if key.startswith("till_status:")], counts["in_store_uses"], result["alerts"]),
+                                     (["till_status:" + status], int(status == "matched"), []))
+                    self.assertEqual([r["xt_code"] for r in result["refs"] if r["code"] == "pair_taken_apart"],
+                                     [code.name] if status == "pair_taken_apart" else [])
+        with self.subTest("the mobile is on a second record, which staff left"):
+            self.shopify.store.clear()
+            self.shopify.add(make_code(1, phone_n=1))
+            self.book.members[local(1)] = "GUEST"
+            self.book.receipt(local(1), date(2026, 11, 21))
+            counts = self.run_engine()["counts"]
+            self.assertEqual((counts.get("till_status:matched"), counts["in_store_uses"]), (1, 1))
+
     def test_b4_lagged_receipts_count_once_across_runs_and_close_on_time(self):
         """A code made 1 Dec with one online use. Two in-store sales rung on
         1 Dec and 2 Dec on a counter opened 28 Nov (DocDate 28 Nov): both are
