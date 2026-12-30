@@ -1640,7 +1640,7 @@
             "found": "={{ $('Work Out The Result').first().json.run.found }}",
             "looked_at": "={{ $('Work Out The Result').first().json.run.looked_at }}",
             "code": "={{ $('Work Out The Result').first().json.run.code }}",
-            "emailed": "={{ $('Send Did-Not-Run Email').isExecuted && ['sent', 'folded'].includes($('Send Did-Not-Run Email').first().json.outcome) }}"
+            "emailed": "={{ $('Send Did-Not-Run Email').isExecuted && $('Send Did-Not-Run Email').first().json.outcome === 'sent' }}"
           },
           "matchingColumns": [],
           "schema": [

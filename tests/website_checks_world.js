@@ -129,11 +129,22 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       })) };
     }
     search(text, warnings) {
-      if (this.ignoreSearch) { warnings.push({ field: 'status', message: 'Invalid search field for this query.' }); return () => true; }
-      const tests = text.split(' ').map((term) => {
-        const found = /^(status|updated_at|created_at):(>=)?'?([^']*)'?$/.exec(term);
+      if (this.ignoreSearch) { // `silently`: without the warning that Shopify usually gives
+        if (this.ignoreSearch !== 'silently') warnings.push({ field: 'status', message: 'Invalid search field for this query.' });
+        return () => true;
+      }
+      const tests = text.match(/\([^()]*\)|[^ ()]+/g).map((term) => {
+        if (term.startsWith('(')) { // Shopify: a group in parentheses; OR stands between its terms
+          const either = term.slice(1, -1).split(' OR ').map((one) => this.search(one, warnings));
+          return (one) => either.some((test) => test(one));
+        }
+        const found = /^(status|updated_at|created_at|risk_level):(>=)?'?([^']*)'?$/.exec(term);
         if (!found) throw new Error('search not understood: ' + term);
         const [, field, from, wanted] = found;
+        if (field === 'risk_level') {
+          if (from || !['high', 'medium', 'low', 'none', 'pending'].includes(wanted)) throw new Error('search not understood: ' + term);
+          return (one) => ((one.risk || {}).assessments || []).some((mark) => mark.riskLevel === wanted.toUpperCase());
+        }
         if (field === 'status') return (one) => wanted === 'cancelled' && one.cancelledAt !== null;
         if (from !== '>=' || Number.isNaN(Date.parse(wanted))) throw new Error('search not understood: ' + term);
         return (one) => Date.parse(one[field === 'updated_at' ? 'updatedAt' : 'createdAt']) >= Date.parse(wanted);
@@ -183,7 +194,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         throw new Error('data table not reachable');
       }
       if (operation === 'upsert' && this.savesLeft-- <= 0) throw new Error('data table not reachable');
-      const rows = this.tables[name];
+      // `logReadAt`: the log as this run read it, before another run at the same time wrote its rows.
+      const rows = name === 'log' && this.logReadAt ? this.tables.log.filter((row) => row.sent_at < this.logReadAt) : this.tables[name];
       const { columns } = this.tableNames[name];
       const fits = (row) => ((filters || {}).conditions || []).every((one) => {
         if (one.condition !== 'eq' || !(one.keyName in columns)) throw new Error('filter not handled: ' + JSON.stringify(one));
@@ -222,6 +234,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });
       } else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
       else if (what === 'sender cannot log') world.mail.logDown = given;
+      else if (what === 'gmail') Object.assign(world.mail, { faults: given, tries: 0 });
+      else if (what === 'sender does not know WEBSITE') world.senderFile = JSON.parse(JSON.stringify(world.senderFile).replaceAll('WEBSITE', 'WEBSITE-OLD'));
       else if (what === 'log cleaned') { // rows sent before that time are gone; the table stays the same one
         const kept = world.mail.rows.filter((row) => row.sent_at >= given);
         world.mail.rows.splice(0, Infinity, ...kept);

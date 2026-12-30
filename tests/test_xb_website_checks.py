@@ -166,7 +166,7 @@ class SecondExportTests(ExportRules, unittest.TestCase):
         "tableData", "columns", "rows"}
     NAMED = ["columns", "columns", "nodes"]
     MINUTE, KINDS = 40, {"splitOut"}
-    SETTINGS = {"HIGH_RISK_ON": True, "CHECKOUTS_ON": False, "COUNTRY_LIMIT": 20, "DAY_LIMIT": 50}
+    SETTINGS = {"HIGH_RISK_ON": True, "CHECKOUTS_ON": False, "COUNTRY_LIMIT": 20, "DAY_LIMIT": 50, "LATE_RISK_DAYS": 14}
     SENDERS, SAVE, CODE = ["Send Website Email", "Send Did-Not-Run Email"], "Save The Runs", [same_day.TELL]
 
     def test_the_question_about_visitors_leaves_nobody_out(self):
@@ -186,7 +186,7 @@ class SecondExportTests(ExportRules, unittest.TestCase):
         self.assertIn(("insert", "ops_alert_email.workflow.json"), uses)
         rule = (ROOT / "docs" / "ops_alert_email_log.md").read_text(encoding="utf-8")
         days = re.search(r"must keep at least the last \*\*(\d+) days\*\*", rule)
-        self.assertGreater(int(days.group(1)), self.run_settings()["LOOK_BACK_DAYS"] + 1)
+        self.assertGreater(int(days.group(1)), max(self.run_settings()[name] for name in ("LOOK_BACK_DAYS", "LATE_RISK_DAYS")) + 1)
 
     def run_settings(self):
         return {one["name"]: one["value"] for one in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
