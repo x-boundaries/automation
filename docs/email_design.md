@@ -140,7 +140,7 @@ Avoid 07:00 to 09:30 and the quarter hours. Use the local API only, and keep eve
   6. **Read back:** `active` is true, `activeVersionId` equals the new `versionId`, and the live workflow equals the prepared one, apart from that `webhookId`. New: **Try Sending Again**, **Wait Before Next Try**. Changed: **Classify Send Error**, **Render Email** (the drawing code) and the notes. `binaryMode` is still `separate`.
   7. **Proof:** run `XB Heartbeat` once by hand. One email arrives in the usual look, and `xb_alert_email_log` has one new `sent` row with an empty code. The next morning, look for the 07:00 email itself, by its time.
 - [x] **D8, `XB Accounts Notice Email`:** 15:34. No test notice was sent; the next real notice is the proof. Parts 1, 2, 3, 5 and 6 as in D7, without a trial: the same steps decide there.
-  - **Prepare:** every value of **Notice Settings** stays as it is live. The table id goes into five Data Table steps, the credential on **Send Notice Email**.
+  - **Prepare:** every value of **Notice Settings** stays as it is live. The table id goes into every Data Table step (five at that time, six since **Find Same Notice** came), the credential on **Send Notice Email**.
   - **Proof:** the next real notice, on time, with one `sent` row and an empty code.
 - [ ] **D6, optional, the heartbeat script:** its copy of the design changed, but its two emails look the same. Take it over with the next change of that script.
 

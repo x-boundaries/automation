@@ -148,7 +148,7 @@ function walker(workflow, world, settings) {
       const kind = node.type.split('.').pop();
       if (kind === 'noOp' || kind === 'executeWorkflowTrigger') return [items];
       if (kind === 'stopAndError') throw new Error(p.errorMessage);
-      if (kind === 'scheduleTrigger' || kind === 'manualTrigger') return [items];
+      if (['scheduleTrigger', 'manualTrigger', 'errorTrigger'].includes(kind)) return [items];
       if (kind === 'set') {
         return [items.map((item) => ({ json: Object.assign({}, p.includeOtherFields ? item.json : {}, Object.fromEntries(
           p.assignments.assignments.map((one) => [one.name, one.name in settings ? settings[one.name] : work(one.value, item, node.name)]))) }))];

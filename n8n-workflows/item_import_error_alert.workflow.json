@@ -1,0 +1,230 @@
+{
+  "id": "itemImportErrorAlert",
+  "name": "Item Import - Error Alert",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4546-8d03-000000000001",
+      "name": "An Item Workflow Broke Off",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4546-8d03-000000000002",
+      "name": "Alert Went Already",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4546-8d03-000000000006",
+              "leftValue": "={{ ($json.execution || {}).lastNodeExecuted === 'End Run As Failed' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d03-000000000003",
+      "name": "Build Error Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4546-8d03-000000000004",
+              "name": "alert",
+              "value": "={{ (() => {\n  // Only fixed words, the step's own name and the execution number go out. An error's text stays in n8n: it may name the sheet, an item or an account.\n  const run = $json.execution || {};\n  const which = { 'Item Import - Read Stock Master Sheet': ['read:', 'sheet_reader', 'The stock master sheet was not read: a step broke off.', 'No new item is handed to AutoCount until a reading works. It tries again every 15 minutes.'],\n    'Item Import - Send Emails': ['mail:', 'emails', 'The emails about the item import stopped: a step broke off.', 'The import itself goes on. The next check, 15 minutes later, sends what did not go.'],\n  }[($json.workflow || {}).name] || ['', 'other', 'A workflow of the item import broke off.', 'Look in n8n which workflow has this one as its error workflow.'];\n  const step = String(run.lastNodeExecuted || '').replace(/[^A-Za-z0-9 ]/g, '').trim().slice(0, 60);\n  return { severity: 'ERROR', key: 'item_import:' + which[0] + 'broke_off' + (step && '_' + step.toLowerCase().replace(/ +/g, '_')), short: 'item_import:' + which[1], lines: [\n    which[2], 'Last step: ' + (step || 'not known, n8n may have stopped or restarted') + '.', which[3],\n    'What to do: docs/item_sheet_reader.md, When it stops. n8n execution ' + (String(run.id || '').replace(/[^0-9A-Za-z]/g, '').slice(0, 20) || 'not known') + '.',\n  ] };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d03-000000000005",
+      "name": "Send Ops Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "ITEM-IMPORT",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4546-8d03-000000000007",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -560
+      ],
+      "parameters": {
+        "content": "## Item Import - Error Alert\nThe error workflow of Item Import - Read Stock Master Sheet and Item Import - Send Emails.\n\n**Starts:** n8n starts it when one of the two breaks off in a step that has no alert of its own, or when n8n stopped in the middle of a run. Not for a run by hand.\n**Sends:** one ITEM-IMPORT alert through XB Ops Alert Email, at most one an hour for each step.\n**A run that ended at End Run As Failed** sent its own alert with the exact reason, so nothing is sent a second time.\n**Never in the alert:** the error's own text, an item or a price.\n**Keeps no runs:** the error can hold a line of the sheet. An alert that did not go is in xb_alert_email_log, and the daily health check counts those.\n**No Code step:** it still works when n8n cannot run Code steps.\n\n## Required manual configuration\n- Send Ops Alert: the id of XB Ops Alert Email, in the version that knows ITEM-IMPORT.\n- Publish it before the other two: n8n runs only a published error workflow.\n- Switch on only with the owner's OK: docs/item_sheet_reader.md, Live steps.",
+        "height": 500,
+        "width": 760
+      }
+    }
+  ],
+  "connections": {
+    "An Item Workflow Broke Off": {
+      "main": [
+        [
+          {
+            "node": "Alert Went Already",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Went Already": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4546-8d03-000000009999",
+  "sourceWorkflowId": null
+}

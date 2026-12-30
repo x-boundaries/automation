@@ -129,7 +129,7 @@ class PosterCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="xb-item-poster-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        for sub in ("rows", "results"):
+        for sub in ("rows", "results", "status"):
             (self.tmp / "queue" / sub).mkdir(parents=True)
         self.now = NOW
         self.book = self.new_book()

@@ -80,6 +80,7 @@ An alert without a `report` has only a code. These words are in the repository a
 | `item_import:mail:results_missing`, `item_import:mail:results_damaged` | `[ Item Import ] Result File Missing or Not Readable` | not sent yet |
 | `item_import:mail:poster_...` | `[ Item Import ] The Import Has Problems` | not sent yet |
 | any other `item_import:mail:...` | `[ Item Import ] Email Not Sent` | not sent yet |
+| any other `item_import:...` | `[ Item Import ] A Run Broke Off` | not sent yet |
 | any alert, when n8n could not run the steps that decide its subject | `[ Automation Alerts ] Alert Sent Without Its Layout, Needs a Look` | no email |
 
 ## Emails with another subject

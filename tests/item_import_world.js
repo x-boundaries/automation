@@ -143,7 +143,7 @@ module.exports = ({ walker, copy, clock, SenderWorld, noAnswer }) => {
       else if (what === 'run') {
         const from = { sent: world.sent.length, requests: world.requests.length };
         Object.assign(world, { codeRuns: {} });
-        const run = await walker(workflow, world, { ...story.settings, ...given.settings })(given.start || story.start, [{ json: {} }], String(5000 + shots.length));
+        const run = await walker(workflow, world, { ...story.settings, ...given.settings })(given.start || story.start, [{ json: given.item || {} }], String(5000 + shots.length));
         shots.push({ ...run, sent: copy(world.sent.slice(from.sent)), requests: copy(world.requests.slice(from.requests)), state: copy(world.state),
           log: copy(world.mail.rows), list_reads: world.mail.listReads,
           files: Object.fromEntries(Object.values(world.files).map((file) => [file.name, file.content.toString('base64')])) });

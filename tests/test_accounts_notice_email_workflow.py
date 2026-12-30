@@ -32,6 +32,7 @@ TRIGGER = "When Called By Another Workflow"
 SETTINGS = "Notice Settings"
 VALIDATE = "Validate Notice Request"
 READ = "Read Recent Notices"
+FIND = "Find Same Notice"
 DECIDE = "Decide Send Or Hold"
 RENDER = "Render Email"
 GMAIL = "Send Notice Email"
@@ -70,7 +71,8 @@ EXPECTED_EDGES = {
     ("Request Is Valid", 1, "Request Was Refused"),
     ("Request Was Refused", 0, "Return Rejected"),
     ("Request Was Refused", 1, "Log Not Handled"),
-    (READ, 0, DECIDE),
+    (READ, 0, FIND),
+    (FIND, 0, DECIDE),
     (DECIDE, 0, "Send It"),
     (DECIDE, 1, "Log Not Handled"),
     ("Send It", 0, "Kind Has A List"),
@@ -148,9 +150,9 @@ const realNow = Date.now;
 const results = cases.map((c) => {
   const $input = { all: () => c.raw || c.items.map((json) => ({ json })), first: () => ({ json: c.items[0] }) };
   const $ = (name) => {
-    if (!(name in (c.nodes || {}))) throw new Error('unexpected node reference: ' + name);
-    const list = c.nodes[name];
-    return { first: () => ({ json: list[0] }), all: () => list.map((json) => ({ json })) };
+    if (!(name in { ...c.nodes, ...c.raw_nodes })) throw new Error('unexpected node reference: ' + name);
+    const list = (c.raw_nodes || {})[name] || c.nodes[name].map((json) => ({ json }));
+    return { first: () => list[0], all: () => list };
   };
   Date.now = () => (c.now_ms === undefined ? realNow() : c.now_ms);
   try {
@@ -387,7 +389,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         read = self.nodes[READ]
         self.assertEqual(read.get("onError"), "continueRegularOutput")
         self.assertIs(read.get("alwaysOutputData"), True)
-        self.assertEqual(self.workflow["connections"][READ], {"main": [[{"node": DECIDE, "type": "main", "index": 0}]]})
+        self.assertEqual(self.workflow["connections"][READ], {"main": [[{"node": FIND, "type": "main", "index": 0}]]})
         params = read["parameters"]
         self.assertEqual((params["resource"], params["operation"]), ("row", "get"))
         self.assertEqual(params["dataTableId"], {"__rl": True, "value": TABLE_PLACEHOLDER, "mode": "id"})
@@ -397,6 +399,17 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
             {"keyName": "system", "condition": "eq", "keyValue": "={{ $json.system }}"}]})
         self.assertEqual((params["returnAll"], params["limit"]), (False, 1000))
         self.assertEqual((params["orderBy"], params["orderByColumn"], params["orderByDirection"]), (True, "id", "DESC"))
+
+    def test_the_log_is_asked_for_this_very_notice_too(self):
+        find, read = self.nodes[FIND], self.nodes[READ]
+        self.assertEqual({k: find[k] for k in ("onError", "alwaysOutputData", "executeOnce")},
+                         {"onError": "continueRegularOutput", "alwaysOutputData": True, "executeOnce": True})  # up to 1,000 rows go in
+        self.assertEqual(self.workflow["connections"][FIND], {"main": [[{"node": DECIDE, "type": "main", "index": 0}]]})
+        request_ = "={{ $('Validate Notice Request').first().json.%s }}"
+        self.assertEqual(find["parameters"], {**read["parameters"], "limit": 50, "filters": {"conditions": [
+            {"keyName": "system", "condition": "eq", "keyValue": request_ % "system"},
+            {"keyName": "key", "condition": "eq", "keyValue": request_ % "key"},
+            {"keyName": "outcome", "condition": "eq", "keyValue": "sent"}]}})
 
     def test_settings_node_holds_only_placeholders_and_starts_in_test_mode(self):
         node = self.nodes[SETTINGS]
@@ -543,12 +556,13 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                  for b in bodies]
         return [out[0]["json"] for out in self.run_cases(cases)]
 
-    def decide(self, rows, req=None, read_error=False, raw=None):
-        items = [{"error": "Data table not found"}] if read_error else (rows or [{}])
-        case = {"node": DECIDE, "items": items, "now_ms": int(NOW.timestamp() * 1000),
-                "nodes": {VALIDATE: [req or accepted()]}}
-        if raw is not None:
-            case["raw"] = raw
+    def decide(self, rows, req=None, read_error=False, raw=None, same=None):
+        """`rows`: the log, newest first, as the two reads find it. `raw`, `same`: what the first or the second read gives instead."""
+        req = req or accepted()
+        recent = raw or [{"json": item} for item in ([{"error": "Data table not found"}] if read_error else (rows[:1000] or [{}]))]
+        if same is None:
+            same = [{"json": item} for item in rows if (item.get("system"), item.get("key"), item.get("outcome")) == (req["system"], req["key"], "sent")][:50] or [{"json": {}}]
+        case = {"node": DECIDE, "raw": same, "now_ms": int(NOW.timestamp() * 1000), "nodes": {VALIDATE: [req]}, "raw_nodes": {READ: recent}}
         (out,) = self.run_cases([case])
         (item,) = out
         return item["json"]
@@ -1104,6 +1118,21 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual(self.decide([], read_error=True), failed)
         self.assertEqual(self.decide([], raw=[{"json": {}, "error": {"message": "boom"}}]), failed)
         self.assertEqual(self.decide([], raw=[{"json": accepted()}]), failed)
+        # The same three forms from the second read; it hands on the rows of the first one when n8n returns its input.
+        other = row(5, key="AP_DUE:day:1")
+        for same in ([{"json": {"error": "Data table not found"}}], [{"json": {}, "error": {"message": "boom"}}], [{"json": other}], [{"json": accepted()}]):
+            self.assertEqual(self.decide([other], same=same), failed, same)
+
+    def test_a_busy_month_never_hides_that_a_notice_went_already(self):
+        busy = [row(DAY + n, key="ITEM_IMPORT:r%d" % n) for n in range(1200)]
+        old = row(20 * DAY)
+        plan = self.decide([*busy, old])
+        self.assertEqual((plan["send"], plan["log_row"]["outcome"], plan["log_row"]["code"]), (False, "held", "NOTICE_DUPLICATE"))
+        self.assertTrue(self.decide([*busy, row(31 * DAY)])["send"])
+        self.assertTrue(self.decide([*busy, row(20 * DAY, outcome="send_failed")])["send"])
+        # A flood is counted in the newest rows only, and never twice.
+        nine = [row(m, key="AR_OVERDUE_WEEKLY:week:x%d" % m) for m in range(1, 10)]
+        self.assertTrue(self.decide([*nine, *busy, row(31 * DAY)])["send"])
 
     def test_future_rows_and_junk_rows_are_ignored(self):
         self.assertTrue(self.decide([row(-60)])["send"])

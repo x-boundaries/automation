@@ -272,6 +272,7 @@ class Export(unittest.TestCase):
         settings = self.workflow["settings"]
         self.assertEqual((settings["saveDataErrorExecution"], settings["saveDataSuccessExecution"], settings["saveManualExecutions"], settings["timezone"]),
                          ("none", "none", False, "Asia/Singapore"))  # a run holds cost prices
+        self.assertEqual(settings["errorWorkflow"], "REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID")
         self.assertFalse([n["name"] for n in self.workflow["nodes"] if "credentials" in n])
         given = {a["name"]: a["value"] for a in self.nodes["Reader Settings"]["parameters"]["assignments"]["assignments"]}
         self.assertEqual(given.pop("by_hand_scope"), "new")

@@ -36,6 +36,7 @@ REMOVALS_FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fi
 COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.fixture"
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
+ITEM_POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "item_poster_status.fake.fixture"
 TASK_RUN_FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
 PROOF_FIXTURE = ROOT / "tests" / "fixtures" / "write_proof_status.fake.fixture"
 PROOF_WRITER = ROOT / "directlocal" / "xb_write_proof_status.py"
@@ -53,7 +54,8 @@ def raw_settings(tmp, **overrides):
                courier_folder=str(Path(tmp) / "courier" / "state"),
                marketplace_folder=str(Path(tmp) / "marketplace" / "daily"),
                sales_checks_folder=str(Path(tmp) / "sales_checks"),
-               ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"),
+               ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"),
+               item_poster_folder=str(Path(tmp) / "drive" / "item_queue" / "status"), mirror_log_dir=str(Path(tmp) / "mirror"),
                member_sync_folder=str(Path(tmp) / "drive" / "member_sync"),
                member_core_folder=str(Path(tmp) / "drive" / "member_core"),
                member_tags_folder=str(Path(tmp) / "drive" / "member_tags"),
@@ -118,6 +120,8 @@ def healthy_obs():
         "sales_checks_status": sales_checks_status(),
         # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
         "ap_poster_status": poster_status(),
+        # The item poster's status file after its 07:27 run (the shared fixture).
+        "item_poster_status": item_poster_status(),
         # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
         # their 07:15 runs, the member tags after its 06:11 run, the XT till status after last night's 22:20 run.
         "member_sync_status": task_run_status("member_sync", "2026-11-19T07:15:40+08:00", mode="run"),
@@ -133,6 +137,12 @@ def task_run_status(job, finished_at, **changes):
     """The shared did-it-run fixture (the VM task-run wrapper's exact contract) for one job."""
 
     return dict(json.loads(TASK_RUN_FIXTURE.read_text(encoding="utf-8")), job=job, finished_at=finished_at, **changes)
+
+
+def item_poster_status(**changes):
+    """The shared fixture: what autocount-item-poster/xb_item_poster.py writes at the end of a run without a problem."""
+
+    return {**json.loads(ITEM_POSTER_FIXTURE.read_text(encoding="utf-8")), **changes}
 
 
 def marketplace_status(**changes):
@@ -252,7 +262,7 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("member_sync_summary", health.JOBS)
         self.assertNotIn("member_sync_summary", health.N8N_JOBS)
         self.assertNotIn("member_sync_summary", health.REASONS)
-        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "website_checks"))
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "item_import", "website_checks"))
         legacy = raw_settings("C:\\fake-root")
         legacy["expected"]["member_sync_summary"] = "on"
         with self.assertRaises(health.SettingsError) as caught:
@@ -277,13 +287,14 @@ class RuleTests(unittest.TestCase):
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
         # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
-        # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49): 29 jobs.
+        # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49), plus the item
+        # poster and the item import workflows (#546 row 64): 31 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
-            "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
+            "sitegiant_orders", "ap_poster", "item_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
             "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
-            "n8n_workflows", "simba_intake", "website_checks", "server_tasks", "checker", "drive_folder"])
+            "n8n_workflows", "simba_intake", "item_import", "website_checks", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
@@ -291,7 +302,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
+                                "simba_intake", "item_import", "item_poster", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -489,7 +500,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 29)
+        self.assertEqual(len(jobs), 31)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1439,6 +1450,92 @@ class SalesChecksTests(unittest.TestCase):
 
         for code in checks.CODES:
             self.assertTrue(health.is_detail_code(code) and health.SalesChecksRules.code_re.fullmatch(code), code)
+
+
+class ItemPosterTests(unittest.TestCase):
+    """#546 row 64: the item poster's 15-minute task on the AC2 VM, from its own codes-only status file."""
+
+    def event(self, status, now=NOW, state="on", **kwargs):
+        return judge(dict(healthy_obs(), item_poster_status=status), now=now, expected=dict(settings()["expected"], item_poster=state), **kwargs)
+
+    def shown(self, status, now=NOW):
+        e = entry(self.event(status, now), "item_poster")
+        return e["verdict"], e["reasons"], e["detail"]
+
+    def test_each_thing_that_is_wrong(self):
+        for changes, verdict, reasons, detail in (
+                ({}, "OK", [], None),
+                ({"dry_run": True}, "OK", [], None),
+                ({"book_live": False}, "OK", [], None),
+                ({"finished_at": "2026-11-19T06:45:00+08:00"}, "OK", [], None),  # 45 minutes: three runs
+                ({"finished_at": "2026-11-19T06:42:00+08:00"}, "WARN", ["last_run_old"], None),
+                ({"finished_at": "2026-11-19T05:27:00+08:00"}, "FAIL", ["last_run_too_old"], None),
+                ({"result": "stopped"}, "WARN", ["stopped"], None),
+                ({"result": "stopped", "code": "rows_file_too_old"}, "WARN", ["stopped", "run_problem"], "rows_file_too_old"),
+                ({"result": "attention", "code": "ac2_login_refused"}, "WARN", ["run_problem"], "ac2_login_refused"),
+                ({"result": "attention", "code": "check_first", "finished_at": "2026-11-18T05:27:00+08:00"}, "FAIL", ["last_run_too_old", "run_problem"], "check_first")):
+            self.assertEqual(self.shown(item_poster_status(**changes)), (verdict, reasons, detail), changes)
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        good = item_poster_status()
+        for bad in (None, [], {}, {**good, "item_code": "x"}, {k: v for k, v in good.items() if k != "dry_run"}, *(item_poster_status(**change) for change in (
+                {"schema": "x"}, {"finished_at": "2026-11-19T07:27:41"}, {"finished_at": None}, {"book_live": 1}, {"dry_run": None}, {"result": "done"}, {"result": ["ok"]},
+                {"code": "rows_file_too_old"}, {"result": "attention"}, {"result": "attention", "code": "Login failed"}, {"result": "attention", "code": 5},
+                {"result": "attention", "code": ""}, {"result": "attention", "code": "item_10042"}, {"result": "attention", "code": "x" * 61}))):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_poster_writes_what_is_read_here(self):
+        """The real file of the real tool: a good run, a problem, a STOP file, and a tool that then stands still."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_autocount_item_poster as own  # noqa: E402 - the tool with its made-up book
+
+        case = own.PosterCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.start()
+
+        def shown(minutes=3):
+            return self.shown(json.loads((case.tmp / "queue" / "status" / health.STATUS_FILE).read_text(encoding="ascii")), case.now + timedelta(minutes=minutes))
+
+        case.run_twice(own.row(1))
+        self.assertEqual(shown(), ("OK", [], None))
+        self.assertEqual(shown(50), ("WARN", ["last_run_old"], None))
+        self.assertEqual(shown(125), ("FAIL", ["last_run_too_old"], None))
+        case.later(61)  # nobody reads the sheet any more
+        case.main("run")
+        self.assertEqual(shown(), ("WARN", ["run_problem"], "rows_file_too_old"))
+        (case.tmp / "state" / "STOP").touch()
+        case.main("run")
+        self.assertEqual(shown(), ("WARN", ["stopped"], None))
+
+    def test_nothing_is_said_before_the_switch_on(self):
+        self.assertEqual((settings()["expected"]["item_poster"], settings()["expected"]["item_import"]), ("not_installed", "not_installed"))
+        for state in ("not_installed", "off"):
+            event = self.event(None, state=state)
+            self.assertEqual((entry(event, "item_poster")["verdict"], problems(event)), ("NA", []))
+        self.assertEqual(problems(self.event(None)), [("item_poster", "FAIL", ["status_missing"])])
+
+    def test_the_settings_need_the_folder_and_both_jobs(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        self.assertEqual(refused(lambda r: r.pop("item_poster_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r.update(item_poster_folder="status")), "settings_item_poster_folder_invalid")
+        for job in ("item_poster", "item_import"):
+            self.assertEqual(refused(lambda r: r["expected"].pop(job)), "settings_expected_keys")
+
+    def test_only_its_status_file_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            Path(parsed["item_poster_folder"]).mkdir(parents=True)
+            (Path(parsed["item_poster_folder"]) / health.STATUS_FILE).write_text(json.dumps({"from": "items"}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual((obs["item_poster_status"], obs["ap_poster_status"]), ({"from": "items"}, None))
 
 
 class CourierStatementsTests(unittest.TestCase):
@@ -2901,7 +2998,7 @@ class VmJobRunTests(unittest.TestCase):
         for job in VM_JOBS:
             self.assertIn(job, health.JOBS)
             self.assertNotIn(job, health.N8N_JOBS)
-        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "website_checks"))
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "item_import", "website_checks"))
         example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         for job in VM_JOBS:
             self.assertEqual(example["expected"][job], "not_installed")
