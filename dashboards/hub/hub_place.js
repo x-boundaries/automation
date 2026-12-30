@@ -28,7 +28,7 @@
  * The headings (#292 row 172): while a section is on the screen, its title, the line under it, its buttons and its column
  * titles stand right under the menu; then the next section's take their place. They are a second view of what is on the page,
  * in a layer of their own: nothing in the view changes, a press there presses the real button, and a screen reader and the
- * keyboard have only the real ones. A phone has no room for the line, and neither has a window where menu, heading and column
+ * keyboard have only the real ones. A button shows there once its own place is under the heading, so it never stands there twice. A phone has no room for the line, and neither has a window where menu, heading and column
  * titles would take more than HEAD of it. When that is not enough, title and buttons share one row; and over HALF only the column
  * titles follow. --head-h on a .scroll box is the height of the heading over it.
  *
@@ -284,10 +284,10 @@
     var list = function (l) { return Array.prototype.slice.call(l); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
-    // Not what a closed part holds, not what an opened row holds (that belongs to the row's own table), and not the table behind a chart.
+    // Not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
-      return !e.closest(".inrow, .xbc-away") && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
+      return !e.closest(".inrow, .xbc-panel, .xbc-away") && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
     }
 
     // The view, read from top to bottom: a part starts at a title, or at the next table (or its row of buttons) under the same title.
@@ -383,6 +383,8 @@
         if (p.scroll) p.scroll.style.setProperty("--head-h", p.high + "px");
         if (old[i] && old[i].swiped && old[i].name === p.name && strip(p)) strip(p).scrollLeft = old[i].swiped;     // a swiped row of buttons stays there
       });
+      // Lines beside the picked one (xb_charts.css) stop under the heading, as a table's titles do.
+      list(view.querySelectorAll(".xbc-beside")).forEach(function (e) { var p = partOf(e); e.style.setProperty("--head-h", (p ? p.high : 0) + "px"); });
       follow();
     }
     // Where a part ends: at the next one below it, not beside it, or with its box.
@@ -394,6 +396,8 @@
     function follow() {
       var top = menu(), done = parts.map(function (p, i) {
         var end = endOf(i), y = Math.min(top, end - p.high), r = { head: p.high > 0 && rect(p.from).top < top + PAD - 1 && y + p.high > top, y: y };
+        // Buttons that still stand in the page under the heading are not shown in it a second time.
+        r.twice = r.head && strip(p) ? list(strip(p).children).filter(function (k) { var b = rect(p.buttons[(k.matches("button") ? k : k.firstChild).getAttribute("data-n")]); return (b.top + b.bottom) / 2 > y + p.high; }) : [];
         if (p.cols) {
           var last = Math.min(rect(p.scroll).bottom, rect(p.table).bottom);
           r.colsY = Math.min(top + p.high, last - p.titles);
@@ -404,6 +408,7 @@
       parts.forEach(function (p, i) {
         var r = done[i];
         p.head.classList.toggle("on", r.head); p.head.style.top = r.y + "px";
+        if (r.head && strip(p)) list(strip(p).children).forEach(function (k) { k.style.visibility = r.twice.indexOf(k) >= 0 ? "hidden" : ""; });
         if (p.cols) { p.cols.classList.toggle("on", r.cols); p.cols.style.top = r.colsY + "px"; if (r.cols) p.cols.scrollLeft = r.left; }
       });
     }

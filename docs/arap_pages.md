@@ -40,7 +40,7 @@ Neither source holds a customer, supplier, document, amount or Sheet id.
 ## Shared parts, building and tests
 
 - Both pages take their look from `dashboards/shared/`: `xb_dash_top.*` (band and tabs), `xb_ap_pages.css`, `xb_look.css`,
-  `xb_filterbar.js` and `xb_columns.js`; the tracker also takes `xb_ask.js`. The sources hold `EMBED` lines for them.
+  `xb_headings.css` (how titles and headings look, the same as on the Hub), `xb_filterbar.js` and `xb_columns.js`; the tracker also takes `xb_ask.js`. The sources hold `EMBED` lines for them.
 - Fill the lines before publishing: `python scripts/dashboard_embed.py <page> --out <folder outside the repository>/index.html`.
   The publish and undo steps are kept in the private store.
 - Tests, in headless Chrome on made-up data: `tests/test_arap_tracker_page.py` and `tests/test_ap_approval_page.py`. The

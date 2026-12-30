@@ -469,6 +469,8 @@ var seen = function (s) { return Array.from(document.querySelectorAll(s)).filter
 var heads = function () { return seen(".hub-head").map(function (h) { var l = h.querySelector(".hub-head-t span"); return { title: h.querySelector("b").textContent, line: l && l.getClientRects().length ? l.textContent : "", buttons: Array.from(h.querySelectorAll("button")).map(function (b) { return b.textContent + (b.getAttribute("aria-pressed") === "true" ? "*" : ""); }), top: top_(h), bottom: Math.round(box(h).bottom), high: h.offsetHeight, cut: Array.from(h.querySelectorAll("b, .hub-head-b")).filter(function (x) { return x.scrollWidth > x.clientWidth + 1; }).length }; }); };
 var titlesOf = function (id) { var own = el("#" + id).tHead, c = seen(".hub-cols").filter(function (x) { return x.textContent.indexOf(own.rows[0].cells[0].textContent) === 0; })[0]; return c ? { copy: true, top: top_(c), bottom: Math.round(box(c).bottom), cells: Array.from(c.querySelectorAll("th")) } : { copy: false, top: top_(own.rows[0].cells[0]), bottom: Math.round(box(own.rows[0].cells[0]).bottom), cells: Array.from(own.rows[0].cells) }; };
 var tap = async function (b) { ["mousedown", "mouseup"].forEach(function (n) { b.dispatchEvent(new MouseEvent(n, { bubbles: true, cancelable: true })); }); b.click(); for (var i = 0; i < 4; i++) await frame(); };
+// Every button with these words that a reader can press now, in the page or in the heading that follows.
+var onScreen = function (words) { return Array.from(document.querySelectorAll("#app button, #top button")).filter(function (b) { var q = box(b), at = b.textContent === words && getComputedStyle(b).visibility === "visible" && q.height ? document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2) : null; return at && b.contains(at); }); };
 var inHead = function (words) { return seen(".hub-head button").filter(function (b) { return b.textContent === words; })[0]; };
 var shot = function (id) { var t = titlesOf(id); return { menu: menuH(), high: innerHeight, heads: heads(), titles: { copy: t.copy, top: t.top, bottom: t.bottom } }; };
 var faults = 0; window.addEventListener("error", function () { faults++; });
@@ -494,6 +496,7 @@ job("an opened row", async function () { S.open = "Style30"; drawView(); await f
 job("a short section", async function () { var all = Array.from(document.querySelectorAll("h3")), h = all.filter(function (x) { return x.textContent === "Short"; })[0], n = all.filter(function (x) { return x.textContent === "Two tables"; })[0]; await into(h, 30); return { heads: heads(), next: top_(n), menu: menuH() }; });
 job("a chart with its table behind it", async function () { S.chart = true; drawView(); await frame(); await into("#chart", 300); return { heads: heads().map(function (h) { return [h.title, h.buttons]; }), titles: Array.from(document.querySelectorAll(".hub-cols")).filter(function (c) { return c.textContent.indexOf("Behind") >= 0; }).length }; });
 job("two tables", async function () { await into("[data-row=One10]", 0); var a = heads()[0]; await into("[data-row=Two10]", 0); var b = heads()[0]; return { one: [a.title, a.buttons], two: [b.title, b.buttons], titles: titlesOf("two").top - b.bottom }; });
+job("no button stands twice", async function () { var h = el(".tbar h3"), r = []; for (var px = -80; px <= 160; px += 10) { await into(h, px); r.push([onScreen("Export to Excel").length, onScreen("Export to Excel").filter(function (b) { return b.closest(".hub-head"); }).length]); } return r; });
 job("the end of a section", async function () { var r = [], end = el("#two").closest(".split"); for (var px = 160; px >= 0; px -= 8) { await to(scrollY + box(end).bottom - menuH() - px); r.push(heads().filter(function (h) { return h.title === "Two tables"; }).every(function (h) { return h.bottom <= box(end).bottom + 1; })); } return r; });
 job("a part that is open", async function () { await into("details.more", 100); var shut = Array.from(document.querySelectorAll(".hub-head b")).map(function (b) { return b.textContent; }); S.more = true; drawView(); await frame(); await into("[data-row=Fee10]", 0); return { shut: shut, open: heads()[0].title }; });
 // A phone moves the reader when the page gets wider than its screen, if only for a moment.
@@ -538,7 +541,7 @@ job("rows that get higher", async function () {
   // At the end of a section without a table: a press that changes nothing moves nothing.
   el(".sz-two h3").insertAdjacentHTML("afterend", '<div class="seg"><button>Left only</button></div>'); el(".sz-two > div > div:last-child").style.height = "90px"; await frame(); await into(el(".sz-two h3"), 20); await to(scrollY + Math.round(box(".sz-two > div").bottom) - heads()[0].bottom - 4); y = scrollY; await tap(inHead("Left only")); r.last = scrollY - y;
   // The table's own titles in sight, and higher after the press: its rows stay.
-  S.wide = false; drawView(); await frame(); await into(".tbar h3", 10); ACTS.sort2 = function () { S.tall = true; }; y = top_("[data-row=Style0]"); await tap(inHead("Newest styles first")); r.titles = top_("[data-row=Style0]") - y; S.tall = false;
+  S.wide = false; drawView(); await frame(); await into(".tbar .linkbtn", 24); ACTS.sort2 = function () { S.tall = true; }; y = top_("[data-row=Style0]"); await tap(inHead("Newest styles first")); r.titles = top_("[data-row=Style0]") - y; S.tall = false;
   // Another order: the page stays, and shows what stands there now.
   S.wide = false; drawView(); await frame(); await into("[data-row=Style60]", 0); y = scrollY; await tap(inHead("By category")); r.sorted = scrollY - y; return r;
 });
@@ -837,6 +840,11 @@ class HeadingsFollow(unittest.TestCase):
     def test_the_row_that_is_read_stays_when_the_rows_get_higher(self):
         for _, r in self.each("rows that get higher"):
             self.assertLessEqual(max(abs(v) for v in r.values()), 1, r)
+
+    def test_a_button_stands_in_its_own_place_or_in_the_heading_and_never_in_both(self):
+        for at, r in self.each("no button stands twice"):
+            self.assertEqual({n for n, _ in r}, {1}, (at, r))
+            self.assertEqual((r[0][1], r[-1][1]), (0, 1), "in its own place at first, in the heading further down: %s" % (at,))
 
     def test_a_list_that_hides_its_rows_shows_its_start_when_it_gets_short(self):
         for _, r in self.each("a list that hides its rows"):
