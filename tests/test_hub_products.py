@@ -379,8 +379,8 @@ class BrandsWithoutADot(unittest.TestCase):
 
 # The two pages as the Hub draws them: again on every press, with the charts' own listener. __WORK__ is what is done and noted there.
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>__CSS__
-* { box-sizing: border-box; } :root { --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --crit: #b3261e; --navy: #0f1e3d; --on-navy: #fff; --on-navy-muted: #c3d8f6; }
-:root[data-theme="dark"] { --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862; --accent: #c3d8f6; --accent-soft: #2a2f3a; --crit: #f28b82; }
+* { box-sizing: border-box; } :root { --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --crit: #b3261e; --crit-soft: #fbe4e2; --navy: #0f1e3d; --on-navy: #fff; --on-navy-muted: #c3d8f6; }
+:root[data-theme="dark"] { --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862; --accent: #c3d8f6; --accent-soft: #2a2f3a; --crit: #f28b82; --crit-soft: #3a2422; }
 body { margin: 0; padding: 0 16px; background: var(--surface); color: var(--ink); } .seg button, .linkbtn { min-height: 32px; }</style>
 <script>if (window.name.includes("dark")) document.documentElement.dataset.theme = "dark";</script><div id="view"></div><script>__JS__</script><script>
 (async () => {

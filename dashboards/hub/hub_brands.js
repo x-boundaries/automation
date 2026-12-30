@@ -521,7 +521,7 @@
   function detail(v, i, part, sel, list, ui) {
     var XC = ui.charts, id = lineId(list), side = sideOf(sel, list), notes = [i.gift ? "free gift" : "", back(i)].filter(Boolean).join(" \u00b7 "), orders = v.orders(i, sel.order, ui, part);
     return '<p class="small muted">' + ui.esc((i.list ? numbers(i).concat(many(i.list.length, "size or colour", "sizes and colours")) : [i.description]).concat(notes || []).filter(Boolean).join(" \u00b7 ")) + "</p>" + goes(i, ui) + ui.grids(ui.styles(i.list || [i]), XC) +
-      (i.list ? XC.fold(id, side, "figures", "Every figure, by size and colour", function () { return sizeTable(i, ui); }) : "") + XC.fold(id, side, "steps", "Each step from price to margin", function () { return stepsOf(v, i, part, ui); }) +
+      (i.list ? XC.fold(id, side, "figures", "Every figure, by size and colour", function () { return sizeTable(i, ui); }) : "") + XC.fold(id, side, "steps", "Each step from price to margin", function () { return stepsOf(v, i, ui); }) +
       (orders ? XC.fold(id, side, "orders", "Its orders", function () { return orders; }) : "");
   }
   // Products or items as lines: { items, says }, by units when the table is sorted by them, else by net sale.
@@ -709,9 +709,9 @@
     return fileParts(r, sh, { from: v.from, to: v.to, leftOut: items ? null : leftOut(v, one), codes: items ? itemRows(v, sel).map(function (i) { return i.code; }) : null, picked: items && !!(sel.brand || String(sel.query || "").trim()),
       market: one ? one.marketplace : v.facts.market, keep: function (x) { return one ? x.part === one.key : keys[x.part] === 1; } });
   }
-  function stepsOf(v, i, part, ui) { return steps(withTotal((part ? [part] : v.parts).map(function (p) { return { label: p.label, sum: i.by[p.key] || null }; }), v.facts.shared), ui); }
+  function stepsOf(v, i, ui) { return steps(withTotal(v.parts.map(function (p) { return { label: p.label, sum: i.by[p.key] || null }; }), v.facts.shared), ui); }
   function itemPanel(v, i, sel, ui) {
-    return stepsOf(v, i, null, ui) + (i.list ? sizeTable(i, ui) : "") + v.orders(i, sel.order, ui);
+    return stepsOf(v, i, ui) + (i.list ? sizeTable(i, ui) : "") + v.orders(i, sel.order, ui);
   }
   // The sizes and colours of a product, under the name of their style when there is more than one. They add up to its line.
   function sizeTable(p, ui) {
