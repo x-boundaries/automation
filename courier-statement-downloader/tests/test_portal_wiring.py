@@ -19,7 +19,7 @@ import unittest
 from courier_statement_downloader.config import parse_config
 from courier_statement_downloader.errors import CourierError
 from courier_statement_downloader.guard import PathTemplate, ReadRule
-from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, ret_of
+from courier_statement_downloader.portal import FileWait, PlaywrightPortal, account_digest, answer_json, ret_of
 
 PORTAL = "https://portal.example.com"
 API = "https://api.example.com"
@@ -108,9 +108,11 @@ class FakeRoute:
         self._fetch_fails = fetch_fails
         self.actions: list[str] = []
         self.fulfilled_headers: dict[str, str] | None = None
+        self.fetch_timeout: int | None = None
 
-    def fetch(self, max_redirects: int):
+    def fetch(self, max_redirects: int, timeout: int):
         assert max_redirects == 0
+        self.fetch_timeout = timeout
         self.actions.append("fetch")
         if self._fetch_fails:
             raise RuntimeError("network")
@@ -168,6 +170,45 @@ class FakeContext:
 
     def on(self, event: str, handler) -> None:
         self.listeners[event] = handler
+
+
+class FileWaitTests(unittest.TestCase):
+    """The time limit and the outcome of one wait, on a clock the test moves (seconds)."""
+
+    def setUp(self) -> None:
+        self.now = 0.0
+        self.wait = FileWait(10_000, clock=lambda: self.now)
+
+    def test_each_step_starts_the_limit_again_but_only_once(self) -> None:
+        for step in (self.wait.clicked, self.wait.asked, self.wait.arrived):
+            self.now += 9
+            self.assertFalse(self.wait.over)
+            step()
+        self.now += 9
+        for step in (self.wait.clicked, self.wait.asked, self.wait.arrived):
+            step()  # a page that repeats a step gets no more time
+        self.assertFalse(self.wait.over)
+        self.now += 1
+        self.assertTrue(self.wait.over)
+
+    def test_the_wait_ends_with_the_first_download(self) -> None:
+        self.wait.started("first")
+        self.wait.started("second")
+        self.assertTrue(self.wait.over)
+        self.assertEqual(self.wait.download, "first")
+
+    def test_only_a_page_that_never_asked_for_a_file_is_a_changed_page(self) -> None:
+        cases = {"the click did not go through": ((), "LL_LAYOUT_DRIFT", "download button not clicked"),
+                 "clicked only": (("clicked",), "LL_LAYOUT_DRIFT", "download did not start"),
+                 "asked": (("clicked", "asked"), "LL_FILE_INVALID", "download failed"),
+                 "a request got no answer": (("clicked", "lost"), "LL_FILE_INVALID", "download failed"),
+                 "arrived": (("clicked", "asked", "arrived"), "LL_FILE_INVALID", "download failed")}
+        for name, (steps, code, detail) in cases.items():
+            with self.subTest(case=name):
+                wait = FileWait(10_000, clock=lambda: self.now)
+                for step in steps:
+                    getattr(wait, step)()
+                self.assertEqual((wait.error().code, wait.error().detail), (code, detail))
 
 
 class PortalWiringTests(unittest.TestCase):
@@ -433,6 +474,26 @@ class PortalWiringTests(unittest.TestCase):
     def test_page_fetch_failure_aborts(self) -> None:
         route = self.route(FakeRequest("GET", PORTAL + "/settings/statements", navigation=True), fetch_fails=True)
         self.assertEqual(route.actions, ["fetch", "abort:failed"])
+
+    # --- waiting for a statement file --------------------------------------
+
+    def test_only_requests_during_a_download_may_take_the_download_limit(self) -> None:
+        requests = {"file": FakeRequest("GET", PORTAL + "/files/a1b2c3.pdf", navigation=True),
+                    "answer": FakeRequest("GET", API + "/index.php/?_m=statement_list")}
+        for name, request in requests.items():
+            for waiting, limit in ((False, self.config.step_ms), (True, self.config.download_ms)):
+                with self.subTest(request=name, waiting=waiting):
+                    self.portal._file_wait = FileWait(self.config.download_ms) if waiting else None
+                    route = self.route(request, FakeResponse(None, 200, body=b'{"ret": 0}'))
+                    self.assertEqual(route.fetch_timeout, limit)
+        self.assertNotEqual(self.config.step_ms, self.config.download_ms)
+
+    def test_a_file_that_gets_no_answer_leaves_the_page_and_fails_the_download(self) -> None:
+        self.portal._file_wait = wait = FileWait(1000)
+        route = self.route(FakeRequest("GET", PORTAL + "/files/a1b2c3.pdf", navigation=True), fetch_fails=True)
+        self.assertEqual(route.actions, ["fetch", "abort:aborted"])  # "failed" would open an error page
+        self.assertEqual(self.reasons(), [])
+        self.assertEqual(wait.error().code, "LL_FILE_INVALID")
 
     def test_human_check_host_stops_with_human_check(self) -> None:
         route = self.route(FakeRequest("GET", "https://hcaptcha.com/1/api.js"))

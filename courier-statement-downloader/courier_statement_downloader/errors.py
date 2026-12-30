@@ -25,7 +25,7 @@ CODES: dict[str, tuple[int, str]] = {
     "LL_WRONG_ACCOUNT": (EXIT_ACTION_REQUIRED, "The saved sign-in is for a different account. The bot stopped and does not open the portal again until a new sign-in."),
     "LL_LAYOUT_DRIFT": (EXIT_FAILED, "The portal page did not look as expected. The bot stopped without filing anything."),
     "LL_NOT_YET_AVAILABLE": (EXIT_NOT_YET, "The statement for this month is not listed yet."),
-    "LL_FILE_INVALID": (EXIT_FAILED, "A downloaded file was not a valid statement file. Nothing was filed."),
+    "LL_FILE_INVALID": (EXIT_FAILED, "A statement file did not arrive, or was not a valid statement file. Nothing was filed."),
     "LL_GUARD_BLOCKED": (EXIT_FAILED, "The read-only guard refused a request or page outside the statement pages. The run stopped."),
     "LL_DUPLICATE_CONFLICT": (EXIT_FAILED, "This month was already filed with different contents. The new copy is kept for review."),
     "LL_COPY_FAILED": (EXIT_FAILED, "A filed statement could not be copied to the shared drive folder. It is safe on this PC and the next run tries again."),

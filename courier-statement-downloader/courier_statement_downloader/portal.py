@@ -44,6 +44,12 @@ in the run whose field is another account stops with LL_WRONG_ACCOUNT; the
 signs above and guard refusals win over it. No matching answer within one
 step's time is LL_LAYOUT_DRIFT ``account_source`` with a count-only note. The
 value itself is never kept or printed.
+
+A statement file may be slow. ``timeouts.download_ms`` counts from the last
+step of its download (see FileWait), and the requests the bot sends meanwhile
+may take that long too, not only one page step. A click after which the page
+asks for no file is LL_LAYOUT_DRIFT; a file that was asked for and does not
+come is LL_FILE_INVALID, because the page did its part.
 """
 
 from __future__ import annotations
@@ -52,7 +58,7 @@ import hashlib
 import json
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
 from .config import AccountSource, Config
@@ -191,6 +197,60 @@ class AccountAnswerCheck:
         return {"operation_seen": self._seen, "ret_zero": self._ret_zero, **self._shape}
 
 
+class FileWait:
+    """Owns the wait for one statement file: how long it may still last and what came of it.
+
+    The time limit starts again at each step of the download: the click is
+    done, the page asks for the file, the file has arrived. So a slow step never
+    uses up the time of the next one. Each step counts once: the wait always ends."""
+
+    def __init__(self, limit_ms: int, clock: Callable[[], float] = time.monotonic) -> None:
+        self.limit_ms = limit_ms
+        self.download: Any = None
+        self._clock = clock
+        self._steps: set[str] = set()
+        self._lost = False
+        self._deadline = clock() + limit_ms / 1000
+
+    def _step(self, name: str) -> None:
+        if name not in self._steps:
+            self._steps.add(name)
+            self._deadline = self._clock() + self.limit_ms / 1000
+
+    def clicked(self) -> None:
+        self._step("clicked")
+
+    def asked(self) -> None:
+        self._step("asked")
+
+    def arrived(self) -> None:
+        self._step("arrived")
+
+    def lost(self) -> None:
+        """A request of the page got no answer in time, so the file cannot be expected."""
+
+        self._lost = True
+
+    def started(self, download: Any) -> None:
+        """The browser has the file (its "download" event); only the first one counts."""
+
+        if self.download is None:
+            self.download = download
+
+    @property
+    def over(self) -> bool:
+        return self.download is not None or self._clock() >= self._deadline
+
+    def error(self) -> CourierError:
+        """Why there is no file: it was on its way and did not come, or the page never asked for one."""
+
+        if self.download is not None or self._lost or "asked" in self._steps:
+            return CourierError("LL_FILE_INVALID", "download failed")
+        if "clicked" not in self._steps:
+            return CourierError("LL_LAYOUT_DRIFT", "download button not clicked")
+        return CourierError("LL_LAYOUT_DRIFT", "download did not start")
+
+
 class PlaywrightPortal:
     """Owns the browser for one run: persistent context, guard wiring, session
     checks, keep-alive, list and download."""
@@ -203,6 +263,7 @@ class PlaywrightPortal:
         self._page = None
         self._passed: set[Any] = set()
         self._signs: list[str] = []
+        self._file_wait: FileWait | None = None  # set only while a statement file is waited for
         self._answer_hosts = frozenset(config.answer_hosts)
         self.account = AccountAnswerCheck(config.account_source, config.expected_account_sha256)
         # Numbers only, for the run's JSON line.
@@ -308,10 +369,18 @@ class PlaywrightPortal:
         # Writes, page loads and answer-host requests: send with redirects off,
         # check any redirect target before the browser may follow it, and read
         # the answer's status and `ret`.
+        wait = self._file_wait
+        is_file = decision.reason == "statement_download"
+        if wait and is_file:
+            wait.asked()
         try:
-            response = route.fetch(max_redirects=0)
+            response = route.fetch(max_redirects=0, timeout=wait.limit_ms if wait else self._config.step_ms)
         except Exception:
-            route.abort("failed")
+            if wait:
+                wait.lost()
+            # "aborted" leaves the statement page as it is. "failed" would open the browser's own error
+            # page, which the guard takes for a page outside the statement pages.
+            route.abort("aborted" if is_file else "failed")
             return
         if 300 <= response.status < 400 and response.headers.get("location"):
             target = urljoin(request.url, response.headers["location"])
@@ -336,7 +405,9 @@ class PlaywrightPortal:
         else:
             self._note_answer(request.url, decision, response, navigation)
         self._passed.add(request)
-        if decision.reason == "statement_download" and 200 <= response.status < 300:
+        if is_file and 200 <= response.status < 300:
+            if wait:
+                wait.arrived()
             # A statement file reached by a page load always goes to the download
             # path: a plain or inline PDF would otherwise open in the viewer.
             route.fulfill(response=response, headers=as_attachment(response.headers, response.headers_array))
@@ -700,10 +771,17 @@ class PlaywrightPortal:
         # An export write, if the config has one, is open only for this one file.
         self._check()  # never click once the session has ended or the guard refused something
         self._guard.open_write("statement_export", uses=1)
+        wait = self._file_wait = FileWait(self._config.download_ms)
+        self._page.on("download", wait.started)
         try:
-            with self._page.expect_download(timeout=self._config.download_ms) as info:
-                button.click()
-            download = info.value
+            button.click()
+            wait.clicked()
+            while not wait.over:
+                self._page.wait_for_timeout(POLL_MS)
+            download = wait.download
+            if download is None:
+                self._check()
+                raise wait.error()
             failure = download.failure()
             if failure:
                 self._check()
@@ -725,8 +803,10 @@ class PlaywrightPortal:
             raise
         except Exception as exc:
             self._check()
-            raise CourierError("LL_LAYOUT_DRIFT", "download did not start") from exc
+            raise wait.error() from exc
         finally:
+            self._page.remove_listener("download", wait.started)
+            self._file_wait = None
             self._guard.close_write("statement_export")
         self._check()
         return data, named is not None

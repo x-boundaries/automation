@@ -119,7 +119,7 @@ Runbooks: [stock](autocount2-automation/stock_balance_hourly_runbook.md), [AR/AP
 
 ### 4. Bills and statements
 
-EnergyGrid portal -> **EnergyGrid bills** (daily) -> Drive and an email. Courier portal -> **courier statements** (daily visit to keep the sign-in alive; monthly download not live) -> a folder on the server PC.
+EnergyGrid portal -> **EnergyGrid bills** (daily) -> Drive and an email. Courier portal -> **courier statements** (daily visit; last month's statement from the 2nd) -> a folder on the server PC, copied to 03 Utilities on the shared drive.
 
 | Where it can break | What you see | Who notices |
 | --- | --- | --- |

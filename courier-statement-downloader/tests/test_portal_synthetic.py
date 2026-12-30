@@ -50,6 +50,8 @@ REFRESH_WRITE = {"purpose": "refresh", "method": "POST", "host": "127.0.0.1", "p
 RENEW = "/index.php/?_m=refresh_token"
 CORP = "/index.php/?_m=get_corporate"
 SHORT = {"step_ms": 1500, "download_ms": 1500}
+# For a case whose file never comes: only the wait for the file is short.
+NO_FILE = {"step_ms": 30000, "download_ms": 5000}
 
 
 @unittest.skipUnless(BROWSER_READY, "Playwright not installed (CI requires it)")
@@ -392,7 +394,8 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertIsNone(self.latch())
 
     def test_bot_clicking_order_button_is_refused(self) -> None:
-        portal, result = self.run_case(Scenario(), selectors={"summary_download": "button.row-order"})
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "button.row-order"},
+                                       timeouts=NO_FILE)
         self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
         self.assertEqual(portal.count("POST", "/api/orders"), 0)
         self.assertEqual(self.staged(), {})
@@ -665,6 +668,57 @@ class PortalSyntheticTests(unittest.TestCase):
                 self.assertEqual(result["code"], "LL_OK", result)
                 self.assertEqual(left_behind, [False, False])
 
+    # --- slow statement files -------------------------------------------
+
+    SUMMARY = "summary-2026-11"
+
+    def test_a_slow_statement_file_is_still_filed(self) -> None:
+        cases = {
+            # The file takes longer than one page step, well inside the download limit.
+            "slower than a page step": (Scenario(answer_late_ms={self.SUMMARY: 4500}),
+                                        {"step_ms": 3500, "download_ms": 15000}),
+            "slower than a page step, made in the page": (
+                Scenario(blob_download=True, answer_late_ms={self.SUMMARY: 4500}),
+                {"step_ms": 3500, "download_ms": 15000}),
+            # Late twice, as on a busy PC: together over the download limit, each step well inside it.
+            "asked late, then slow": (Scenario(ask_late_ms=4500, answer_late_ms={self.SUMMARY: 4500}),
+                                      {"step_ms": 5000, "download_ms": 7500}),
+        }
+        for name, (scenario, timeouts) in cases.items():
+            with self.subTest(case=name):
+                self.fresh_root()
+                _, result = self.run_case(scenario, timeouts=timeouts)
+                self.assertEqual(result["code"], "LL_OK", result)
+                self.assertEqual(self.staged()["2026-11 Courier statement.pdf"], fake_pdf("2026-11"))
+                self.assertEqual(len(self.staged()), 2)
+
+    def test_a_page_that_freezes_as_the_bot_clicks_is_waited_for(self) -> None:
+        # A busy PC can stop the browser for seconds. The real limits (30 and 60 seconds) sit that out, so the
+        # fake portal's config must not set tighter ones by default.
+        portal, result = self.run_case(Scenario(freeze_ms=6500))
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(len(self.staged()), 2)
+
+    def test_a_file_that_does_not_come_in_time_is_a_failed_download_not_a_changed_page(self) -> None:
+        for name, blob in {"a file link": False, "made in the page": True}.items():
+            with self.subTest(case=name):
+                self.fresh_root()
+                scenario = Scenario(blob_download=blob, answer_late_ms={self.SUMMARY: 20000})
+                _, result = self.run_case(scenario, timeouts={**NO_FILE, "download_ms": 1500})
+                self.assertEqual(result["code"], "LL_FILE_INVALID", result)
+                self.assertNotIn("drift", result)
+                self.assertEqual(self.staged(), {})
+                self.assertEqual(self.filed_rows(), [])
+                self.assertIsNone(self.latch())
+                self.assertEqual(self.sender.payloads, [])
+
+    def test_a_click_that_asks_for_no_file_is_a_changed_page(self) -> None:
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "td.month"}, timeouts=SHORT)
+        self.assertEqual((result["code"], result["drift"]["key"]),
+                         ("LL_LAYOUT_DRIFT", "download did not start"), result)
+        self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual(self.staged(), {})
+
     # --- export write: open only inside one download -------------------
 
     def test_export_write_is_allowed_once_inside_each_download(self) -> None:
@@ -713,11 +767,12 @@ class PortalSyntheticTests(unittest.TestCase):
     STORE_PATHS = sorted("//statement/101/202/303/" + key for key in STORE_KEYS.values())
 
     def run_store_case(self, headers: str = "attachment", *, popup: bool = False, prefix: str = "//",
-                       guard: dict | None = None):
+                       guard: dict | None = None, **overrides):
         scenario = Scenario(file_store_popup=popup)
         with FakeFileStore(scenario, headers, prefix) as store:
             scenario.file_store = store.urls
-            portal, result = self.run_case(scenario, guard=self.STORE_GUARD if guard is None else guard)
+            portal, result = self.run_case(scenario, guard=self.STORE_GUARD if guard is None else guard,
+                                           **overrides)
         return store, portal, result
 
     def assert_store_files_filed(self, store: FakeFileStore, result: dict) -> None:
@@ -753,14 +808,15 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual([f["server_month_checked"] for f in result["files"]], [True, True])
 
     def test_triple_slash_file_store_path_is_refused_before_it_is_sent(self) -> None:
-        store, _, result = self.run_store_case(prefix="///")
+        store, _, result = self.run_store_case(prefix="///", timeouts=NO_FILE)
         self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
         self.assertIn("page_not_allowed", {r["reason"] for r in result["guard"]["refused"]})
         self.assertEqual(store.hits, [])
         self.assertEqual(self.staged(), {})
 
     def test_file_store_without_its_config_entries_is_refused_before_it_is_sent(self) -> None:
-        store, _, result = self.run_store_case(guard={"download_paths": ["/statements/files/{id}"]})
+        store, _, result = self.run_store_case(guard={"download_paths": ["/statements/files/{id}"]},
+                                               timeouts=NO_FILE)
         self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
         self.assertIn("page_not_allowed", {r["reason"] for r in result["guard"]["refused"]})
         self.assertEqual(store.hits, [])

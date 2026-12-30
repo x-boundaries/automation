@@ -161,7 +161,7 @@ class SignInConsole:
         self._out(f"Checking the sign-in with {name}...")
         check = StatementRun(self._config, today=self._today(), portal_factory=self._portal_factory,
                              alert_sender=ShownOnScreen(), profile=self._profile).execute("run", visit=True)
-        result["check"] = {k: check[k] for k in ("action", "code", "reason", "account", "month") if k in check}
+        result["check"] = {k: check[k] for k in ("action", "code", "reason", "account", "month", "drift") if k in check}
         code = str(check["code"])
         self._out(self._check_line(check))
         return code
