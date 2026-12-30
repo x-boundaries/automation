@@ -16,8 +16,9 @@ What always holds:
   that somebody puts right in AutoCount leaves the list by itself and is never corrected twice. From the last good list it
   takes only since when an order stands on it.
 - Shopify's figure is the amount less GST of the product lines and the refund adjustments, on the day in Singapore on which
-  each happened. Shipping, gift cards and test orders are left out.
-- A line type the job does not know, a cut answer or a missing page stops it. The list of the night before stays.
+  each happened. Shipping, tips, gift cards and test orders are left out.
+- A line type the job does not know, a cut answer or a missing page stops it. The list of the night before stays. Only a
+  line from before AutoCount's first day does not stop it, because that day is never compared: the run says what it left out.
 - AutoCount plus the list must be Shopify's figure for every month, read back from the list itself. Else nothing is written.
 - The list has order numbers and amounts: it stays in the finance folder and the private work folder. The screen and the
   status file have codes, days and counts only.
@@ -205,7 +206,9 @@ ONE_ORDER_QUERY = """query XbSalesChecksOneOrder($id: ID!, $event: String, $line
 }""" % LINES_IN_ONE_ORDER + _LINE
 
 PRODUCT, ADJUSTMENT, GIFT = "PRODUCT", "ADJUSTMENT", "GIFT_CARD"
-LINE_TYPES = (PRODUCT, ADJUSTMENT, GIFT, "SHIPPING")
+NO_SALE = ("SHIPPING", "TIP")  # in no net sale, as in Shopify's own report
+LINE_TYPES = (PRODUCT, ADJUSTMENT, GIFT, *NO_SALE)
+TYPE_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,39}")  # as Shopify names one: it can stand on the screen
 ACTIONS = ("ORDER", "RETURN", "UPDATE")
 
 
@@ -231,6 +234,7 @@ class ShopifyOrder:
     name: str
     edited: bool
     lines: tuple  # of its product, adjustment and gift card lines
+    left_out: tuple = ()  # the unknown type of each line from before AutoCount's first day
 
     @property
     def counted(self):
@@ -275,20 +279,20 @@ class ShopifyOrders(direct.ShopifyDirectClient):
         with _in_our_words():
             self.verify_session(store_gid=self._store_gid)
             since = datetime(first_day.year, first_day.month, first_day.day) - timedelta(hours=8)
-            found = self._orders(f"updated_at:>='{since:%Y-%m-%dT%H:%M:%SZ}'")
+            found = self._orders(f"updated_at:>='{since:%Y-%m-%dT%H:%M:%SZ}'", first_day)
             missing = sorted(set(wanted) - set(found))
             _cut_short(found and len(missing) <= MOST_ASKED_BY_NAME)
             for number in missing:
-                found.update({name: order for name, order in self._orders(f"name:'{number}'").items() if name == number})
+                found.update({name: order for name, order in self._orders(f"name:'{number}'", first_day).items() if name == number})
         return found
 
-    def _orders(self, search):
+    def _orders(self, search, first_day):
         found, after = {}, None
         while True:
             page = self.execute(ORDERS_QUERY, {"first": ORDERS_ON_A_PAGE, "after": after, "search": search}).get("orders")
             nodes, following = self._page(page, after)
             for node in nodes:
-                order = self._order(node)
+                order = self._order(node, first_day)
                 _cut_short(order.name not in found)
                 found[order.name] = order
             if following is None:
@@ -306,17 +310,20 @@ class ShopifyOrders(direct.ShopifyDirectClient):
         _cut_short(not more or (isinstance(cursor, str) and cursor not in ("", after)))
         return nodes, cursor if more else None
 
-    def _order(self, node):
+    def _order(self, node, first_day):
         try:
             events, more_events = self._page(node["agreements"])
             pages = [(event, *self._page(event["sales"])) for event in events]
             if more_events or any(more for _, _, more in pages):
                 pages = self._one_by_one(node["id"])
             _cut_short(pages and isinstance(node["edited"], bool) and isinstance(node["test"], bool) and re.fullmatch(r"#\S{1,30}", node["name"]))
-            lines = [self._line(event["happenedAt"], line) for event, sales, _ in pages for line in sales]
+            lines = [self._line(event["happenedAt"], line, first_day) for event, sales, _ in pages for line in sales]
         except (KeyError, TypeError, ValueError, ArithmeticError):
             raise JobError("shopify_cut_short") from None
-        return ShopifyOrder(node["name"], node["edited"], () if node["test"] else tuple(line for line in lines if line))
+        if node["test"]:
+            lines = []
+        return ShopifyOrder(node["name"], node["edited"], tuple(line for line in lines if line.type in (PRODUCT, ADJUSTMENT, GIFT)),
+                            tuple(line.type for line in lines if line.type not in LINE_TYPES))
 
     def _one_by_one(self, gid):
         pages, event_after, line_after = [], None, None
@@ -333,18 +340,19 @@ class ShopifyOrders(direct.ShopifyDirectClient):
             event_after = event_after if more_lines else more_events
 
     @staticmethod
-    def _line(happened_at, raw):
-        """The line, or None for shipping. A type nobody has decided on stops the job."""
+    def _line(happened_at, raw, first_day):
+        """One line. A type nobody has decided on stops the job, but for one from before the first day that is compared."""
         kind, action = raw["lineType"], raw["actionType"]
-        for word, known in ((kind, LINE_TYPES), (action, ACTIONS)):
+        day = (datetime.strptime(happened_at, "%Y-%m-%dT%H:%M:%SZ") + timedelta(hours=8)).date()
+        never_compared = kind not in LINE_TYPES and day < first_day and TYPE_NAME.fullmatch(str(kind))
+        for word, known in () if never_compared else ((kind, LINE_TYPES), (action, ACTIONS)):
             if word not in known:
-                raise JobError("shopify_unknown_line", word if re.fullmatch(r"[A-Z_]{1,40}", str(word)) else "")
-        moment = datetime.strptime(happened_at, "%Y-%m-%dT%H:%M:%SZ") + timedelta(hours=8)
+                raise JobError("shopify_unknown_line", word if TYPE_NAME.fullmatch(str(word)) else "")
         amount, tax, discount = (cents(raw[key]["shopMoney"]["amount"]) for key in ("totalAmount", "totalTaxAmount", "totalDiscountAmountAfterTaxes"))
         units = raw["quantity"] if kind == PRODUCT else 0
         _cut_short(type(units) is int)
         code = (raw["lineItem"]["sku"] or "").strip() if kind == PRODUCT else ""
-        return None if kind == "SHIPPING" else SaleLine(moment.date(), kind, action, code, units, amount, tax, discount)
+        return SaleLine(day, kind, action, code, units, amount, tax, discount)
 
 
 def cents(text):
@@ -635,7 +643,8 @@ class DifferencesList:
                 "orders_compared": len(orders), "to_put_right": len(right), "new_to_put_right": sum(id(d) in new for d in right),
                 "not_explained": len(unexplained), "new_not_explained": sum(id(d) in new for d in unexplained),
                 "lines_without_cost": sum(line[4] is None for d in found for line in d.lines),
-                "by_reason": dict(sorted(Counter(reason for d in found for reason in d.why).items()))}}
+                "by_reason": dict(sorted(Counter(reason for d in found for reason in d.why).items())),
+                "left_out_before_first_day": dict(sorted(Counter(kind for order in orders.values() for kind in order.left_out).items()))}}
         made = cls((json.dumps(raw, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
         made._must_add_up()
         return made
@@ -794,6 +803,9 @@ def _said(code, where="", made=None):
         print(f"Checked to {made.raw['checked_to']}: {counts['orders_compared']} orders of Shopify, {len(made.orders)} differ, {counts['to_put_right']} to put right, "
               f"{counts['not_explained']} not explained, {counts['lines_without_cost']} lines without a cost.")
         print("Reasons: " + (", ".join(f"{reason} {count}" for reason, count in counts["by_reason"].items()) or "none") + ".")
+        left_out = counts["left_out_before_first_day"]
+        if left_out:
+            print(f"Left out from before {made.raw['data_from']}, of a type this job does not know: " + ", ".join(f"{kind} {count}" for kind, count in left_out.items()) + ".")
     return number
 
 

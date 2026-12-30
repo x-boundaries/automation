@@ -71,7 +71,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
 | `n8n_backup` | The n8n backup job on the server PC: its task in Task Scheduler and the newest zip in its backup folder. Files beside the zip in its dated subfolder mean the job failed partway: run the backup again. A backup is only a WARN: n8n still runs, but a restore would lose the days since the last zip. |
 | `n8n_workflows` | The workflows named, through the local n8n API (this runbook, section "Rules"). For `error_runs`, read the `energygrid_monitor_error_log` rows first: a row with workflow `1` and execution `231` is n8n's editor test sample, not a real failure (the #288 editor-sample fix stops writing it once it is live). |
 | `simba_intake` | The SIMBA invoice workflows in n8n ([simba_invoice_intake.md](simba_invoice_intake.md)). |
-| `website_checks` | The code on the row, in the table of [website_checks.md](website_checks.md#when-a-check-did-not-run). For an old run or none: is `XB Website Checks - Same Day` switched on in n8n, and did n8n run at all? A run that could not write its row ends as failed and shows here as an old run. |
+| `website_checks` | The code on the row, in the table of [website_checks.md](website_checks.md#when-a-check-did-not-run). For an old run or none: is the workflow of that check switched on in n8n (orders without stock: `XB Website Checks - Same Day`; high-risk orders and checkouts: `XB Website Checks - Orders And Checkouts`), and did n8n run at all? A run that could not write its row ends as failed and shows here as an old run. |
 | `server_tasks` | Add the task to the daily health settings or remove it (section "Jobs"). |
 | `checker` | The server PC is on, and Task Scheduler "XB-DailyHealth" (section "How it works"). |
 | `drive_folder` | Google Drive for desktop is running and signed in on the server PC. |
@@ -91,7 +91,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
    - its own records of the last 14 days.
 2. **Drive start-up race.** Right after a restart, Google Drive for desktop can be a minute late. When a Drive read that an `on` job needs comes back missing, the checker waits 60 seconds and reads everything once more (one retry only; local reads are never retried). A folder that is still missing after that is judged as usual.
 3. It judges each job (section "Rules"), writes `health_<date>.json` (codes, counts and dates only) into `record_dir`, and POSTs one `xb.daily_health.v1` event to `http://127.0.0.1:5678/webhook/<private path>` with the Header Auth secret from Windows Credential Manager. One POST, 10 s timeout, no retry, no proxy, no redirect. It always exits 0; only broken settings exit 2.
-4. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads the `render_failed` rows (emails that went out text-only) in `xb_alert_email_log`; reads the newest row of the website checks in `xb_website_check_runs`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; builds the table-first email and its text-only lines from fixed English templates (section "Email layout"); calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
+4. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads the `render_failed` rows (emails that went out text-only) in `xb_alert_email_log`; reads the newest rows of the website checks in `xb_website_check_runs`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; builds the table-first email and its text-only lines from fixed English templates (section "Email layout"); calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
 5. **Email not sent** (`send_failed` when Gmail is down or the credential expired; also `rejected`, `error`, `call_failed` or an unknown answer from the sender): the `xb_health_runs` row records the outcome and the sender's code (for example `no_connection` or `OPS_ALERT_SHORT`). Nothing else happens at 07:30.
 6. **08:15, n8n dead-man and retry.**
    - No `check` row for today in `xb_health_runs`: n8n mails `[ Daily Health ] 1 Job Needs a Look, <day>`: "the health checker did not report today".
@@ -132,7 +132,7 @@ Python never sends email itself: that would copy a credential out of n8n.
 | `n8n_backup` | n8n backup | checker: the newest zip in the n8n backup folder on this PC | `on` since 23 Dec 2026 (step HG2) |
 | `n8n_workflows` | n8n workflows | n8n: expected workflows active, error runs, alert emails not sent | `on` |
 | `simba_intake` | SIMBA intake | n8n: the SIMBA workflows active, error runs | `not_installed` |
-| `website_checks` | Website checks | n8n: the workflow is active, and its newest row in `xb_website_check_runs` | `not_installed`; set to `on` at step HW2, when the workflow is switched on |
+| `website_checks` | Website checks | n8n: each workflow is active, and the newest row of each check in `xb_website_check_runs` | `not_installed`; set to `on` at step HW2, when the workflow is switched on |
 | `server_tasks` | Server task list | checker: tasks in `\XB\` that the settings do not name | `on` |
 | `checker` | Health checker | checker: yesterday's POST; n8n dead-man | `on` |
 | `drive_folder` | Drive folder | checker: the Drive report folder is reachable | `on` |
@@ -649,14 +649,15 @@ The event changes again (**28** jobs), and the settings gain `sales_checks_folde
 
 ### Website checks
 
-The [website checks](website_checks.md) look every hour for web orders that were cancelled without stock, and email about each one themselves. This row only says whether they still look:
+The [website checks](website_checks.md) look every hour for web orders that were cancelled without stock, for high-risk orders and for unusual checkouts, and email about each one themselves. This row only says whether they still look. It names the check, and it looks only at the workflows whose IDs are in the `WATCH` list:
 
 | What | In the email |
 | --- | --- |
-| No run for more than three hours, or none ever | WARN with the time of the last run |
-| The last run could not check everything | WARN with its code. The check has sent its own email about it that day, in words |
+| No run of a check for more than three hours, or none among the last 250 rows (about three days) | WARN with the time of the last run |
+| The last run of a check could not check everything | WARN with its code. The check has sent its own email about it that day, in words |
 | The list of its runs in n8n could not be read | WARN |
-| The workflow is switched off or gone | FAIL |
+| A check is switched off in its `Run Settings` (`off`) | Nothing |
+| A workflow is switched off or gone | FAIL |
 
 The event changes again (**29** jobs) and the settings gain one `expected` key, so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30. **Until HW1 is done, no other step updates the live `XB Daily Health` or the live clone from `main`.** When HM1 or HN1 is still open, do them and HW1 as one step.
 
@@ -664,6 +665,7 @@ The event changes again (**29** jobs) and the settings gain one `expected` key, 
 | --- | --- | --- | --- |
 | HW1 | After the workflow is imported, switched off ([website_checks.md](website_checks.md#live-steps), step W6). **n8n first,** as HJ1: backup, drift check, private import copy with the ID of `xb_website_check_runs` in `Read Website Checks` and the workflow's ID in the `WATCH` list, PUT only if `versionId` is unchanged, `/activate`, read back `Validate Health Event`, `Read Website Checks`, `Judge And Build Email` and `Decide Dead-Man`. **Then the server, same sitting:** back up `config\daily_health.local.json` (sha256); bring the clone the task runs from to this change's merge commit or later; add `"website_checks": "not_installed"` to `expected`; `check-settings` (`{"ok": true}`), then `run --no-send`: 29 jobs, `website_checks` `NA`, every other job as in that morning's record. Next morning: the 07:30 record says `posted`, no `HEALTH_*` rejection. | the owner's OK for the live update | As HJ1. |
 | HW2 | On the day the workflow is switched on ([website_checks.md](website_checks.md#live-steps), step W9), server only: back up the settings (sha256); set `"website_checks": "on"`; `check-settings`. The next 07:30 email counts it among the OK jobs. | part of that step | Restore the settings backup; `check-settings`. |
+| HW3 | On the day `XB Website Checks - Orders And Checkouts` is switched on ([website_checks.md](website_checks.md#live-steps), step C4), or on the day of HW2 when that comes later. **n8n only:** backup, drift check, private import copy with that workflow's ID in the `WATCH` list, PUT only if `versionId` is unchanged, `/activate`, read back `Read Website Checks` and `Judge And Build Email`. The next 07:30 email counts the website checks among the OK jobs. Until this step the row says nothing about high-risk orders and checkouts | the owner's OK for the live update | Put the backup back |
 
 ## Privacy
 

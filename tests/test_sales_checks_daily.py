@@ -65,8 +65,9 @@ class FakeShop:
         self.token_rights, self.spoil, self.hidden = None, None, set()
         self.since = "2026-07-31T16:00:00Z"  # midnight in Singapore before AutoCount's first day
 
-    def order(self, name, day, *lines, edited=False, test=False, at="04:00:00"):
-        order = {"id": f"gid://shopify/Order/{len(self.orders) + 1}", "name": name, "edited": edited, "test": test, "events": []}
+    def order(self, name, day, *lines, edited=False, test=False, at="04:00:00", changed=""):
+        """`changed` is a later change of the order that sold and refunded nothing, for example a new tag: Shopify's list of changed orders has it."""
+        order = {"id": f"gid://shopify/Order/{len(self.orders) + 1}", "name": name, "edited": edited, "test": test, "changed": changed, "events": []}
         self.orders.append(order)
         self.event(name, day, *lines, at=at)
         return order
@@ -104,7 +105,7 @@ class FakeShop:
         else:
             if variables["search"] != f"updated_at:>='{self.since}'":
                 raise AssertionError("a question the shop does not know")
-            found = [order for order in self.orders if order["name"] not in self.hidden and max(event["happenedAt"] for event in order["events"]) >= self.since]
+            found = [order for order in self.orders if order["name"] not in self.hidden and max(order["changed"], *(event["happenedAt"] for event in order["events"])) >= self.since]
         page, info = self._page(found, variables["first"], variables["after"])
         return {"orders": {"pageInfo": info, "nodes": [self._shown(order, checks.EVENTS_ON_A_PAGE, None, checks.LINES_ON_A_PAGE, None) for order in page]}}
 
@@ -772,13 +773,71 @@ class ReadingTest(ChecksCase):
         self.stops("shopify_cut_short")
 
     def test_a_line_type_the_job_does_not_know(self):
-        def tip():
-            self.shop.event("#9001", "2026-12-20", sale("TIP", "ORDER", 100))
-        self.assert_stays("shopify_unknown_line", tip)
-        self.assertIn("TIP", self.said)
+        self.assert_stays("shopify_unknown_line", lambda: self.shop.event("#9001", "2026-12-20", sale("DUTY", "ORDER", 100)))
+        self.assertIn("DUTY", self.said)
 
     def test_an_action_the_job_does_not_know(self):
         self.assert_stays("shopify_unknown_line", lambda: self.shop.event("#9001", "2026-12-20", product("SKU-A", 1, 100, "UNKNOWN")))
+
+    CHANGED = "2026-10-05T03:00:00Z"  # somebody changed an old order, and nothing was sold or refunded on it
+
+    def left_out(self):
+        return self.list()["counts"]["left_out_before_first_day"]
+
+    def test_a_tip_counts_as_nothing(self):
+        """On an old order, on the first day that is compared, and when it is paid back."""
+        self.shop.order("#8001", "2022-03-08", product("SKU-A", 1, 10000), sale("TIP", "ORDER", 400, gst=False), changed=self.CHANGED)
+        self.sold("#9403", str(FIRST_DAY), ("SKU-A", 1, 10000, 4000))
+        self.shop.event("#9403", str(FIRST_DAY), sale("TIP", "ORDER", 300, gst=False))
+        self.shop.event("#9403", "2026-12-20", sale("TIP", "RETURN", -300, gst=False))
+        self.assertEqual(self.checked(), {})
+        self.assertEqual(self.list()["months"]["2026-08"], {"autocount": 10000, "shopify": 10000, "rounding_left": 0, "reasons": {}})
+        self.assertEqual(self.left_out(), {})
+        self.assertNotIn("Left out", self.said)
+
+    def test_an_unknown_line_from_before_autocounts_first_day_is_left_out_and_said(self):
+        """A refund of today on such an order still counts. An order with more lines than a page has is read twice and its line counted once."""
+        self.shop.order("#8001", "2022-03-08", product("SKU-A", 1, 10000), sale("DUTY", "ORDER", 700), changed=self.CHANGED)
+        self.shop.order("#8002", "2022-03-09", *(product(f"SKU-{n}", 1, 1000) for n in range(checks.LINES_ON_A_PAGE)), sale("DUTY", "ORDER", 800),
+                        sale("NEW_KIND_2", "UNKNOWN", 900), changed=self.CHANGED)
+        self.shop.event("#8002", "2026-12-20", product("SKU-1", -1, -1000, "RETURN"))
+        self.shop.order("#8003", "2022-03-10", sale("DUTY", "ORDER", 600), changed=self.CHANGED)
+        self.assertEqual(self.lines(self.checked()["#8002"]), [("2026-12-20", "SKU-1", -1, -1000, None)])
+        self.assertEqual(self.left_out(), {"DUTY": 3, "NEW_KIND_2": 1})
+        said = "Left out from before 2026-08-01, of a type this job does not know: DUTY 3, NEW_KIND_2 1."
+        self.assertIn(said, self.said)
+        self.job("trial", "--to", str(self.dir / "trial"), expect="tried")
+        self.assertIn(said, self.said)
+        self.assertNotRegex(self.said, "#|800[123]|[6-9]\\.00")
+
+    def test_an_unknown_line_of_an_order_that_never_counts_is_not_said(self):
+        """A test order, and one that the question for another order's number brought along."""
+        self.shop.order("#8001", "2022-03-08", sale("DUTY", "ORDER", 700), test=True, changed=self.CHANGED)
+        self.sold("#9002", "2026-12-10", ("SKU-A", 1, 10000, 4000))
+        self.shop.order("#90022", "2022-03-08", sale("DUTY", "ORDER", 700))
+        self.shop.hidden = {"#9002"}
+        self.assertEqual(self.checked(), {})
+        self.assertEqual(self.left_out(), {})
+
+    def test_an_unknown_line_on_the_first_day_compared_or_later_stops_the_job(self):
+        """The first day starts at midnight in Singapore. The day that is not over yet is compared tomorrow."""
+        order = self.shop.order("#8001", "2026-07-31", sale("DUTY", "ORDER", 700), at="15:59:59", changed=self.CHANGED)
+        self.last_night()
+        self.assertEqual(self.left_out(), {"DUTY": 1})
+        before = self.list_file.read_bytes()
+        for moment in ("2026-07-31T16:00:00Z", "2026-08-01T15:59:59Z", "2026-12-26T18:00:00Z"):
+            order["events"][0]["happenedAt"] = moment
+            self.stops("shopify_unknown_line")
+            self.assertIn("DUTY", self.said)
+            self.assertEqual(self.list_file.read_bytes(), before, moment)
+
+    def test_before_the_first_day_only_a_named_type_is_left_out(self):
+        """An answer without a type is broken, and an unknown action on a known line can change on which item a refund stands."""
+        for line in (sale(None, "ORDER", 700), sale("", "ORDER", 700), sale("a buyer", "ORDER", 700), product("SKU-A", 1, 100, "UNKNOWN"), sale("TIP", "UNKNOWN", 100)):
+            self.shop.orders = self.shop.orders[:1]
+            self.shop.order("#8001", "2022-03-08", line, changed=self.CHANGED)
+            self.stops("shopify_unknown_line")
+            self.assertNotIn("buyer", self.said)
 
     def test_a_cut_or_broken_answer(self):
         def no_cursor(request, answer):
@@ -1220,7 +1279,7 @@ class NothingPrivateTest(ChecksCase):
         self.refunded_twice()
         self.books.document("IV", "IV-HAND", "2026-12-12", "", ("SKU-A", 1, 12345, 4000))
         seen = ""
-        for expect, change in (("done", None), ("shopify_unknown_line", lambda: self.shop.event("#9001", "2026-12-20", sale("TIP", "ORDER", 12345)))):
+        for expect, change in (("done", None), ("shopify_unknown_line", lambda: self.shop.event("#9001", "2026-12-20", sale("DUTY", "ORDER", 12345)))):
             if change:
                 change()
             self.job(expect=expect)

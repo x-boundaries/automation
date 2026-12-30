@@ -1,11 +1,13 @@
-"""The hourly website check "web order cancelled, no stock", walked as a whole workflow (#325 row 49).
+"""The hourly website checks, walked as whole workflows (#325 row 49): web orders cancelled without stock, and in a workflow of
+their own high-risk orders and unusual checkouts.
 
-The committed workflow, the committed alert sender and their Code steps run offline the way n8n 3.6.4 runs them
+The committed workflows, the committed alert sender and their Code steps run offline the way n8n 3.6.4 runs them
 (tests/intake_whole_run.js), against a made-up shop that answers a query with the fields it names and nothing else
 (tests/website_checks_world.js). Every order, item and shop here is invented. No n8n, no Shopify, no email account.
 """
 
 import base64
+import datetime
 import email
 import email.policy
 import json
@@ -24,6 +26,7 @@ import email_subjects as want  # noqa: E402
 import n8n_code_runtime as runtime  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_website_checks_same_day.workflow.json"
+SECOND = ROOT / "n8n-workflows" / "xb_website_checks_orders_checkouts.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 WALKER = ROOT / "tests" / "intake_whole_run.js"
 WORLD = ROOT / "tests" / "website_checks_world.js"
@@ -31,13 +34,16 @@ RUNBOOK = ROOT / "docs" / "website_checks.md"
 
 TOKEN, LIST, ITEMS = "Get Shopify Access Token", "Read Cancelled Orders", "Read Items And Stock"
 CHOOSE, DECIDE = "Choose Orders To Read", "Decide What To Do"
+TELL = "Decide What To Tell"
 RUNS_TABLE, ORDERS_TABLE = "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID", "REPLACE_WITH_ORDERS_NO_STOCK_TABLE_ID"
+LOG_TABLE = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
 # Column -> type, as the runbook tells the reader to make the two tables.
 RUNS = {"check_name": "string", "ran_at": "string", "day": "string", "result": "string", "found": "number",
         "looked_at": "number", "code": "string", "emailed": "boolean"}
 ORDERS = {"order_id": "string", "order_name": "string", "cancelled_at": "string", "items": "string", "items_object": "string",
           "state": "string", "told_at": "string", "reminders": "number", "last_told_day": "string", "closed_at": "string",
           "cause": "string"}
+LOG = {"system": "string", "key": "string", "severity": "string", "outcome": "string", "code": "string", "folded_count": "number", "sent_at": "string"}
 FIRST = "Web order #9001 cancelled, no stock"
 REMINDER = "Web order #9001: item still on the website"
 NOT_SHOWN = "Web order #9001: Shopify no longer shows it"
@@ -45,16 +51,17 @@ DID_NOT_RUN = "No-stock check did not run"
 NEXT = "Look for the item. If it is not there, set it to 0 in AutoCount."
 
 
-def play(events, settings=None):
+def play(events, settings=None, path=WORKFLOW):
     """One story: a list of things that happen; every run gives one snapshot."""
     node = shutil.which("node")
     if node is None:
         raise AssertionError("Node is required: these tests run the committed workflow and may not be skipped")
-    workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+    workflow = json.loads(path.read_text(encoding="utf-8"))
     code = next(n for n in json.loads(SENDER.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Validate Alert Request")
-    story = {"world": str(WORLD), "workflow": str(WORKFLOW), "sender": str(SENDER), "start": "Run Settings", "events": events,
+    story = {"world": str(WORLD), "workflow": str(path), "sender": str(SENDER), "start": "Run Settings", "events": events,
              "settings": {"DRY_RUN": False, "SHOP_DOMAIN": "example.myshopify.com", **(settings or {})},
-             "tables": {"runs": {"id": RUNS_TABLE, "columns": RUNS}, "orders": {"id": ORDERS_TABLE, "columns": ORDERS}}}
+             "tables": {"runs": {"id": RUNS_TABLE, "columns": RUNS}, "orders": {"id": ORDERS_TABLE, "columns": ORDERS},
+                        **({"log": {"id": LOG_TABLE, "columns": LOG}} if path == SECOND else {})}}
     assert workflow["name"] and code
     with tempfile.TemporaryDirectory() as tmp:
         plan = Path(tmp) / "plan.txt"
@@ -87,6 +94,8 @@ SHOP = [at("28 10:10"), order(9050, None, when=None, updatedAt="2026-12-28T02:00
 # The same for the first half of January, when the orders above are too old for the check's own 14 days.
 JANUARY = order(9051, None, when=None, createdAt="2027-01-05T02:00:00Z", updatedAt="2027-01-05T02:00:00Z")
 ON, OFF = item(71), item(71, shops={"Fake Shop One": 0})
+STOVE_ON, STOVE_OFF = (item(72, "Fake Stove", None, "FAKE-STOVE", {"Fake Shop One": count}) for count in (2, 0))
+TWO = [("71", 1), ("72", 1)]
 
 
 def runs(*hours):
@@ -347,6 +356,31 @@ class UnreadOrderTests(RunCase):
         self.check_did_not_run(shot, "order_not_read", found=1, looked_at=1)
         self.assertEqual(shot["tables"]["orders"][0]["state"], "new")
 
+    def test_an_order_without_any_item_is_never_ok(self):
+        shot, = play([*SHOP, order(9001, lines=[]), ["run"]])
+        self.check_did_not_run(shot, "answer_cut", found=1, looked_at=1)
+        self.assertEqual(shot["tables"]["orders"][0]["state"], "new")
+
+    def test_the_email_names_an_order_that_is_unread_and_one_that_was_not_told(self):
+        shot, = play([*SHOP, self.MANY, order(9002, lines=[("73", 1)]), order(9001), ["set", {"senderDown": "Send No-Stock Email"}], ["run"]])
+        self.check_did_not_run(shot, "email_not_sent", found=2, looked_at=2)
+        for name in ("#9001", "#9002"):
+            self.assertIn("Web order " + name, text_of(emails(shot)[0]))
+
+    def test_an_order_that_disappears_between_two_pages_does_not_end_another_one(self):
+        # Shopify's "no such order" belongs to #9001, of which it had just given the first page. #9002 gave no answer at all.
+        nothing = {"statusCode": 200, "body": {"data": {"order": None}}}
+        faults = [{"step": ITEMS, "order": number(9001), "next_page": True, "answer": nothing}, {"step": ITEMS, "order": number(9002), "lost": True}]
+        long = order(9001, lines=[("71", 1), *[(str(100 + i), 1) for i in range(6)]])
+        for first, second in ((long, order(9002)), (order(9002), long)):
+            _, unsure, sure = play([*SHOP, *[item(100 + i, "Fake Item %d" % i) for i in range(6)], first, second, *runs("28 10:10"),
+                                    ["set", {"fault": faults}], *runs("Jan 02 07:20"), ["set", {"fault": None}], *runs("Jan 02 07:50")])
+            self.assertEqual([row["state"] for row in unsure["tables"]["orders"]], ["open", "open"])
+            self.assertEqual(subjects(unsure), [subject(DID_NOT_RUN)])
+            for name in ("#9001", "#9002"):
+                self.assertIn("Web order " + name, text_of(emails(unsure)[0]))
+            self.assertEqual(sure["sent"], [])
+
     def test_an_order_is_not_given_up_while_another_one_cannot_be_read(self):
         lost = {"fault": {"step": ITEMS, "lost": True, "order": number(9002)}}
         _, unsure, sure = play([*SHOP, order(9001), order(9002), *runs("28 10:10"), ["no longer shown", number(9001)], ["set", lost], *runs("28 11:20"),
@@ -496,6 +530,84 @@ class ReminderTests(RunCase):
                 self.assertNotIn("cause", node["parameters"]["columns"]["value"])
 
 
+class AfterTheLastDayTests(RunCase):
+    """The last day of an order that was cancelled on 28 Dec is 11 Jan. A return that was seen is told, and nothing starts again after that day."""
+
+    # Back on 9 Jan, so the third reminder leaves on the last day itself, at 08:20.
+    THIRD_ON_LAST_DAY = [*SHOP, OFF, order(9001, lines=TWO), *runs("28 10:10"), JANUARY, ON, *runs("Jan 09 09:20", "Jan 10 08:20", "Jan 11 08:20")]
+
+    def states(self, shots):
+        return [shot["tables"]["orders"][0]["state"] for shot in shots]
+
+    def offered(self, shot):
+        return [thing["key"] for thing in json.loads(shot["tables"]["orders"][0]["items_object"]) if thing["offers"] != 0]
+
+    def test_a_return_after_the_last_reminder_of_the_last_day_is_told_the_next_day(self):
+        shots = play([*self.THIRD_ON_LAST_DAY, STOVE_ON, *runs("Jan 11 12:20", "Jan 11 13:20", "Jan 12 00:20", "Jan 12 08:20", "Jan 13 08:20")])
+        self.assertEqual([subjects(shot) for shot in shots[3:]], [[subject(REMINDER)], [], [], [subject(REMINDER)], [], []])
+        self.assertEqual(self.states(shots[3:]), ["monday", "back", "back", "monday", "monday", "monday"])
+        self.check_result(shots[4], "found", found=1)
+        said = " ".join(text_of(emails(shots[6])[0]).split())
+        self.assertIn("An item is back: the website now offers 2 of its 2 items.", said)
+        self.assertIn("The 14 days are over, so this is the last email about this order.", said)
+        self.assertNotRegex(said, r"Reminder \d of 3|keeps looking until")
+        self.assertNotIn(ITEMS, shots[-1]["steps"])
+
+    def test_a_return_that_the_sender_could_not_mail_on_the_last_day_is_told_when_it_can(self):
+        monday = [*SHOP, OFF, order(9001, lines=TWO), *runs("28 10:10"), JANUARY, ON, *runs("Jan 08 09:20", "Jan 09 08:20", "Jan 10 08:20")]
+        shots = play([*monday, STOVE_ON, ["set", {"senderDown": True}], *runs("Jan 11 12:20", "Jan 12 09:20", "Jan 13 09:20"), ["set", {"senderDown": False}], *runs("Jan 13 10:20", "Jan 14 09:20")])
+        for shot in shots[4:7]:
+            self.assertEqual((shot["tables"]["runs"][-1]["result"], shot["tables"]["runs"][-1]["code"]), ("did_not_run", "email_not_sent"))
+        self.assertEqual(self.states(shots[3:]), ["monday", "back", "back", "back", "monday", "monday"])
+        self.assertEqual([subjects(shot) for shot in shots[7:]], [[subject(REMINDER)], []])
+
+    def test_a_return_that_left_again_before_it_was_told_needs_no_email(self):
+        for name, off, state in (("the other item is still offered", [STOVE_OFF], "monday"), ("nothing is offered", [STOVE_OFF, OFF], "closed")):
+            with self.subTest(name):
+                shots = play([*self.THIRD_ON_LAST_DAY, STOVE_ON, *runs("Jan 11 12:20"), *off, *runs("Jan 12 08:20", "Jan 13 08:20")])
+                self.assertEqual(self.states(shots[4:]), ["back", state, state])
+                self.assertEqual([shot["sent"] for shot in shots[4:]], [[], [], []])
+                self.assertNotIn(ITEMS, shots[-1]["steps"])
+
+    def test_a_held_back_return_that_left_goes_on_where_the_order_was(self):
+        # Within the 14 days: one "still on the website" email was sent today, and a second item comes back and leaves again.
+        shots = play([*SHOP, OFF, order(9001, lines=TWO), *runs("28 10:10"), ON, *runs("28 11:20"), STOVE_ON, *runs("28 12:20"), STOVE_OFF, *runs("28 13:20", "29 08:20")])
+        self.assertEqual(self.states(shots), ["watch", "open", "back", "open", "open"])
+        self.assertEqual([len(emails(shot)) for shot in shots], [1, 1, 0, 0, 1])
+        self.assertIn("Reminder 2 of 3", text_of(emails(shots[-1])[0]))
+
+    def test_two_items_that_take_turns_bring_no_email_for_weeks(self):
+        days = ["Jan %02d 09:20" % day for day in range(6, 20)]
+        turns = [step for i, day in enumerate(days) for step in ([ON, STOVE_OFF] if i % 2 else [OFF, STOVE_ON]) + runs(day)]
+        shots = play([*SHOP, OFF, order(9001, lines=TWO), *runs("28 10:10"), JANUARY, *turns])
+        told = [day for day, shot in zip(days, shots[1:]) if subjects(shot)]
+        self.assertEqual(told, ["Jan %02d 09:20" % day for day in range(6, 13)])  # each return until the last day, then one last email
+        self.assertIn("this is the last email about this order", " ".join(text_of(emails(shots[7])[0]).split()))
+        self.assertEqual(self.states(shots)[-1], "monday")
+        self.assertTrue(all(ITEMS not in shot["steps"] for shot in shots[8:]))
+
+    def test_the_old_look_stays_when_the_email_about_a_return_did_not_leave(self):
+        shots = play([*SHOP, OFF, order(9001), *runs("28 10:10"), ON, ["set", {"senderDown": True}], *runs("28 11:20"), ["set", {"senderDown": False}], *runs("28 12:20")])
+        self.assertEqual([self.offered(shot) for shot in shots], [[], [], ["71"]])
+        self.assertEqual(shots[1]["tables"]["orders"][0]["reminders"], 0)
+        self.assertEqual(subjects(shots[2]), [subject(REMINDER)])
+
+    def test_an_order_with_three_reminders_is_looked_at_until_the_end_of_its_last_day(self):
+        shots = play([*SHOP, order(9001), *runs("28 10:10", "29 08:20", "30 08:20", "31 08:20"), JANUARY, OFF, *runs("Jan 11 23:20"), ON, *runs("Jan 11 23:50")])
+        self.assertEqual(self.states(shots), ["open"] * 3 + ["monday", "watch", "open"])
+        shots = play([*SHOP, order(9001), *runs("28 10:10", "29 08:20", "30 08:20", "31 08:20"), JANUARY, *runs("Jan 12 00:20")])
+        self.assertNotIn(ITEMS, shots[-1]["steps"])
+
+    def test_the_last_day_is_a_day_in_singapore(self):
+        # Cancelled at 17:00 UTC, which is 01:00 the next day here: the last day is 12 Jan, not 11 Jan.
+        late = order(9001, when="2026-12-28T17:00:00Z")
+        shots = play([*SHOP, OFF, late, *runs("29 01:20"), JANUARY, *runs("Jan 12 23:20", "Jan 13 00:20")])
+        self.assertIn("until 12 Jan 2027", " ".join(text_of(emails(shots[0])[0]).split()))
+        self.assertEqual(self.states(shots), ["watch", "watch", "closed"])
+        shots = play([*SHOP, late, *runs("29 01:20", "30 08:20", "31 08:20", "Jan 01 08:20"), JANUARY, OFF, *runs("Jan 12 23:20")])
+        self.assertEqual(self.states(shots)[-2:], ["monday", "watch"])
+
+
 SAY = {"message": "x"}
 SHOP_ANSWERS = {
     "refused": ({"statusCode": 403, "body": {"errors": "[API] This action requires merchant approval for read_orders scope."}}, "shop_refused"),
@@ -591,6 +703,13 @@ class DidNotRunTests(RunCase):
         self.check_result(down, "did_not_run", "no_answer", emailed=False)
         self.check_did_not_run(up, "no_answer")
 
+    def test_a_did_not_run_email_that_the_sender_held_back_counts_as_not_sent(self):
+        """The fault starts in the last run of a day. The run after midnight starts some seconds less than an hour later, so the
+        sender takes its email for a repeat; the day still gets its own email an hour later."""
+        shots = play([*SHOP, ["set", {"fault": {"step": LIST, "lost": True}}], *runs("28 23:20", "29 00:19", "29 01:20", "29 02:20", "29 09:20")])
+        self.assertEqual([[sent["answer"]["outcome"] for sent in shot["sent"]] for shot in shots], [["sent"], ["folded"], ["sent"], [], []])
+        self.assertEqual([shot["tables"]["runs"][-1]["emailed"] for shot in shots], [True, False, True, False, False])
+
     def test_a_broken_table_of_runs_never_sends_the_email_every_hour(self):
         shots = play([*SHOP, ["set", {"fault": {"step": LIST, "lost": True}, "tablesDown": ["runs"]}], ["run"], at("28 11:20"), ["run"],
                       at("29 08:20"), ["run"], at("29 09:20"), ["run"], at("29 10:20"), ["run"]])
@@ -617,6 +736,410 @@ class DryRunTests(RunCase):
         old = order(9001, when="2026-11-05T02:00:00Z", updatedAt="2026-11-05T02:00:00Z")
         shot, = play([*SHOP, old, ["run", {"DRY_RUN": True, "LOOK_BACK_DAYS": 60}]])
         self.assertEqual((shot["answer"]["run"]["found"], shot["answer"]["run"]["looked_at"]), (1, 1))
+
+
+# ---- the second workflow: high-risk orders and checkouts ---- #
+TODAY_ROWS = ("high_risk", "checkouts")
+COUNTS_TOKEN, COUNTS = "Get Token For Visitor Counts", "Read Visitor Counts"
+ORDERS_TOKEN, NEW_ORDERS = "Get Token For Orders", "Read New Orders"
+HIGH, HIGH_SENT = "Web order #9001: high risk, do not send yet", "Web order #9001: high risk, already sent"
+CROWD, NO_ORDERS = "Unusual checkouts on 28 Dec 2026", "Two days with checkouts but no order"
+ORDERS_FAILED, CHECKOUTS_FAILED = "High-risk order check did not run", "Checkout check did not run"
+BOTH_FAILED = "Order and checkout checks did not run"
+
+
+def look(events, **settings):
+    """One story of the second workflow. Its second app may read visitor counts and nothing else."""
+    return play([["set", {"apps": {COUNTS_TOKEN: ["read_reports"]}}], *events], {"HIGH_RISK_ON": True, "CHECKOUTS_ON": True, **settings}, SECOND)
+
+
+def risky(order_number, level="HIGH", when="2026-12-28T01:00:00Z", advice="NONE", status="UNFULFILLED", risk=None, **extra):
+    risk = risk or {"recommendation": advice, "assessments": [{"riskLevel": level, "facts": "a buyer's detail"}]}
+    return order(order_number, None, when=None, createdAt=when, updatedAt=when, displayFulfillmentStatus=status, risk=risk, **extra)
+
+
+def visits(day, *crowds, checkouts=9, orders=2):
+    """The visitors of one day: people from Fakeland who look and buy as usual, and crowds of (country, checkouts, orders) of bots."""
+    day = ("2026-12-" if int(day) > 9 else "2027-01-0") + day.lstrip("0")
+    return ["visits", [{"day": day, "country": "Fakeland", "visitors": 400, "checkouts": checkouts, "orders": orders},
+                       *({"day": day, "country": country, "visitors": count + 5, "checkouts": count, "orders": bought, "bot": True}
+                         for country, count, bought in crowds)]]
+
+
+# An order that is not risky, and ordinary visitors on every day that the check looks at.
+QUIET = [at("28 10:40"), item(71), risky(9050, "LOW"), *(visits(str(day)) for day in range(20, 32)), *(visits("%02d" % day) for day in range(1, 6))]
+
+
+class SecondCase(RunCase):
+    def newest(self, shot):
+        """{check: (result, code, found, looked_at)} of this run. Both checks always write a row."""
+        self.assertIsNone(shot["stopped_at"], shot["message"])
+        rows = shot["tables"]["runs"][-2:]
+        self.assertEqual([row["check_name"] for row in rows], list(TODAY_ROWS))
+        return {row["check_name"]: (row["result"], row["code"], row["found"], row["looked_at"]) for row in rows}
+
+    def words(self, shot):
+        return " ".join(" ".join(text_of(message) for message in emails(shot)).split())
+
+    def failed(self, shot, title, **codes):
+        rows = self.newest(shot)
+        self.assertEqual({name: row[1] for name, row in rows.items() if row[0] == "did_not_run"}, codes)
+        self.assertEqual(subjects(shot), [subject(title)])
+        for code in codes.values():
+            self.assertIn("(%s)" % code, self.words(shot))
+
+
+class HighRiskOrderTests(SecondCase):
+    def test_an_open_high_risk_order_is_told_and_a_cancelled_one_is_not(self):
+        shot, = look([*QUIET, risky(9001), risky(9002, cancelledAt="2026-12-28T02:00:00Z"), risky(9003, "MEDIUM"), risky(9004, "PENDING"), ["run"]])
+        self.assertEqual(subjects(shot), [subject(HIGH)])
+        self.assertEqual(self.newest(shot), {"high_risk": ("found", "", 1, 5), "checkouts": ("ok", "", 0, 4)})
+        table = shot["sent"][0]["request"]["report"]["sections"][0]
+        self.assertEqual([row["cells"] for row in table["rows"]], [["Web order #9001, 28 Dec 2026", "TO DO", "No", "Hold it. Check the payment first"]])
+        self.assertIn("Next: Do not send it yet. Open the order in Shopify and read the fraud analysis.", self.words(shot))
+
+    def test_shopifys_advice_to_cancel_counts_as_high_risk(self):
+        shot, = look([*QUIET, risky(9001, "MEDIUM", advice="CANCEL"), risky(9002, "MEDIUM", advice="INVESTIGATE"), ["run"]])
+        self.assertEqual(subjects(shot), [subject(HIGH)])
+
+    def test_an_order_is_told_once_and_a_mark_that_comes_later_is_seen(self):
+        shots = look([*QUIET, risky(9001), *runs("28 10:40", "28 11:40"), risky(9002, "PENDING"), *runs("28 12:40"), risky(9002), *runs("28 13:40", "29 10:40")])
+        self.assertEqual([len(emails(shot)) for shot in shots], [1, 0, 0, 1, 0])
+        self.assertIn("#9002", subjects(shots[3])[0])
+        self.assertNotIn("#9001", self.words(shots[3]))
+        self.assertEqual(self.newest(shots[4])["high_risk"], ("found", "", 2, 3))
+
+    def test_an_order_that_is_already_sent_gets_other_advice(self):
+        shot, = look([*QUIET, risky(9001, status="FULFILLED"), ["run"]])
+        self.assertEqual(subjects(shot), [subject(HIGH_SENT)])
+        self.assertIn("try to stop the parcel", self.words(shot))
+        self.assertNotIn("Do not send it yet", self.words(shot))
+        shot, = look([*QUIET, risky(9001, status="PARTIALLY_FULFILLED"), ["run"]])
+        self.assertEqual(subjects(shot), [subject(HIGH)])
+        self.assertIn("Hold the rest", self.words(shot))
+
+    def test_many_high_risk_orders_share_emails_and_each_is_told_once(self):
+        shots = look([*QUIET, *(risky(9001 + i, id="gid://shopify/Order/%d" % (5550000009001 + i)) for i in range(40)), *runs("28 10:40", "28 12:40")])
+        self.assertLess(len(emails(shots[0])), 8)
+        named = re.findall(r"#(90\d\d), 28 Dec", " ".join(json.dumps(sent["request"]["report"]) for sent in shots[0]["sent"]))
+        self.assertEqual(sorted(named), [str(9001 + i) for i in range(40)])
+        self.assertTrue(all(len(sent["request"]["key"]) <= 120 for sent in shots[0]["sent"]))
+        self.assertEqual(self.newest(shots[0])["high_risk"][:3], ("found", "", 40))
+        self.assertEqual(shots[1]["sent"], [])
+
+    def test_an_order_of_a_time_when_runs_were_missed_is_found(self):
+        shot, = look([*QUIET, risky(9001, when="2026-12-25T04:00:00Z"), *runs("28 10:40")])
+        self.assertEqual(subjects(shot), [subject(HIGH)])
+
+    def test_an_advice_to_cancel_without_a_high_mark_is_seen_for_three_days(self):
+        """Shopify's search knows only the mark, so these orders are found by their date alone."""
+        for when, told in (("2026-12-25T02:41:00Z", True), ("2026-12-25T02:39:00Z", False)):
+            with self.subTest(when):
+                shot, = look([*QUIET, risky(9001, "MEDIUM", when=when, advice="CANCEL"), *runs("28 10:40")], CHECKOUTS_ON=False)
+                self.assertEqual(subjects(shot), [subject(HIGH)] if told else [])
+
+    def test_an_email_that_another_run_has_just_sent_did_leave(self):
+        """A run by hand sends it while the hourly run has read the log already. The sender holds the second one back as a repeat."""
+        shots = look([*QUIET, risky(9001), *runs("28 10:39"), ["set", {"logReadAt": "2026-12-28T02:39:00.000Z"}], *runs("28 10:40")], CHECKOUTS_ON=False)
+        self.assertEqual([[sent["answer"]["outcome"] for sent in shot["sent"]] for shot in shots], [["sent"], ["folded"]])
+        self.assertEqual(self.newest(shots[1])["high_risk"][:2], ("found", ""))
+
+    def test_a_mark_that_comes_days_after_the_order_is_told_once(self):
+        """Placed on 28 Dec as low risk, marked high on 2 Jan, when the order is no longer one of the last three days."""
+        shots = look([*QUIET, risky(9001, "LOW"), *runs("28 10:40", "Jan 02 09:40"), risky(9001), *runs("Jan 02 10:40", "Jan 02 11:40", "Jan 05 10:40")], CHECKOUTS_ON=False)
+        self.assertEqual([subjects(shot) for shot in shots], [[], [], [subject(HIGH)], [], []])
+        self.assertEqual([self.newest(shot)["high_risk"] for shot in shots[1:3]], [("ok", "", 0, 0), ("found", "", 1, 1)])
+
+    def test_a_late_mark_is_looked_for_until_14_days_after_the_order(self):
+        for when, told in (("2026-12-14T02:41:00Z", True), ("2026-12-14T02:39:00Z", False)):
+            with self.subTest(when):
+                shot, = look([*QUIET, risky(9001, when=when), *runs("28 10:40")], CHECKOUTS_ON=False)
+                self.assertEqual(subjects(shot), [subject(HIGH)] if told else [])
+
+    def test_a_late_mark_on_a_cancelled_order_is_not_told(self):
+        shot, = look([*QUIET, risky(9001, when="2026-12-20T01:00:00Z", cancelledAt="2026-12-21T01:00:00Z"), *runs("28 10:40")], CHECKOUTS_ON=False)
+        self.assertEqual((subjects(shot), self.newest(shot)["high_risk"][0]), ([], "ok"))
+
+    def test_the_trial_of_the_search_finds_what_the_long_look_back_finds(self):
+        """Step C2: 60 days of all orders, then 60 days by the search for the mark alone, must name the same orders."""
+        story = [*QUIET, risky(9001, when="2026-11-10T01:00:00Z"), risky(9002, "LOW", when="2026-11-11T01:00:00Z"), risky(9003, when="2026-12-05T01:00:00Z"), ["set", {"show": TELL}], ["run"]]
+        named = [[item["alert"]["key"] for item in look(story, DRY_RUN=True, CHECKOUTS_ON=False, **days)[0]["shown"]] for days in ({"LOOK_BACK_DAYS": 60}, {"LATE_RISK_DAYS": 60})]
+        self.assertEqual(named[0], ["high_risk:509001+509003"])
+        self.assertEqual(named[1], named[0])
+
+    # ---- L3: rules that held already and had no test ---- #
+    def test_an_order_on_a_later_page_of_the_list_is_seen(self):
+        shot, = look([*QUIET, *(risky(9100 + i, "LOW") for i in range(110)), risky(9001), ["run"]], CHECKOUTS_ON=False)
+        self.assertEqual(subjects(shot), [subject(HIGH)])
+        self.assertEqual(self.newest(shot)["high_risk"][2:], (1, 112))
+
+    def test_one_high_mark_beside_a_low_one_is_enough(self):
+        for levels in (["LOW", "HIGH"], ["HIGH", "LOW"]):
+            with self.subTest(levels):
+                shot, = look([*QUIET, risky(9001, risk={"recommendation": "NONE", "assessments": [{"riskLevel": level} for level in levels]}), ["run"]])
+                self.assertEqual(subjects(shot), [subject(HIGH)])
+
+    def test_a_search_that_is_ignored_without_a_word_is_never_ok(self):
+        shot, = look([*QUIET, risky(9001, "LOW", when="2026-11-10T01:00:00Z"), ["set", {"ignoreSearch": "silently"}], ["run"]], CHECKOUTS_ON=False)
+        self.assertEqual(self.newest(shot)["high_risk"][:2], ("did_not_run", "search_ignored"))
+
+    def test_an_email_that_the_sender_held_back_or_refused_did_not_leave(self):
+        for name, event, outcome in (("Gmail refused it", ["gmail", ["503"]], "send_failed"), ("the sender refused it", ["sender does not know WEBSITE", True], "rejected")):
+            with self.subTest(name):
+                shot, = look([*QUIET, risky(9001), event, ["run"]], CHECKOUTS_ON=False)
+                self.assertEqual({sent["answer"]["outcome"] for sent in shot["sent"]}, {outcome})
+                self.assertEqual(self.newest(shot)["high_risk"][:2], ("did_not_run", "email_not_sent"))
+                self.assertEqual([row["emailed"] for row in shot["tables"]["runs"]], [False, False])
+        # Held back: the sender lets 10 emails an hour out. The rest leaves when it can, and each order is named once.
+        shots = look([*QUIET, *(risky(9100 + i, id="gid://shopify/Order/%d" % (5550000009100 + i)) for i in range(100)), *runs("28 10:40", "28 11:41", "28 12:42")], CHECKOUTS_ON=False)
+        self.assertIn("folded_flood", {sent["answer"]["outcome"] for sent in shots[0]["sent"]})
+        self.assertEqual(self.newest(shots[0])["high_risk"][:2], ("did_not_run", "email_not_sent"))
+        keys = [unit for shot in shots for sent in shot["sent"] if sent["answer"]["outcome"] == "sent" and sent["request"]["key"].startswith("high_risk:")
+                for unit in sent["request"]["key"][10:].split("+")]
+        self.assertEqual((len(keys), len(set(keys))), (100, 100))
+
+    def test_an_email_that_did_not_leave_is_sent_by_the_next_run(self):
+        shots = look([*QUIET, risky(9001), ["set", {"senderDown": "Send Website Email"}], ["run"], ["set", {"senderDown": False}], *runs("28 11:40", "28 12:40")])
+        self.failed(shots[0], ORDERS_FAILED, high_risk="email_not_sent")
+        self.assertIn(HIGH, self.words(shots[0]))
+        self.assertEqual([subjects(shot) for shot in shots[1:]], [[subject(HIGH)], []])
+        self.assertEqual(self.newest(shots[1])["high_risk"][0], "found")
+
+    def test_a_word_about_risk_that_we_do_not_know_is_never_ok(self):
+        for name, strange in {"level": risky(9001, "VERY_HIGH"), "advice": risky(9001, "LOW", advice="WAIT"), "no list": risky(9001, risk={"recommendation": "NONE", "assessments": None})}.items():
+            with self.subTest(name):
+                shot, = look([*QUIET, strange, ["run"]])
+                self.failed(shot, ORDERS_FAILED, high_risk="answer_cut")
+
+
+class CheckoutTests(SecondCase):
+    def test_a_country_with_20_checkouts_and_no_order_is_told_and_the_limits_are_exact(self):
+        for crowds, told in [([("Faraway", 20, 0)], True), ([("Faraway", 19, 0)], False), ([("Faraway", 20, 1)], False), ([("Faraway", 41, 1)], False), ([("Faraway", 42, 1)], True)]:
+            with self.subTest(crowds):  # 9 checkouts of ordinary people come on top, so 41 more are 50 in all
+                shot, = look([*QUIET, visits("28", *crowds), ["run"]])
+                self.assertEqual(subjects(shot), [subject(CROWD)] if told else [])
+                self.assertEqual(self.newest(shot)["checkouts"], ("found", "", 1, 4) if told else ("ok", "", 0, 4))
+
+    def test_the_email_says_where_how_many_and_what_to_do(self):
+        shot, = look([*QUIET, visits("28", ("Faraway", 60, 0), ("C\u00f4te-Fake", 25, 0), (None, 21, 0)), ["run"]])
+        self.assertEqual(subjects(shot), [subject(CROWD)])
+        table = shot["sent"][0]["request"]["report"]["sections"][0]
+        self.assertEqual([column["label"] for column in table["columns"]], ["Visitors from", "Status", "At the checkout", "Orders"])
+        self.assertEqual([row["cells"] for row in table["rows"]], [["All countries", "TO DO", "115", "2 bought"], ["Faraway", "TO DO", "60", "Nobody bought"],
+                                                                   ["Cote-Fake", "TO DO", "25", "Nobody bought"], ["Country not known", "TO DO", "21", "Nobody bought"]])
+        self.assertIn("115 visitors went to the checkout on 28 Dec 2026, far more than on a normal day.", self.words(shot))
+        shot, = look([*QUIET, visits("28", ("Faraway", 25, 0)), ["run"]])
+        self.assertIn("25 visitors from Faraway went to the checkout on 28 Dec 2026 and nobody bought.", self.words(shot))
+
+    def test_a_trial_of_90_days_names_the_days_of_every_burst_and_no_other(self):
+        """Made-up crowds of bots, some for one day and some for a few. People alone stay far below both limits on every one of these days."""
+        start = 1  # 1 Oct 2026 is day 1
+        name = lambda number: (datetime.date(2026, 10, 1) + datetime.timedelta(days=number - start)).isoformat()
+        bursts = {3: ("Faraway", 24, 0), 4: ("Faraway", 31, 0), 12: ("Otherland", 70, 3), 18: ("Otherland", 33, 0), 19: ("Faraway", 58, 4), 25: ("Faraway", 20, 0), 47: ("Otherland", 45, 1),
+                  61: ("Faraway", 90, 0), 62: ("Faraway", 160, 0), 63: ("Otherland", 44, 2), 65: ("Faraway", 22, 0), 66: ("Otherland", 55, 1)}
+        days = []
+        for number in range(1, 90):
+            crowd = [bursts[number]] if number in bursts else [("Faraway", 19, 0)] if number % 7 == 0 else []
+            days.append(["visits", [dict(one, day=name(number)) for one in visits("28", *crowd, orders=0 if number in (20, 40, 58) else 2)[1]]])
+        shot, = look([at("28 10:40"), item(71), risky(9050, "LOW"), *days, ["set", {"show": TELL}], ["run"]], DRY_RUN=True, LOOK_BACK_DAYS=88)
+        told = [item["alert"]["key"].split(":")[1] for item in shot["shown"]]
+        self.assertEqual(told, [name(number) for number in bursts])
+        self.assertEqual((shot["sent"], shot["tables"]["runs"]), ([], []))
+
+    def test_a_line_is_told_once_a_day_and_a_new_one_is_told_when_it_comes(self):
+        shots = look([*QUIET, visits("28", ("Faraway", 22, 0)), *runs("28 10:40"), visits("28", ("Faraway", 35, 0)), *runs("28 11:40"),
+                      visits("28", ("Faraway", 35, 0), ("Otherland", 30, 0)), *runs("28 12:40", "28 13:40"), visits("29", ("Faraway", 28, 0)), *runs("29 09:40", "29 11:40")])
+        self.assertEqual([[row["cells"][0] for sent in shot["sent"] for row in sent["request"]["report"]["sections"][0]["rows"]] for shot in shots],
+                         [["Faraway"], [], ["All countries", "Otherland"], [], ["Faraway"], []])
+        self.assertEqual(self.newest(shots[3])["checkouts"], ("found", "", 3, 4))
+
+    def test_a_crowd_of_the_last_days_that_no_run_saw_is_told(self):
+        shot, = look([*QUIET, visits("25", ("Faraway", 30, 0)), visits("24", ("Faraway", 30, 0)), *runs("28 10:40")])
+        self.assertEqual([sent["request"]["key"] for sent in shot["sent"]], ["checkouts:2026-12-25:faraway"])
+
+    def test_a_crowd_from_many_countries_is_told_whole(self):
+        crowds = [("Fake Country With A Rather Long Name %02d" % i, 25, 0) for i in range(12)]
+        shots = look([*QUIET, visits("28", *crowds), *runs("28 10:40", "28 12:40")])
+        rows = [row["cells"][0] for sent in shots[0]["sent"] for row in sent["request"]["report"]["sections"][0]["rows"]]
+        self.assertEqual((len(rows), len(set(rows))), (13, 13))
+        self.assertEqual([sent["answer"]["outcome"] for sent in shots[0]["sent"]], ["sent"] * len(shots[0]["sent"]))
+        self.assertEqual(shots[1]["sent"], [])
+
+
+class NoOrderTests(SecondCase):
+    NONE = {"orders": 0}
+
+    def test_two_days_with_checkouts_and_no_order_are_told_and_one_is_not(self):
+        shot, = look([*QUIET, visits("27", **self.NONE), *runs("28 10:40")])
+        self.assertEqual(subjects(shot), [])
+        shot, = look([*QUIET, visits("25", **self.NONE), visits("27", **self.NONE), *runs("28 10:40")])
+        self.assertEqual(subjects(shot), [])
+        shot, = look([*QUIET, visits("26", **self.NONE), visits("27", **self.NONE), *runs("28 10:40")])
+        self.assertEqual(subjects(shot), [subject(NO_ORDERS)])
+        self.assertEqual(self.newest(shot)["checkouts"], ("found", "", 1, 4))
+        self.assertIn("On 26 Dec 2026 and 27 Dec 2026 visitors went to the checkout and nobody bought.", self.words(shot))
+
+    def test_two_days_that_no_morning_run_saw_are_told_at_any_hour(self):
+        """No run on 27 Dec. The first one after it is before 08:00, and 27 Dec had orders again."""
+        shot, = look([*QUIET, visits("25", **self.NONE), visits("26", **self.NONE), *runs("28 00:40")])
+        self.assertEqual([sent["request"]["key"] for sent in shot["sent"]], ["no_orders:2026-12-26"])
+
+    def test_a_day_that_is_not_over_does_not_count(self):
+        shot, = look([*QUIET, visits("27", **self.NONE), visits("28", **self.NONE), *runs("28 22:40")])
+        self.assertEqual(subjects(shot), [])
+
+    def test_a_day_without_anybody_at_the_checkout_does_not_count(self):
+        shot, = look([*QUIET, visits("26", **self.NONE), visits("27", checkouts=0, orders=0), *runs("28 10:40")])
+        self.assertEqual(subjects(shot), [])
+
+    def test_it_waits_for_the_morning_and_comes_once_a_day_while_it_lasts(self):
+        shots = look([*QUIET, visits("26", **self.NONE), visits("27", **self.NONE), visits("28", **self.NONE), *runs("28 07:40", "28 08:40", "28 09:40", "29 07:40", "29 08:40", "30 08:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[], [subject(NO_ORDERS)], [], [], [subject(NO_ORDERS)], []])
+
+
+class SwitchTests(SecondCase):
+    BUSY = [*QUIET, risky(9001), visits("28", ("Faraway", 30, 0))]
+
+    def test_each_check_runs_without_the_other(self):
+        off = ("off", "", 0, 0)
+        for settings, steps, titles in [
+                ({"CHECKOUTS_ON": False}, {ORDERS_TOKEN, NEW_ORDERS}, [HIGH]),
+                ({"HIGH_RISK_ON": False}, {COUNTS_TOKEN, COUNTS}, [CROWD]),
+                ({"HIGH_RISK_ON": False, "CHECKOUTS_ON": False}, set(), [])]:
+            with self.subTest(settings):
+                shot, = look([*self.BUSY, ["run"]], **settings)
+                self.assertEqual({one["step"] for one in shot["requests"]}, steps)
+                self.assertEqual(subjects(shot), [subject(title) for title in titles])
+                for name, on in zip(TODAY_ROWS, (settings.get("HIGH_RISK_ON", True), settings.get("CHECKOUTS_ON", True))):
+                    self.assertEqual(self.newest(shot)[name] == off, not on)
+
+    def test_each_app_needs_only_its_own_right(self):
+        shot, = look([*self.BUSY, ["set", {"rights": ["read_orders"]}], ["run"]])
+        self.assertEqual([row[0] for row in self.newest(shot).values()], ["found", "found"])
+        shot, = look([*self.BUSY, ["set", {"apps": {COUNTS_TOKEN: ["read_orders"]}}], ["run"]])
+        self.assertEqual(self.newest(shot)["checkouts"][:2], ("did_not_run", "shop_refused"))
+        shot, = look([*self.BUSY, ["set", {"rights": ["read_products"]}], ["run"]])
+        self.assertEqual(self.newest(shot)["high_risk"][:2], ("did_not_run", "shop_refused"))
+
+    def test_a_dry_run_writes_and_sends_nothing(self):
+        shot, = look([*self.BUSY, ["set", {"show": TELL}], ["run"]], DRY_RUN=True)
+        self.assertEqual((shot["sent"], shot["tables"]["runs"], shot["tables"]["log"]), ([], [], []))
+        self.assertEqual([item["alert"]["report"]["title"] for item in shot["shown"]], [HIGH, CROWD])
+
+
+class SecondDidNotRunTests(SecondCase):
+    BUSY = SwitchTests.BUSY
+
+    def test_a_fault_of_one_check_never_stops_the_other(self):
+        for step, title, other, name in ((NEW_ORDERS, ORDERS_FAILED, CROWD, "high_risk"), (COUNTS, CHECKOUTS_FAILED, HIGH, "checkouts")):
+            for fault, code in [({"lost": True}, "no_answer"), ({"answer": {"statusCode": 403, "body": {"errors": "[API] Invalid API key or access token"}}}, "shop_refused"),
+                                ({"answer": {"statusCode": 200, "body": {"errors": [{"message": "Throttled"}]}}}, "shop_busy"),
+                                ({"answer": {"statusCode": 200, "body": {"data": {}}}}, "answer_cut")]:
+                with self.subTest(step=step, code=code):
+                    shot, = look([*self.BUSY, ["set", {"fault": {"step": step, **fault}}], ["run"]])
+                    self.assertEqual(subjects(shot), [subject(other), subject(title)])
+                    self.assertEqual(self.newest(shot)[name][:2], ("did_not_run", code))
+
+    def test_a_refused_sign_in_is_never_ok(self):
+        faults = [{"step": step, "answer": {"statusCode": 200, "body": {"error": "x"}}} for step in (ORDERS_TOKEN, COUNTS_TOKEN)]
+        shot, = look([*self.BUSY, ["set", {"fault": faults}], ["run"]])
+        self.failed(shot, BOTH_FAILED, high_risk="could_not_sign_in", checkouts="could_not_sign_in")
+
+    def test_visitor_counts_that_cannot_be_right_are_never_ok(self):
+        table = {"columns": [], "rows": []}
+        for name, change, code in [
+                ("not understood", ["set", {"countsWith": {"parseErrors": ["Line 1"], "tableData": None}}], "query_refused"),
+                ("a warning", ["set", {"countsWith": {"parseWarnings": ["Line 1"]}}], "query_refused"),
+                ("no day at all", ["set", {"countsWith": {"tableData": table}}], "answer_cut"),
+                ("no table", ["set", {"countsWith": {"tableData": None}}], "answer_cut"),
+                ("a day is missing", ["set", {"loseDay": "2026-12-26"}], "answer_cut"),
+                ("a number is not one", ["visits", [{"day": "2026-12-26", "country": "Fakeland", "visitors": 400, "checkouts": 1.5, "orders": 0}]], "answer_cut"),
+                ("a day without a visitor", ["visits", [{"day": "2026-12-26", "country": "Fakeland", "visitors": 0, "checkouts": 0, "orders": 0}]], "no_visitors"),
+                ("more lines than asked for", visits("26", *(("Fakeland %d" % i, 30, 0) for i in range(500))), "answer_cut")]:
+            with self.subTest(name):
+                shot, = look([*QUIET, change, ["run"]])
+                self.failed(shot, CHECKOUTS_FAILED, checkouts=code)
+
+    def test_just_after_midnight_today_may_be_empty(self):
+        shot, = look([*QUIET, visits("29", checkouts=0, orders=0), ["visits", [{"day": "2026-12-29", "country": "Fakeland", "visitors": 0, "checkouts": 0, "orders": 0}]], *runs("29 00:40")])
+        self.assertEqual(self.newest(shot)["checkouts"], ("ok", "", 0, 4))
+
+    def test_no_order_for_14_days_and_an_ignored_search_are_never_ok(self):
+        shot, = look([*QUIET, ["set", {"recentOrders": False}], ["run"]])
+        self.assertEqual(self.newest(shot)["high_risk"][:2], ("did_not_run", "no_orders_14_days"))
+        shot, = look([*QUIET, ["set", {"ignoreSearch": True}], ["run"]])
+        self.assertEqual(self.newest(shot)["high_risk"][:2], ("did_not_run", "search_ignored"))
+
+    def test_a_code_step_that_n8n_could_not_run_is_never_ok(self):
+        shot, = look([*self.BUSY, ["set", {"runner": {"step": TELL}}], ["run"]])
+        self.failed(shot, BOTH_FAILED, high_risk="step_not_run", checkouts="step_not_run")
+        shot, = look([*self.BUSY, ["set", {"runner": {"step": TELL}}], ["run"]], CHECKOUTS_ON=False)
+        self.failed(shot, ORDERS_FAILED, high_risk="step_not_run")
+        self.assertEqual(self.newest(shot)["checkouts"][0], "off")
+
+    def test_without_the_senders_log_nobody_is_told_twice_and_the_check_says_so_once(self):
+        for echo in (False, True):
+            with self.subTest(input_handed_on=echo):
+                shots = look([*self.BUSY, ["set", {"tablesDown": ["log"], "echo": echo}], *runs("28 08:40", "28 09:40", "28 10:40"), ["set", {"tablesDown": []}], *runs("28 11:40")])
+                self.assertEqual([subjects(shot) for shot in shots], [[], [subject(BOTH_FAILED)], [], [subject(HIGH), subject(CROWD)]])
+                self.assertEqual({row[1] for shot in shots[:3] for row in self.newest(shot).values()}, {"told_not_read"})
+
+    def test_an_unreadable_log_never_names_a_check_that_is_switched_off(self):
+        for settings, title, off in (({"CHECKOUTS_ON": False}, ORDERS_FAILED, "checkouts"), ({"HIGH_RISK_ON": False}, CHECKOUTS_FAILED, "high_risk"),
+                                     ({"CHECKOUTS_ON": False, "HIGH_RISK_ON": False}, None, "checkouts")):
+            with self.subTest(settings):
+                shot, = look([*self.BUSY, ["set", {"tablesDown": ["log"]}], *runs("28 09:40")], **settings)
+                self.assertEqual(subjects(shot), [subject(title)] if title else [])
+                self.assertEqual(self.newest(shot)[off], ("off", "", 0, 0))
+
+    def test_a_log_that_was_emptied_sends_once_again_and_is_never_silent(self):
+        shots = look([*self.BUSY, *runs("28 10:40", "28 11:40"), ["log cleaned", "2027-02-01"], *runs("28 12:40", "28 13:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(HIGH), subject(CROWD)], [], [subject(HIGH), subject(CROWD)], []])
+
+    def test_a_log_that_keeps_one_day_more_than_the_look_back_repeats_nothing(self):
+        """Cleaned before every run: down to LATE_RISK_DAYS plus one for the orders, LOOK_BACK_DAYS plus one for the checkouts. With fewer days an email comes twice."""
+        story = [*QUIET, risky(9001, when="2026-12-28T15:30:00Z"), risky(9051, "LOW", when="2027-01-04T15:30:00Z"), visits("28", ("Faraway", 30, 0)), visits("26", orders=0), visits("27", orders=0)]
+        hours = [(day, hour) for day in range(28, 32) for hour in ("00:40", "08:40", "23:40")] + [("Jan %02d" % day, hour) for day in range(1, 14) for hour in ("00:40", "23:40")]
+        for settings, last, kinds, kept, repeats in [({"CHECKOUTS_ON": False}, 99, ["high_risk"], 15, False), ({"CHECKOUTS_ON": False}, 99, ["high_risk"], 5, True),
+                                                     ({"HIGH_RISK_ON": False}, 20, ["checkouts", "no_orders"], 4, False), ({"HIGH_RISK_ON": False}, 20, ["checkouts", "no_orders"], 2, True)]:
+            events = []
+            for day, hour in hours[:last]:
+                date = datetime.date(2026, 12, day) if isinstance(day, int) else datetime.date(2027, 1, int(day[-2:]))
+                cut = datetime.datetime.fromisoformat("%sT%s:00" % (date, hour)) - datetime.timedelta(days=kept, hours=8)
+                events += [["log cleaned", cut.isoformat() + ".000Z"], *runs("%s %s" % (day, hour))]
+            with self.subTest(settings, days_kept=kept):
+                keys = [sent["request"]["key"] for shot in look([*story, *events], **settings) for sent in shot["sent"]]
+                self.assertEqual(sorted({key.split(":")[0] for key in keys}), kinds)
+                self.assertEqual(len(keys) > len(set(keys)), repeats)
+
+    def test_a_sender_that_cannot_write_its_log_repeats_the_email_and_never_hides_it(self):
+        shots = look([*self.BUSY, ["sender cannot log", True], *runs("28 10:40", "28 11:40"), ["sender cannot log", False], *runs("28 12:40", "28 13:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(HIGH), subject(CROWD)]] * 3 + [[]])
+
+    def test_the_day_of_a_did_not_run_email_is_a_day_in_singapore(self):
+        # 06:40 here is still the day before in UTC.
+        shots = look([*QUIET, ["set", {"fault": {"step": COUNTS, "lost": True}}], *runs("29 06:40", "29 08:40", "29 12:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(CHECKOUTS_FAILED)], [], []])
+
+    def test_a_did_not_run_email_that_the_sender_held_back_counts_as_not_sent(self):
+        # The run after midnight starts some seconds less than an hour after the one before it, so the sender takes its email for a repeat.
+        shots = look([*QUIET, ["set", {"fault": {"step": COUNTS, "lost": True}}], *runs("28 23:40", "29 00:39", "29 01:40", "29 02:40")])
+        self.assertEqual([[sent["answer"]["outcome"] for sent in shot["sent"]] for shot in shots], [["sent"], ["folded"], ["sent"], []])
+        self.assertEqual([shot["tables"]["runs"][-1]["emailed"] for shot in shots], [True, False, True, False])
+
+    def test_one_email_a_day_for_each_check_that_did_not_run(self):
+        broken = lambda *steps: ["set", {"fault": [{"step": step, "lost": True} for step in steps]}]
+        shots = look([*QUIET, broken(COUNTS), *runs("28 10:40", "28 11:40"), broken(COUNTS, NEW_ORDERS), *runs("28 12:40", "28 13:40", "29 00:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(CHECKOUTS_FAILED)], [], [subject(ORDERS_FAILED)], [], [subject(BOTH_FAILED)]])
+        self.assertEqual([[row["emailed"] for row in shot["tables"]["runs"][-2:]] for shot in shots], [[False, True], [False, False], [True, False], [False, False], [True, True]])
+
+    def test_a_did_not_run_email_that_failed_is_tried_again_the_next_hour(self):
+        shots = look([*QUIET, ["set", {"fault": {"step": COUNTS, "lost": True}, "senderDown": True}], *runs("28 10:40"), ["set", {"senderDown": False}], *runs("28 11:40")])
+        self.assertEqual([shot["tables"]["runs"][-1]["emailed"] for shot in shots], [False, True])
+
+    def test_a_run_that_cannot_be_written_down_ends_as_failed(self):
+        shot, = look([*QUIET, ["set", {"tablesDown": ["runs insert"]}], ["run"]])
+        self.assertEqual(shot["stopped_at"], "Save The Runs")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// A made-up Shopify shop, the two tables of the website checks and the committed alert sender, for tests/intake_whole_run.js.
+// A made-up Shopify shop with its visitors, the tables of the website checks and the committed alert sender, for tests/intake_whole_run.js.
 // Used by tests/test_xb_website_checks.py. No network, no n8n, no real shop: every order and item comes from the test.
 //
 // The shop answers a GraphQL query with the fields that query names and nothing else, ends a list where `first` says so, and
@@ -6,12 +6,14 @@
 // object is 1, a list is sized by `first`). A search it does not understand is ignored and warned about, as Shopify does
 // (shopify.dev, "Shopify API search syntax"). It also refuses a query that names a field for which the app has no right
 // (shopify.dev, "Access scopes", and "Migrate to the read_locations scope": read_inventory opens the ID of a shop only).
+// Each sign-in step stands for one app with its own rights. Visitor counts are asked for in ShopifyQL, and every number comes back
+// as text (shopify.dev, "shopifyqlQuery"); a question it does not understand gives no table but a parse error.
 'use strict';
 const fs = require('fs');
 
 const MAX_COST = 1000;
 const RIGHTS = ['read_orders', 'read_products', 'read_inventory', 'read_locations'];
-const NEEDS = { orders: 'read_orders', order: 'read_orders', variant: 'read_products', product: 'read_products', inventoryLevels: 'read_inventory' };
+const NEEDS = { shopifyqlQuery: 'read_reports', risk: 'read_orders', orders: 'read_orders', order: 'read_orders', variant: 'read_products', product: 'read_products', inventoryLevels: 'read_inventory' };
 const refused = (fields, rights, parent) => fields.flatMap((field) => {
   const needs = parent === 'location' ? (field.name === 'id' ? 'read_inventory' : 'read_locations') : NEEDS[field.name];
   return (needs && !rights.includes(needs) ? [field.name + ' field. Required access: `' + needs + '`'] : []).concat(field.inner ? refused(field.inner, rights, field.name) : []);
@@ -69,9 +71,31 @@ function pick(fields, value, variables) {
     if (field.inner) {
       if (Array.isArray(found)) found = found.map((one) => pick(field.inner, one, variables));
       else if (found !== null) found = pick(field.inner, found, variables);
-    } else if (found !== null && typeof found === 'object') throw new Error('the field ' + field.name + ' needs a selection');
+    } else if (found !== null && typeof found === 'object' && !PLAIN.includes(field.name)) throw new Error('the field ' + field.name + ' needs a selection');
     return [field.alias, found];
   }));
+}
+
+const PLAIN = ['rows', 'parseErrors', 'parseWarnings']; // lists that are asked for without a selection
+
+const QUESTION = /^FROM sessions SHOW ([a-z_, ]+) (TIMESERIES day|GROUP BY day, session_country)(?: WHERE human_or_bot_session = '(human|bot)')? SINCE (\S+) UNTIL (\S+)(?: HAVING (\w+) >= (\d+))?(?: ORDER BY day ASC)?(?: LIMIT (\d+))?$/;
+const FIGURES = { sessions: 'visitors', sessions_that_reached_checkout: 'checkouts', sessions_that_completed_checkout: 'orders' };
+function visitorCounts(visits, question, lost) {
+  const asked = QUESTION.exec(question);
+  const names = asked ? asked[1].split(', ') : [];
+  if (!asked || !names.every((name) => name in FIGURES)) return { parseErrors: ['Line 1: this question is not understood'], parseWarnings: [], tableData: null };
+  const [, , by, kind, since, until, having, least, limit] = asked;
+  const found = {};
+  const add = (day, country, one) => {
+    const key = by === 'TIMESERIES day' ? day : day + ' ' + country;
+    found[key] = found[key] || { day, ...(by === 'TIMESERIES day' ? {} : { session_country: country }), ...Object.fromEntries(names.map((name) => [name, 0])) };
+    names.forEach((name) => { found[key][name] += one[FIGURES[name]] || 0; });
+  };
+  if (by === 'TIMESERIES day') for (let at = Date.parse(since); at <= Date.parse(until); at += 24 * 3600000) add(new Date(at).toISOString().slice(0, 10), null, {});
+  visits.filter((one) => one.day >= since && one.day <= until && (!kind || (kind === 'bot') === (one.bot === true))).forEach((one) => add(one.day, one.country, one));
+  const rows = Object.values(found).filter((row) => row.day !== lost && (!having || row[having] >= Number(least))).sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0)).slice(0, limit ? Number(limit) : 1000)
+    .map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, typeof value === 'number' ? String(value) : value])));
+  return { parseErrors: [], parseWarnings: [], tableData: { columns: ['day', ...(by === 'TIMESERIES day' ? [] : ['session_country']), ...names].map((name) => ({ name })), rows } };
 }
 
 const list = (all) => ({ first, after }) => {
@@ -85,10 +109,11 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     constructor(story) {
       Object.assign(this, { orders: [], items: {}, tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
         runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false,
-        rights: RIGHTS, savesLeft: Infinity });
+        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity });
       this.senderFile = JSON.parse(fs.readFileSync(story.sender, 'utf8'));
       this.mail = new SenderWorld({});
       this.mail.fixedClock = true;
+      if (this.tableNames.log) this.tables.log = this.mail.rows; // the sender's own log
     }
     now() { return new Date(Date.now()).toISOString(); }
     order(one) {
@@ -104,11 +129,22 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       })) };
     }
     search(text, warnings) {
-      if (this.ignoreSearch) { warnings.push({ field: 'status', message: 'Invalid search field for this query.' }); return () => true; }
-      const tests = text.split(' ').map((term) => {
-        const found = /^(status|updated_at|created_at):(>=)?'?([^']*)'?$/.exec(term);
+      if (this.ignoreSearch) { // `silently`: without the warning that Shopify usually gives
+        if (this.ignoreSearch !== 'silently') warnings.push({ field: 'status', message: 'Invalid search field for this query.' });
+        return () => true;
+      }
+      const tests = text.match(/\([^()]*\)|[^ ()]+/g).map((term) => {
+        if (term.startsWith('(')) { // Shopify: a group in parentheses; OR stands between its terms
+          const either = term.slice(1, -1).split(' OR ').map((one) => this.search(one, warnings));
+          return (one) => either.some((test) => test(one));
+        }
+        const found = /^(status|updated_at|created_at|risk_level):(>=)?'?([^']*)'?$/.exec(term);
         if (!found) throw new Error('search not understood: ' + term);
         const [, field, from, wanted] = found;
+        if (field === 'risk_level') {
+          if (from || !['high', 'medium', 'low', 'none', 'pending'].includes(wanted)) throw new Error('search not understood: ' + term);
+          return (one) => ((one.risk || {}).assessments || []).some((mark) => mark.riskLevel === wanted.toUpperCase());
+        }
         if (field === 'status') return (one) => wanted === 'cancelled' && one.cancelledAt !== null;
         if (from !== '>=' || Number.isNaN(Date.parse(wanted))) throw new Error('search not understood: ' + term);
         return (one) => Date.parse(one[field === 'updated_at' ? 'updatedAt' : 'createdAt']) >= Date.parse(wanted);
@@ -117,17 +153,25 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     }
     http(step, request) {
       this.requests.push({ step, url: request.url, headers: request.headers, body: request.body });
-      if (this.fault && this.fault.step === step && (!this.fault.order || this.fault.order === request.body.variables.id)) {
-        if (this.fault.lost) throw new Error('ECONNRESET');
-        return copy(this.fault.answer);
+      // One fault or a list of them; `order` and `next_page` narrow a fault down to one order and to its later pages.
+      const fault = [].concat(this.fault || []).find((one) => one.step === step && (!one.order || one.order === request.body.variables.id)
+        && (!one.next_page || request.body.variables.after !== null));
+      if (fault) {
+        if (fault.lost) throw new Error('ECONNRESET');
+        return copy(fault.answer);
       }
-      if (request.url.endsWith('/admin/oauth/access_token')) return { statusCode: 200, body: { access_token: 'fake-access-token-0000000000', expires_in: 86399 } };
+      if (request.url.endsWith('/admin/oauth/access_token')) {
+        this.signedIn.push(step);
+        return { statusCode: 200, body: { access_token: 'fake-access-token-' + (this.signedIn.length - 1), expires_in: 86399 } };
+      }
+      const app = this.signedIn[String(request.headers['X-Shopify-Access-Token']).split('fake-access-token-')[1]];
+      if (!app) return { statusCode: 401, body: { errors: '[API] Invalid API key or access token (unrecognized login or wrong password)' } };
       const { query, variables } = request.body;
       const fields = parseQuery(query);
       const points = cost(fields, variables);
       this.cost = Math.max(this.cost || 0, points);
       if (points > MAX_COST) return { statusCode: 200, body: { errors: [{ message: 'Query cost is ' + points, extensions: { code: 'MAX_COST_EXCEEDED' } }] } };
-      const denied = refused(fields, this.rights, '');
+      const denied = refused(fields, this.apps[app] || this.rights, '');
       if (denied.length) return { statusCode: 200, body: { data: null, errors: denied.map((one) => ({ message: 'Access denied for ' + one + ' access scope.', extensions: { code: 'ACCESS_DENIED' } })) } };
       const warnings = [];
       const root = {
@@ -135,6 +179,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
           const all = search.startsWith('created_at') && !this.recentOrders ? [] : this.orders.filter(this.search(search, warnings));
           return list(all.map((one) => this.order(one)))({ first, after });
         },
+        shopifyqlQuery: ({ query: question }) => Object.assign(visitorCounts(this.visits, question, this.loseDay), this.countsWith),
         order: ({ id }) => { const one = this.orders.find((order) => order.id === id); return one ? this.order(one) : null; },
       };
       return { statusCode: 200, body: { data: pick(fields, root, variables), extensions: { cost: { requestedQueryCost: points },
@@ -149,7 +194,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         throw new Error('data table not reachable');
       }
       if (operation === 'upsert' && this.savesLeft-- <= 0) throw new Error('data table not reachable');
-      const rows = this.tables[name];
+      // `logReadAt`: the log as this run read it, before another run at the same time wrote its rows.
+      const rows = name === 'log' && this.logReadAt ? this.tables.log.filter((row) => row.sent_at < this.logReadAt) : this.tables[name];
       const { columns } = this.tableNames[name];
       const fits = (row) => ((filters || {}).conditions || []).every((one) => {
         if (one.condition !== 'eq' || !(one.keyName in columns)) throw new Error('filter not handled: ' + JSON.stringify(one));
@@ -168,7 +214,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       return [copy(rows.at(-1))];
     }
     async send(step, request) {
-      if (this.senderDown) throw new Error('the alert sender did not run');
+      if (this.senderDown === true || this.senderDown === step) throw new Error('the alert sender did not run');
       const posted = this.mail.emails.length;
       const { answer } = await walker(this.senderFile, this.mail, {})('When Called By Another Workflow', [{ json: copy(request) }], '4321');
       this.sent.push({ step, request: copy(request), answer, emails: this.mail.emails.slice(posted) });
@@ -186,6 +232,13 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       else if (what === 'item') Object.assign(world.items[given.id] = world.items[given.id] || {}, given);
       else if (what === 'order') {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });
+      } else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
+      else if (what === 'sender cannot log') world.mail.logDown = given;
+      else if (what === 'gmail') Object.assign(world.mail, { faults: given, tries: 0 });
+      else if (what === 'sender does not know WEBSITE') world.senderFile = JSON.parse(JSON.stringify(world.senderFile).replaceAll('WEBSITE', 'WEBSITE-OLD'));
+      else if (what === 'log cleaned') { // rows sent before that time are gone; the table stays the same one
+        const kept = world.mail.rows.filter((row) => row.sent_at >= given);
+        world.mail.rows.splice(0, Infinity, ...kept);
       } else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
       else if (what === 'set') Object.assign(world, given);
       else if (what === 'run') {
