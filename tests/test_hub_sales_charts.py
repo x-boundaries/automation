@@ -31,6 +31,7 @@ def old_book():
 
 STORES = {"views": [{"name": "mg_pos", "label": "MG store (till)"}, {"name": "shopify", "label": "Shopify"}, {"name": "marketplace", "label": "Marketplace"}],
           "months": [{"month": m, "views": {n: {"sales": v, "units": 1} for n, v in row.items()}} for m, row in (("2026-10", {"mg_pos": 10.5, "shopify": 200, "marketplace": 30}), ("2026-11", {"mg_pos": 1, "shopify": 2, "marketplace": 3}))]}
+STORES["months"][0]["views"]["marketplace"]["own"] = "1 of 9 orders from AutoCount"
 
 
 def period(code):
@@ -81,7 +82,7 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const model = HM.parseItemDays(F.days), feed = HM.parseMarginFeed(F.feed), old = HM.parseAc1Money(F.old), s = { channels: [], platform: "all", compare: true, old, oldState: "in", held: 0 };
     const esc = (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), money = (c) => (c < 0 ? "-" : "") + "S$" + HM.formatCents(Math.abs(c));
     const S = window.XBHubSalesCharts.make({ HM, XC: window.XBCharts, esc, money, how: (n) => '<details><summary>How</summary>' + esc(n.join(" ")) + "</details>", arrow: (c) => c === null ? "no %" : (c > 0 ? "up " : "down ") + HM.formatPct(Math.abs(c)),
-      dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, storesModel: model, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
+      dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
       month: () => "2026-11", compare: () => s.compare, notes: () => ["A note of the page."], more: () => ({ button: '<button type="button">More columns</button>', cls: " more-on" }) });
     const show = (...ids) => { view.innerHTML = ids.map((id) => '<section>' + S.html(id) + "</section>").join(""); }, box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
     const $ = (q) => { const e = view.querySelector(q); if (!e) throw new Error("not there: " + q); return e; }, all = (q) => [...view.querySelectorAll(q)], text = (e) => e.innerText.replace(/\\s+/g, " ").trim(), press = async (q) => { $(q).click(); await tick(); };
@@ -128,7 +129,7 @@ STEPS = r"""    show("home"); out.first = { lines: lines(), say: say(), table: t
     s.compare = false; out.alone = ["home", "summary", "trend", "market", "stores", "history"].map((id) => { show(id); return tiles().month.length; }); s.compare = true;
     s.channels = ["mg", "jbm"]; show("summary"); out.shops = { name: text($(".sc-head span")), table: table("summary"), tips: tips("sales-summary") }; s.channels = ["shopify"]; show("summary"); out.shopify = { table: table("summary"), tips: tips("sales-summary"), chips: all(".sc-chip").length }; s.channels = [];
     s.compare = false; show("trend"); out.noCompare = table("trend")[0]; s.compare = true; s.channels = ["mg"]; show("home"); out.filtered = { name: text($(".sc-head span")), table: table("home") }; s.channels = [];
-    show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores");
+    show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores"); await press('[data-sc-only="stores|marketplace"]'); out.storesOwn = { table: table("stores"), tips: tips("sales-stores"), sub: all('[data-tkey="sales-stores"] [data-xsub="Whose figure"]').map((e) => e.textContent) }; await press('[data-sc-only="stores|shopify"]');
     show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
     // The old book is still on its way, then failed, then in.
     s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
@@ -369,6 +370,13 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(self.c["stores"]["pressed"], ["MG store (till)"])
         self.assertEqual([r[:2] for r in self.c["stores"]["table"][:3]], [["Month", "Sales"], ["1 to 10 Nov 2026", "S$1.00"], ["Oct 2026", "S$10.50"]])
         self.assertEqual([r[1] for r in self.c["storesTwo"][1:3]], ["S$2.00", "S$200.00"])
+
+    def test_a_store_figure_that_is_autocounts_says_so_in_the_chart_and_in_the_table(self):
+        got, said = self.c["storesOwn"], "1 of 9 orders from AutoCount"
+        self.assertEqual([r[1] for r in got["table"][1:3]], ["S$3.00", "S$30.00" + said])
+        self.assertEqual(got["sub"], [said], "a column of its own in the Excel file")
+        self.assertIn(said, got["tips"]["2026-10"])
+        self.assertNotIn(said, got["tips"]["2026-11"])
 
     def test_until_the_old_book_is_in_its_months_say_so(self):
         self.assertEqual(self.c["loading"]["tips"]["2026-06"][2], "The old book is still loading.")

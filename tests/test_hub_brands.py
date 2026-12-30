@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 HUB = ROOT / "dashboards" / "hub"
 DRIVER = r"""
-const [,, ...m] = process.argv; const HM = require(process.argv[1]), B = require(process.argv[2]), at = (n) => require(process.argv[2].replace('hub_brands', n)), N = at('hub_notes'), M = at('hub_marketplace'), W = at('hub_words');
-const ui = { esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), tbar: (t, r) => '<h3>' + t + '</h3>' + r, moreBtn: (k) => '<button data-more="' + k + '">',
+const [,, ...m] = process.argv; const HM = require(process.argv[1]), B = require(process.argv[2]), at = (n) => require(process.argv[2].replace('hub_brands', n)), N = at('hub_notes'), M = at('hub_marketplace'), W = at('hub_words'), TS = at('../sales_margin_desk/top_sellers');
+const ui = { charts: at('../shared/xb_charts'), styles: TS.styles, words: TS.WORDS, esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), tbar: (t, r) => '<h3>' + t + '</h3>' + r, moreBtn: (k) => '<button data-more="' + k + '">',
   moreCls: () => '', shortCls: () => '', isAll: () => false, guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), allBtn: () => '<button data-showall>', cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   // No SiteGiant figures here: the views as they are with a weekly file from before that key.
@@ -265,18 +265,18 @@ class RealBuilder(unittest.TestCase):
 
 # ---- SiteGiant's figures per order and item (#520 rows 1 and 96): one set of rows behind every view.
 ITEM_DRIVER = r"""
-const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require(D + '/hub/hub_brands.js'), M = require(D + '/hub/hub_marketplace.js'), OS = require(D + '/hub/hub_orders.js'), N = require(D + '/hub/hub_notes.js'), W = require(D + '/hub/hub_words.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
+const D = process.argv[1], HM = require(D + '/hub/hub_metrics.js'), HB = require(D + '/hub/hub_brands.js'), M = require(D + '/hub/hub_marketplace.js'), OS = require(D + '/hub/hub_orders.js'), N = require(D + '/hub/hub_notes.js'), W = require(D + '/hub/hub_words.js'), TS = require(D + '/sales_margin_desk/top_sellers.js'), XC = require(D + '/shared/xb_charts.js');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), before = JSON.stringify(job.days);
   const read = job.net === 'missing' || job.net === 'failed' ? { block: null, why: job.net } : job.net ? M.items(job.net, M.parse(job.net)) : { block: null, why: '' }, sh = M.shared(job.days, job.feed, read);
-  const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, null), day = TS.dayNum, open = new Set(job.all || []);
+  const model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), ix = job.index ? TS.parseStockIndex(job.index, null) : null, cat = HB.catalogue(ts.items, ix, TS.products(ix)), day = TS.dayNum, open = new Set(job.all || []);
   // The nightly file of the other channels' orders comes in after the page has opened. full = the item file before the unfinished day was cut off.
   const full = job.full || job.days;
   if (job.docs) HB.join(rows, job.docs.why ? job.docs : OS.read(job.docs, full, HM.parseItemDays(full)));
-  const ui = { esc, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
+  const ui = { esc, charts: XC, styles: TS.styles, words: TS.WORDS, tbar: (t, r) => '<div class="tbar">' + (t ? '<h3>' + t + '</h3>' : '') + (r || '') + '</div>', moreBtn: (k) => '<button data-more="' + k + '">', moreCls: () => '', shortCls: () => ' rows-short', allBtn: (k, n) => '<button data-showall="' + k + '">Show all ' + n + '</button>', isAll: (k) => open.has(k),
     cls: (v) => (v < 0 ? ' neg' : ''), arrow: (c) => (c == null ? 'no %' : (c * 100).toFixed(1) + '%'), seg: () => '<seg>', guide: () => N.guide(W.GUIDES.itemMargin, 'itemGuide'), time: (t) => t };
-  const top = (c) => TS.buildView(ts, null, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: c.query || '' });
+  const top = (c) => TS.buildView(ts, ix, { from: day(c.from), to: day(c.to), channels: c.channels || [], groupBy: c.groupBy || 'category', query: c.query || '' });
   const inTop = (v) => ({ from: v.from, to: v.to, picked: !!v.query, keep: (r) => v.channels.indexOf(r.channel) >= 0 });
   const out = job.calls.map((c) => {
     if (c.fn === 'state') return { why: sh.why, on: sh.on, orders: sh.orders.length, same: sh.days === job.days, untouched: JSON.stringify(job.days) === before };
@@ -293,6 +293,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     if (c.fn === 'guide') return N.guide(W.GUIDES.itemMargin, 'itemGuide');
     const v = HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: c.month, channel: c.channel, compare: true });
     if (c.fn === 'html') return HB.html(v, c.sel || {}, ui);
+    if (c.fn === 'products') return HB.productRows(v, c.sel || {});
+    if (c.fn === 'productSnap') return HB.snapshot(v, HB.productRows(v, {}), 60);
     if (c.fn === 'file') return v.file(c.table, c.sel || {});
     if (c.fn === 'snapshot') return HB.snapshot(v, HB.itemRows(v, {}).flatMap((r) => Array(c.times || 1).fill(r)), 60);
     return v;
@@ -305,8 +307,8 @@ FEE_NAMES = ["Platform commission", "Payment processing", "Voucher and free ship
 STEPS = ("units", "net", "cost", "fees")
 
 
-def item_run(days, feed, net, calls, all_=(), docs=None, full=None):
-    p = subprocess.run(["node", "-e", ITEM_DRIVER, str(ROOT / "dashboards")], input=json.dumps({"days": days, "feed": feed, "net": net, "calls": calls, "all": list(all_), "docs": docs, "full": full}),
+def item_run(days, feed, net, calls, all_=(), docs=None, full=None, index=None):
+    p = subprocess.run(["node", "-e", ITEM_DRIVER, str(ROOT / "dashboards")], input=json.dumps({"days": days, "feed": feed, "net": net, "calls": calls, "all": list(all_), "docs": docs, "full": full, "index": index}),
                        capture_output=True, text=True, encoding="utf-8", timeout=120)
     if p.returncode:
         raise AssertionError("node failed: " + p.stderr[-2500:])
@@ -478,7 +480,7 @@ class OneFigure(unittest.TestCase):
                     self.assertEqual(now == 0, v == 0 or abs(v) < 1, (o["number"], k))
                 self.assertEqual(line["price"] + line["discounts"] + line["returns"], line["net"], o["number"])
                 self.assertEqual(sum(line[k] for k in FEES), line["fees"], o["number"])
-                self.assertEqual(line["net"] - (line["cost"] or 0) + line["fees"], line["profitAfterFees"] if line["cost"] is not None else line["net"] + line["fees"], o["number"])
+                self.assertEqual(line["profitAfterFees"], None if line["without"] else line["net"] - line["cost"] + line["fees"], o["number"])
 
     def test_a_new_order_counts_once_before_and_after_sitegiant_has_it(self):
         self.fx.run({"fn": "state"})

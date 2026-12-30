@@ -46,6 +46,8 @@ process.stdin.on('end', () => {
       if (c.fn === 'trendRows') return T.trendRows(c.feed, c.platform);
       if (c.fn === 'labels') return T.TAB_LABELS;
       if (c.fn === 'exports') return Object.keys(T);
+      if (c.fn === 'groups') return T.GROUPS;
+      if (c.fn === 'products') { const p = T.products(T.parseStockIndex(job.index, null)); return c.codes.map((x) => p.of(x)); }
       const model = T.parseItemDays(c.itemDays || job.itemDays);
       const ix = c.noIndex ? null : T.parseStockIndex(c.index || job.index, c.noLabels ? null : (c.feedLocations || job.feedLocations));
       if (c.fn === 'parseOnly') return { ok: true };
@@ -57,7 +59,7 @@ process.stdin.on('end', () => {
       // String() keeps NaN and Infinity apart from null, which JSON would fold together.
       if (c.fn === 'margin') return [T.marginPct(c.t), T.marginAfterFeesPct(c.t)].map(String);
       if (c.fn === 'cover') return T.weeksOfCover(c.stock, c.units, c.days);
-      const view = T.buildView(model, ix, Object.assign({}, c.opts, { from: T.dayNum(c.opts.from), to: T.dayNum(c.opts.to) }));
+      const view = T.buildView(model, ix, Object.assign({ groupBy: 'category' }, c.opts, { from: T.dayNum(c.opts.from), to: T.dayNum(c.opts.to) }));
       if (c.fn === 'snapshot') return T.chatSnapshot(view, model, c.snap || {});
       return view;
     } catch (e) { return { error: e.code || String(e.message) }; }
@@ -352,7 +354,7 @@ class TopSellersFakeDataTest(unittest.TestCase):
         g = group(self.view(), "BASELAYER")
         crew = product(g, "Example 260 Crew")
         self.assertEqual(len(crew["skus"]), 6)
-        self.assertEqual(crew["styleCode"], "ST100")
+        self.assertEqual([(x["styleCode"], len(x["list"])) for x in crew["styles"]], [("ST100", 6)])
         self.assertEqual(crew["units"], 3 + 2 + 1 + 1 + 2 + 1 + 1)
         # SKU order: units, then size order.
         self.assertEqual([s["code"] for s in crew["skus"]][:3], ["ZA-S-BLK", "ZA-M-BLK", "ZA-M-BLU"])

@@ -37,7 +37,6 @@
   function near(a, b) { return Math.abs(a - b) < 1e-6; }
   function words(why) { return WHY[why] || String(why).replace(/_/g, " "); }
   function dayText(n) { var d = HM.dayIso(n); return +d.slice(8) + " " + HM.monthLabel(d.slice(0, 7)); }
-  function monthEnd(ym) { return HM.dayNum(HM.dayIso(HM.dayNum(ym + "-01") + 31).slice(0, 7) + "-01") - 1; }
   function s(c) { return "S$" + HM.formatCents(c); }
   function many(n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); }
 
@@ -154,34 +153,13 @@
   /* stores(tables, days, list) -> the store tables of the sales feed with the same lines in Shopify's column: its sales, units and
    * top items. The number of sales and the average basket stay AutoCount's, because they count its invoices. days = apply()'s file. */
   function stores(tables, days, l) {
-    if (!tables || !l.on || !l.orders.length) return tables;
-    var end = HM.dayNum(days.data_to), start = HM.dayNum(days.data_from), F = {}, I = {};
-    days.row_fields.forEach(function (f, i) { F[f] = i; });
-    days.item_fields.forEach(function (f, i) { I[f] = i; });
-    var channel = days.channels.map(function (c) { return c.name; }).indexOf(CHANNEL);
-    function top(from, to, n) {
-      var by = {};
-      days.rows.forEach(function (r) {
-        var day = start + r[F.day];
-        if (r[F.channel] !== channel || day < from || day > to) return;
-        var t = by[r[F.item]] = by[r[F.item]] || { sales: 0, units: 0 };
-        t.sales += r[F.net_sale]; t.units += r[F.units];
-      });
-      return Object.keys(by).map(function (i) { return { item_code: days.items[i][I.code], description: days.items[i][I.description] || days.items[i][I.code], sales: by[i].sales / 100, units: by[i].units }; })
-        .sort(function (a, b) { return b.sales - a.sales || (a.item_code < b.item_code ? -1 : 1); }).slice(0, n);
-    }
-    function span(row, from, to) {
-      var had = row.views[CHANNEL], net = 0, units = 0, hit = false;
+    if (!l.on || !l.orders.length) return tables;
+    var end = HM.dayNum(days.data_to);
+    return HM.storeColumn(tables, days, CHANNEL, function (from, to, had) {
+      var net = 0, units = 0, hit = false;
       l.orders.forEach(function (o) { o.lines.forEach(function (x) { if (x.day >= from && x.day <= Math.min(to, end)) { hit = true; net += x.net; units += x.units; } }); });
-      if (!had || !hit) return row;
-      var views = Object.assign({}, row.views), v = views[CHANNEL] = Object.assign({}, had, { sales: (Math.round(had.sales * 100) + net) / 100, units: Math.round((had.units + units) * 10000) / 10000 });
-      if (had.top_items) v.top_items = top(from, to, Math.max(had.top_items.length, 5));
-      delete v.top_brands;          // no page reads it
-      return Object.assign({}, row, { views: views });
-    }
-    return Object.assign({}, tables, {
-      weeks: (tables.weeks || []).map(function (w) { return span(w, HM.dayNum(w.week_start), HM.dayNum(w.week_end)); }),
-      months: (tables.months || []).map(function (m) { return span(m, HM.dayNum(m.month + "-01"), monthEnd(m.month)); }) });
+      return hit ? { sales: (Math.round(had.sales * 100) + net) / 100, units: Math.round((had.units + units) * 10000) / 10000 } : null;
+    });
   }
 
   // The orders with a line on a day that inside() holds: { orders, net } for each first reason, most money first.

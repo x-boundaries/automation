@@ -288,7 +288,7 @@
           });
         });
       });
-      o.net = null;
+      o.net = null; o.loose = loose.discounts;       // its vouchers on no item
       add(o);
       if (loose.discounts || loose.fees) off.push(days.unallocated_fields.map(function (f) { return f === "month" ? o.day.slice(0, 7) : f === "channel" ? market : f === "discounts" ? loose.discounts : f === "fees" ? loose.fees : f === "customer_group" ? null : 0; }).concat([o.platform]));
     });

@@ -670,6 +670,40 @@
     };
   }
 
+  /* storeColumn(tables, days, channel, make) -> the store tables of the sales feed with one channel's column changed. make(from, to, had) gives
+   * what to put in the column for these days (day numbers), or null for as it is. New sales bring the top items of the same days with them, from the
+   * rows of days, the item days file those sales are in; the parts that no page reads go. Only the changed rows are new objects. */
+  function storeColumn(tables, days, name, make) {
+    if (!tables) return tables;
+    var start = dayNum(days.data_from), F = {}, I = {}, channel = days.channels.map(function (c) { return c.name; }).indexOf(name);
+    days.row_fields.forEach(function (f, i) { F[f] = i; });
+    days.item_fields.forEach(function (f, i) { I[f] = i; });
+    function top(from, to, n) {
+      var by = {};
+      days.rows.forEach(function (r) {
+        var day = start + r[F.day];
+        if (r[F.channel] !== channel || day < from || day > to) return;
+        var t = by[r[F.item]] = by[r[F.item]] || { sales: 0, units: 0 };
+        t.sales += r[F.net_sale]; t.units += r[F.units];
+      });
+      return Object.keys(by).map(function (i) { return { item_code: days.items[i][I.code], description: days.items[i][I.description] || days.items[i][I.code], sales: by[i].sales / 100, units: by[i].units }; })
+        .sort(function (a, b) { return b.sales - a.sales || (a.item_code < b.item_code ? -1 : 1); }).slice(0, n);
+    }
+    function span(row, from, to) {
+      var had = row.views[name], more = had ? make(from, to, had) : null, views, v;
+      if (!more) return row;
+      views = Object.assign({}, row.views); v = views[name] = Object.assign({}, had, more);
+      if ("sales" in more) {
+        if (had.top_items) v.top_items = top(from, to, Math.max(had.top_items.length, 5));
+        delete v.top_brands; delete v.returns_documents;
+      }
+      return Object.assign({}, row, { views: views });
+    }
+    return Object.assign({}, tables, {
+      weeks: (tables.weeks || []).map(function (w) { return span(w, dayNum(w.week_start), dayNum(w.week_end)); }),
+      months: (tables.months || []).map(function (m) { return span(m, monthStart(m.month), monthEnd(m.month)); }) });
+  }
+
   /* channelGroupTable(model, month) -> one row per channel group for the month, plus the all-channels row,
    * which is the sum of the rows above it. */
   function channelGroupTable(model, ym) {
@@ -1837,7 +1871,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel, comparePeriod: comparePeriod,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, storeCompare: storeCompare, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, giftPieces: giftPieces, costMovedText: costMovedText,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, storeCompare: storeCompare, storeColumn: storeColumn, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, giftPieces: giftPieces, costMovedText: costMovedText,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, sellerStock: sellerStock, soldOut: soldOut, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
