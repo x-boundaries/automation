@@ -342,7 +342,7 @@ Each step needs its own owner OK. Not on a Monday between 08:30 and 12:30. T1 an
 
    Then `check-settings`, and `check --config <settings file> --write-event <private file>`: it prints `"sources": {"shopee_lazada": "sitegiant", "targets": "read"}` and posts nothing. Compare the built report with the Hub: Shopee and Lazada of the last full month, and one typed target with its share.
 5. **T4, the next Monday email:** read it. The first one may say that last week's figure was revised: last week's email still had AutoCount's figure.
-6. **T5, the Hub:** its Sales targets page still says that the emails count Shopee and Lazada from AutoCount (`EMAILS` in `dashboards/hub/hub_targets.js`). Change that line and publish the Hub again.
+6. **T5, the Hub:** its Sales targets page says that the emails count Shopee and Lazada from SiteGiant (`EMAILS` in `dashboards/hub/hub_targets.js`; built 30 Dec 2026, live once published). After an undo, change that line back and publish the Hub again.
 
 **Undo:** take out one key or both, or put the settings backup back; the next email is as before. **Before** moving the task to an older clone, take both keys out: the old clone refuses them (`settings_keys`) and no email would go. The state file works both ways. The reader can stay or be unpublished.
 

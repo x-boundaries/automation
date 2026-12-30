@@ -150,7 +150,7 @@
       tables = HS.stores(input.raw.stores, days, list);
     } catch (e) { days = input.days; books = input.model; tables = input.raw.stores; list = Object.assign({}, list, { on: false, why: "refused", detail: String((e && (e.message || e.code)) || "rows"), orders: [], left: [] }); }
     function use(sh) {
-      var model = sh.on ? HM.parseItemDays(sh.days) : books, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null);
+      var model = sh.on ? HM.parseItemDays(sh.days) : books, ts = TS.parseItemDays(sh.days), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, sh.on ? input.index : null, TS.products(input.index));
       var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.feed ? countSold(input.raw) : input.raw, feed = raw === input.raw ? input.feed : HM.parseMarginFeed(raw);
       if (sh.on) HM.reconcile(model, feed);
       rows.shopify = list;

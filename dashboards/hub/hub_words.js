@@ -113,7 +113,7 @@
     topList: { say: "The item codes that sold most, and whether there is stock left.", cols: {
       "#": "Place by units sold.", "Units sold": "Pieces sold in the period, after returns.", "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
       "On order": "Units on purchase orders that have not arrived. For the whole company.", "Weeks left": "How long the stock lasts at the period's pace." } },
-    top: { say: "What sold best, and whether there is stock left. Open a row to see its products.", cols: { "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
+    top: { say: "What sold best, and whether there is stock left. Open a row to see what is in it.", cols: { "Stock now": "Units on hand at the last hourly count. Goods in transit and defective goods are left out.",
       "Margin before fees": "What is left after cost, before platform fees, as a % of sales. n/a when sales are 0 or less. Consignment items may use another cost." } }
   };
   // The fees: what each is (hub_fees.js), and how one order's fee is shared over its items.

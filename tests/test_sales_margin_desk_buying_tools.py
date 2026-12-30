@@ -267,6 +267,44 @@ class BuyingToolsTests(unittest.TestCase):
         by_units = by_key(self.speed({"level": "item", "sort": "units"})["rows"])
         self.assertLess(by_units["FKC300-GRN-L"]["rank"], by_units["FKB200-BLK-M"]["rank"])
 
+    def test_slowest_first_starts_with_what_is_in_stock_and_ends_with_what_is_gone(self):
+        fast, slow = self.speed({"level": "item"}), self.speed({"level": "item", "sort": "slowest"})
+        ranked = [r for r in slow["rows"] if r["ranked"]]
+        here, gone = [r for r in ranked if r["qtyNow"] > 0], [r for r in ranked if r["qtyNow"] <= 0]
+        self.assertTrue(here and gone)
+        self.assertEqual(ranked, here + gone)
+        self.assertEqual([r["speed"] for r in here], sorted(r["speed"] for r in here))
+        self.assertEqual([r["rank"] for r in ranked], list(range(1, len(ranked) + 1)))
+        self.assertEqual((slow["totals"], sorted(by_key(slow["rows"]))), (fast["totals"], sorted(by_key(fast["rows"]))), "the same rows in another order")
+
+    def test_missed_sales_only_has_every_row_with_lost_demand_and_no_other(self):
+        rows, missed = self.speed({"level": "item"})["rows"], self.speed({"level": "item", "sort": "missed"})
+        self.assertEqual(sorted(by_key(missed["rows"])), sorted(r["key"] for r in rows if r["lostDemand"]))
+        self.assertTrue(0 < len(missed["rows"]) < len(rows))
+        self.assertEqual([r["lostUnits"] for r in missed["rows"]], sorted((r["lostUnits"] for r in missed["rows"]), reverse=True))
+        self.assertEqual(missed["totals"]["units"], sum(r["units"] for r in missed["rows"]))
+        # 9 in three days, 7 and 5 in one: neither the order by speed nor its reverse.
+        sold = [("2026-08-0%d" % d, "ZZ-9", 3) for d in (1, 2, 3)] + [("2026-08-01", "ZZ-7", 7), ("2026-08-01", "ZZ-5", 5)]
+        raw = small_raw(self.raw, sold, [["2026-07-31", "ZZ-%d" % n, "ES1", n, "GR"] for n in (5, 7, 9)])
+        self.assertEqual([[r["key"] for r in self.speed({"level": "item", "sort": x}, raw=raw)["rows"]] for x in ("speed", "missed")], [["ZZ-7", "ZZ-5", "ZZ-9"], ["ZZ-9", "ZZ-7", "ZZ-5"]])
+        bad = self.call({"fn": "speed", "opts": dict(MARKET, sort="constructor"), "expectError": True})[0]
+        self.assertEqual(bad["error"], "sort")
+
+    def test_a_whole_product_is_every_style_number_of_one_name_and_adds_up_to_its_items(self):
+        raw = copy.deepcopy(self.raw)
+        f = {k: i for i, k in enumerate(raw["index"]["item_fields"])}
+        rows = {r[f["code"]]: r for r in raw["index"]["items"]}
+        a, b = rows["FKB200-BLK-M"], rows["FKC300-GRN-L"]
+        a[f["style_name"]], b[f["style_name"]], b[f["brand"]] = "MENS MADE-UP TEE", "WOMENS MADE-UP TEE", a[f["brand"]]
+        self.assertNotEqual(a[f["style_code"]], b[f["style_code"]])
+        items, products, styles = (self.speed({"level": x}, raw=raw) for x in ("item", "product", "style"))
+        of, both = by_key(items["rows"]), next(r for r in products["rows"] if "MADEUPTEE" in r["key"])
+        codes = [c for c, r in rows.items() if r[f["brand"]] == a[f["brand"]] and r[f["style_code"]] in (a[f["style_code"]], b[f["style_code"]]) and c in of]
+        self.assertEqual((both["units"], both["qtyNow"]), (sum(of[c]["units"] for c in codes), sum(of[c]["qtyNow"] for c in codes)))
+        self.assertGreater(both["units"], 200)
+        self.assertLess(len(products["rows"]), len(styles["rows"]))
+        self.assertEqual([products["totals"][k] for k in ("units", "qtyNow", "onOrder")], [items["totals"][k] for k in ("units", "qtyNow", "onOrder")])
+
     # ---- Done-when: sell-through ---------------------------------------------------------------
 
     def test_sell_through_is_units_sold_over_opening_plus_received(self):

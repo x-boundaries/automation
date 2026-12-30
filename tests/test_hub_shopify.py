@@ -23,7 +23,7 @@ DRIVER = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), TS = require(D + '/sales_margin_desk/top_sellers.js');
 const HM = hub('hub_metrics'), FD = hub('hub_finished'), HN = hub('hub_marketplace'), HB = hub('hub_brands'), HF = hub('hub_figures'), OS = hub('hub_orders'), HS = hub('hub_shopify');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])), day = HM.dayNum;
-const ui = { esc, tbar: (t, r) => '<h3>' + t + '</h3>' + (r || ''), moreBtn: () => '', moreCls: () => '', shortCls: () => '', allBtn: () => '', isAll: () => true, cls: (v) => (v < 0 ? ' neg' : ''), arrow: String, seg: () => '', guide: () => '' };
+const ui = { esc, charts: require(process.argv[1] + '/shared/xb_charts.js'), styles: () => [], words: { whole: '', alone: () => '' }, tbar: (t, r) => '<h3>' + t + '</h3>' + (r || ''), moreBtn: () => '', moreCls: () => '', shortCls: () => '', allBtn: () => '', isAll: () => true, cls: (v) => (v < 0 ? ' neg' : ''), arrow: String, seg: () => '', guide: () => '' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), full = HM.parseItemDays(job.days), cut = FD.cut(job.feed, job.days), given = JSON.stringify(cut);
   const read = job.net ? HN.items(job.net, HN.parse(job.net)) : { block: null, why: 'missing', detail: '' }, docs = job.docs ? OS.read(job.docs, job.days, full) : null;

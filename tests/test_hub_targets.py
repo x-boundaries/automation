@@ -463,13 +463,13 @@ class Words(unittest.TestCase):
         page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
         self.assertNotIn("the same way", page)
         for said in (page, ask):
-            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from AutoCount for now", said)
+            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from SiteGiant too. ", said)
+            self.assertNotIn("for now", said)
 
     def test_the_emails_count_shopify_from_autocount(self):
-        """Its own sentence: when the emails count Shopee and Lazada from SiteGiant, only the sentence on those two goes."""
         page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
         for said in (page, ask):
-            self.assertIn(" The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ too.", said)
+            self.assertIn(" The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ.", said)
 
     def test_the_page_says_up_to_which_day_shopify_is_checked(self):
         said = "Shopify is checked against Shopify's own sales up to 9 Mar %d: 2 orders are put right here."
