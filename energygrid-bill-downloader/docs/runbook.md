@@ -29,7 +29,8 @@ The full contract is [native_daily_claude_free.md](native_daily_claude_free.md).
 - Cadence: Windows Task Scheduler at 11:30 SGT (live since 19 Oct 2026; disabled template
   `task-scheduler/energygrid_daily_native.task.example.xml`, same interactive user) -> the installed,
   admin-write locked `runtime\egdaily.ps1` (no arguments) -> `native_cli daily` with its own
-  `runtime\config\native.daily.json` -> one monitor report through the unchanged `egmonitor.cmd` when the
+  `runtime\config\native.daily.year-folders.json` (`native.daily.json` until the copy with
+  the year folders is installed) -> one monitor report through the unchanged `egmonitor.cmd` when the
   run says `SUBMIT`.
 - Drive: the Core writes the synced copy; VERIFIED needs Google's own `sha256Checksum` from the n8n Drive
   Verify listing, exact metadata and the local mirror. md5 or size alone never verify.

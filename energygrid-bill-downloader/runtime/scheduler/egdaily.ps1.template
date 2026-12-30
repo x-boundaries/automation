@@ -15,8 +15,9 @@ if ($args.Count -ne 0) {
 $EgHome = '{{EG_HOME}}'
 $Python = Join-Path $EgHome 'runtime\venv\Scripts\python.exe'
 $Code = Join-Path $EgHome 'app\{{PINNED_COMMIT}}\energygrid-bill-downloader'
-# The daily config is its own file. A native.json beside it belonged to the old route and is not read.
-$Config = Join-Path $EgHome 'runtime\config\native.daily.json'
+# The settings with the folder of every year. The native.daily.json beside it belongs to the copies before that and is
+# not read. It stays, so that putting back the earlier egdaily.ps1 is the whole undo.
+$Config = Join-Path $EgHome 'runtime\config\native.daily.year-folders.json'
 $RunsRoot = Join-Path $EgHome 'data\runs'
 $Monitor = Join-Path $EgHome 'monitor\egmonitor.cmd'
 $Log = Join-Path $EgHome 'data\egdaily.log'
