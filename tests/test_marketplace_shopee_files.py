@@ -6,6 +6,7 @@ exports, and every test runs the real monthly command over them unless it says o
 
 import sys
 import unittest
+import zipfile
 from datetime import date
 from pathlib import Path
 from unittest import mock
@@ -50,10 +51,10 @@ class OwnFilesCase(sales_tests.ConfirmedCase):
         self.lines_out = []  # of the balance report: (day, type, description, order, cents)
 
     # --- Shopee's own files. Cents with GST.
-    def released(self, order, payout, paid=None, day="2026-11-20", **amounts):
+    def released(self, order, payout, paid=None, day="2026-11-20", created="2026-11-10", **amounts):
         """The payout of an order, in both files. `paid` is what the buyer paid."""
         amounts = amounts or {"price": payout}
-        row = self.shopee_order(order, created="2026-11-10", paid=day, **amounts)
+        row = self.shopee_order(order, created=created, paid=day, **amounts)
         row.append(base.money(payout if paid is None else paid))
         self.lines_out.append((day, "Order Income", f"Income from Order #{order}", order, payout))
 
@@ -302,6 +303,28 @@ class ControlTotalTest(OwnFilesCase):
         self.lines_out += [("2026-12-01", "Withdrawals", "Withdrawal", "", -20000), ("2026-12-02", "Seller Balance Payment", "Top up to Buyer Wallet", "", -100),
                            ("2026-12-03", "Adjustment", "(MP) This is a reimbursement for co-sharing voucher", "", 2500)]
         self.run_own()
+        self.assertEqual(self.sentence(), self.CHECKED)
+
+
+class SheetWithoutFiguresTest(OwnFilesCase):
+    def test_what_is_in_the_sheet_that_splits_the_service_fee_never_stops_the_file(self):
+        """No figure comes from it. The checks on the files (marketplace_checks.py) say what is odd there."""
+        self.three_items()
+        header, row = ["Sequence No.", "Order ID", "Example Programme", "Currency"], ["1", self.ORDER, "-1.00", "SGD"]
+        for n, options in enumerate(({"programmes": [header, row]}, {"programmes": [header[2:], row[2:]]}, {"sheets": ("Service Fee Details",)})):
+            with self.subTest(options):
+                self.run_own(self.income_file(**options), self.balance_file(), out=f"out{n}")
+                self.assertEqual(self.sentence(), self.CHECKED)
+
+    def test_also_when_it_is_damaged(self):
+        self.three_items()
+        path, whole = self.income_file(), self.dir / "whole.xlsx"
+        path.rename(whole)
+        with zipfile.ZipFile(whole) as old, zipfile.ZipFile(path, "w") as new:
+            for name in old.namelist():
+                new.writestr(name, b"<worksheet>" if name == "xl/worksheets/sheet2.xml" else old.read(name))
+        self.assertIn("the sheet Service Fee Details cannot be read", ms.read_shopee([path]).changed[-1])
+        self.run_own(path, self.balance_file())
         self.assertEqual(self.sentence(), self.CHECKED)
 
 
