@@ -272,9 +272,30 @@ Before the online discounts start and before the email step (section 11) is swit
 | Step | What | Read back | Undo |
 |---|---|---|---|
 | 1 | n8n, server PC, **first**: dated backup of the live `Member Sync - Error Alert`, then import the updated `member_sync_error_alert.workflow.json` over it. An older one refuses the new notice | The live Code node lists `linked_member_deleted`; path, sub-workflow ID and active state as before | Re-import the backup, only before step 2 or while no `linked_member_deleted` line is open |
-| 2 | One new pinned clone at the chosen commit, then each of the five tasks re-pointed and switched on again, one at a time ([pinned clones](vm_pinned_clones_runbook.md)); the sync's error alert runs from the same clone. Write down today's clones first. Move the sync first: its run notes the answer files | Each task's next run ends with no new refusal. The member core: `rule_fingerprint` as before, `stop_file_present` true, `writes` the same. The tags: an `observe` first; read every `would_untag` before its next `apply`. A customer whom staff unlinked earlier, while the sync still links the pair, shows there now: both tags come off, within the caps per run. XT till status: an `observe` first; read every `till_status:pair_taken_apart` ref. A traveller moved for such a pair goes back to `GUEST`, and the customer's trip tag comes off | Re-point the tasks back with the lines the re-point printed |
+| 2 | One new pinned clone at the chosen commit, then each of the five tasks re-pointed and switched on again, one at a time ([pinned clones](vm_pinned_clones_runbook.md)); the sync's error alert runs from the same clone. Write down today's clones first. Move the sync first, with the look at its answer files before and after (below the table) | Each task's next run ends with no new refusal. The member core: `rule_fingerprint` as before, `stop_file_present` true, `writes` the same. The tags: an `observe` first; read every `would_untag` before its next `apply`. A customer whom staff unlinked earlier, while the sync still links the pair, shows there now: both tags come off, within the caps per run. XT till status: an `observe` first; read every `till_status:pair_taken_apart` ref. A traveller moved for such a pair goes back to `GUEST`, and the customer's trip tag comes off | Re-point the tasks back with the lines the re-point printed |
 | 3 | The next morning: read the sync's first run after 05:00 | `match_everybody_done`. Instead `match_everybody_not_complete` with the count `match_everybody_stopped_by_match_everybody_list_short`: the member list was short, and the next run tries again. A member that is linked and was deleted is counted as `linked_member_deleted` and named in one email, after AutoCount was asked for its number; more than 20 is the alert `match_everybody_too_many_members_gone` and none is named | None needed: it writes nothing in AutoCount or Shopify and changes no link |
 | 4 | Only when a pair was taken apart by mistake: "Link a pair again", section 4 | As there | `link-pair --undo` |
+
+**The sync's answer files, before and after its move (step 2).** The first run on the new version notes the files that are there. One that was lost before that run is not noticed, and the pairs in it count as linked again. So:
+
+1. **Before,** right after a sync run ended, from the sync's clone of today: `missed_matches.sqlite3` and `link_undos.sqlite3` are both in the sync's state folder. One is not there: stop, move nothing and tell the Controller.
+2. Write down what these two print (no login, and they change no link or answer):
+
+   ```powershell
+   python directlocal\xb_member_sync.py status --config <sync config>
+   python directlocal\xb_member_sync.py missed-matches --config <sync config>
+   ```
+
+   From `status`: `counts`, `link_undos` and `link_voids`. From `missed-matches`: `open_count`, `dismissed`, `closed_by_link` and `backlog` (not printed when there are none).
+3. **After its first run** on the new version, look for both notes. This reads only, and must print `link_undos_file_made` and `missed_matches_file_made`, each with a time:
+
+   ```powershell
+   python -c "import sqlite3, sys, pathlib; c = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); print(c.execute('SELECT name, value FROM watermarks WHERE name LIKE ? ORDER BY name', ('%_file_made',)).fetchall())" "<sync state_root>\member_sync.sqlite3"
+   ```
+
+4. Run the two commands of point 2 again, from the new clone. The counts are the same, but for what that run itself did (a new sign-up, link or question). `undos`, `pair_relinks` and `dismissed` are never lower. Otherwise re-point the sync back, move no other tool and tell the Controller.
+
+**Before the S$300 online upgrade is switched on:** look at `voids` and `relinks` under `link_voids` in `status`. If either is above 0, row 164 of the member task is closed first: a lost `link_voids.sqlite3` is not noticed yet, and a customer who should be upgraded could be left out without an alert.
 
 **Going back after step 4:** a version from before this one holds the order of such a pair again (`claim_pair_unlinked`) and upgrades nobody for it. Nothing in the files has to be put back. An older version does not look at the note about the answer files, so it would again read a lost file as "no answers".
 
