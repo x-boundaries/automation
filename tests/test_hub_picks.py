@@ -25,6 +25,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.opens = P.IDS.map((id) => { const w = P.where(id); return [id, code(() => P.start(w.in, { [w.key]: 'ZZ' }))]; });
   out.rest = P.start('state', { page: 'home', bGrowth: 0 });
   out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
+  out.brand = Object.assign(P.start('state'), { itemTab: 'brands', itemQuery: 'strap', itemOpen: 'P|OLD', brandOpen: '|A', iChan: 'mg', month: '2026-10' }); P.brandItems(out.brand, 'A');
   out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
@@ -110,6 +111,11 @@ class HubPicks(unittest.TestCase):
         self.assertEqual(self.buying(style), dict(BUYING, bBrand="MONTBELL"))
         self.assertEqual(self.buying(channel), BUYING)
 
+    def test_all_products_of_a_brand_are_shown_whatever_was_searched_for(self):
+        got = self.run_()["brand"]
+        self.assertEqual({k: got[k] for k in ("itemTab", "itemBrand", "itemQuery", "itemOpen")}, {"itemTab": "products", "itemBrand": "A", "itemQuery": "", "itemOpen": ""})
+        self.assertEqual((got["iChan"], got["month"], got["brandOpen"]), ("mg", "2026-10", "|A"), "the channel and month of the chart stay")
+
     def test_a_viewers_own_pick_is_kept(self):
         for own in ({"bBrand": "MONTBELL", "bGender": "WOMEN", "bCategory": "SOCKS", "bStyle": "MB2", "bSize": "M", "bColour": "RED", "bChan": "mg", "bDates": "d|2026-10-01|2026-10-31"},
                     {"bBrand": "montbell"}, {"bStyle": "TA1"}):
@@ -129,9 +135,9 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const view = BV.make({ esc: String, head: () => '', adjustText: () => '' });
   const alerts = H.homeAlerts({ feed, month: job.month, marketplaceSold: true, targetPace: null, speed: B.salesClearSpeed(bt, d.btIndex, stock, d.purchasing, { channels: null, level: 'style' }),
     stock: H.topSellerStock(model, index, { from: iso(p.from), to: iso(p.to), channels: [] }), files: [{ name: 'Item list', asOf: '2026-01-01T00:00:00+08:00', staleAfterMinutes: 1 }], now: '2026-11-30T19:30:00+08:00' });
-  const picked = () => ({ state: Object.assign(P.start('state'), { month: '2026-08', channels: ['mg'], platform: 'Lazada', iChan: 'mg', itemBrand: 'A', itemQuery: 'zz', bChan: 'mg', bBrand: 'OTHERBRAND', bGender: 'MEN', bCategory: 'NONE', bStyle: 'X1', bSize: 'M', bColour: 'RED', bDates: 'd|2026-11-29|2026-11-30', bShow: 'all', bLevel: 'item', hYear: '2020' }),
+  const picked = () => ({ state: Object.assign(P.start('state'), { month: '2026-08', channels: ['mg'], platform: 'Lazada', iChan: 'mg', itemBrand: 'A', itemQuery: 'zz', bChan: 'mg', bBrand: 'OTHERBRAND', bGender: 'MEN', bCategory: 'NONE', bStyle: 'X1', bSize: 'M', bColour: 'RED', bDates: 'd|2026-11-29|2026-11-30', bShow: 'all', bLevel: 'item', bSort: 'missed', bCol: 'qtyNow', bDir: 1, hYear: '2020' }),
     top: Object.assign(P.start('top'), { chans: ['mg_pos'], query: 'nothing like this', groupBy: 'brand', from: last.from, to: last.to }) });
-  const rows = (st) => view.speedResult(d, { period: st.bDates, brand: st.bBrand, gender: st.bGender, category: st.bCategory, style: st.bStyle, channels: st.bChan === 'all' ? null : ['mg_pos'], level: st.bLevel, sort: 'speed', show: st.bShow }), speed = (st) => rows(st).rows.length;
+  const rows = (st) => view.speedResult(d, { period: st.bDates, brand: st.bBrand, gender: st.bGender, category: st.bCategory, style: st.bStyle, channels: st.bChan === 'all' ? null : ['mg_pos'], level: st.bLevel, sort: st.bSort, col: st.bCol, dir: st.bDir, show: st.bShow }), speed = (st) => rows(st).rows.length;
   const list = (t) => HH.topSellers(T.buildView(ts, index, { from: t.from, to: t.to, channels: t.chans, groupBy: t.groupBy, query: t.query }), index, d.purchasing);
   const top = (t) => { const v = T.buildView(ts, index, { from: t.from, to: t.to, channels: t.chans, groupBy: 'category', query: t.query }); return { from: v.fromIso, to: v.toIso, units: v.total.units }; };
   const issues = (st) => { const m = feed.months.find((x) => x.month === st.month); return m && st.platform === 'all' ? { noFee: m.issues.noFee.length, unallocated: m.issues.unallocated.length, held: m.held.reduce((n, h) => n + h.orders, 0) } : null; };
@@ -213,7 +219,7 @@ class HomeButtons(unittest.TestCase):
     def test_only_the_page_that_opens_starts_again(self):
         was = self.got["picked"]
         sales = {"channels": [], "platform": "all", "month": "2026-11"}
-        buying = {"bBrand": "", "bGender": "", "bCategory": "", "bStyle": "", "bSize": "", "bColour": "", "bChan": "all", "bDates": "all", "bShow": "all", "bLevel": "style"}
+        buying = {"bBrand": "", "bGender": "", "bCategory": "", "bStyle": "", "bSize": "", "bColour": "", "bChan": "all", "bDates": "all", "bShow": "all", "bLevel": "style", "bSort": "speed", "bCol": ""}
         pages = self.got["pages"]
         self.assertEqual(pages["seasons"], {"state": dict(was["state"], **sales, **buying), "top": was["top"]})
         self.assertEqual(pages["items"], {"state": dict(was["state"], **sales, itemBrand="", itemQuery="", iChan="marketplace"), "top": was["top"]}, "on Shopee and Lazada, as this page opens")

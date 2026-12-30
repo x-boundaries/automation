@@ -9,7 +9,7 @@
  *        head(title, sub), adjustText(), rowName(row) }
  *   d  = the page's loaded data { btModel, btIndex, stockState, purchasing, purchasingNote, ac1 }
  *   s  = what is picked { period, size, colour, hist, brand, gender, category, style, styleName, channels (null = all),
- *        channelLabel, level, sort, showAll {}, show ("soldOut": Clear speed has the products of Home's sold-out alert only) }
+ *        channelLabel, level, sort (one of SORTS), col and dir (the column pressed, "" for none), showAll {}, show ("soldOut": Clear speed has the products of Home's sold-out alert only) }
  *
  * Sizes and colours reads days of the new AutoCount book or one whole season of the old one, never both. Clear speed
  * needs sales and stock, so it reads the new book only: the days that both files hold. Own dates may start before
@@ -24,7 +24,22 @@
   else root.XBHubBuying = api;
 })(typeof self !== "undefined" ? self : this, function (HM, TS, BT, XC) {
   "use strict";
-  var LEVELS = [["style", "Style"], ["colour", "Colour"], ["size", "Size"], ["item", "Item"]], MAX_ROWS = 100;
+  var LEVELS = [["product", "Whole product"], ["style", "Style"], ["colour", "Colour"], ["size", "Size"], ["item", "Item"]], MAX_ROWS = 100;
+  // The orders of Clear speed: [key, button, what the line under the title says].
+  var SORTS = [["speed", "Fastest first", "Fastest first."], ["slowest", "Slowest first", "Slowest first: what is in stock now, then what is gone."], ["units", "Most units first", "Most units first."],
+    ["missed", "Missed sales only", "Only what sold out fast and is still out, the most units first."]];
+  // Its columns that sort: a press sorts every row, before the list is cut. What has no figure stays last.
+  var SPEED_COLS = {
+    name: function (x) { var l = x.label; return String(l.styleName || l.style || l.item || x.key).toUpperCase(); }, units: function (x) { return x.units; }, speed: function (x) { return x.speed; }, qtyNow: function (x) { return x.qtyNow; }, onOrder: function (x) { return x.onOrder; },
+    inStockDays: function (x) { return x.inStockDays; }, outDays: function (x) { return x.outDays; }, soldOutOn: function (x) { return x.soldOutOn; }, lostUnits: function (x) { return x.lostDemand ? x.lostUnits : null; }, sellThrough: function (x) { return x.sellThrough.pct; }
+  };
+  function byColumn(rows, col, dir) {
+    var val = SPEED_COLS[col];
+    if (!val) return rows;
+    return rows.map(function (r, i) { return { r: r, i: i, v: val(r) }; }).sort(function (a, b) {
+      return (a.v == null) - (b.v == null) || (a.v === b.v ? a.i - b.i : (a.v < b.v ? -1 : 1) * (dir < 0 ? -1 : 1));
+    }).map(function (x) { return x.r; });
+  }
   function fail(code, detail) { var e = new Error(code + (detail ? ": " + detail : "")); e.code = code; return e; }
   // A real day as YYYY-MM-DD: 2026-02-31 is not one.
   function isDay(v) { return /^\d{4}-\d\d-\d\d$/.test(v) && !isNaN(Date.parse(v + "T00:00:00Z")) && TS.dayIso(TS.dayNum(v)) === v; }
@@ -38,7 +53,7 @@
   function attrWord(kind, k) { return k === "(blank)" ? (kind === "size" ? "No size" : "No colour") : k === "(not in item list)" ? "Not in item list" : same(k, "DEFAULT") ? "Default" : kind === "colour" ? nice(k) : k; }
   // DEFAULT is AutoCount's own filler, not a size or a colour: it is counted, and named under the bars.
   function attrReal(k) { return k !== "(blank)" && k !== "(not in item list)" && !same(k, "DEFAULT"); }
-  function genderWord(g) { return { M: "Men", W: "Women", U: "Unisex", K: "Kids" }[g] || nice(g); }
+  function genderWord(g) { return TS.GENDERS[g] || nice(g); }
   function byUnits(a, b) { return b.units - a.units; }
   function sumUnits(rows) { return rows.reduce(function (n, r) { return n + r.units; }, 0); }
   function bySize(order) { return function (a, b) { var x = order[a], y = order[b]; return x === y ? (a < b ? -1 : 1) : x == null ? 1 : y == null ? -1 : x - y; }; }
@@ -310,28 +325,33 @@
     function speedResult(d, s) {
       var days = speedPicked(d, s);
       if (!days.held) throw fail("period");
-      return BT.salesClearSpeed(d.btModel, d.btIndex, d.stockState, d.purchasing, { level: s.level, sort: s.sort, channels: s.channels, filter: filterOf(s), from: days.from, to: days.to, keep: s.show === "soldOut" ? HM.soldOut : null });
+      var r = BT.salesClearSpeed(d.btModel, d.btIndex, d.stockState, d.purchasing, { level: s.level, sort: s.sort, channels: s.channels, filter: filterOf(s), from: days.from, to: days.to, keep: s.show === "soldOut" ? HM.soldOut : null });
+      return Object.assign(r, { rows: byColumn(r.rows, s.col, s.dir) });
     }
     /* speedHtml(d, s) -> the Clear speed view. */
     function speedHtml(d, s) {
-      var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), (s.show === "soldOut" ? "Only products that sold " + HM.DEFAULTS.soldOutMin + " or more, ran out fast and are still out, with a sound stock record. " : "What sells fastest while it is in stock. ") + (s.sort === "units" ? "Most units first." : "Fastest first."));
+      var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), (s.show === "soldOut" ? "Only products that sold " + HM.DEFAULTS.soldOutMin + " or more, ran out fast and are still out, with a sound stock record. " : "What sells fastest while it is in stock. ") + (s.col ? "" : SORTS.filter(function (o) { return o[0] === s.sort; })[0][2]));
       if (days.note) head += '<p class="facts" data-dates>' + esc(days.note) + "</p>";
       if (!days.held) return head + '<p class="empty">Pick dates with sales and stock data.</p>';
       var r = speedResult(d, s), shown = r.rows.slice(0, MAX_ROWS), lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
+      var th = function (key, text, c) {
+        var on = s.col === key;
+        return '<th class="sort' + (c ? " " + c : "") + '" data-key="' + key + '" tabindex="0" aria-sort="' + (on ? (s.dir < 0 ? "descending" : "ascending") : "none") + '">' + text + (on ? (s.dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
+      };
       var body = shown.map(function (x) {
         var look = (x.lostDemand ? '<span class="pill warn">Missed sales</span> ' : "") + (x.soldOutOn && x.qtyNow <= 0 ? '<span class="small">Sold out ' + esc(dayWords(x.soldOutOn)) + "</span>" : x.qtyNow < 0 ? '<span class="small">Below zero in AutoCount</span>' : "");
-        return '<tr><td class="n muted">' + (x.rank || "") + '</td><td data-raw>' + (s.level === "style" && x.label && x.label.styleName ? '<span class="nm">' + esc(nice(x.label.styleName)) + '</span><span class="under" data-xsub="Brand and code">' + esc((s.brand ? "" : nice(x.label.brand) + (x.label.style ? " \u00b7 " : "")) + x.label.style) + "</span>" : '<span class="nm">' + esc(ui.rowName(x)) + "</span>") + "</td>" +
+        return '<tr><td class="n muted">' + (x.rank || "") + '</td><td data-raw>' + ((s.level === "style" || s.level === "product") && x.label && x.label.styleName ? '<span class="nm">' + esc(nice(x.label.styleName)) + '</span><span class="under" data-xsub="' + (s.level === "product" ? "Brand and sizes" : "Brand and code") + '">' + esc([s.brand ? "" : nice(x.label.brand), s.level === "product" ? nf(x.items) + (x.items === 1 ? " size or colour" : " sizes and colours") : x.label.style].filter(Boolean).join(" \u00b7 ")) + "</span>" : '<span class="nm">' + esc(ui.rowName(x)) + "</span>") + "</td>" +
           '<td class="n' + cls(x.units) + '">' + units(x.units) + '</td><td class="n"><strong>' + (x.speed == null ? "n/a" : x.speed.toFixed(1)) + '</strong></td><td class="n' + cls(x.qtyNow) + '">' + units(x.qtyNow) + '</td><td class="n">' + (x.onOrder == null ? "n/a" : units(x.onOrder)) + "</td><td>" + look + "</td>" +
           '<td class="n x">' + units(x.inStockDays) + '</td><td class="n x">' + units(x.outDays) + '</td><td class="x">' + esc(x.soldOutOn || "") + '</td><td class="x small">' + (x.lostDemand ? esc(x.signal) : "") + '</td><td class="n x">' + (x.sellThrough.pct == null ? "n/a" : pct(x.sellThrough.pct, 0)) + '</td><td class="x small">' + esc(ui.flagWords(x.flags).join(", ")) + "</td></tr>";
       }).join("");
       var how = "Speed = units sold " + r.period.from + " to " + r.period.to + " (" + r.period.days + " days, " + s.channelLabel + ") / days in stock in the same days, in the pools " + r.pools.join(", ") +
         ". " + r.counts.ranked + " of " + r.counts.rows + " rows ranked, " + r.counts.lostDemand + " with lost demand, " + r.counts.fewDays + " with too few days in stock. Totals: " + units(t.units) + " units, stock now " + units(t.qtyNow) + (r.places.length ? " at " + r.places.join(", ") + " (each place counted once)" : "") + (t.onOrder == null ? "" : ", on order " + units(t.onOrder)) + ".";
       return head +
-        '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", [["speed", "Fastest first"], ["units", "Most units first"]], s.sort, "Order") + "</div>" + tbar("", moreBtn("bSpeed")) +
-        (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n">#</th><th>' + esc(lv) + '</th><th class="n">Units sold</th><th class="n">Sold per day</th><th class="n">Stock now</th><th class="n">On order</th><th>Look at</th><th class="n x">Days in stock</th><th class="n x">Days without stock</th><th class="x">Sold out on</th><th class="x">Sales missed</th><th class="n x">Sell-through</th><th class="x">Checks</th></tr></thead><tbody>' +
+        '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", SORTS, s.col ? "" : s.sort, "Order") + "</div>" + tbar("", moreBtn("bSpeed")) +
+        (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n" data-nosort>#</th>' + th("name", esc(lv), "") + th("units", "Units sold", "n") + th("speed", "Sold per day", "n") + th("qtyNow", "Stock now", "n") + th("onOrder", "On order", "n") + '<th data-nosort>Look at</th>' + th("inStockDays", "Days in stock", "n x") + th("outDays", "Days without stock", "n x") + th("soldOutOn", "Sold out on", "x") + th("lostUnits", "Sales missed", "x") + th("sellThrough", "Sell-through", "n x") + '<th class="x" data-nosort>Checks</th></tr></thead><tbody>' +
           body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + '</td><td class="x"></td></tr></tbody></table></div>' +
-          (r.rows.length > MAX_ROWS ? '<p class="note">The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed; the totals cover all of them. Use the filters to see the rest.</p>" : "")
-          : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
+          (r.rows.length > MAX_ROWS ? '<p class="note">The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them. Use the filters to see the rest.</p>" : "")
+          : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : s.sort === "missed" ? '<p class="empty">Nothing sold out fast and is still out.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
         howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesList(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]));
     }
     /* askView(d, s, view, order, level) -> what Ask Claude reads of one Buying view ("seasons", "speed", "stock" or
@@ -347,6 +367,6 @@
     }
     return { sizeRows: sizeRows, sizeFilter: sizeFilter, askView: askView, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, orderWords: orderWords, rowCls: rowCls, askOrder: askOrder,
+  return { LEVELS: LEVELS, SORTS: SORTS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, orderWords: orderWords, rowCls: rowCls, askOrder: askOrder,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });
