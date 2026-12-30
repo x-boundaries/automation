@@ -176,23 +176,25 @@ class TheSum(Case):
         for name, figure in re.findall(r"([A-Z][a-z ]+) (-?[\d.]+)", label.split(": ", 1)[1]):
             self.assertIn("%s %s" % (name, figure), shown)
 
-    def test_the_parts_as_they_are_shown_add_up_to_100_on_the_page_and_in_the_files(self):
-        """Rounded one by one, a month's four parts gave 100.1."""
+    def test_the_parts_of_100_are_the_figures_of_the_boxes_and_add_up_on_the_page_and_in_the_files(self):
+        """Rounded one by one, a month's four parts gave 100.1; rounded to a tenth, the bar said 29.9 above a box that said 29.97%."""
         lose = [[c if c != "1,200.00" else "9,200.00" for c in r] for r in ROWS]
         alone, months = 0, [(m, ROWS) for m in MONTHS] + [("2026-10", ROWS[:1]), ("2026-10", lose)]
-        for n in range(1, 13):                     # the same month with other marketing costs, so that the tenths fall differently
+        for n in range(1, 13):                     # the same month with other marketing costs, so that the cents fall differently
             months.append(("2026-09", [[c if c != "120.50" else "%d.%02d" % (101 + 97 * n, 7 * n) for c in r] for r in ROWS]))
         for month, rows in months:
             v = self.view(month, rows=rows)
             got, page, laid = fees.one(fn="sum", view=v), self.page(month, rows=rows), fees.one(fn="layout", view=v, file=True)
             label = re.search(r'aria-label="Of every S\$100 sold: ([^"]+)"', page).group(1)
             shown, filed = [re.search(r"-?[\d.]+$", p).group() for p in label.split(", ")], fees.table(laid, "hundred")["rows"][0]["cells"]
-            exact = [p["v"] for p in got["hundred"]]
+            exact, box = [p["v"] for p in got["hundred"]], boxes(page)
             self.assertEqual(shown, filed, month)
-            self.assertEqual(round(sum(float(x) for x in shown) * 10), 1000, (month, shown))
-            for text, v_ in zip(shown, exact):
-                self.assertLess(abs(float(text) - v_), .1, "no part is moved by a whole tenth")
-            alone += round(sum(round(x, 1) for x in exact) * 10) != 1000
+            self.assertEqual([x + "%" for x in shown[1:]], [box[name]["whole"][1] for name in (["Platform fees", "Marketing", END] if len(shown) == 4 else ["Platform fees", AFTER])], month)
+            summary = {r["cells"][0] if "label" not in r else r["label"]: r["cells"] for r in fees.table(laid, "summary")["rows"]}
+            self.assertEqual([x + "%" for x in shown[1:]], [summary[name + ", % of sales"][-1] for name in (["less platform fees", "less marketing", END] if len(shown) == 4 else ["less platform fees", AFTER])], month)
+            self.assertEqual(sum(round(float(x) * 100) for x in shown), 10000, (month, shown))
+            self.assertLess(abs(float(shown[0]) - exact[0]), .02, "the cost takes no more than the rounding of the others")
+            alone += sum(round(x * 100) for x in exact) != 10000
         self.assertGreater(alone, 0, "at least one of these months does not add up when each part is rounded alone")
 
     def test_a_loss_reads_as_a_loss(self):

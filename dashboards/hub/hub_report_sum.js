@@ -10,7 +10,7 @@
  *   A cost is a plain figure here and money back a minus, because the sum takes costs off. A figure that is not there stays its word
  *   ("not in yet"), and so does every figure that needs it: never 0.
  * hundred(sum) -> where S$100 of sales goes: [{ key: cost | fees | spend | left, name, v, text }], v null when there are no sales or no figure.
- *   text = v with one decimal, so rounded that the parts shown add up to 100.0.
+ *   text = the share that the part's box shows; the cost of the goods takes the rest, so that the parts shown add up to 100.00.
  * state(sum) -> how far the marketing costs are, for the top of every output: { final: true, false or null, name: "Final", "Not final yet" or "Not in yet", text }.
  * money(text) -> a figure with its S$, a loss as -S$5.00. line(sum) -> the same answer in one sentence, for other pages.
  */
@@ -50,14 +50,11 @@
   function money(s) { return s.charAt(0) === "-" ? "-S$" + s.slice(1) : "S$" + s; }
   function whole(cells) { return cells[cells.length - 1]; }
   function hundred(o) {
-    var all = cents(whole(o.sales)), part = function (key, name, cells, sign) { var c = cents(whole(cells)); return { key: key, name: name, v: all > 0 && c !== null ? sign * c / all * 100 : null }; };
-    var parts = [part("cost", "Cost of the goods", o.cost, -1), part("fees", "Platform fees", o.fees.cells, 1)]
-      .concat(o.done ? [part("spend", "Marketing", o.spend.cells, 1)] : [], [part("left", o.done ? "Left" : "Left before marketing", o.main.line.cells, 1)]);
-    if (parts.some(function (p) { return p.v === null; })) return parts;
-    // Rounded down to a tenth, then the tenths that are left go to the parts that lost the most.
-    var tenths = parts.map(function (p) { return Math.floor(+(p.v * 10).toFixed(6)); }), left = 1000 - tenths.reduce(function (n, t) { return n + t; }, 0);
-    parts.map(function (p, i) { return { i: i, lost: p.v * 10 - tenths[i] }; }).sort(function (a, b) { return b.lost - a.lost || a.i - b.i; }).slice(0, left).forEach(function (x) { tenths[x.i]++; });
-    return parts.map(function (p, i) { return Object.assign(p, { text: (tenths[i] / 10).toFixed(1) }); });
+    var all = cents(whole(o.sales)), part = function (key, name, l, sign) { var c = cents(whole(l.cells)); return { key: key, name: name, v: all > 0 && c !== null ? sign * c / all * 100 : null, text: l.pct ? whole(l.pct).replace("%", "") : "" }; };
+    var parts = [part("cost", "Cost of the goods", { cells: o.cost }, -1), part("fees", "Platform fees", o.fees, 1)]
+      .concat(o.done ? [part("spend", "Marketing", o.spend, 1)] : [], [part("left", o.done ? "Left" : "Left before marketing", o.main.line, 1)]);
+    if (parts.every(function (p) { return p.v !== null; })) parts[0].text = ((10000 - parts.slice(1).reduce(function (n, p) { return n + cents(p.text); }, 0)) / 100).toFixed(2);
+    return parts;
   }
   function line(o) {
     var why = /^The marketing costs (are still loading|could not be) [^.]*\./.exec(status(o).text);
