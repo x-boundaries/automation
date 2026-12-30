@@ -97,7 +97,10 @@ function walker(workflow, world, settings) {
       const paging = (((p.options || {}).pagination || {}).pagination || {});
       if (paging.paginationMode === 'updateAParameterInEachRequest') return pages(node, item, request, paging);
       const answer = world.http(node.name, request);
-      if (answer.statusCode >= 400 && !reply.neverError) throw new Error('Request failed with status code ' + answer.statusCode);
+      if (answer.statusCode >= 400 && !reply.neverError) {
+        const message = 'Request failed with status code ' + answer.statusCode;
+        throw new RequestFails({ name: 'NodeApiError', httpCode: String(answer.statusCode), message, messages: [message] });
+      }
       if (reply.responseFormat === 'file') {
         const file = answer.file || Buffer.from(JSON.stringify(answer.body || {}));
         return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {} } : {},
@@ -228,6 +231,19 @@ function walker(workflow, world, settings) {
       return [answers, failed];
     }
 
+    // "Retry On Fail" as n8n does (workflow-execute.ts): the whole step again after an error, never after an answer that `neverError` lets pass.
+    async function tried(node, items, previous) {
+      const tries = node.retryOnFail ? Math.min(5, Math.max(2, node.maxTries || 3)) : 1;
+      const calls = world.calls ? world.calls[node.name] : 0;
+      for (let n = 1; ; n += 1) {
+        try { return await execute(node, items, previous); } catch (error) {
+          if (n >= tries || error instanceof RunnerFails) throw error;
+          clock.ahead += Math.min(5000, node.waitBetweenTries || 1000);
+          if (world.calls) world.calls[node.name] = calls; // a fault at the nth call of a step stays through its tries
+        }
+      }
+    }
+
     const stack = [{ name: start, items: firstItems, previous: null }];
     let answer = null; // what a called workflow gives its caller: the result of the step that ran last
     while (stack.length) {
@@ -237,7 +253,7 @@ function walker(workflow, world, settings) {
       steps.push(name);
       let result;
       try {
-        result = await execute(node, node.executeOnce ? items.slice(0, 1) : items, previous);
+        result = await tried(node, node.executeOnce ? items.slice(0, 1) : items, previous);
       } catch (error) {
         const failed = [errorItem(error)];
         if (error instanceof RunnerFails && ['continueErrorOutput', 'continueRegularOutput'].includes(node.onError)) result = [items];
@@ -487,7 +503,7 @@ async function play(story) {
 
 (async () => {
   const results = [];
-  const parts = { walker, copy, clock, SenderWorld };
+  const parts = { walker, copy, clock, SenderWorld, noAnswer: (name) => new RequestFails(GMAIL_FAULTS[name].given) };
   for (const story of plan.stories) {
     results.push(await (story.world ? require(story.world)(parts).play(story) : story.sender ? callSender(story) : play(story)));
   }

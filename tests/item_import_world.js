@@ -12,16 +12,18 @@ const load = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));
 let made = 0;
 const columnNumber = (letters) => [...letters].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1;
 
-module.exports = ({ walker, copy, clock, SenderWorld }) => {
+module.exports = ({ walker, copy, clock, SenderWorld, noAnswer }) => {
   // The senders' own Gmail and log, plus the sheet with the addresses.
   class MailWorld extends SenderWorld {
-    constructor() { super({}); this.fixedClock = true; this.recipients = null; this.listReads = 0; }
+    constructor() { super({}); this.fixedClock = true; this.recipients = null; this.listFaults = []; this.listReads = 0; }
     http(step, request) {
       const url = new URL(request.url);
       if (url.hostname !== 'sheets.googleapis.com') return super.http(step, request);
       if (request.method !== 'GET') throw new Error('the list of addresses is only read');
       this.listReads += 1;
-      if (this.recipients === 'lost') throw new Error('ECONNRESET');
+      const passing = this.listFaults.shift(); // one for each try, then the list answers
+      if (passing) return { statusCode: passing, body: { error: { message: 'secret detail' } } };
+      if (this.recipients === 'lost') throw noAnswer('ECONNRESET');
       if (!Array.isArray(this.recipients)) return { statusCode: this.recipients || 404, body: { error: { message: 'secret detail' } } };
       this.listUrl = request.url;
       return { statusCode: 200, body: { values: copy(this.recipients) } };
@@ -43,8 +45,9 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     }
     http(step, request) {
       this.requests.push({ step, method: request.method, url: request.url });
-      const fault = this.faults.find((one) => one.step === step);
-      if (fault && fault.lost) throw new Error('ECONNRESET');
+      const fault = this.faults.find((one) => one.step === step && one.times !== 0); // `times`: so many tries fail, then it answers
+      if (fault && fault.times) fault.times -= 1;
+      if (fault && fault.lost) throw noAnswer('ECONNRESET');
       if (fault && fault.move) { const [from, to] = fault.move; for (const row of this.sheet) row.splice(to, 0, row.splice(from, 1)[0]); }
       if (fault && fault.status) return { statusCode: fault.status, body: { error: { message: 'secret detail' } } };
       const url = new URL(request.url);

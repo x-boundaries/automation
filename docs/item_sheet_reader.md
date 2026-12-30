@@ -18,7 +18,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 1. It reads the heading row and finds the 18 AutoCount columns by their **exact headings**, small and capital letters and blanks too. Staff may move the columns, not rename them.
    - `ItemCode` must be on the sheet once. The other 17 are looked for from `ItemCode` on, because `UOM` and `Rate` are also in the staff's own part before it.
    - A heading that is missing or there twice stops the run. No file is written.
-2. It reads those 18 columns and nothing else, and checks their headings again.
+2. It reads those 18 columns and nothing else, and checks their headings again. A sheet with headings and not a single item code stops the run too: it must not look like a day without new products.
 3. It leaves out every code that AutoCount has. That list is `stock_item_index.json.gz`, which the stock export writes every hour. An older list does no harm: the poster sees by itself that an item is there.
 4. It writes `item_rows.json` in the poster's `rows` folder. Unfinished, doubled and wrong rows are in it too: the poster judges them.
 
@@ -32,14 +32,18 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 - every new item, with its brand and retail price;
 - items that were created but need a look in AutoCount;
-- the held lines, with their row in the sheet and what to correct. Newly held lines are all there; of the older ones at most 25, and the rest is counted.
+- the held lines, with their row in the sheet and what to correct. Newly held lines are all there (up to 300); of the older ones at most 25, as far as the last part has room. The rest is counted.
 
-**A run that made nothing sends no email**, except once for each newly held line, so that nobody waits for an item that will not come. A line that is held for another reason later is told again. A line that was put right before the email goes is not told.
+**A run that made nothing sends no email**, except once for each newly held line, so that nobody waits for an item that will not come. (`HELD_ALONE` in **Plan Emails**; with `false` a run without an import sends nothing.)
+
+**A held line is told once for each reason.** Another edit of the row, a reading that shows the sheet empty or half, or fewer reasons than before tells nothing again. A new reason does, and so does a line that went on and is held again later. The poster keeps count of that ([how](autocount2-automation/item_poster_runbook.md#resultsitem_resultsjson-written-by-this-tool)).
+
+**No held line is lost.** It is left out only when it went on before the email goes. When the last run knew no rows, or the line was just edited or is not in the reading, it is told from its event. So after an outage an email may name a line that somebody corrected or deleted shortly before.
 
 - **Never in it:** a cost price.
 - **Dry run:** nothing is emailed. Only the problems below are told.
-- **A long list** goes as several emails of at most 50 lines, `(1 of 2)`.
-- **Once each:** the poster numbers its events. The workflow saves which numbers an email holds before it sends it. A second try after a stop sends the same email under the same reference, and the sender drops it when it went already. One case can send an email twice: Gmail took it and gave no answer ([when Gmail cannot be reached](email_design.md#when-gmail-cannot-be-reached)).
+- **A long list** goes as several emails of at most 50 lines, `(1 of 2)`. The poster's events alone decide which line is in which part, so a second try after a stop has the same parts, whatever was corrected in the sheet meanwhile.
+- **Once each:** the poster numbers its events. The workflow saves which numbers an email holds before it sends it. A second try after a stop sends the same parts under the same references, and the sender drops each one that went already. One case can send an email twice: Gmail took it and gave no answer ([when Gmail cannot be reached](email_design.md#when-gmail-cannot-be-reached)).
 - **40 emails a day at most** (a limit of the sender for this email alone). Later items wait for the next day, without an alert.
 
 **Changed items** come in a later version of the poster. The email has one list for each kind of line (`KINDS` in **Plan Emails**). An item with its old and new values is one more entry there. The results file already has a place for both values. Until then the workflow treats an event it does not know as a file it cannot read, so nothing is passed over in silence.
@@ -49,8 +53,9 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 `XB Accounts Notice Email` decides that, for the kind `ITEM_IMPORT`:
 
 - **The list:** a Google Sheet with a tab `Recipients` and the headings `notice` and `address`. Each row with `ITEM_IMPORT` under `notice` adds one address. The settings page of the Hub will keep this sheet; it is not built yet. Other columns, and rows for other emails, are left alone.
-- **Only addresses at the owner's own domain** get the email. Others are left out, and the small print of the email says how many.
-- **No list yet** (`recipient_sheet` not set): the owner alone gets it.
+- **Only addresses at the owner's own domain** get the email, at most 20. Others are left out, and the small print of the email says how many and why.
+- **No list yet** (`recipient_sheet` empty or never filled in): the owner alone gets it.
+- **`recipient_sheet` is no sheet ID** (a whole link, a blank): the owner alone gets it, and the small print says so.
 - **The list cannot be read, or has no usable address:** the owner alone gets it, and the small print says why.
 - **Test mode:** only the operations inbox, as for every kind.
 
@@ -83,23 +88,24 @@ One row in the n8n Data Table `xb_item_email_state`. It holds numbers and times 
 
 ## When it stops
 
-Each stop sends one alert with a code, and the run ends as failed. Both workflows try again 15 minutes later by themselves. The same alert comes at most once an hour.
+Each stop sends one alert with a code, and the run ends as failed. Google is asked three times, 5 seconds apart, before that. Both workflows try again 15 minutes later by themselves. The same alert comes at most once an hour.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `II_HEADINGS` | The email names the headings that are missing or there twice | Put the heading back in the sheet exactly as it was |
 | `II_SHEET_CHANGED` | A column was moved while the sheet was read | Nothing, the next run reads it again |
+| `II_NO_CODES` | The headings are there, and no row has an item code | Look whether the rows are still in the sheet. Its version history brings them back |
 | `II_SHEET_READ` | Google did not give the sheet | With HTTP 403 or 404: is the sheet still shared with the login, and is the tab's name the same? |
 | `II_TOO_MANY_ROWS` | More than 5,000 rows have a code that AutoCount lacks | Look for a wrong paste in the item code column |
 | `II_ITEM_LIST_FIND`, `II_ITEM_LIST_DOWNLOAD`, `II_ITEM_LIST_READ` | AutoCount's item list is missing, there twice or damaged | Look at the hourly stock export. Without the list every row would look new, so nothing is written |
 | `II_ROWS_FILE_SAVE` | The rows file could not be saved | The words after the code are the answer of `AP Approvals - Save Queue File` ([its codes](ap_approvals.md)) |
 | `II_SETTINGS` | `by_hand_scope` is neither `new` nor `all` | Correct the setting |
 | `II_RESULTS_FIND`, `II_RESULTS_DOWNLOAD` | Google did not give the results file, or there are two of it | With two files: move the older one out of the folder |
-| `II_STATE_READ`, `II_STATE_SAVE` | The Data Table could not be read or written. No email goes without it | Look whether the table and its columns are there |
+| `II_STATE_READ`, `II_STATE_SAVE` | The Data Table could not be read or written, or has two rows for `item_import`. No email goes without it | Look whether the table and its columns are there. With two rows: delete the one with the lower numbers |
 | `II_EMAIL_SEND` | The sender refused the email or could not send it | The reason is in `xb_alert_email_log`. The same email is tried at every check |
 | `II_STEP_NOT_RUN` | n8n could not run a step | Nothing, unless it stays: then look at the memory of the server PC |
 
-**Switch it off:** unpublish the workflow in n8n. The reader off: the poster says `rows_file_too_old` after an hour, and makes nothing. The emails off: nothing is lost for 14 days.
+**Switch it off:** unpublish the workflow in n8n. The reader off: the poster says `rows_file_too_old` after an hour, and makes nothing. The emails off: nothing is lost for 14 days, because the poster keeps its events that long. What waited goes out when they are on again.
 
 ## Live steps
 
@@ -110,7 +116,7 @@ Each step needs the owner's OK. They belong between steps 6 and 11 of the [item 
    - `XB Accounts Notice Email`: [its step 15](accounts_notice_email.md#live-steps-each-needs-its-own-owner-ok-through-the-controller). `ITEM_IMPORT` stays out of `live_kinds`, so its emails go to the operations inbox.
    - `AP Approvals - Save Queue File`: only **Validate Save Request** and the note. It takes files up to 20 MB instead of 200 KB. Read back with one made-up AP file.
    - The two website check workflows hold a copy of the sender's list of systems. Their live copies take the new name at their next update; until then only a web order's text with the words `ITEM-IMPORT` in it could stop one of their alerts.
-   - **Undo:** put the backup back and publish it.
+   - **Undo:** first switch off both new workflows, if they are on: the older versions refuse their emails and alerts, so a stop would be silent. Then put the backup back and publish it.
 2. **The folders and the table.** The poster's queue folder has `rows` and `results`. Both hold cost prices: share them only with the two tools' accounts and people who may see cost prices. Make the Data Table `xb_item_email_state` with the six columns above.
    - **Undo:** delete the empty table.
 3. **Import both workflows, switched off.** Fill the placeholders in a private copy and bind the Google Drive OAuth2 login of the intake account.
@@ -124,6 +130,7 @@ Each step needs the owner's OK. They belong between steps 6 and 11 of the [item 
    - **Undo:** delete the two files.
 5. **Switch the reader on**, before the poster's dry run (its step 9).
    - **Read back:** `read_at` in the poster's results is never older than 20 minutes.
+   - The poster's step 8 (the older rows) needs a rows file younger than an hour. With the reader still off, run it by hand right before that step, with `by_hand_scope` `new`.
    - **Undo:** unpublish it.
 6. **Switch the emails on**, with the poster in dry run and `ITEM_IMPORT` in test mode.
    - **Read back:** no item email. The state row has the poster's series. Stop the poster's task for an hour: one alert comes, and no second one.

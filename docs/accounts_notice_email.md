@@ -92,8 +92,8 @@ Reply-To never points at the mailbox of the account that sends (the existing n8n
 Only this kind has a list, so that people can be added without a change in n8n. The other kinds never read it.
 
 - **Where:** the Google Sheet of the setting `recipient_sheet`, tab `Recipients`, headings `notice` and `address`, each once in the first row. A row with `ITEM_IMPORT` under `notice` adds its address. Capital letters in an address do not matter.
-- **Checked:** only single addresses at the same domain as the `owner` setting, at most 20.
-- **The owner alone** gets the email while there is no list, when it cannot be read within two tries, when a heading is missing or there twice, and when no address on it can be used. The small print then says why.
+- **Checked:** only single addresses at the same domain as the `owner` setting, at most 20. The small print says how many were left out, and why.
+- **The owner alone** gets the email while there is no list, when `recipient_sheet` is no sheet ID (a whole link, a blank), when the list cannot be read within three tries, when a heading is missing or there twice, and when no address on it can be used. Except while there is no list, the small print says why.
 - **In test mode** the list is not read: the email goes to the operations inbox.
 - The input can still never name a recipient.
 

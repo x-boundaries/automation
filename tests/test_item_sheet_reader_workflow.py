@@ -228,9 +228,20 @@ class HeadingsAndFailures(ReaderCase):
                 shot = reader(sheet(sheet_row(1)), event, RUN)[-1]
                 if name == "not saved":  # the empty new file is there; the poster refuses it
                     shot["files"].pop("item_rows.json")
-                lost = name.endswith("lost") or name == "saver did not run"
-                self.assert_stopped(shot, "unexpected error" if name.endswith("lost") else word)
-                self.assertEqual(lost and word not in ("II_ROWS_FILE_SAVE",), name.endswith("lost"))
+                self.assert_stopped(shot, word, "HTTP 403" if name.endswith("refused") else "no answer, ECONNRESET" if name.endswith("lost") else "")
+
+    def test_a_busy_google_is_asked_again(self):
+        for step in ("Read Heading Row", "Read Item Columns", "Find Item List", "Download Item List"):
+            for status in (429, 503):
+                with self.subTest(step, status=status):
+                    shot = self.one(sheet(sheet_row(1)), ["set", {"faults": [{"step": step, "status": status, "times": 2}]}])
+                    self.assertEqual((len(payload(shot)["rows"]), subjects(shot)), (1, []))
+
+    def test_a_sheet_without_a_single_code_is_not_handed_over(self):
+        empty = [""] * len(HEADINGS)
+        for name, lines in {"only the headings": (), "empty rows": (empty, empty), "rows without a code": (sheet_row(item_code=""), sheet_row(item_code=" "))}.items():
+            with self.subTest(name):
+                self.assert_stopped(reader(sheet(*lines), RUN)[-1], "II_NO_CODES", "version history", subject="[ Item Import ] Reading the Sheet Stopped")
 
     def test_a_step_n8n_could_not_run_writes_nothing(self):
         workflow = load(support.READER)

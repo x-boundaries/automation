@@ -41,7 +41,7 @@ def at(moment) -> list:
 
 
 def line(n, status="HELD", message="Price is 0.", **over) -> dict:
-    return {"row": 100 + n, "kind": "new", "item_code": code(n), "description": f"EX_Example Item {n}", "reasons": ["zero:Price"], "message": message, "fields": [], "status": status, **over}
+    return {"row": 100 + n, "kind": "new", "item_code": code(n), "copy": 1, "description": f"EX_Example Item {n}", "reasons": ["zero:Price"], "message": message, "fields": [], "status": status, **over}
 
 
 class MailCase(PosterCase):
@@ -130,17 +130,56 @@ class AfterAnImport(MailCase):
         self.assertEqual([subjects(shot) for shot in (first, same, second, quiet)], [["[ Item Import ] 1 Line Held"], [], ["[ Item Import ] 2 Lines Held"], []])
         self.assertIn("row 101", text_of(self.import_mail(first)))
 
-    def test_a_held_line_that_was_put_right_meanwhile_is_not_told(self):
-        self.tell("held", 1)
-        shot = self.play(at(self.now), self.file(line(1, "WAITING", "")), RUN)[0]
-        self.quiet(shot)
-        self.assertEqual(shot["state"][0]["emailed_no"], 1)
+    def test_a_held_line_that_went_on_before_the_email_is_not_told(self):
+        for status in ("READY", "DIFFERS", "EXISTS"):
+            with self.subTest(status):
+                self.tell("held", 1)
+                shot = self.play(at(self.now), self.file(line(1, status, "")), RUN)[0]
+                self.quiet(shot)
+                self.assertEqual(shot["state"][0]["emailed_no"], self.no)
+        # Held first, made later, and the reader leaves it out by now: it is told as made only.
+        self.tell("created", 1)
+        text = text_of(self.import_mail(self.play(at(self.now), self.file(), RUN)[0]))
+        self.assertEqual(text.count(code(1)), 1)
+        self.assertNotIn("held", text.lower())
 
-    def test_a_held_line_waits_for_a_run_that_knows_the_rows(self):
+    def test_a_held_line_is_told_whatever_the_last_run_knew(self):
         self.tell("held", 1)
-        stopped, good = self.play(at(self.now), self.file(result="stopped"), RUN, self.file(line(1)), RUN)
-        self.quiet(stopped)
-        self.assertEqual(subjects(good), ["[ Item Import ] 1 Line Held"])
+        cases = {"stopped": self.file(result="stopped", read_at=None), "no reading": self.file(result="attention", read_at=None),
+                 "another item needs a look": self.file(line(9, "CHECK", "x."), result="attention", read_at=None),
+                 "just edited": self.file(line(1, "WAITING", "Not settled yet.")), "not in the last reading": self.file(line(2, "WAITING", ""))}
+        for name, file in cases.items():
+            with self.subTest(name):
+                first, then = self.play(at(self.now), file, RUN, self.file(line(1)), RUN)
+                self.assertEqual(subjects(first), ["[ Item Import ] 1 Line Held"])
+                self.assertIn(f"- {code(1)} [row 101] | Price is 0.", text_of(self.import_mail(first)))
+                self.quiet(then)
+
+    def test_a_line_held_right_before_an_outage_is_told_after_it(self):
+        """The poster goes on without the reader, so its next results know no rows."""
+        self.start()
+        self.run_twice(poster_row(1, Price="0"), poster_row(2))
+        self.assertEqual((self.status(1)[0], self.status(2)[0]), ("HELD", "CREATED"))
+        for _ in range(6):
+            self.later()
+            self.main("run")
+        self.assertEqual((self.result()["result"], self.result()["read_at"], self.result()["rows"]), ("attention", None, []))
+        message = self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])
+        self.assertEqual(str(message["Subject"]), "[ Item Import ] 1 New Item, 1 Held")
+        self.assertIn(f"- {code(1)} [row 100] | Price is 0.", text_of(message))
+
+    def test_a_code_on_two_rows_is_two_lines(self):
+        self.start()
+        self.run_twice(poster_row(1), poster_row(1))
+        text = text_of(self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0]))
+        self.assertEqual(text.count(code(1)), 2)
+        self.assertEqual(["row 100" in text, "row 101" in text], [True, True])
+
+    def test_more_than_300_newly_held_lines_are_counted(self):
+        self.tell("held", *range(1, 321))
+        sent = mails(self.play(at(self.now), self.file(*(line(n) for n in range(1, 321))), RUN)[0])
+        self.assertEqual([str(message["Subject"]) for message in sent], [f"[ Item Import ] 320 Lines Held ({n} of 6)" for n in range(1, 7)])
+        self.assertEqual(["And 20 more held, not listed here." in text_of(message) for message in sent], [False] * 5 + [True])
 
     def test_an_item_that_left_the_rows_is_told_from_its_event(self):
         self.tell("created", 1, fields=[{"field": "Price", "sheet": "20", "autocount": "20", "before": None}])
@@ -176,9 +215,17 @@ class AfterAnImport(MailCase):
         self.assertIn("ItemType shows an error in the sheet. And 3 more.", text)
         # A long list of older held lines is counted, not listed at every import.
         self.tell("created", 999)
-        shot = self.play(at(self.now), self.file(*(line(n) for n in range(2, 90))), RUN)[0]
+        shot = self.play(at(self.now), self.file(line(1, "READY", ""), *(line(n) for n in range(2, 90))), RUN)[0]
         self.assertEqual(subjects(shot), ["[ Item Import ] 1 New Item, 88 Held"])
         self.assertIn("And 63 more held, not listed here.", text_of(mails(shot)[0]))
+
+    def test_older_held_lines_fill_only_the_room_of_the_last_part(self):
+        self.tell("created", *range(1, 41))
+        made = [line(n, "CREATED", "") for n in range(1, 41)]
+        (message,) = mails(self.play(at(self.now), self.file(*made, *(line(n) for n in range(100, 130))), RUN)[0])
+        self.assertEqual(str(message["Subject"]), "[ Item Import ] 40 New Items, 30 Held")
+        self.assertEqual(len(set(re.findall(r"20000000\d{5}", html_of(message)))), 50)
+        self.assertIn("And 20 more held, not listed here.", text_of(message))
 
     def test_the_biggest_emails_keep_their_tables_and_list_every_item(self):
         wide = {"item_code": "W" * 26, "description": "W&" * 50}
@@ -219,6 +266,33 @@ class OnceEach(MailCase):
         self.assertIn(code(1), text_of(self.import_mail(retried)))
         self.assertIn(code(2), text_of(self.import_mail(then)))
 
+    def test_parts_keep_their_lines_when_the_sheet_changes_before_the_second_try(self):
+        """The first part went, the second did not, and meanwhile lines of the first part were put right."""
+        for new, corrected in ((20, 5), (20, 30), (0, 50)):  # the last: nothing at all is left of the first part
+            with self.subTest(new=new, corrected=corrected):
+                self.events_, self.no = [], 0
+                items, lines = range(1, new + 1), range(100, 170)
+                if new:
+                    self.tell("created", *items)
+                self.tell("held", *lines)
+                made = [line(n, "CREATED", "") for n in items]
+                first = self.file(*made, *(line(n) for n in lines))
+                second = self.file(*made, *(line(n, "READY", "") if n < 100 + corrected else line(n) for n in lines))
+                shots = self.play(at(self.now), first, ["mail", {"faults": ["", "ECONNREFUSED"], "tries": 0}], RUN, second, ["mail", {"faults": [""], "tries": 0}], RUN, RUN)
+                self.assertEqual([len(subjects(shot)) for shot in shots], [1, 1, 0])  # the first part, then the second
+                told = [found for shot in shots for message in mails(shot, "Send Item Email") for found in set(re.findall(r"20000000\d{5}", html_of(message)))]
+                self.assertEqual(sorted(told), [code(n) for n in (*items, *lines)])
+
+    def test_a_line_held_while_an_email_is_tried_again_is_told_once(self):
+        self.tell("created", 1)
+        first = self.file(line(1, "CREATED", ""))
+        self.later()
+        self.tell("held", 2)
+        second = self.file(line(1, "CREATED", ""), line(2), line(3))
+        shots = self.play(at(self.now), first, ["mail", {"faults": ["503"]}], RUN, second, ["mail", {"faults": [""]}], RUN, RUN, RUN)
+        self.assertEqual([subjects(shot) for shot in shots[1:]], [["[ Item Import ] 1 New Item, 1 Held"], ["[ Item Import ] 1 Line Held"], []])
+        self.assertEqual([code(2) in text_of(self.import_mail(shot)) for shot in shots[1:3]], [False, True])
+
     def test_an_email_that_went_but_was_not_remembered_goes_once(self):
         first, second = self.events_of_two_runs()
         # The table breaks right after the numbers were saved; the email goes, and the note that it went is lost.
@@ -238,6 +312,13 @@ class OnceEach(MailCase):
                     self.assertEqual(mails(down, "Send Item Email"), [])
                     self.assertEqual(subjects(down), ["[ Item Import ] Email Not Sent"])
                     self.import_mail(up)
+
+    def test_two_rows_of_the_state_stop_it(self):
+        first, _second = self.events_of_two_runs()
+        row = {"name": "item_import", "series": self.series, "emailed_no": 0, "sending_no": 0, "alerted_no": 0, "told_file": ""}
+        shot = self.play(at(self.now), first, ["set", {"state": [{"id": 1, **row}, {"id": 2, **row}]}], RUN)[0]
+        self.assertEqual((shot["stopped_at"], subjects(shot)), ("End Run As Failed", ["[ Item Import ] Email Not Sent"]))
+        self.assertIn("II_STATE_READ", text_of(mails(shot)[0]))
 
     def test_a_new_series_starts_again(self):
         self.tell("created", 1, 2, 3)
@@ -316,7 +397,17 @@ class ProblemsForOperations(MailCase):
                 with self.subTest(step, **fault):
                     shot = self.play(at(self.now), self.file(), ["set", {"faults": [{"step": step, **fault}]}], RUN)[0]
                     self.assertEqual((shot["stopped_at"], subjects(shot)), ("End Run As Failed", ["[ Item Import ] Email Not Sent"]))
+                    self.assertIn("II_RESULTS_FIND." if step == "Find Results File" else "II_RESULTS_DOWNLOAD.", text_of(mails(shot)[0]))
                     self.assertNotIn("secret detail", text_of(mails(shot)[0]))
+
+
+    def test_a_busy_google_is_asked_again(self):
+        self.tell("created", 1)
+        for step in ("Find Results File", "Download Results File"):
+            for status in (429, 503):
+                with self.subTest(step, status=status):
+                    shot = self.play(at(self.now), self.file(), ["set", {"faults": [{"step": step, "status": status, "times": 2}]}], RUN)[0]
+                    self.assertEqual(subjects(shot), ["[ Item Import ] 1 New Item"])
 
 
 class WhoGetsIt(MailCase):
@@ -336,6 +427,27 @@ class WhoGetsIt(MailCase):
         message = self.one([NAMES, ["ITEM_IMPORT", "buyer@example.com"], ["ITEM_IMPORT", "someone@example.org"], ["ITEM_IMPORT", "a@example.com, b@example.org"]])
         self.assertEqual(str(message["To"]), "buyer@example.com")
         self.assertIn("2 addresses on the list cannot be used and got nothing.", text_of(message))
+
+    def test_more_than_20_addresses(self):
+        message = self.one([NAMES, *(["ITEM_IMPORT", f"person{n}@example.com"] for n in range(1, 26)), ["ITEM_IMPORT", "someone@example.org"]])
+        self.assertEqual(str(message["To"]).replace("\n", "").split(", "), [f"person{n}@example.com" for n in range(1, 21)])
+        self.assertIn("1 address on the list cannot be used and got nothing. At most 20 addresses get this: the last 5 addresses on the list got nothing.", text_of(message))
+
+    def test_a_busy_google_is_asked_again_for_the_list(self):
+        people = [NAMES, ["ITEM_IMPORT", "buyer@example.com"]]
+        self.tell("created", 1)
+        for faults, to in (([429, 503], "buyer@example.com"), ([503, 503, 503], OWNER)):
+            with self.subTest(faults):
+                shot = self.play(at(self.now), self.file(), ["mail", {"recipients": people, "listFaults": faults}], RUN, recipient_sheet=LIST_ID)[0]
+                self.assertEqual((str(self.import_mail(shot)["To"]), shot["list_reads"]), (to, 3))
+
+    def test_a_setting_that_is_no_sheet_id_is_said_in_the_small_print(self):
+        for value in ("https://docs.google.com/spreadsheets/d/" + LIST_ID + "/edit", " " + LIST_ID, " ", "made up"):
+            with self.subTest(value):
+                message = self.one([NAMES, ["ITEM_IMPORT", "buyer@example.com"]], recipient_sheet=value)
+                self.assertEqual((str(message["To"]), self.reads), (OWNER, 0))
+                for part in (text_of(message), html_of(message)):
+                    self.assertIn("The setting recipient_sheet is no sheet ID: only the owner gets this.", part)
 
     def test_the_owner_when_the_list_is_no_use(self):
         cases = {"refused": (403, "could not be read"), "lost": ("lost", "could not be read"), "empty": ([], "no clear headings"), "no address": ([NAMES], "no address for this email"),

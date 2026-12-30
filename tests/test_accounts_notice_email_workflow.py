@@ -437,7 +437,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         # Validate Notice Request (fixed by kind) and never from the report.
         render = self.nodes[RENDER]["parameters"]["jsCode"]
         self.assertIn("xbBuildMime({ to, cc: req.cc, replyTo: req.reply_to, subject: mail.subject,", render)
-        self.assertIn("const to = (list && list.to) || req.to;", render)
+        self.assertIn("const to = list.to || req.to;", render)
         self.assertNotIn("report.to", render)
 
     def test_every_accepted_outcome_is_logged_and_a_log_failure_never_blocks(self):
@@ -953,6 +953,9 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                        settings(test_mode=False, recipient_sheet="not an id")):
             (out,) = self.validate(request(kind="ITEM_IMPORT"), config=listed)
             self.assertEqual((out["valid"], out["to"], out["recipient_sheet"]), (True, ROLE_ADDRESS["OWNER"], ""))
+            self.assertEqual(bool(out["recipient_note"]), listed.get("recipient_sheet") == "not an id")
+            (out,) = self.validate(request(kind="RESTOCK_WEEKLY"), config=listed)
+            self.assertFalse(out["recipient_note"], "a kind without a list says nothing about it")
         listed = "made-up-recipient-list-0001"
         for kind, mode, expected in (("ITEM_IMPORT", False, listed), ("ITEM_IMPORT", True, ""), ("RESTOCK_WEEKLY", False, "")):
             (out,) = self.validate(request(kind=kind), config=settings(test_mode=mode, recipient_sheet=listed))
