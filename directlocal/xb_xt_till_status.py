@@ -1357,7 +1357,7 @@ class Traveller:
     member_no: str | None
     member_type: str | None
     member_days: MemberDays
-    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared, code_phone_conflict
+    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared, code_phone_conflict, pair_taken_apart
 
     def __repr__(self) -> str:
         return "Traveller()"
@@ -2410,7 +2410,7 @@ class XtEngine:
             added = self.ledger.active_added_uses()
             snapshot = self._read_book(numbers, min((c.created_day for c in usable), default=today), today,
                                        sorted({row["doc_key"] for row in added}))
-            people = self._people(usable, travellers, snapshot["members"], today, summary)
+            people = self._people(usable, travellers, links, snapshot["members"], today, summary)
             receipts = group_receipts(_with_added_rows(snapshot), snapshot["remarks"])
             missing = sum(1 for receipt in receipts if receipt["day"] is None)
             if missing:
@@ -2553,7 +2553,7 @@ class XtEngine:
             if any(row["doc_key"] == doc_key for row in added):
                 # Active for another code, even one this run does not read (deleted, or out of the lookback).
                 raise dl.DirectLocalError("receipt_already_counted")
-            people = self._people(usable, matches, snapshot["members"], today, summary)
+            people = self._people(usable, matches, links, snapshot["members"], today, summary)
             chosen = [r for r in named_rows if r.get("DocKey") == doc_key]
             receipts = group_receipts(_with_added_rows(snapshot, chosen), snapshot["remarks"])
             counted: dict[Any, str] = {}
@@ -2738,8 +2738,12 @@ class XtEngine:
                     summary.count("match_source:" + source)
         return matches, sorted(numbers)
 
-    def _people(self, codes: list[XtCode], matches: Mapping[str, tuple[str, Any]], members: list[Mapping[str, Any]], today: date,
-                summary: RunSummary) -> dict[str, Traveller]:
+    def _people(self, codes: list[XtCode], matches: Mapping[str, tuple[str, Any]], links: tags.LinkSet, members: list[Mapping[str, Any]],
+                today: date, summary: RunSummary) -> dict[str, Traveller]:
+        """Each code's traveller. A phone never finds the member that a person
+        took this customer apart from (``links.apart``, #268 row 162): that is
+        ``pair_taken_apart``, not ``no_till_record``, so no record is made."""
+
         book = {}
         for row in members:
             if row.get("MemberNo") is not None:
@@ -2748,10 +2752,14 @@ class XtEngine:
         for code in codes:
             kind, value = matches[code.gid]
             found: list[tuple[str, str]] = []
+            apart = False
             if kind == "link":
                 found = [book[k] for k in (sync.member_no_key(value),) if k in book]
             elif kind in PHONE_MATCHES:
-                found = [book[sync.member_no_key(f)] for f in value if sync.member_no_key(f) in book]
+                keys = [sync.member_no_key(f) for f in value]
+                theirs = [key for key in keys if (code.customer_gid, key) not in links.apart]
+                apart = theirs != keys
+                found = [book[key] for key in theirs if key in book]
             if kind == "link_conflict":
                 self._alert_once(summary, "link_conflict", code.gid, code.name)
                 status = "link_conflict"
@@ -2764,6 +2772,10 @@ class XtEngine:
             elif len(found) > 1:
                 self._alert_once(summary, "memberno_conflict", code.gid, code.name)
                 status = "memberno_conflict"
+            elif not found and apart:
+                # Count and ref only, as above: staff took the pair apart, so they know.
+                status = "pair_taken_apart"
+                summary.ref(status, code.name)
             elif not found:
                 status = "no_till_record"
             else:

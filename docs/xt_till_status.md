@@ -148,6 +148,13 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | A live code, the traveller has no AutoCount record (matched by phone) | A new record by the member sign-up sync's create rules (name, `MobilePhone` = the phone member number, email, `RegisterDate` today, no expiry, active), type `TREKKERS`, only if neither phone form exists; needs `create_enabled` | Period opened, origin `created` |
 | After a staff change or an `undo` | Never moved on again for that trip | |
 
+**A member that staff took this customer apart from (#268 row 162)** is not found again by the mobile number, neither the Shopify one nor the one on the code. It counts as taken apart when the pair was unlinked in the member core, undone in the sync or called NOT SAME, and nobody linked it again (`links_that_count`, the one rule of all member tools).
+
+- The run shows `till_status:pair_taken_apart` with a ref naming the code; no email. No receipt of that member counts, and the member's type is not changed. No new record is made, because the number is taken.
+- An open trip period ends at the next AutoCount run, as when the last code ends: the record goes back to `GUEST` and the tag comes off.
+- Another record with the same mobile (the other form of a Singapore number) is still found, and so is the member by everybody else.
+- What to do: link the customer to the right record by hand (`link-pair`), or have staff correct the wrong mobile. Until then only online uses count for that code; a receipt can be added with `add-use`.
+
 - **Only `MemberType` is assigned** by an on or off move. Every other column must read back unchanged (a salted digest), else the move is `HELD`: AutoCount changes stop until the owner checks the record and `release-held` proves the finding with one read.
 - **Each AutoCount write** is one PowerShell child (`scripts/ac2_xt_till_status_bridge.ps1`, profile `xt_status_p1`, admitted on the live book by the book guard only for `xt-member` and `xt-save`), with a fence id, payload digest, a deadline watchdog and a claim file made just before the save. `MEMBER` is refused as a source or target in Python, in the child and by the ledger's `CHECK`s. A child with no clear answer is `UNCERTAIN`: the run stops and `resolve` (or the next run) settles it by reading the record after the deadline, never by saving again.
 - **The tag:** `tagsAdd` / `tagsRemove` with exactly the configured tag, on a customer with an open trip period and a live code; removed only where the tool has a trip record for that customer (else `tag_not_ours`). Needs `tag_write_enabled` and the app's `write_customers` scope (`tag_scope_missing` otherwise). An unclear tag write is settled by the next run's read.
