@@ -282,7 +282,8 @@
   }
   function show(m, x, y) {
     var doc = m.ownerDocument, room = doc.documentElement.clientWidth;
-    if (!tip) { tip = doc.createElement("div"); tip.className = "xbc-tip"; tip.setAttribute("aria-hidden", "true"); doc.body.appendChild(tip); }
+    if (!tip) { tip = doc.createElement("div"); tip.className = "xbc-tip"; tip.setAttribute("aria-hidden", "true"); }
+    (m.closest("dialog") || doc.body).appendChild(tip);          // over a pop-up only what stands in it can be seen
     tip.innerHTML = m.querySelector(".xbc-said").innerHTML; tip.hidden = false;
     tip.style.left = tip.style.top = "0";
     var r = tip.getBoundingClientRect(), left = Math.max(6, Math.min(x - r.width / 2, room - r.width - 6));

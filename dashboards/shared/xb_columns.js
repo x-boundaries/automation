@@ -48,11 +48,14 @@
     function show(th) {
       var m = th.getAttribute("data-mean");
       if (!m) return;
-      if (!tip) { tip = document.createElement("div"); tip.id = "colTip"; tip.className = "coltip"; tip.setAttribute("role", "tooltip"); document.body.appendChild(tip); }
+      if (!tip) { tip = document.createElement("div"); tip.id = "colTip"; tip.className = "coltip"; tip.setAttribute("role", "tooltip"); }
+      // Over a pop-up only what stands in it can be seen, so there the hint stands in it, at the same place of the window.
+      var over = th.closest("dialog"), sx = over ? 0 : window.scrollX, sy = over ? 0 : window.scrollY;
+      (over || document.body).appendChild(tip); tip.style.position = over ? "fixed" : "";
       tip.textContent = m; tip.hidden = false; tipFor = th;
       var r = th.getBoundingClientRect(), w = tip.offsetWidth, W = document.documentElement.clientWidth;
-      tip.style.left = Math.max(8, Math.min(W - w - 8, th.classList.contains("n") ? r.right - w : r.left)) + window.scrollX + "px";
-      tip.style.top = r.top - tip.offsetHeight - 6 < 0 ? r.bottom + 6 + window.scrollY + "px" : r.top - tip.offsetHeight - 6 + window.scrollY + "px";
+      tip.style.left = Math.max(8, Math.min(W - w - 8, th.classList.contains("n") ? r.right - w : r.left)) + sx + "px";
+      tip.style.top = (r.top - tip.offsetHeight - 6 < 0 ? r.bottom + 6 : r.top - tip.offsetHeight - 6) + sy + "px";
     }
     function hide() { if (tip) tip.hidden = true; tipFor = null; }
     function listen(view) {
