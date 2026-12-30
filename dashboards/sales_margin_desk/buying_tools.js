@@ -437,6 +437,21 @@
   //        minDays, fewSales, lostWithinDays, keep(row): only the rows for which it is true}
   // The answer is worked out once per load and set of options (#292 row 144): Home and Clear speed ask for the same one at
   // every draw. It is kept with the stock state it came from, so a new load never meets an old answer.
+  /* The orders of the list, over all rows. slowest: what is in stock now, the slowest first and of equal ones the one with the most
+   * stock; what is gone comes after it. missed: only what sold out fast and is still out, the most units first. */
+  function bySpeed(a, b) { return a.speed !== b.speed ? b.speed - a.speed : byUnits(a, b); }
+  function byUnits(a, b) { return b.units - a.units || (b.speed || 0) - (a.speed || 0) || byKey(a, b); }
+  function byKey(a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; }
+  var SPEED_SORTS = {
+    speed: bySpeed, units: byUnits,
+    slowest: function (a, b) { return (b.qtyNow > 0) - (a.qtyNow > 0) || a.speed - b.speed || b.qtyNow - a.qtyNow || byKey(a, b); },
+    missed: function (a, b) { return b.lostUnits - a.lostUnits || bySpeed(a, b); }
+  };
+  // One product is what Top sellers says it is (XBTopSellers.products).
+  function productGroup(index, code, a) {
+    var of = TS.products(index).of(code);
+    return { key: of.key, label: { brand: a ? a.brand || NO_BRAND : NOT_IN_INDEX, style: "", styleName: of.alone ? "" : of.name, item: of.alone ? code : "" } };
+  }
   var speedKept = typeof WeakMap === "function" ? new WeakMap() : null;
   function salesClearSpeed(model, index, state, purchasing, opts) {
     opts = opts || {};
@@ -453,7 +468,9 @@
   function clearSpeed(model, index, state, purchasing, opts) {
     ruleReady(state);
     var level = opts.level || "style";
-    if (["style", "colour", "size", "item"].indexOf(level) < 0) throw fail("level", level);
+    if (["product", "style", "colour", "size", "item"].indexOf(level) < 0) throw fail("level", level);
+    var sort = opts.sort || "speed";
+    if (Object.keys(SPEED_SORTS).indexOf(sort) < 0) throw fail("sort", sort);
     var minDays = opts.minDays === undefined ? DEFAULTS.minDays : opts.minDays;
     var fewSales = opts.fewSales === undefined ? DEFAULTS.fewSales : opts.fewSales;
     var lostWithin = opts.lostWithinDays === undefined ? DEFAULTS.lostWithinDays : opts.lostWithinDays;
@@ -491,7 +508,7 @@
 
     var groups = {};
     Object.keys(codes).sort().forEach(function (k) {
-      var code = codes[k], a = attrsOf(index, code), g = groupOf(level, code, a);
+      var code = codes[k], a = attrsOf(index, code), g = level === "product" ? productGroup(index, code, a) : groupOf(level, code, a);
       var G = groups[g.key] = groups[g.key] || {
         key: g.key, label: g.label, items: 0, units: 0, returned: 0, giveaway: 0, life: 0, opening: 0, received: 0,
         qtyNow: 0, onOrder: purchasing ? 0 : null, days: null, byDay: {}, flags: {}
@@ -573,20 +590,15 @@
     });
 
     if (opts.keep) rows = rows.filter(opts.keep);   // ranks, counts and totals are then of these rows only
-    var sort = opts.sort || "speed";
-    if (sort !== "speed" && sort !== "units") throw fail("sort", sort);
-    var cmp = function (a, b) {
-      if (sort === "speed" && a.speed !== b.speed) return b.speed - a.speed;
-      if (a.units !== b.units) return b.units - a.units;
-      if (sort === "units" && a.speed !== b.speed) return (b.speed || 0) - (a.speed || 0);
-      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
-    };
-    var ranked = rows.filter(function (r) { return r.ranked; }).sort(cmp);
+    if (sort === "missed") rows = rows.filter(function (r) { return r.lostDemand; });
+    var ranked = rows.filter(function (r) { return r.ranked; }).sort(SPEED_SORTS[sort]);
     ranked.forEach(function (r, i) { r.rank = i + 1; });
     var unranked = rows.filter(function (r) { return !r.ranked; }).sort(function (a, b) {
       return a.units !== b.units ? b.units - a.units : a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     });
-    var all = ranked.concat(unranked), tot = { items: 0, units: 0, returned: 0, giveaway: 0, sold: 0, base: 0, qtyNow: 0, onOrder: purchasing ? 0 : null };
+    var all = ranked.concat(unranked);
+    if (sort === "missed") all.sort(SPEED_SORTS.missed);   // also those with no day in stock in the picked dates, which have no rank
+    var tot = { items: 0, units: 0, returned: 0, giveaway: 0, sold: 0, base: 0, qtyNow: 0, onOrder: purchasing ? 0 : null };
     all.forEach(function (r) {
       tot.items += r.items; tot.units += r.units; tot.returned += r.returned; tot.giveaway += r.giveaway;
       tot.sold += r.sellThrough.sold; tot.base += r.sellThrough.base; tot.qtyNow += r.qtyNow;

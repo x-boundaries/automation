@@ -38,10 +38,10 @@
   var NONE = "none", MAX = 10000000 * 100, FIRST_YEAR = 2026, LAST_YEAR = 2099, AGAIN_MS = 8000, SHORT = 20;
   var LOOKS_FIRST = " What you typed is still here. Select Check and save again in a minute: the page then looks first whether it is in the Sheet.";
 
-  // Where the sales beside a target come from. The emails' sentences stand only here: the page and Ask Claude both show them. One for
-  // each source: when the emails read SiteGiant, EMAILS changes and EMAILS_SHOPIFY stays, until they also read the check against Shopify.
-  var EMAILS = "The sales emails count Shopee and Lazada from AutoCount for now, so their share of a target can differ.";
-  var EMAILS_SHOPIFY = "The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ too.";
+  // Where the sales beside a target come from. The emails' sentences stand only here: the page and Ask Claude both show them.
+  // EMAILS_SHOPIFY goes when the emails also read the check against Shopify.
+  var EMAILS = "The sales emails count Shopee and Lazada from SiteGiant too.";
+  var EMAILS_SHOPIFY = "The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ.";
   var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS + " " + EMAILS_SHOPIFY;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }

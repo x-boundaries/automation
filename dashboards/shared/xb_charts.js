@@ -9,11 +9,17 @@
  *     part: true while it still runs (striped),
  *     open: true or false when a press opens something; without it the bar cannot be pressed
  *     rows:    state: { level: "ok" | "warn" | "crit", text }, value, sub, total: true (the line that adds up),
- *              marks: [{ at, look }], look "pace" for the dotted one
+ *              marks: [{ at, look }], look "pace" for the dotted one,
+ *              from: for steps, where its one seg begins instead of at zero: a slice taken off what is left
  *     columns: figure (over the bar, where there is room), under: the year the bar belongs to, for every bar: it is written
  *              once, under the first name of that year that is shown, so a year never stands under a name of another one,
  *              cut: true for a line before this bar, where the figures come from another book }
  *   c is a name out of COLOURS. A bar starts at zero; a loss goes to the left, or down. A small amount keeps 3px, a zero has no bar.
+ * dots({ id, label, items, xName, yName, xAxis, yAxis, line: { y, text } })   a dot for each item: x across, y up. x is over zero and
+ *                                           its scale goes in steps of ten times, so small and large ones both have room; line: a
+ *                                           dashed line over the whole width.
+ *   An item: { key, name, tip, open, x, y, c, loss: true (red, and value says so), value: its figure, written after its name }, or none: "No cost" instead of y: a dashed
+ *     ring under the scale. A name stands where it is free, in a narrow, a middle and a wide drawing; one without room stands under the chart.
  * legend([{ text, c, look }])               look: "part", "none", "line" or "pace"; without it a full box.
  * viewSwitch(id), view(id)                  the Chart / Table buttons, and which one is on. The choice stays on this device.
  * away(id)                                  the class for the .scroll box of the exact table, "" while the table shows. Behind the chart the
@@ -32,7 +38,7 @@
   else root.XBCharts = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old"];     // the names in xb_charts.css
+  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old", "one"];     // the names in xb_charts.css
   var KEEP = "xb-charts-view-v1", APART = 0.16, EVERY = [1, 2, 4, 12], STEPS = [1, 2, 2.5, 5, 10];
   var MARK = "[data-xbc-key]", CHART = "[data-xbc]", views = null, tip = null, held = null;
 
@@ -54,12 +60,12 @@
   }
 
   // What is drawn above and under zero, of an item's parts.
-  function ends(item) { var e = { up: 0, down: 0 }; if (!item.none) item.segs.forEach(function (s) { if (number(s.v) > 0) e.up += s.v; else e.down += s.v; }); return e; }
+  function ends(item) { var e = { up: 0, down: 0 }, to; if (item.from !== undefined && !item.none) { to = number(item.from) + number(item.segs[0].v); return { up: Math.max(item.from, to, 0), down: Math.min(item.from, to, 0) }; } if (!item.none) item.segs.forEach(function (s) { if (number(s.v) > 0) e.up += s.v; else e.down += s.v; }); return e; }
   // A mark: a button when a press opens something, else a picture with a name. What the tip says stands in it, hidden.
-  function mark(chart, item, first, cls, inner) {
+  function mark(chart, item, first, cls, inner, style) {
     var press = item.open !== undefined, tag = press ? "button" : "div", how = item.state ? item.state.text : item.none;
     var said = [item.name].concat(how && item.tip.indexOf(how) < 0 ? how : [], item.tip).join(". ");
-    return "<" + tag + (press ? ' type="button" aria-expanded="' + !!item.open + '"' : ' role="img"') + ' class="xbc-m ' + cls + '" data-xbc-key="' + esc(chart.id + "|" + item.key) + '" tabindex="' + (first ? 0 : -1) + '" aria-label="' + esc(said) + '">' +
+    return "<" + tag + (press ? ' type="button" aria-expanded="' + !!item.open + '"' : ' role="img"') + ' class="xbc-m ' + cls + '" data-xbc-key="' + esc(chart.id + "|" + item.key) + '" tabindex="' + (first ? 0 : -1) + '"' + (style ? ' style="' + style + '"' : "") + ' aria-label="' + esc(said) + '">' +
       inner + '<span class="xbc-said" hidden>' + item.tip.map(function (t, i) { return i ? "<span>" + esc(t) + "</span>" : "<b>" + esc(t) + "</b>"; }).join("") + "</span></" + tag + ">";
   }
   function group(chart, cls, html) { return '<div class="' + cls + '" role="group" aria-label="' + esc(chart.label) + '" data-xbc="' + esc(chart.id) + '">' + html + "</div>"; }
@@ -75,11 +81,12 @@
       return segs.length ? '<span class="xbc-side ' + (up ? "up" : "down") + '" style="' + (up ? "left:" + at(0) : "right:" + pct(1 - (0 - low) / (high - low))) + ";width:" + wide(sum) + '">' +
         segs.map(function (s) { return '<i class="xbc-bar' + (it.part ? " part" : "") + '" style="flex-grow:' + Math.abs(s.v / sum) + ";" + colour(s.c) + '"></i>'; }).join("") + "</span>" : "";
     };
+    var slice = function (it) { var v = it.segs[0].v; return v ? '<i class="xbc-bar xbc-slice" style="left:' + at(Math.min(it.from, it.from + v)) + ";width:" + wide(v) + ";" + colour(it.segs[0].c) + '"></i>' : ""; };
     var labels = (chart.axis || []).filter(function (a) { var x = (a.at - low) / (high - low); return !taken.some(function (t) { return Math.abs(t - x) < APART; }) && taken.push(x); });
     return '<div class="xbc">' + (labels.length ? '<div class="xbc-axis" aria-hidden="true"><span>' + labels.map(function (a) { return '<i style="left:' + at(a.at) + '"' + (a.at === low ? ' class="first"' : "") + ">" + esc(a.text) + "</i>"; }).join("") + "</span></div>" : "") +
       group(chart, "xbc-rows", chart.items.map(function (it, i) {
         return mark(chart, it, !i, "xbc-row" + (it.total ? " total" : ""), '<span class="xbc-name">' + esc(it.name) + (it.state ? '<small><span class="pill ' + esc(it.state.level) + '">' + esc(it.state.text) + "</span></small>" : "") + "</span>" +
-          '<span class="xbc-track"><i class="xbc-zero" style="left:' + at(0) + '"></i>' + (it.none ? '<i class="xbc-none" style="left:' + at(0) + '">' + esc(it.none) + "</i>" : side(it, true) + side(it, false)) +
+          '<span class="xbc-track"><i class="xbc-zero" style="left:' + at(0) + '"></i>' + (it.none ? '<i class="xbc-none" style="left:' + at(0) + '">' + esc(it.none) + "</i>" : it.from !== undefined ? slice(it) : side(it, true) + side(it, false)) +
           (it.marks || []).map(function (m) { return '<i class="xbc-mark' + (m.look === "pace" ? " pace" : "") + '" style="left:' + at(m.at) + '"></i>'; }).join("") + "</span>" +
           '<span class="xbc-val">' + esc(it.value) + (it.sub ? "<small>" + esc(it.sub) + "</small>" : "") + "</span>");
       }).join("")) + "</div>";
@@ -110,6 +117,60 @@
         return mark(chart, it, !i, "xbc-col", (it.cut ? '<i class="xbc-cut"></i>' : "") + '<span class="xbc-plot">' + (it.none ? '<i class="xbc-none" style="bottom:' + at(0) + '"></i>' : bars) +
           '<em class="xbc-cap' + (keeps(i) ? " keep" : "") + (i !== best && last - best < 10 ? " near" : "") + '" style="bottom:' + (it.none ? "calc(" + at(0) + " + 46px)" : at(all[i].up)) + '">' + esc(it.none || it.figure) + "</em></span>" + '<span class="xbc-short' + names(i) + '">' + esc(it.name) + "</span>" + (chart.items.some(function (x) { return x.under; }) ? '<span class="xbc-under' + years(i) + '">' + esc(it.under) + "</span>" : ""));
       }).join("")) + "</div>";
+  }
+
+  // ---- Dots. The heights are fixed, the widths are not: a name keeps its place in every width of its drawing (LOOKS), or it is not there.
+  var FIELD = { high: 300, lane: 44, left: 46, right: 16 }, LETTER = 7.2, LINE = 18, DOT = 9, LOOKS = [["narrow", [270, 300, 330, 370, 420, 470, 519]], ["middle", [520, 560, 610, 660, 720, 779]], ["wide", [780, 860, 950, 1050, 1160, 1280, 1400]]];
+  // The places of a name beside its dot: [class, left edge from the dot's middle, bottom edge from it], for a name w wide.
+  function spots(w) { return [["r", 13, -9], ["l", -13 - w, -9], ["a", -w / 2, 11], ["b", -w / 2, -11 - LINE], ["ar", -6, 11], ["al", 6 - w, 11], ["br", -6, -11 - LINE], ["bl", 6 - w, -11 - LINE]]; }
+  function touch(a, b) { return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]; }
+  /* place(marks, line, widths) -> { names: the place of each mark's name or "", line }. marks: [{ x: 0 to 1, up: px, text }]. The largest go first. */
+  function place(marks, line, widths) {
+    var boxes = widths.map(function (w) { var inner = w - FIELD.left - FIELD.right; return { w: inner, taken: marks.map(function (m) { return [m.x * inner - DOT, m.up - DOT, m.x * inner + DOT, m.up + DOT]; }) }; });
+    // The first option that is free in every width, or over.
+    var fit = function (options, over, more) {
+      for (var i = 0; i < options.length; i++) {
+        var got = boxes.map(options[i].box);
+        if (got.every(function (b, k) { return b[0] >= -2 && b[2] <= boxes[k].w + FIELD.right - 2 && b[1] >= -FIELD.lane && b[3] <= FIELD.high + LINE && !boxes[k].taken.concat(more || []).some(function (t) { return touch(b, t); }); })) {
+          got.forEach(function (b, k) { boxes[k].taken.push(b); });
+          return options[i].key;
+        }
+      }
+      return over;
+    };
+    // A name keeps off the dashed line if it can, else it stands over it: the name has the page's colour behind it.
+    var names = marks.map(function () { return ""; }), off = line ? [[0, line.up - 1, 9999, line.up + 1]] : [];
+    marks.map(function (m, i) { return i; }).sort(function (a, b) { return marks[b].x - marks[a].x; }).forEach(function (i) {
+      var m = marks[i];
+      var free = spots(m.text.length * LETTER).map(function (p) { return { key: p[0], box: function (b) { var x = m.x * b.w + p[1], y = m.up + p[2]; return [x, y, x + m.text.length * LETTER, y + LINE]; } }; });
+      names[i] = fit(free, "", off) || fit(free, "");
+    });
+    // The line's own name comes last: the words over the chart say what it is as well.
+    var at = "";
+    if (line) {
+      var w = line.text.length * LETTER;
+      at = fit([["ra", 1, 3], ["rb", 1, -3 - LINE], ["la", 0, 3], ["lb", 0, -3 - LINE]].map(function (p) { return { key: p[0], box: function (b) { var x = p[1] ? b.w - w : 0; return [x, line.up + p[2], x + w, line.up + p[2] + LINE]; } }; }), "");
+    }
+    return { names: names, line: at };
+  }
+  function dots(chart) {
+    var ten = function (v) { if (!(number(v) > 0)) throw new Error("a dot needs an amount over zero"); return Math.log10(v); }, xs = chart.items.map(function (it) { return ten(it.x); }), first = Math.floor(Math.min.apply(null, xs) + 1e-9), last = Math.max(first + 1, Math.ceil(Math.max.apply(null, xs) - 1e-9));
+    var known = chart.items.filter(function (it) { return !it.none; }).map(function (it) { return number(it.y); }).concat(chart.line ? number(chart.line.y) : []), steps = known.length ? ticks(Math.min.apply(null, known.concat(0)), Math.max.apply(null, known.concat(0))) : [0], low = steps[0], span = steps[steps.length - 1] - low || 1;
+    var up = function (v) { return (v - low) / span * FIELD.high; }, across = function (v) { return (v - first) / (last - first); }, lane = chart.items.some(function (it) { return it.none; }), px = function (v) { return +v.toFixed(1) + "px"; };
+    var marks = chart.items.map(function (it, i) { return { x: across(xs[i]), up: it.none ? -FIELD.lane / 2 : up(it.y), text: it.name + " " + (it.none || it.value) }; }), line = chart.line ? { up: up(chart.line.y), text: chart.line.text } : null;
+    var looks = LOOKS.map(function (l) { return { cls: l[0], at: place(marks, line, l[1]) }; }), xTicks = [];
+    for (var k = first; k <= last; k++) xTicks.push(k);
+    return '<div class="xbc xbc-dots"><p class="xbc-axisname">' + esc(chart.yName) + '</p><div class="xbc-field' + (lane ? " lane" : "") + '" style="--high:' + FIELD.high + "px;--lane:" + (lane ? FIELD.lane : 0) + "px;--left:" + FIELD.left + "px;--right:" + FIELD.right + 'px"><div class="xbc-back" aria-hidden="true">' +
+      steps.map(function (v) { return '<i class="xbc-level' + (v ? "" : " base") + '" style="bottom:' + px(up(v)) + '"><span>' + esc(chart.yAxis(v)) + "</span></i>"; }).join("") + (lane ? '<i class="xbc-level bare" style="bottom:' + px(-FIELD.lane / 2) + '"><span>None</span></i>' : "") +
+      xTicks.map(function (v, i) { return '<i class="xbc-x' + (i ? i === xTicks.length - 1 ? " last" : "" : " first") + '" style="left:' + pct(across(v)) + '">' + esc(chart.xAxis(Math.pow(10, v))) + "</i>"; }).join("") +
+      (line ? '<i class="xbc-line" style="bottom:' + px(line.up) + '"></i>' + looks.map(function (l) { return l.at.line ? '<span class="xbc-linename ' + l.cls + " " + l.at.line + '" style="bottom:' + px(line.up) + '">' + esc(line.text) + "</span>" : ""; }).join("") : "") + "</div>" +
+      group(chart, "xbc-spots", chart.items.map(function (it, i) {
+        return mark(chart, it, !i, "xbc-dot", '<i class="xbc-point' + (it.none ? " none" : it.loss ? " loss" : "") + '"' + (it.none ? "" : ' style="' + colour(it.c) + '"') + "></i>" +
+          looks.map(function (l) { return l.at.names[i] ? '<span class="xbc-tag ' + l.cls + " " + l.at.names[i] + '">' + esc(marks[i].text) + "</span>" : ""; }).join(""), "left:" + pct(marks[i].x) + ";bottom:" + px(marks[i].up));
+      }).join("")) + '</div><p class="xbc-axisname end">' + esc(chart.xName) + "</p>" + looks.map(function (l) {
+        var out = marks.filter(function (m, i) { return !l.at.names[i]; }).map(function (m) { return m.text; }).concat(line && !l.at.line ? line.text : []);
+        return out.length ? '<p class="xbc-noroom ' + l.cls + '">No room for ' + (out.length === 1 ? "this name" : "these names") + ": " + esc(out.join(", ")) + ".</p>" : "";
+      }).join("") + "</div>";
   }
 
   function legend(items) {
@@ -199,5 +260,5 @@
     win.addEventListener("scroll", function () { if (held && held.isConnected) hold(held); else hide(); }, { passive: true, capture: true });
   }
 
-  return { COLOURS: COLOURS, rows: rows, columns: columns, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
+  return { COLOURS: COLOURS, rows: rows, columns: columns, dots: dots, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
 });

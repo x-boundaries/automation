@@ -166,6 +166,51 @@ class BuyingViews(unittest.TestCase):
         self.assertFalse(none["held"])
         self.assertIn("nothing to show for these dates", none["note"])
 
+    def many(self):
+        """120 made-up items in stock from the first day, each with other sales: more rows than the list shows."""
+        codes = ["ZZ-%03d" % n for n in range(120)]
+        return l3.small_raw(self.raw, [("2026-08-05", c, n + 1) for n, c in enumerate(codes)], [("2026-07-03", c, "ES1", 1000 - 3 * n, "OPEN") for n, c in enumerate(codes)])
+
+    def listed(self, h):
+        return [words(r) for r in re.findall(r"<tr>(.*?)</tr>", h.split("<tbody>")[1])], [int(x) for x in re.findall(r"ZZ-(\d+)", h.split("<tbody>")[1])]
+
+    def test_every_order_of_clear_speed_is_of_all_rows_and_not_of_the_hundred_on_screen(self):
+        s = {"level": "item"}
+        fast, slow, stock, back, name = self.run_(*(dict(fn="speed", s=dict(s, **x)) for x in ({}, {"sort": "slowest"}, {"col": "qtyNow", "dir": -1}, {"col": "qtyNow", "dir": 1}, {"col": "name", "dir": 1})), raw=self.many())
+        for h in (fast, slow, stock, back, name):
+            self.assertEqual(len(self.listed(h)[1]), 100)
+            self.assertIn("The first 100 of 120 rows are listed. The order and the totals cover all of them.", words(h))
+        self.assertEqual(self.listed(fast)[1][:3], [119, 118, 117])
+        for h in (slow, stock, name):
+            self.assertEqual(self.listed(h)[1][:3], [0, 1, 2], "rows that the fastest hundred do not have")
+        self.assertEqual(self.listed(back)[1][:2], [119, 118])
+        self.assertIn("Slowest first: what is in stock now, then what is gone.", slow)
+        self.assertRegex(stock, r'data-key="qtyNow"[^>]*aria-sort="descending"')
+        self.assertNotIn("Fastest first.", stock, "a pressed column is the order")
+
+    def test_what_has_no_figure_stays_last_in_both_directions(self):
+        raw = self.many()
+        raw["item_days"]["items"].append(["NO-STOCK-1", "", "", "", ""])
+        raw["item_days"]["rows"].append([4, 0, 120, 7, 0, 0, 0, 0, 0, 0, 0, 0])
+        for d in (1, -1):
+            r = self.run_(dict(fn="result", s={"level": "item", "col": "speed", "dir": d}), raw=raw)[0]["rows"]
+            self.assertEqual((r[-1]["key"], r[-1]["speed"]), ("NO-STOCK-1", None))
+            self.assertEqual([x["speed"] for x in r[:-1]], sorted((x["speed"] for x in r[:-1]), reverse=d < 0))
+
+    def test_what_missed_no_sales_has_no_figure_there_and_stays_last(self):
+        for d in (1, -1):
+            rows = self.run_(dict(fn="result", s={"level": "item", "col": "lostUnits", "dir": d}))[0]["rows"]
+            missed = [r["lostUnits"] for r in rows if r["lostDemand"]]
+            self.assertTrue(0 < len(missed) < len(rows))
+            self.assertEqual([r["lostDemand"] for r in rows], [True] * len(missed) + [False] * (len(rows) - len(missed)))
+            self.assertEqual(missed, sorted(missed, reverse=d < 0))
+
+    def test_missed_sales_only_and_nothing_missed_say_so(self):
+        some, none = self.run_(dict(fn="speed", s={"level": "item", "sort": "missed"}))[0], self.run_(dict(fn="speed", s={"level": "item", "sort": "missed"}), raw=self.many())[0]
+        rows = self.listed(some)[0]
+        self.assertTrue(rows and all("Missed sales" in r for r in rows))
+        self.assertIn("Nothing sold out fast and is still out.", words(none))
+
     def test_the_view_uses_the_picked_dates_and_the_tools_total(self):
         a, b = self.shift(self.held["from"], 5), self.shift(self.held["from"], 25)
         early = "d|%s|%s" % (self.shift(self.held["from"], -40), b)

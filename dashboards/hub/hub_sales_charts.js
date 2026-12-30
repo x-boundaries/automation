@@ -10,8 +10,8 @@
  *   together, nothing else. They have their own colour, column and total, and are never added to nor compared with the other months.
  *   A month without a figure says so with its reason, and every total says how many months it holds.
  * make(env) -> { html(id), mount(root), refresh(), period }. env: { HM, XC, esc, how(notes), money(cents), arrow(change), dates(text), hold(draw), storage(),
- *   data() -> { model, feed (parseMarginFeed), market (the feed's own shape), stores and storesModel (the store
- *   rows, and the model they agree with), old (parseAc1Money or null), oldState: "in" | "loading" |
+ *   data() -> { model, feed (parseMarginFeed), market (the feed's own shape), stores (the store tables of
+ *   hub_figures.js, which agree with the model), old (parseAc1Money or null), oldState: "in" | "loading" |
  *   "failed", oldNote }, channels(), platform(), month(), compare(), notes(id, months, channels), more() -> { button, cls } }.
  * Tests: tests/test_hub_sales_charts.py.
  */
@@ -101,6 +101,7 @@
       var none = function (why) { r.why = why; return r; };
       if (id === "stores") {
         var s = ((d.stores && d.stores.months) || []).filter(function (x) { return x.month === ym; })[0];
+        r.own = s && shown.map(function (x) { return (s.views[x.key] || {}).own; }).filter(Boolean).join(", ") || "";      // whose figure it is, when hub_figures.js says so
         return s && shown.every(function (x) { return s.views[x.key]; }) ? put(function (x) { return dollars(s.views[x.key].sales); }) : none("The store table does not have this month.");
       }
       if (id === "market") {
@@ -172,7 +173,7 @@
         var ns = tiles(v, r.month).tiles[0];
         if (ns.prior) return said(ns.prior.thenCents, ns.change, ns.prior.label);
       } else if (r.kind === "new" && v.id === "stores") {
-        var c = HM.storeCompare(v.d.storesModel, v.d.stores.views, r.month), s = c && c.rows.filter(function (x) { return x.name === v.pick; })[0];
+        var c = HM.storeCompare(v.d.model, v.d.stores.views, r.month), s = c && c.rows.filter(function (x) { return x.name === v.pick; })[0];
         if (s && s.then !== null) return said(s.then, s.change, c.before);
       } else {
         if (r.partial) return esc(r.kind === "old" ? "Only partly in the old book, so not compared" : "Still running, so not compared with a whole month");
@@ -211,7 +212,7 @@
     function partColumns(v) {
       var many = v.shown.length > 1, keys = many ? v.shown.map(function (x) { return x.key; }) : [], some = v.now.length > 0;
       return { head: keys.map(function (k, i) { return th(v.shown[i].name); }).join("") + th(v.id === "market" || v.id === "stores" ? "Sales" : "Net sales"),
-        cells: function (r) { var is = r.kind === "new"; return keys.map(function (k) { return td(is ? env.money(r.values[k]) : DASH); }).join("") + td(is ? env.money(r.total) : r.kind === "old" ? DASH : NONE); },
+        cells: function (r) { var is = r.kind === "new"; return keys.map(function (k) { return td(is ? env.money(r.values[k]) : DASH); }).join("") + td(is ? env.money(r.total) + (r.own ? '<div class="small muted"><span data-xsub="Whose figure">' + esc(r.own) + "</span></div>" : "") : r.kind === "old" ? DASH : NONE); },
         total: keys.map(function (k) { return td(some ? env.money(sum(v.now, function (r) { return r.values[k]; })) : DASH); }).join("") + td(some ? env.money(sum(v.now, function (r) { return r.total; })) : NONE),
         blank: keys.map(function () { return "<td></td>"; }).join("") + "<td></td>" };
     }
@@ -259,6 +260,7 @@
         if (r.kind === "none") return { none: "No figure", tip: ["No figure", v.name + ", " + r.label, r.why, NOT_ZERO] };
         var tip = [env.money(r.total), said(v, r)];
         if (r.kind === "old") return { tip: tip.concat("Never added to the months of all channels"), figure: XC.money(r.total), segs: [{ v: r.total, c: "old" }] };
+        if (r.own) tip.push(r.own);
         return { tip: tip.concat(v.shown.length > 1 ? v.shown.map(function (x) { return x.name + " " + env.money(r.values[x.key]); }) : []), figure: XC.money(r.total), segs: v.shown.map(function (x) { return { v: r.values[x.key], c: x.colour }; }) };
       });
     }
