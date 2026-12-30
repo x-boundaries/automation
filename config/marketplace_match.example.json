@@ -6,7 +6,8 @@
     "refund_line_code: the item code the plugin uses when it books a Shopee part refund as a line on the invoice. An order that has it is never listed for a credit note.",
     "bundle_code: the item code of Shopee's bundle discount, which the statement counts inside the sale price.",
     "affiliate_code and customer_shipping_code: the item codes of the affiliate fee and of the shipping a customer paid.",
-    "lump_fee_code and lump_fee_until: the one line that holds vouchers and LazCoins on Lazada invoices of early August 2026, and the last invoice date that has it."
+    "lump_fee_code and lump_fee_until: the one line that holds vouchers and LazCoins on Lazada invoices of early August 2026, and the last invoice date that has it.",
+    "own_files (optional, not in this example): one month that SiteGiant does not have, taken from Shopee's income file and Lazada's income report. See 'A month from the platforms' own files' in docs/marketplace_returns.md."
   ],
   "created_from": "2026-08-01",
   "gst_percent": 9,

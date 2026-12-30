@@ -106,7 +106,7 @@
       return a;
     }
     var months = list(b.months, "months").map(function (m) { return readMonth(m, above(m)); });
-    var missing = list(b.months_missing, "missing months").map(function (m) { above(m); need(text(m.why, "missing month"), "a missing month without its reason"); return { month: m.month, platform: m.platform, why: m.why }; });
+    var missing = list(b.months_missing, "missing months").map(function (m) { above(m); need(text(m.why, "missing month"), "a missing month without its reason"); return { month: m.month, platform: m.platform, source: m.source || "", why: m.why }; });
     need(net.months.every(function (m) { return has(seen, m.month + " " + m.platform); }), "a month is not named");
     return { months: months, missing: missing };
   }
@@ -212,7 +212,7 @@
   function goneSays(v) { return v.missing.map(function (m) { return "The steps of " + v.label + " are not here for " + m.platform + ": " + dot(m.why); }).join(" "); }
   function elsewhere(v) {
     var by = {};
-    v.gone.forEach(function (m) { if (m.month !== v.month) (by[m.why] = by[m.why] || []).push(K.monthLabel(m.month) + " " + m.platform); });
+    v.gone.forEach(function (m) { if (m.month !== v.month && !m.source) (by[m.why] = by[m.why] || []).push(K.monthLabel(m.month) + " " + m.platform); });
     return Object.keys(by).map(function (why) { return "Not here yet: " + by[why].join(", ") + ". Reason: " + dot(why); }).join(" ");
   }
   function noExport(v) {

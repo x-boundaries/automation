@@ -689,6 +689,19 @@ class OddOrderTest(ItemsCase):
         self.assertIn("no item", order["note"])
         totals = next(m["totals"] for m in self.block()["months"] if m["platform"] == "Lazada")
         self.assertEqual(totals["no_goods"], 7000)
+        self.assertFalse([m for m in self.block()["months"] if "without_item" in m], "a lost parcel and a cancelled order did not come back")
+
+    def test_a_lost_parcel_that_the_buyer_was_refunded_for_did_not_come_back(self):
+        self.lazada_row(self.LAZADA, status="Lost Or Damaged", price=7000, back=-7000, claim=7000)
+        self.run_items()
+        self.assertIn("a parcel that was not sold", self.got(platform="Lazada")["note"])
+        self.assertFalse([m for m in self.block()["months"] if "without_item" in m])
+
+    def test_a_cancelled_order_did_not_come_back(self):
+        self.shopee_row(self.ORDER, 0, status="Cancelled")
+        self.run_items()
+        self.assertEqual((self.got()["items"], self.got()["note"]), ({}, ""))
+        self.assertFalse([m for m in self.block()["months"] if "without_item" in m])
 
     def test_a_lost_parcel_with_an_invoice_keeps_its_cost(self):
         self.lazada_row(self.LAZADA, status="Lost Or Damaged", claim=7000)

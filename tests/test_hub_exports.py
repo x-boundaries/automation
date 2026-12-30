@@ -324,6 +324,11 @@ class WhatIsNotKnown(unittest.TestCase):
         self.assertEqual(rows_of(sep)["Total of the orders"], ["433.50"])
         self.assertIn("Not here yet: Sep 2026 Lazada. Reason: " + why + ".", plain(oct_))
 
+        key["months_missing"][0]["source"] = "Lazada's income report"      # a month that SiteGiant will never have is not waited for
+        sep, oct_ = fx.ask(dict(SEP, fn="html"), dict(OCT, fn="html"))
+        self.assertIn("The steps of Sep 2026 are not here for Lazada: " + why + ".", plain(sep))
+        self.assertNotIn("Not here yet", oct_)
+
     def test_a_month_that_is_not_in_the_file_at_all(self):
         self.assertEqual(plain(Block().ask({"fn": "html", "month": "2025-01"})[0]), "No marketplace net sales for Jan 2025 in this file. Pick another month.")
 

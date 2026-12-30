@@ -2175,6 +2175,24 @@ class SiteGiantTests(Base):
         self.assertEqual([r["cells"][0] for r in section(monthly, "Also this month")["rows"]][-1],
                          "Not in SiteGiant's file of 6 Dec yet, so from AutoCount: all of Oct 2026.")
 
+    def test_a_month_from_the_platforms_own_files_is_named_after_them(self):
+        """#520 row 235: SiteGiant does not have the month, and it is not AutoCount's either."""
+        self.held()
+        self.site.update({k: (day, (int(net) + 10) * 109, code) for k, (day, net, code) in self.orders().items() if day[:7] == "2026-10"})
+        self.write_file(self.site)
+        for entry in self.net["months"]:
+            if entry["month"] == "2026-10":
+                entry["source"] = {"Shopee": "Shopee's income file", "Lazada": "Lazada's income report"}[entry["platform"]]
+        (self.f.finance / mos.FILE).write_text(json.dumps(self.net), encoding="utf-8")
+        weekly, monthly = self.run_job()
+        for report, heading in ((weekly, sw.ALSO), (monthly, "Also this month")):
+            said = [r["cells"][0] for r in section(report, heading)["rows"]]
+            self.assertIn("Oct 2026 is from Shopee's income file and Lazada's income report, because SiteGiant does not have that month.", said)
+            self.assertFalse([s for s in said if "all of Oct 2026" in s], said)
+        first, end = date(2026, 10, 1), date(2026, 10, 31)
+        for p in self.MARKET:
+            self.assertEqual(row(section(monthly, "By channel"), p)["cells"][2], m(self.expect(p, first, end)))
+
     def test_a_month_is_final_once_sitegiant_says_so(self):
         self.held()
         month = next(x for x in self.net["months"] if (x["month"], x["platform"]) == ("2026-11", "Lazada"))
