@@ -6,6 +6,7 @@ is the public example.
 """
 
 import contextlib
+import csv
 import io
 import json
 import sys
@@ -799,6 +800,37 @@ class TwoSourcesTest(ChecksCase):
         self.look()
         self.assertEqual(self.row(SOURCES, "Lazada")[0], NOT_CHECKED)
         self.assertIn("for 5 the files do not cover the days", self.row(SOURCES, "Lazada")[1])
+
+    def test_lazada_orders_of_a_month_without_its_report(self):
+        """A report may lack three quiet days in a row, and these orders were paid within three days. Their whole month is missing."""
+        for n in range(5):
+            row = self.lazada_row(f"88004{n}", "2026-11-10", price=10000, commission=-1000)
+            row["Transaction Date"] = "12 Nov 2026"
+        self.look()
+        self.assertEqual(self.found(SOURCES, "Lazada", "2026-11"), [])
+        self.assertEqual(self.row(SOURCES, "Lazada", "2026-11")[0], NOT_CHECKED)
+        self.assertIn("for 5 the files do not cover the days", self.row(SOURCES, "Lazada", "2026-11")[1])
+
+    def test_lazada_orders_just_outside_its_reports(self):
+        """The first report starts one day after an order was placed, and the last one ends one day before it was paid."""
+        for row in self.lazada:
+            row[9] = "05 Dec 2026"
+        self.save_all()
+        with open(self.folder / "Lazada" / "Lazada_IncomeReport_Jan2027.csv", "w", newline="", encoding="utf-8-sig") as handle:
+            self.lazada = []
+            for n in range(1, 11):
+                self.lazada_day(f"{n:02d} Jan 2027", f"{n + 1:02d} Jan 2027", 1000)
+            for row in self.lazada:
+                row[9] = "05 Dec 2026"
+            csv.writer(handle, delimiter=";").writerows([base.LAZADA_HEADER, *self.lazada])
+        self.read_on = "2027-01-12"
+        for number, placed, paid in (("880041", "2026-11-30", "02 Dec 2026"), ("880042", "2026-12-02", "11 Jan 2027")):
+            with self.subTest(placed):
+                self.payments["Lazada"].clear()
+                self.lazada_row(number, placed, price=10000, commission=-1000)["Transaction Date"] = paid
+                self.look("2027-01", save=False)
+                self.assertEqual(self.found(SOURCES, "Lazada", placed[:7]), [])
+                self.assertIn("for 1 the files do not cover the days", self.row(SOURCES, "Lazada", placed[:7])[1])
 
     def test_without_one_of_the_two(self):
         self.look(sitegiant=[])

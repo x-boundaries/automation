@@ -582,6 +582,7 @@ class TwoSources(Check):
         self._sitegiant.need(platform, month)
         listed, read_on = {order.number: order for order in self._sitegiant.orders(platform)}, self._sitegiant.read_on(platform)
         months = {**{number: order.created for number, order in statement.orders.items()}, **{number: order.day for number, order in listed.items()}}
+        missing = self._missing(statement, min(months.values()), read_on)
         same, young, open_, differ, names = 0, 0, 0, {}, Counter()
         for number in sorted(number for number, day in months.items() if Month.of(day) == month):
             own, theirs, day = statement.orders.get(number), listed.get(number), months[number]
@@ -591,7 +592,7 @@ class TwoSources(Check):
                 young += 1
                 continue
             until = theirs.last_entry if theirs and theirs.last_entry else own.last if own else day + SETTLED
-            if statement.missing_days(day, until) or own and own.last > read_on - SITEGIANT_BEHIND:
+            if any(start <= until and end >= day for start, end in missing) or own and own.last > read_on - SITEGIANT_BEHIND:
                 open_ += 1
                 continue
             cents, fees = self._difference(platform, own, theirs)
@@ -614,6 +615,13 @@ class TwoSources(Check):
         if names:
             saw.append(f"The difference by name: {_some([f'{name} {_money(amount)}' for name, amount in sorted(names.items(), key=lambda one: one[1]) if amount])}")
         return Look(text, [self._finding(platform, month, str(month), f"{platform}, {_month(month)}: SiteGiant and {platform} disagree", saw, cents, [months[number] for number in differ], differ)], gaps)
+
+    @staticmethod
+    def _missing(statement, first, last):
+        """The stretches of days that no file covers. Lazada may have some quiet days in a row, but not before its first file or after its last:
+        so they are looked for over the whole time and a little more, never over the few days of one order."""
+        more = statement.quiet_days * _DAY
+        return statement.missing_days(first - more, last + more)
 
     @staticmethod
     def _difference(platform, own, theirs):
