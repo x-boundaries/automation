@@ -1,0 +1,1007 @@
+"""The item poster (#546 slice N1): which sheet rows become stock items, and that no item is ever made twice or changed.
+
+Runs the real command line over a SQLite copy of the tables it reads; only the PowerShell bridge is a stand-in (its own tests are
+test_autocount_item_poster_bridge_ps.py). Fake data only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _item_poster_support import GOOD, LENGTHS, NOW, OTHER_USER, RIGHTS, ROOT, SGT, USER, PosterCase, ap, code, fault, ip, poster, refusal, row, rows, rows_file, settings  # noqa: E402
+
+BOTH_READ = timedelta(minutes=15)
+LOGIN_REFUSED = {"error": ap.LOGIN_FAILED_CODE, "step": ap.LOGIN_STEP, "stage": "before_save"}
+
+
+class RowRules(PosterCase):
+    """Which row waits, which is held and why. Every held row leaves AutoCount as it was."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def assert_held(self, item: dict[str, str], *reasons: str, n: int = 1) -> None:
+        self.run_twice(item)
+        self.assertEqual(self.status(n), ("HELD", list(reasons)))
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_good_row_becomes_an_item_after_two_readings(self):
+        self.put(row(1))
+        self.main("run")
+        self.assertEqual(self.status(1), ("WAITING", ["seen_once"]))
+        self.assertEqual(self.bridge.saved, [])
+        self.later()
+        self.put(row(1))
+        exit_code, out = self.main("run")
+        self.assertEqual((exit_code, out["counts"]), (0, {"CREATED": 1}))
+        item, units = self.reader_item(1)
+        self.assertEqual({h: str(ip._cell(h, item, units[0])).rstrip("0").rstrip(".") for h in ("Price", "Cost", "ItemGroup")},
+                         {"Price": "129.9", "Cost": "61.25", "ItemGroup": "GRP-EX"})
+
+    def reader_item(self, n: int):
+        return poster.ItemReader(poster.parse_settings(settings(self.tmp)), connect=lambda _c: self.book).item(code(n))
+
+    def test_the_same_reading_twice_is_not_two_readings(self):
+        self.put(row(1))
+        self.main("run")
+        self.later()
+        self.main("run")  # the sheet reader wrote nothing new
+        self.assertEqual(self.status(1), ("WAITING", ["seen_once"]))
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_row_that_changed_between_two_readings_waits_again(self):
+        self.put(row(1))
+        self.main("run")
+        self.later()
+        self.run_twice(row(1, Price="139.9"))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        created = next(e for e in self.audit() if e["event"] == "create_intent")
+        self.assertEqual(created["fields"]["Price"], "139.9")
+        self.assertEqual(datetime.fromisoformat(created["at"]), NOW + 3 * BOTH_READ)  # not at the second reading, which was the changed row's first
+
+    def test_a_row_that_only_moved_in_the_sheet_does_not_wait_again(self):
+        self.put(row(1))
+        self.main("run")
+        self.later()
+        self.put(row(2), row(1))
+        self.main("run")
+        self.assertEqual(self.bridge.saved, [code(1)])
+
+    def test_a_half_typed_row_waits_and_is_held_only_after_a_day(self):
+        half = row(1, Price="", ItemGroup="NO-SUCH", ItemBrand="")
+        self.run_twice(half)
+        self.assertEqual(self.status(1), ("WAITING", ["empty:ItemBrand", "empty:Price"]))
+        self.assertEqual(self.events(), [])
+        self.later(23 * 60)
+        self.put(row(1, Price="", ItemGroup="NO-SUCH"))  # still typing: the day counts from the first gap
+        self.main("run")
+        self.assertEqual(self.status(1)[0], "WAITING")
+        self.later(60)
+        self.put(row(1, Price="", ItemGroup="NO-SUCH"))
+        self.main("run")
+        self.assertEqual(self.status(1), ("HELD", ["empty:Price", "unknown:ItemGroup"]))
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_sheet_error_waits_like_a_gap(self):
+        for text in ("#REF!", "#N/A", "Loading..."):
+            with self.subTest(text):
+                self.run_twice(row(1, ItemCategory=text))
+                self.assertEqual(self.status(1), ("WAITING", ["sheet_error:ItemCategory"]))
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_duplicate_holds_every_copy(self):
+        for name, other in (("the same", code(1)), ("capitals", "ab-1"), ("zeros in front", "00" + code(1))):
+            with self.subTest(name):
+                first = row(1) if name != "capitals" else {**row(1), "ItemCode": "AB-1"}
+                self.run_twice(first, {**row(1), "ItemCode": other}, row(2))
+                held = [r for r in self.result()["rows"] if r["status"] == "HELD"]
+                self.assertEqual([r["reasons"] for r in held], [["duplicate_in_sheet"]] * 2)
+        self.assertEqual(self.bridge.saved, [code(2)])
+
+    def test_a_clash_with_another_items_barcode_or_near_code_is_held(self):
+        self.book.add(row(50), BarCode=code(1))
+        self.book.add({**row(51), "ItemCode": "0" + code(2)})
+        self.run_twice(row(1), row(2))
+        self.assertEqual([self.status(1), self.status(2)], [("HELD", ["barcode_clash"])] * 2)
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_blank_inside_a_code_makes_no_new_code(self):
+        self.book.add(row(1))
+        self.run_twice({**row(1), "ItemCode": code(1)[:7] + " " + code(1)[7:]}, {**row(2), "ItemCode": "AB 1"}, {**row(3), "ItemCode": "AB1"})
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", ["barcode_clash"])] + [("HELD", ["duplicate_in_sheet"])] * 2)
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_zero_price_or_cost_is_held_also_without_stock_control(self):
+        self.assert_held(row(1, Price="0", Cost="0.00", StockControl="F"), "zero:Price", "zero:Cost")
+
+    def test_numbers_must_be_plain(self):
+        for text in ("1,299.00", "$12", "-5", "1e3", "12.123456789", "abc"):
+            with self.subTest(text):
+                self.assert_held(row(1, Price=text), "not_a_number:Price")
+
+    def test_a_rate_other_than_1_is_held(self):
+        self.assert_held(row(1, Rate="12"), "rate_not_1")
+
+    def test_codes_autocount_does_not_know_are_held(self):
+        for heading in (*ip.MASTERS, "UOM"):
+            with self.subTest(heading):
+                self.assert_held(row(1, **{heading: "NEW-ONE"}), "unknown:" + heading)
+
+    def test_a_new_style_number_is_sent_only_when_the_settings_say_so(self):
+        self.over = {"new_item_class": "send"}
+        self.run_twice(row(1, ItemClass="NEW-ONE"), row(2, ItemBrand="NEW-ONE"))
+        self.assertEqual((self.status(1)[0], self.status(2)), ("CREATED", ("HELD", ["unknown:ItemBrand"])))
+
+    def test_a_text_that_is_too_long_is_held_and_never_cut(self):
+        self.assert_held(row(1, Description="D" * 101), "too_long:Description")
+        self.run_twice(row(2, Description="D" * 100))
+        self.assertEqual(self.status(2)[0], "CREATED")
+        self.run_twice(row(3, Description="D" * 99 + "\U0001f600"))  # the database counts this one as two
+        self.assertEqual(self.status(3), ("HELD", ["too_long:Description"]))
+
+    def test_the_length_comes_from_autocounts_own_columns(self):
+        self.book.conn.execute("UPDATE INFORMATION_SCHEMA.COLUMNS SET CHARACTER_MAXIMUM_LENGTH = 20 WHERE COLUMN_NAME = 'Description'")
+        self.assertGreater(LENGTHS["Description"], len(GOOD["Description"]))
+        self.assert_held(row(1), "too_long:Description")
+
+    def test_codes_that_are_not_codes_are_held(self):
+        for text, reason in ((" " + code(1), "code_has_blanks"), (code(1) + " ", "code_has_blanks"), ("2.0E+12", "code_is_a_rounded_number"),
+                             ("AB\u00e91", "code_characters"), ("9" * 31, "code_characters")):
+            with self.subTest(text):
+                self.run_twice({**row(1), "ItemCode": text})
+                self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", [reason])])
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_hidden_character_is_held_and_blanks_around_a_text_are_dropped(self):
+        self.assert_held(row(1, Desc2="Example\nJacket", UDF_StockSize="L\u200b"), "hidden_character:Desc2", "hidden_character:UDF_StockSize")
+        self.run_twice(row(2, Description="  Caf\u00e9 Jacket  "))
+        self.assertEqual(self.status(2)[0], "CREATED")
+        intent = [e for e in self.audit() if e["event"] == "create_intent"][-1]
+        self.assertEqual(intent["fields"]["Description"], "Caf\u00e9 Jacket")
+
+    def test_flags_are_t_or_f(self):
+        self.assert_held(row(1, StockControl="Yes", UDF_UOM_AutoSync="t"), "not_t_or_f:StockControl", "not_t_or_f:UDF_UOM_AutoSync")
+
+    def test_only_the_named_fields_may_be_empty(self):
+        self.over = {"may_be_empty": ["UDF_StockGender"]}
+        self.run_twice(row(1, UDF_StockGender=""), row(2, UDF_StockColour=""))
+        self.assertEqual((self.status(1)[0], self.status(2)), ("CREATED", ("WAITING", ["empty:UDF_StockColour"])))
+
+    def test_autocounts_own_spelling_of_a_known_code_is_sent(self):
+        self.run_twice(row(1, ItemGroup="grp-ex"))
+        self.assertEqual(self.status(1)[0], "CREATED")
+        self.assertEqual([e["fields"]["ItemGroup"] for e in self.audit() if e["event"] == "create_intent"], ["GRP-EX"])
+
+    def test_every_reason_and_status_has_its_sentence(self):
+        for reason in rows.REASONS:
+            self.assertNotIn("{", rows.message(reason + ":Price"))
+        source = "".join((ROOT / "autocount-item-poster" / name).read_text(encoding="utf-8") for name in ("xb_item_poster.py", "xb_item_rows.py"))
+        used = set(re.findall(r'\["([a-z_0-9]+):?"\]|\["([a-z_0-9]+):" \+|\["([a-z_0-9]+)"', source))
+        self.assertGreater(len(used), 10)
+
+
+class NeverTwice(PosterCase):
+    """An item that is there is never touched, and no stop makes a second one."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_an_existing_code_is_skipped_listed_and_never_changed(self):
+        self.book.add(row(1, Price="5", Description="Old name"))
+        self.book.add({**row(2), "ItemCode": "AB-2"})
+        before = self.book.conn.execute("SELECT * FROM Item, ItemUOM USING (ItemCode)").fetchall()
+        self.run_twice(row(1), {**row(2), "ItemCode": "ab-2"})
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]],
+                         [("DIFFERS", ["differs:Description", "differs:Price"]), ("EXISTS", ["already_there"])])
+        self.assertEqual(self.bridge.saved, [])
+        self.assertEqual(self.book.conn.execute("SELECT * FROM Item, ItemUOM USING (ItemCode)").fetchall(), before)
+
+    def test_a_line_that_differs_names_each_field_with_both_values(self):
+        self.book.add(row(1, Price="5.50", Description="Old name"))
+        self.run_twice(row(1, Cost="", LeadTime=""))  # an empty cell never counts: it would never empty a field
+        line = self.line(1)
+        self.assertEqual((line["kind"], line["status"]), ("new", "DIFFERS"))
+        self.assertEqual(line["fields"], [{"field": "Description", "sheet": GOOD["Description"], "autocount": "Old name", "before": None},
+                                          {"field": "Price", "sheet": "129.9", "autocount": "5.5", "before": None}])
+        self.assertIn("AutoCount holds another Price than the sheet. This version changes nothing in it.", line["message"])
+        self.assertEqual((self.exit, self.events(), self.bridge.saved), (0, [], []))
+        self.later()
+        self.run_twice(row(1, Price="5.5", Description="Old name"))
+        self.assertEqual((self.status(1), self.line(1)["fields"]), (("EXISTS", ["already_there"]), []))
+
+    def test_an_item_deleted_while_the_run_reads_waits_for_the_next_run(self):
+        self.book.add(row(1))
+        self.put(row(1))
+        with patch.object(poster.ItemReader, "item", lambda _self, _code: (None, [])):
+            self.main("run")
+        self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["seen_once"]), []))
+
+    def test_an_item_changed_after_this_tool_made_it_differs_and_is_not_told_again(self):
+        self.run_twice(row(1))
+        self.later()
+        self.put(row(1, Price="150"))
+        self.main("run")
+        self.assertEqual(self.status(1), ("DIFFERS", ["differs:Price"]))
+        self.assertEqual((len(self.events("created")), self.bridge.saved), (1, [code(1)]))
+
+    def test_an_item_made_by_staff_during_the_run_is_left_alone(self):
+        def on(fields):
+            if len(self.bridge.saved) == 1:
+                self.book.add(row(2))  # typed by staff while item 1 is being saved
+            return None
+
+        self.bridge.on = on
+        self.run_twice(row(1), row(2))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.assertEqual(self.status(2), ("EXISTS", ["already_there"]))
+
+    def crash(self, saves: bool):
+        """The process dies inside the save: nothing after the intent line runs."""
+
+        class Killed(BaseException):
+            pass
+
+        def on(fields):
+            if saves:
+                self.bridge.save(fields)
+            raise Killed()
+
+        self.bridge.on = on
+        self.put(row(1))
+        self.main("run")
+        self.later()
+        self.put(row(1))
+        with self.assertRaises(Killed):
+            self.main("run")
+        self.bridge.on = None
+
+    def test_a_stop_after_the_save_makes_no_second_item(self):
+        self.crash(saves=True)
+        self.main("run")
+        self.assertEqual(self.status(1), ("CREATED", []))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.assertEqual(self.book.codes(), [code(1)])
+        self.assertEqual(len(self.events("created")), 1)
+
+    def test_a_stop_after_the_save_is_told_also_when_the_reader_drops_the_row(self):
+        self.crash(saves=True)
+        self.later()
+        self.put(row(2))
+        self.main("run")
+        self.assertEqual([(e["item_code"], len(e["fields"])) for e in self.events("created")], [(code(1), 18)])
+
+    def test_a_stop_before_the_save_waits_for_its_deadline_and_then_tries_again(self):
+        self.crash(saves=False)
+        self.now += timedelta(seconds=30)
+        self.main("run")  # the other process may still be saving
+        self.assertEqual(self.status(1), ("WAITING", ["save_not_confirmed"]))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.later()
+        self.put(row(1))
+        self.main("run")
+        self.assertEqual(self.status(1), ("CREATED", []))
+        self.assertEqual(self.book.codes(), [code(1)])
+
+    def test_nothing_else_is_saved_while_one_save_has_no_answer(self):
+        def on(fields):
+            raise ap.BridgeOutcomeUnknown("bridge_timeout", {"stage": "bridge_timeout", "last_step": "ItemDataAccess.SaveData"})
+
+        self.bridge.on = on
+        result = self.run_twice(row(1), row(2))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.assertEqual((self.status(1), self.status(2)[0]), (("WAITING", ["save_not_confirmed"]), "READY"))
+        self.assertEqual([p["code"] for p in result["problems"]], ["bridge_timeout"])
+
+    def test_a_lost_answer_after_a_save_counts_as_created(self):
+        def on(fields):
+            self.bridge.save(fields)
+            raise ap.BridgeOutcomeUnknown("bridge_output_unreadable")
+
+        self.bridge.on = on
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def ends_in_a_check(self, exit_code=2):
+        """One save, then nothing more for anybody, however many runs follow."""
+        self.assertEqual((self.exit, self.status(1), self.status(2)[0]), (exit_code, ("CHECK", ["saved_but_not_found"]), "READY"))
+        for _ in range(4):
+            self.later()
+            self.put(row(1), row(2))
+            self.main("run")
+        self.assertEqual((self.bridge.saved, self.status(1)), ([code(1)], ("CHECK", ["saved_but_not_found"])))
+        self.assertEqual(([p["code"] for p in self.result()["problems"]], len(self.events("check"))), (["check_first"], 1))
+        self.assertEqual({f["autocount"] for f in self.events("check")[0]["fields"]}, {None})
+
+    def test_saved_but_not_found_is_never_tried_again_and_stops_everything(self):
+        self.bridge.on = lambda _fields: {"saved": True, "not_taken": [], "refusal": None}
+        self.run_twice(row(1), row(2))
+        self.ends_in_a_check()
+        # A person looked: the row is judged afresh, and one more such save stops everything again.
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+        self.bridge.on = None
+        self.main("run")
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+
+    def test_a_save_under_another_code_is_seen_whatever_autocount_answered(self):
+        def lost():
+            raise ap.BridgeOutcomeUnknown("bridge_timeout")
+
+        for name, answer in (("a database fault", fault), ("a refusal", refusal), ("an error", lambda: {"error": "ac2_call_failed", "stage": "save"}), ("no answer", lost)):
+            with self.subTest(name):
+                self.setUp()
+
+                def on(fields):
+                    self.book.add({**fields, "ItemCode": "AUTO-1"}, by=USER)
+                    return answer()
+
+                self.bridge.on = on
+                self.run_twice(row(1), row(2))
+                self.ends_in_a_check()
+                self.assertEqual([e["other_codes"] for e in self.audit() if e["event"] == "saved_but_not_found"], [["AUTO-1"]])
+
+    def test_an_item_the_user_made_before_is_not_taken_for_the_save(self):
+        self.book.add({**row(50), "ItemCode": "BY-HAND-1"}, by=USER)
+        self.bridge.on = lambda _fields: refusal()
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["refused_by_autocount"]))
+        self.bridge.on = None
+        self.later()
+        self.run_twice(row(2), row(3))  # the tool's own items are in the audit already, so they are not listed again
+        self.assertEqual([e["others"] for e in self.audit() if e["event"] == "create_intent"], [["BY-HAND-1"]] * 3)
+
+    def test_a_stop_after_the_save_does_not_forget_that_autocount_said_saved(self):
+        self.bridge.on = lambda _fields: {"saved": True, "not_taken": [], "refusal": None}
+        real = poster.ItemReader.item
+
+        def broken(reader, item_code):
+            if self.bridge.saved:
+                raise ap.PosterError("sql_read_failed")
+            return real(reader, item_code)
+
+        with patch.object(poster.ItemReader, "item", broken):
+            self.run_twice(row(1), row(2))
+        self.assertEqual([p["code"] for p in self.result()["problems"]], ["sql_read_failed"])
+        self.later()
+        self.put(row(1), row(2))
+        self.exit = self.main("run")[0]
+        self.ends_in_a_check()
+
+    def test_a_save_that_ran_out_of_time_is_not_started_again_before_its_deadline(self):
+        self.run_twice(row(1))
+        seconds = settings(self.tmp)["ac2"]["bridge_timeout_seconds"]
+        self.assertGreater(self.bridge.deadlines[0], self.now + timedelta(seconds=seconds))
+
+    def test_every_line_of_the_audit_is_on_the_disk_before_the_save(self):
+        synced, real = [], os.fsync
+        audit = self.tmp / "state" / "audit.jsonl"
+
+        def fsync(fd):
+            real(fd)
+            synced.append(audit.stat().st_size)
+
+        def on(_fields):
+            self.assertEqual((synced[-1], self.audit()[-1]["event"]), (audit.stat().st_size, "create_intent"))
+
+        self.bridge.on = on
+        with patch.object(poster.os, "fsync", fsync):
+            self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_an_open_save_cannot_be_resolved(self):
+        self.crash(saves=False)
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (2, {"ok": False, "error": "item_code_not_waiting"}))
+        self.main("run")
+        self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["save_not_confirmed"]), [code(1)]))
+
+    def test_an_item_autocount_says_it_saved_is_ours_whatever_name_it_carries(self):
+        self.bridge.on = lambda fields: self.book.add(fields, by="SERVICE") or {"saved": True}
+        self.run_twice(row(1))
+        self.assertEqual((self.status(1), len(self.events("created"))), (("CREATED", []), 1))
+
+    def test_an_item_staff_made_at_the_same_moment_is_not_ours(self):
+        def on(fields):
+            self.book.add(fields, by=OTHER_USER)
+            return refusal("ac2_refused_duplicate", "duplicate")
+
+        self.bridge.on = on
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("EXISTS", ["already_there"]))
+        self.assertEqual(self.events(), [])
+
+    def test_an_item_that_was_made_and_deleted_is_not_made_again(self):
+        self.run_twice(row(1))
+        self.book.drop_item(code(1))
+        self.later()
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["made_before_and_gone"]))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.main("resolve", "--item-code", code(1))
+        self.later()
+        self.run_twice(row(1))
+        self.assertEqual(self.bridge.saved, [code(1)] * 2)
+
+    def test_a_damaged_audit_stops_the_run(self):
+        path = self.tmp / "state" / "audit.jsonl"
+        good = path.read_bytes()
+        for damaged in (good[:-1], good + b"{}\n", good + b"nonsense\n"):
+            path.write_bytes(damaged)
+            self.assertEqual(self.main("run"), (2, {"ok": False, "error": "audit_line_invalid"}))
+
+    def test_the_state_of_another_book_is_refused(self):
+        self.book = self.new_book(database=ap.LIVE_BOOK)
+        self.assertEqual(self.main("run", book=ap.LIVE_BOOK, live_ok=True), (2, {"ok": False, "error": "state_of_another_book"}))
+
+    def test_losing_the_memory_only_makes_rows_wait_again(self):
+        self.put(row(1))
+        self.main("run")
+        (self.tmp / "state" / "state.json").write_text("{", encoding="utf-8")
+        self.later()
+        self.put(row(1))
+        self.main("run")
+        self.assertEqual(self.status(1), ("WAITING", ["seen_once"]))
+
+    def test_one_run_at_a_time(self):
+        with ap.run_lock(self.tmp / "state"):
+            self.assertEqual(self.main("run")[0], ap.EXIT_LOCKED)
+
+
+class Brakes(PosterCase):
+    """What stops a run: the cap, the clock, the STOP file, failures, a wrong read-back, a refused login or user."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_at_most_20_items_a_run_and_the_rest_next_time(self):
+        many = [row(n) for n in range(1, 26)]
+        self.run_twice(*many)
+        self.assertEqual(len(self.bridge.saved), 20)
+        self.assertEqual(self.result()["counts"], {"CREATED": 20, "READY": 5})
+        self.later()
+        self.put(*many)
+        self.main("run")
+        self.assertEqual(self.result()["counts"], {"CREATED": 25})
+        self.assertEqual(len(set(self.bridge.saved)), 25)
+
+    def test_the_rows_that_wait_longest_go_first(self):
+        self.put(row(9))
+        self.main("run")
+        self.later(5)
+        self.put(row(1), row(9))
+        self.main("run")
+        self.later()
+        self.put(row(1), row(9))
+        self.main("run", max_new_items_per_run=1)
+        self.assertEqual(self.bridge.saved, [code(9)])
+
+    def test_no_new_save_after_the_run_budget(self):
+        self.bridge.on = lambda _fields: setattr(self, "now", self.now + timedelta(seconds=100))
+        self.run_twice(*(row(n) for n in range(1, 6)))
+        self.assertEqual(len(self.bridge.saved), 2)
+
+    def test_the_stop_file_ends_the_run_before_the_next_item(self):
+        stop = self.tmp / "state" / "STOP"
+        self.bridge.on = lambda _fields: stop.touch()
+        result = self.run_twice(row(1), row(2))
+        self.assertEqual((self.exit, len(self.bridge.saved), result["result"]), (3, 1, "stopped"))
+        self.assertEqual(self.status(1), ("CREATED", []))
+        self.later()
+        self.assertEqual(self.main("run")[0], 3)
+
+    def test_three_failures_in_a_row_stop_the_run(self):
+        self.bridge.on = lambda _fields: {"error": "ac2_call_failed", "stage": "save"}
+        result = self.run_twice(*(row(n) for n in range(1, 6)))
+        self.assertEqual(len(self.bridge.saved), 3)
+        self.assertEqual([p["code"] for p in result["problems"]], ["ac2_call_failed", "three_failures_in_a_row"])
+        self.assertEqual(self.exit, 2)
+
+    def test_a_save_that_fails_three_times_is_held(self):
+        self.bridge.on = lambda _fields: {"error": "ac2_call_failed", "stage": "save"}
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("WAITING", ["save_failed"]))
+        for _ in range(4):
+            self.later()
+            self.put(row(1))
+            self.main("run")
+        self.assertEqual(self.status(1), ("HELD", ["could_not_save"]))
+        self.assertEqual(len(self.bridge.saved), 3)
+
+    def test_a_refused_item_is_held_until_the_row_changes(self):
+        self.bridge.on = lambda _fields: refusal(hints="required")
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["refused_by_autocount"]))
+        self.later()
+        self.run_twice(row(1))
+        self.assertEqual(len(self.bridge.saved), 1)
+        self.assertEqual(len(self.events("held")), 1)
+        self.bridge.on = None
+        self.later()
+        self.run_twice(row(1, Price="140"))
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_a_passing_fault_is_a_failed_save_and_tried_again(self):
+        for n, answer in enumerate((fault(), fault("System.TimeoutException"), fault(not_taken=["ItemGroup"])), start=1):
+            with self.subTest(n=n):
+                self.bridge.on = lambda _fields: dict(answer)
+                self.run_twice(row(n))
+                self.assertEqual(self.status(n), ("WAITING", ["save_failed"]))
+                self.bridge.on = None
+                self.later()
+                self.put(row(n))
+                self.main("run")
+                self.assertEqual(self.status(n), ("CREATED", []))
+                self.later()
+
+    def test_a_fault_that_stays_is_held_after_three_tries_without_blaming_the_row(self):
+        self.bridge.on = lambda _fields: fault()
+        self.run_twice(row(1))
+        for _ in range(4):
+            self.later()
+            self.put(row(1))
+            self.main("run")
+        self.assertEqual((self.status(1), len(self.bridge.saved)), (("HELD", ["could_not_save"]), 3))
+
+    def test_a_value_that_is_refused_without_autocounts_own_exception_is_still_a_refusal(self):
+        for n, (answer, reason) in enumerate(((fault("System.Data.NoNullAllowedException"), "refused_by_autocount"),
+                                              (fault("System.ArgumentException", not_taken=["UDF_StockSize"]), "not_taken:UDF_StockSize")), start=1):
+            self.bridge.on = lambda _fields: answer
+            self.run_twice(row(n))
+            self.assertEqual(self.status(n), ("HELD", [reason]))
+            self.later()
+
+    def test_a_good_login_ends_the_count_of_refused_ones(self):
+        for refused in (True, True, False, True, True):
+            self.bridge.on = (lambda _fields: dict(LOGIN_REFUSED)) if refused else None
+            n = 1 if len(self.bridge.saved) < 3 else 2
+            self.run_twice(row(n)) if n not in self.__dict__.setdefault("seen", set()) else (self.later(), self.put(row(n)), self.main("run"))
+            self.seen.add(n)
+        self.bridge.on = None
+        self.later()
+        self.put(row(2))
+        self.main("run")  # only two refusals in a row, so this run may try
+        self.assertEqual(self.status(2), ("CREATED", []))
+
+    def test_a_field_this_autocount_does_not_take_is_named(self):
+        self.bridge.on = lambda _fields: {"saved": False, "not_taken": ["LeadTime", "something else"], "refusal": None}
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["not_taken:LeadTime"]))
+
+    def test_an_item_that_reads_back_different_stops_all_creating_until_resolved(self):
+        self.bridge.lose = ("LeadTime", "Cost")
+        result = self.run_twice(row(1), row(2))
+        self.assertEqual(self.bridge.saved, [code(1)])
+        self.assertEqual(self.status(1), ("CHECK", ["reads_back_different:LeadTime", "reads_back_different:Cost"]))
+        self.assertEqual(([p["code"] for p in result["problems"]], self.exit), (["check_first"], 2))
+        self.bridge.lose = ()
+        self.later()
+        self.put(row(2))  # the item is in AutoCount's list by now, so the sheet reader leaves it out
+        self.main("run")
+        self.assertEqual((self.status(1)[0], self.bridge.saved), ("CHECK", [code(1)]))
+        self.assertEqual(len(self.events("check")), 1)
+        told = {f["field"]: (f["sheet"], f["autocount"]) for f in self.line(1)["fields"]}
+        self.assertEqual((told["LeadTime"], told["Price"], self.line(1)["fields"]), ((GOOD["LeadTime"], "changed by AutoCount"), ("129.9", "129.9"), self.events("check")[0]["fields"]))
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+        self.book.conn.execute("UPDATE Item SET LeadTime = ?", (GOOD["LeadTime"],))  # what the person put right in AutoCount
+        self.book.conn.execute("UPDATE ItemUOM SET Cost = ?", (GOOD["Cost"],))
+        self.later()
+        self.put(row(1), row(2))
+        self.main("run")
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(2)])  # item 1 was told as a check
+
+    def test_a_second_unit_or_another_base_unit_is_a_difference(self):
+        for sql in ("UPDATE Item SET BaseUOM = 'BOX'", "INSERT INTO ItemUOM (ItemCode, UOM) VALUES ('%s', 'BOX')" % code(2)):
+            with self.subTest(sql):
+                self.bridge.on = lambda fields: self.bridge.save(fields) and self.book.conn.execute(sql) and {"saved": True}
+                n = 1 if "BaseUOM" in sql else 2
+                self.run_twice(row(n))
+                self.assertIn("reads_back_different:UOM", self.status(n)[1])
+                self.main("resolve", "--item-code", code(n))
+                self.later()
+
+    def test_a_refused_login_ends_the_run_and_after_three_waits_for_the_night(self):
+        self.bridge.on = lambda _fields: dict(LOGIN_REFUSED)
+        result = self.run_twice(row(1), row(2))
+        self.assertEqual((len(self.bridge.saved), [p["code"] for p in result["problems"]]), (1, [ap.LOGIN_REFUSED]))
+        self.assertEqual(self.status(1), ("WAITING", ["save_failed"]))
+        for _ in range(4):
+            self.later()
+            self.put(row(1), row(2))
+            self.main("run")
+        self.assertEqual(len(self.bridge.saved), 3)
+        self.assertEqual([p["code"] for p in self.result()["problems"]], [ap.LOGIN_REFUSED])
+        self.now = datetime(2027, 1, 12, 0, 12, tzinfo=SGT)
+        for tries in (4, 4):  # one try a night
+            self.put(row(1), row(2))
+            self.main("run")
+            self.assertEqual(len(self.bridge.saved), tries)
+            self.later()
+        self.now = datetime(2027, 1, 13, 0, 12, tzinfo=SGT)
+        self.bridge.on = None
+        self.put(row(1), row(2))
+        self.main("run")
+        self.assertEqual(self.result()["counts"], {"CREATED": 2})  # a refused login never uses up an item's tries
+
+    def test_the_user_must_have_exactly_the_expected_rights(self):
+        cases = (("sa", "ac2_credential_sa_refused", {}), ("Admin", "ac2_user_refused", {}), (USER, "ac2_user_refused", {"admins": (USER,)}),
+                 (USER, "ac2_rights_differ", {"rights": (*RIGHTS, "STK_ITEM_EDIT")}), (USER, "ac2_rights_differ", {"rights": ()}))
+        self.put(row(1))
+        self.main("run")
+        for user, problem, book in cases:
+            with self.subTest(problem=problem, book=book):
+                self.user, self.book = user, self.new_book(**book)
+                self.later()
+                self.put(row(1))
+                self.assertEqual(self.main("run")[1]["problems"], [problem])
+        self.assertEqual((self.bridge.saved, self.sessions), ([], 0))
+
+
+class DryRunAndStart(PosterCase):
+    def test_a_dry_run_reads_no_password_and_opens_no_autocount(self):
+        self.over = {"dry_run": True}
+        self.user = "sa"  # would be refused if it were read
+        self.run_twice(row(1), row(2, Price="0"))
+        self.assertEqual((self.exit, self.sessions, self.bridge.saved), (0, 0, []))
+        self.assertEqual((self.status(1), self.status(2)), (("WOULD_CREATE", []), ("HELD", ["zero:Price"])))
+        self.assertTrue(self.result()["dry_run"])
+        self.assertTrue(all(e["dry_run"] for e in self.events()))
+
+    def test_dry_run_is_the_default(self):
+        self.assertTrue(poster.parse_settings({k: v for k, v in settings(self.tmp).items() if k != "dry_run"}).dry_run)
+        self.assertTrue(json.loads((ROOT / "autocount-item-poster" / "settings.example.json").read_text(encoding="utf-8"))["dry_run"])
+
+    def test_nothing_is_created_before_the_older_rows_are_listed(self):
+        result = self.run_twice(row(1))
+        self.assertEqual(([p["code"] for p in result["problems"]], self.bridge.saved), (["older_rows_not_listed"], []))
+
+    def test_older_rows_are_never_created_until_released(self):
+        self.put(row(1), row(2))
+        self.assertEqual(self.main("older-rows")[1], {"ok": True, "listed_before": 0, "would_list": 2})
+        self.assertEqual(self.main("older-rows", "--write")[1], {"ok": True, "listed_before": 0, "listed_now": 2})
+        self.later()
+        self.run_twice(row(1), row(2), row(3))
+        self.assertEqual([self.status(n)[0] for n in (1, 2, 3)], ["OLDER_ROW", "OLDER_ROW", "CREATED"])
+        self.assertEqual({e["item_code"] for e in self.events()}, {code(3)})
+        release = self.tmp / "release.txt"
+        release.write_text(code(2) + "\n" + code(9) + "\n", encoding="utf-8")
+        self.assertEqual(self.main("older-rows", "--release", str(release), "--write"), (2, {"ok": False, "error": "release_file_has_other_codes"}))
+        release.write_text(code(2) + "\n", encoding="utf-8")
+        self.assertEqual(self.main("older-rows", "--release", str(release))[1], {"ok": True, "would_release": 1})
+        self.main("run")  # without --write nothing was taken off the list
+        self.assertEqual(self.status(2)[0], "OLDER_ROW")
+        self.main("older-rows", "--release", str(release), "--write")
+        self.later()
+        self.run_twice(row(1), row(2))
+        self.assertEqual([self.status(n)[0] for n in (1, 2)], ["OLDER_ROW", "CREATED"])
+
+    def test_an_older_row_stays_one_when_its_code_is_spelled_another_way(self):
+        self.put({**row(1), "ItemCode": "20 01"}, {**row(2), "ItemCode": "2002"})
+        self.main("older-rows", "--write")
+        self.later()
+        again = {**row(1), "ItemCode": "2001"}, {**row(2), "ItemCode": "02002"}
+        self.run_twice(*again)
+        self.assertEqual(([r["status"] for r in self.result()["rows"]], self.bridge.saved), (["OLDER_ROW"] * 2, []))
+        self.assertEqual(self.main("older-rows")[1], {"ok": True, "listed_before": 2, "would_list": 0})
+        release = self.tmp / "release.txt"
+        release.write_text("02002\n", encoding="utf-8")
+        self.assertEqual(self.main("older-rows", "--release", str(release), "--write")[1], {"ok": True, "released": 1})
+        self.run_twice(*again)
+        self.assertEqual(self.bridge.saved, ["02002"])
+
+    def test_the_example_rows_use_codes_that_the_rules_let_through(self):
+        for column, odd in (("ItemCategory", "#REF!"), ("ItemClass", " OLD-1"), ("ItemBrand", "\u200bBRAND"), ("ItemType", "0" * 31)):
+            with self.subTest(column):
+                self.setUp()
+                self.book.conn.execute(f"INSERT INTO {column} ({column}) VALUES (?)", (odd,))
+                self.main("example-rows", dry_run=True)
+                self.main("run", dry_run=True)
+                self.later()
+                self.main("example-rows", "--again", dry_run=True)
+                self.main("run", dry_run=True)
+                self.assertEqual(self.result()["counts"], {"WOULD_CREATE": 21, "HELD": 7, "WAITING": 1})
+
+    def test_the_steps_on_the_test_book_work_in_the_order_of_the_runbook(self):
+        def again(**over):
+            self.main("example-rows", "--again", **over)
+            self.main("run", **over)
+            return self.result()["counts"]
+
+        self.main("example-rows", dry_run=True)  # step 3
+        self.main("run", dry_run=True)
+        self.later()
+        self.assertEqual(again(dry_run=True), {"WOULD_CREATE": 21, "HELD": 7, "WAITING": 1})
+        again()  # step 4
+        self.later()
+        self.assertEqual(again(), {"CREATED": 21, "HELD": 7, "WAITING": 1})
+        self.later(90)  # step 5, over an hour later
+        self.main("run", new_item_class="send")
+        self.assertEqual([p["code"] for p in self.result()["problems"]], ["rows_file_too_old"])
+        self.assertEqual(again(new_item_class="send"), {"CREATED": 22, "HELD": 6, "WAITING": 1})
+
+    def test_a_list_without_one_good_code_makes_no_example_rows(self):
+        self.book.conn.execute("DELETE FROM ItemCategory")
+        self.book.conn.execute("INSERT INTO ItemCategory (ItemCategory) VALUES ('#REF!')")
+        self.assertEqual(self.main("example-rows"), (2, {"ok": False, "error": "example_rows_no_good_code"}))
+
+    def test_the_example_rows_prove_the_rules_on_the_test_book(self):
+        self.assertEqual(self.main("example-rows"), (0, {"ok": True, "rows": 29}))
+        self.main("run")
+        self.later()
+        self.assertEqual(self.main("example-rows", "--again"), (0, {"ok": True, "rows": 29}))
+        self.main("run")
+        self.assertEqual(self.result()["counts"], {"CREATED": 20, "HELD": 7, "READY": 1, "WAITING": 1})
+        self.assertTrue(all(ip.ITEM_CODE_RE.match(c) for c in self.book.codes()))
+        self.assertEqual({r for e in self.events("held") for r in e["reasons"]},
+                         {"zero:Price", "unknown:ItemGroup", "unknown:ItemClass", "too_long:Description", "rate_not_1", "duplicate_in_sheet"})
+
+    def test_example_rows_never_touch_the_live_book_or_another_file(self):
+        self.put(row(1))
+        self.assertEqual(self.main("example-rows", "--again")[1]["error"], "rows_file_is_not_the_example")
+        live = {"book": ap.LIVE_BOOK, "live_ok": True, "state_root": str(self.tmp / "live")}
+        self.assertEqual(self.main("example-rows", **live)[1]["error"], "example_rows_test_book_only")
+        self.book = self.new_book(database=ap.LIVE_BOOK)
+        self.over = live
+        self.put()
+        self.main("older-rows", "--write")
+        self.later()
+        self.run_twice({**row(1), "ItemCode": "XBPROBE-20270111101200"})
+        self.assertEqual(self.result()["rows"][0]["reasons"], ["example_code"])
+
+
+class TheRowsFile(PosterCase):
+    """The sheet reader's file is taken whole or not at all."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def problem(self) -> str:
+        exit_code, out = self.main("run")
+        self.assertEqual((exit_code, len(out["problems"]), self.result()["result"]), (2, 1, "attention"))
+        return out["problems"][0]
+
+    def write(self, value) -> None:
+        (self.tmp / "queue" / "rows" / "item_rows.json").write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+
+    def test_an_old_early_or_earlier_file_is_refused(self):
+        self.put(row(1), read_at=self.now - timedelta(minutes=61))
+        self.assertEqual(self.problem(), "rows_file_too_old")
+        self.put(row(1), read_at=self.now + timedelta(minutes=6))
+        self.assertEqual(self.problem(), "rows_file_in_the_future")
+        self.put(row(1), read_at=self.now - timedelta(minutes=2))
+        self.main("run")
+        self.put(row(1), read_at=self.now - timedelta(minutes=3))
+        self.assertEqual(self.problem(), "rows_file_went_back")
+
+    def test_a_missing_half_written_or_changed_file_is_refused(self):
+        (self.tmp / "queue" / "rows" / "item_rows.json").unlink()
+        self.assertEqual(self.problem(), "rows_file_missing")
+        good = rows_file([row(1)], self.now)
+        self.write(json.dumps(good)[:-40])
+        self.assertEqual(self.problem(), "rows_file_unreadable")
+        changed = json.loads(json.dumps(good).replace("129.9", "12.99"))
+        self.write(changed)
+        self.assertEqual(self.problem(), "rows_file_checksum")
+        self.put(row(1), scope="all")
+        self.assertEqual(self.problem(), "rows_file_scope")
+
+    def test_every_heading_must_be_there_and_no_other(self):
+        for headings in (list(rows.HEADINGS[:-1]), [*rows.HEADINGS, "Margin"], [*rows.HEADINGS[:-1], "Price"], [h.lower() for h in rows.HEADINGS]):
+            self.put(row(1), headings=headings)
+            self.assertEqual(self.problem(), "rows_file_headings")
+
+    def test_values_are_found_by_heading_not_by_place(self):
+        turned = list(reversed(rows.HEADINGS))
+        self.put(headings=turned, rows=[{"row": 7, "kind": "new", "values": [row(1)[h] for h in turned]}])
+        self.main("run")
+        self.later()
+        self.put(headings=turned, rows=[{"row": 7, "kind": "new", "values": [row(1)[h] for h in turned]}])
+        self.main("run")
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_a_row_that_is_not_18_texts_refuses_the_file(self):
+        values = [row(1)[h] for h in rows.HEADINGS]
+        good = {"row": 1, "kind": "new", "values": values}
+        for bad in ({"values": values[:-1]}, {"values": [*values[:-1], 1]}, {"row": 0}, {"row": "1"}, {"note": "x"}):
+            self.put(rows=[{**good, **bad}])
+            self.assertEqual(self.problem(), "rows_file_row")
+        self.put(rows=[{"row": 1, "values": values}])  # no kind
+        self.assertEqual(self.problem(), "rows_file_row")
+        self.put(rows=[good, good])
+        self.assertEqual(self.problem(), "rows_file_row")
+        self.put(rows=[{**good, "values": ["", *values[1:]]}])
+        self.assertEqual(self.problem(), "rows_file_row_without_code")
+
+    def test_a_kind_of_line_this_version_does_not_know_refuses_the_file(self):
+        for kind in ("change", "NEW", "", None, ["new"]):
+            self.put(rows=[{"row": 1, "kind": kind, "values": [row(1)[h] for h in rows.HEADINGS]}])
+            self.assertEqual(self.problem(), "rows_file_kind")
+
+    def test_the_example_in_the_runbook_is_a_file_this_tool_takes(self):
+        text = (ROOT / "docs" / "autocount2-automation" / "item_poster_runbook.md").read_text(encoding="utf-8")
+        example = next(block for block in re.findall(r"```json\n(.*?)```", text, re.S) if '"xb.item_rows.v1"' in block)
+        path = self.tmp / "example.json"
+        path.write_text(example, encoding="utf-8")
+        reading = rows.read_rows(path, "new")
+        self.assertEqual([r.values for r in reading.rows], [row(1)])
+        for reason in rows.REASONS:
+            self.assertIn(f"\n| `{reason}`", text, reason)
+        for problem in poster.PROBLEMS:
+            self.assertIn(f"\n| `{problem}`", text, problem)
+
+
+class TheResultsFile(PosterCase):
+    """What the sheet reader mails from: every event once."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_a_held_row_is_told_once_and_again_only_when_its_reason_changes(self):
+        for _ in range(3):
+            self.run_twice(row(1, Price="0"))
+            self.later()
+        self.assertEqual([(e["no"], e["event"], e["reasons"]) for e in self.events()], [(1, "held", ["zero:Price"])])
+        self.assertIn("Price is 0.", self.events()[0]["message"])
+        self.run_twice(row(1, Price="0", Cost="0"))
+        self.assertEqual([e["no"] for e in self.events()], [1, 2])
+        self.later()
+        self.put(row(1, Price="0", Cost="0"), row(2, Price="0", Cost="0"))
+        self.main("run")
+        self.put()
+        self.run_twice(row(2))
+        self.later()
+        self.run_twice(row(1, Price="0", Cost="0"))  # fixed (gone), then wrong again: a new event
+        self.assertEqual([e["no"] for e in self.events("held")][-1], self.result()["events"][-1]["no"])
+        self.assertEqual(len([e for e in self.events("held") if e["item_code"] == code(1)]), 3)
+
+    def test_a_created_item_is_told_once_also_when_the_reader_drops_and_sends_it_again(self):
+        self.run_twice(row(1))
+        for items in ((row(2),), (row(1), row(2)), (row(1),)):
+            self.later()
+            self.put(*items)
+            self.main("run")
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(1), code(2)])
+
+    def test_a_created_item_carries_every_field_as_written_and_as_read_back(self):
+        self.run_twice(row(1), row(2, Price="0"))
+        event = self.events("created")[0]
+        self.assertEqual(event["fields"], [{"field": h, "sheet": row(1)[h], "autocount": row(1)[h], "before": None} for h in rows.HEADINGS])
+        self.assertEqual((event["kind"], event["row"], event["description"], self.line(1)["fields"]), ("new", 100, GOOD["Description"], event["fields"]))
+        self.assertEqual((self.line(2)["fields"], self.events("held")[0]["fields"]), ([], []))
+
+    def test_a_dry_run_lists_what_it_would_write(self):
+        self.run_twice(row(1), dry_run=True)
+        self.assertEqual([(f["field"], f["sheet"], f["autocount"]) for f in self.line(1)["fields"]], [(h, row(1)[h], None) for h in rows.HEADINGS])
+
+    def test_losing_the_memory_tells_the_items_of_the_last_14_days_again_and_no_older(self):
+        self.run_twice(row(1))
+        self.later(15 * 24 * 60)
+        self.run_twice(row(2))
+        (self.tmp / "state" / "state.json").unlink()
+        self.later()
+        self.put()
+        self.main("run")
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(2)])
+
+    def test_a_problem_is_told_once_until_it_is_gone(self):
+        self.put(row(1), read_at=self.now - timedelta(hours=2))
+        for _ in range(3):
+            self.main("run")
+            self.later()
+        self.assertEqual([e["reasons"] for e in self.events("problem")], [["rows_file_too_old"]])
+        self.put(row(1))
+        self.main("run")
+        self.later(120)
+        self.main("run")
+        self.assertEqual(len(self.events("problem")), 2)
+
+    def test_events_are_kept_14_days(self):
+        self.run_twice(row(1, Price="0"))
+        self.later(15 * 24 * 60)
+        self.put(row(1, Price="0"))
+        self.main("run")
+        self.assertEqual(self.events(), [])
+
+    def test_a_results_file_that_cannot_be_written_is_a_problem_and_loses_nothing(self):
+        self.put(row(1))
+        self.main("run")
+        self.later()
+        self.put(row(1))
+        folder = self.tmp / "queue" / "results" / "item_results.json"
+        folder.unlink()
+        folder.mkdir()
+        self.assertEqual(self.main("run")[1]["problems"], ["results_not_written"])
+        folder.rmdir()
+        self.later()
+        self.put(row(1))
+        self.main("run")
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(1)])
+
+    def test_the_screen_shows_no_item(self):
+        self.run_twice(row(1), row(2, Price="0"))
+        for private in (code(1), code(2), "Example Jacket", "129.9", USER):
+            self.assertNotIn(private, self.text)
+
+
+class Compare(PosterCase):
+    """What the tool would have written, beside what AutoCount holds. Reads only."""
+
+    def test_every_field_of_the_items_made_since_then_is_compared(self):
+        since = datetime(2026, 8, 1, tzinfo=SGT)
+        self.book.add(row(1))
+        self.book.add(row(2), Cost="60", LeadTime=None, IsCalcBonusPoint="T")
+        self.book.add(row(3), at=since - timedelta(days=1), Cost="1")
+        self.book.add(row(4))
+        before = self.book.conn.total_changes
+        self.put(row(1), row(2, Price="0"), row(3), row(5), name="all.json", scope="all")
+        exit_code, out = self.main("compare", "--rows", str(self.tmp / "queue" / "rows" / "all.json"), "--since", "2026-08-01")
+        self.assertEqual(exit_code, 0, out)
+        details = json.loads((self.tmp / "state" / out.pop("details_file")).read_text(encoding="utf-8"))
+        self.assertEqual(out, {"ok": True, "items": 3, "in_sheet": 2, "all_fields_equal": 1, "differs_by_field": {"LeadTime": 1, "Price": 1, "Cost": 1},
+                               "rules_would_hold": {"zero:Price": 1}})
+        self.assertEqual(details["not_in_sheet"], [code(4)])
+        self.assertEqual(details["items"][0]["differs"][-1], {"field": "Cost", "sheet": "61.25", "autocount": "60", "before": None})
+        self.assertEqual(details["columns_the_sheet_does_not_carry"]["IsCalcBonusPoint"], {"(empty)": 2, "T": 1})
+        self.assertEqual((self.book.conn.total_changes, self.sessions), (before, 0))
+        self.assertNotIn(code(2), self.text)
+
+    def test_the_options_are_checked(self):
+        for args, error in ((("compare", "--rows", "x"), "since_invalid"), (("compare", "--since", "2026-08-01"), "option_missing"), (("resolve",), "option_missing"),
+                            (("check-rights", "--user", "sa"), "user_invalid")):
+            self.assertEqual(self.main(*args), (1, {"ok": False, "error": error}))
+        self.assertEqual(self.main("resolve", "--item-code", code(1))[1]["error"], "item_code_not_waiting")
+
+
+class SettingsAndSource(PosterCase):
+    def test_unsafe_settings_are_refused(self):
+        cases = (({"book": "AED_OTHER"}, "settings_book_not_allowed"), ({"book": ap.LIVE_BOOK}, "settings_live_book_needs_live_ok"),
+                 ({"live_ok": True}, "settings_live_ok_only_for_live_book"), ({"extra": 1}, "settings_keys_invalid"), ({"max_new_items_per_run": 101}, "settings_max_new_items_per_run_invalid"),
+                 ({"settle_minutes": 0}, "settings_settle_minutes_invalid"), ({"may_be_empty": ["Price"]}, "settings_may_be_empty_invalid"),
+                 # AutoCount fills these in by itself when they are empty: a value nobody chose.
+                 *(({"may_be_empty": [h]}, "settings_may_be_empty_invalid") for h in ("ItemGroup", "ItemType", "UOM")),
+                 ({"new_item_class": "yes"}, "settings_new_item_class_invalid"), ({"ac2": {"assembly_pins": {}}}, "settings_ac2_assembly_pins_required"),
+                 ({"ac2": {"expected_rights": []}}, "settings_ac2_expected_rights_required"), ({"dry_run": "no"}, "settings_dry_run_invalid"))
+        for over, error in cases:
+            with self.subTest(error):
+                self.assertEqual(self.main("run", **over), (1, {"ok": False, "error": error}))
+
+    def test_check_commands(self):
+        self.assertEqual(self.main("check-config")[1]["max_new_items_per_run"], 20)
+        self.assertEqual(self.main("check-schema"), (0, {"ok": True, "missing_columns": []}))
+        self.assertTrue(self.main("check-rights", "--user", USER)[1]["ok"])
+        self.book = self.new_book(rights=(*RIGHTS, "STK_ITEM_EDIT"))
+        self.assertEqual(self.main("check-rights", "--user", USER)[1]["extra"], ["STK_ITEM_EDIT"])
+        (self.tmp / "queue" / "results").rmdir()
+        self.assertEqual(self.main("check-config")[1]["error"], "results_folder_missing")
+
+    def test_a_missing_column_stops_the_run(self):
+        self.book = self.new_book(drop=("Item.LeadTime",))
+        self.assertEqual(self.main("run")[1]["problems"], ["columns_missing"])
+
+    def test_the_wrong_book_or_sa_behind_the_connection_is_refused(self):
+        for kw, error in (({"database": ap.LIVE_BOOK}, "sql_book_identity_mismatch"), ({"login": "sa"}, "sql_identity_sa_refused"), ({"sysadmin": 1}, "sql_identity_privileged")):
+            self.book = self.new_book(**kw)
+            self.assertEqual(self.main("run")[1]["problems"], [error])
+
+    def test_every_sql_text_only_reads(self):
+        for name, text in poster.ItemReader.texts.items():
+            with self.subTest(name):
+                ap.assert_read_only(text)
+        source = (ROOT / "autocount-item-poster" / "xb_item_poster.py").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"\.execute\(")
+
+
+if __name__ == "__main__":
+    unittest.main()

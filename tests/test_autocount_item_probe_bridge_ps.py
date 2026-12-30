@@ -10,69 +10,26 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import shutil
-import subprocess
 import sys
-import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _item_probe_support as support  # noqa: E402
-from _item_probe_support import ROOT, USER, Book, ap, ip  # noqa: E402
+from _item_probe_support import ITEM_FILE, ROOT, USER, Book, StandInCase, ip, powershell  # noqa: E402
 
 BRIDGE = ROOT / "autocount-item-probe" / "ac2_item_probe_bridge.ps1"
 CODE = "XBPROBE-20270110100005"
 REAL_CODE = "ITEMA01-EX"
-ITEM_FILE = "AutoCount.Accounting.dll"  # the only stand-in file that holds the item types
-FILES = ("AutoCount.dll", "AutoCount.Stock.dll", "AutoCount.StockMaint.dll", ITEM_FILE)
-
-
-def powershell() -> str | None:
-    found = shutil.which("powershell")
-    # CI sets XB_ITEM_PROBE_TESTS_REQUIRED so a runner without Windows PowerShell fails instead of skipping.
-    if not found and os.environ.get("XB_ITEM_PROBE_TESTS_REQUIRED") == "1":
-        raise RuntimeError("Windows PowerShell 5.1 is required for the bridge tests")
-    return found
 
 
 @unittest.skipUnless(powershell(), "Windows PowerShell 5.1 is not installed")
-class ItemBridgeTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.shared = Path(tempfile.mkdtemp(prefix="xb-item-standin-"))
-        cls.addClassCleanup(shutil.rmtree, cls.shared, True)
-        script = cls.shared / "build.ps1"
-        script.write_text(STAND_IN, encoding="utf-8")
-        proc = subprocess.run([powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                               "-Root", str(cls.shared)], capture_output=True, timeout=180, check=False)
-        if proc.returncode != 0:
-            raise AssertionError((proc.stdout + proc.stderr).decode("utf-8", "replace"))
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="xb-item-bridge-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.claims, self.store = self.tmp / "claims", self.tmp / "store"
-        self.claims.mkdir()
-        self.store.mkdir()
-        self.fence = "fence-" + "a" * 32
-
-    def root(self, name="full") -> Path:
-        return self.shared / name
-
-    def pins(self, name="full") -> dict:
-        return {n: ap.sha256_hex((self.root(name) / n).read_bytes()) for n in ip.ASSEMBLIES}
-
-    def env(self, mode="", **over) -> dict:
-        # Without its module cache every Windows PowerShell start scans all installed modules again (12 s on a CI runner).
-        cache = {n: os.environ[n] for n in ("LOCALAPPDATA", "ProgramFiles", "PSModuleAnalysisCachePath") if n in os.environ}
-        return {**cache, "SystemRoot": "C:\\Windows", "PATH": "", "TEMP": str(self.tmp), "TMP": str(self.tmp), "XB_ITEM_FAKE_STORE": str(self.store),
-                "XB_ITEM_FAKE_MODE": mode, **over}
+class ItemBridgeTests(StandInCase):
+    script = BRIDGE
 
     # the whole probe ------------------------------------------------------
 
@@ -214,22 +171,8 @@ class ItemBridgeTests(unittest.TestCase):
 
     # the bridge's own gates -----------------------------------------------
 
-    def direct(self, operation: str, payload: dict | None = None, *, switch=True, book=ip.BOOK, user=USER, database=ip.BOOK, pins=None, tamper=False,
-               fence=None, minutes=5, env=None, root="full") -> tuple[int, dict]:
-        payload = payload if payload is not None else {"book": ip.BOOK, "item_code": CODE}
-        canonical = ap.canonical_bytes(payload).decode("utf-8")
-        request = {"fence_id": fence or self.fence, "payload_canonical": canonical, "digest_salt": "0" * 32, "assembly_pins": self.pins(root) if pins is None else pins,
-                   "payload_digest": "sha256:" + ("f" * 64 if tamper else ap.sha256_hex(("0" * 32 + ":" + canonical).encode("utf-8")))}
-        args = [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(BRIDGE), "-Operation", operation,
-                "-FenceId", self.fence, "-ClaimDirectory", str(self.claims), "-AcRoot", str(self.root(root)),
-                "-WriteDeadlineUtc", (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")]
-        args += (["-EnableProductionAdapter"] if switch else []) + (["-TargetBook", book] if book else [])
-        full = self.env(XB_AC2_SERVER_NAME="example-server", XB_AC2_DATABASE_NAME=database, XB_AC2_USER_ID=user, XB_AC2_PASSWORD_ENV_VAR="XB_TEST_SECRET",
-                        XB_TEST_SECRET="example-only", **(env or {}))
-        proc = subprocess.run(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True, timeout=120, check=False, env=full)
-        lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.startswith("{")]
-        self.assertTrue(lines, (proc.stdout + proc.stderr).decode("utf-8", "replace"))
-        return proc.returncode, json.loads(lines[-1])
+    def direct(self, operation: str, payload: dict | None = None, **kw) -> tuple[int, dict]:
+        return self.call_bridge(operation, payload if payload is not None else {"book": ip.BOOK, "item_code": CODE}, **kw)
 
     def create_payload(self, **over) -> dict:
         return {"book": ip.BOOK, "item_code": CODE, "fields": ip.ItemProbe.fake_fields(CODE, support.FIRST), **over}
@@ -247,8 +190,8 @@ class ItemBridgeTests(unittest.TestCase):
             "sa": (("delete",), {"user": "sa"}, "ac2_user_refused"),
             "administrator": (("delete",), {"user": "ADMIN"}, "ac2_user_refused"),
             "no pins": (("delete",), {"pins": {}}, "autocount_build_not_qualified"),
-            **{"no hash for " + n: (("delete",), {"pins": {k: v for k, v in self.pins().items() if k != n}}, "autocount_build_not_qualified") for n in FILES},
-            **{"another hash for " + n: (("delete",), {"pins": {**self.pins(), n: "0" * 64}}, "autocount_build_not_qualified") for n in FILES},
+            **{"no hash for " + n: (("delete",), {"pins": {k: v for k, v in self.pins().items() if k != n}}, "autocount_build_not_qualified") for n in ip.ASSEMBLIES},
+            **{"another hash for " + n: (("delete",), {"pins": {**self.pins(), n: "0" * 64}}, "autocount_build_not_qualified") for n in ip.ASSEMBLIES},
             **{"the item class in a file without a hash, " + o: ((o, *([self.create_payload()] if o in ("create", "duplicate") else [])), {"root": "moved"},
                                                                  "sdk_surface_item_unpinned") for o in ("create", "duplicate", "delete", "inactivate")},
             "digest": (("delete",), {"tamper": True}, "payload_digest_mismatch"),
@@ -298,205 +241,3 @@ class ItemBridgeTests(unittest.TestCase):
     def kept(self, code: str) -> str:
         path = self.store / (code + ".item")
         return path.read_text(encoding="utf-8") if path.exists() else "gone"
-
-
-# The stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields and the
-# barcode and has a read-only LeadTime, "no-delete" lacks Delete, "moved" has the item types in a file that the
-# login loads and nobody hashes, and "pointed" is the same with a type forward to that file in AutoCount.Accounting.dll. As in the installed build (2.2.0.0), the item types are in
-# AutoCount.Accounting.dll and in no other file of the first three. Member names follow AutoCount's Stock Item v2 page; the user
-# fields, the barcode and the refusals are assumptions the test-book run is there to check.
-STAND_IN = r"""
-param([string]$Root)
-$ErrorActionPreference = "Stop"
-function Build-XbStandIn {
-    param([string]$Out, [string]$Source, [string[]]$References = @())
-    $cp = [System.CodeDom.Compiler.CompilerParameters]::new()
-    $cp.OutputAssembly = $Out
-    $cp.GenerateInMemory = $false
-    foreach ($r in @("System.dll", "System.Core.dll", "System.Data.dll", "System.Xml.dll") + $References) { [void]$cp.ReferencedAssemblies.Add($r) }
-    $result = [Microsoft.CSharp.CSharpCodeProvider]::new().CompileAssemblyFromSource($cp, $Source)
-    if ($result.Errors.HasErrors) { throw (($result.Errors | ForEach-Object { $_.ToString() }) -join "`n") }
-}
-$core = @'
-using System;
-namespace AutoCount {
-  public class AppException : Exception { public AppException(string message) : base(message) {} }
-}
-namespace AutoCount.Data {
-  // AutoCount's own string type: plain text reaches it only through its implicit conversion.
-  public struct DBString {
-    private string text;
-    public static implicit operator DBString(string value) { DBString s = new DBString(); s.text = value; return s; }
-    public override string ToString() { return text; }
-  }
-  public class DBSetting {
-    public string Database;
-    public static DBSetting CreateAutoCountDefaultDBSetting(string server, string database) { DBSetting s = new DBSetting(); s.Database = database; return s; }
-    public object ExecuteScalar(string sql, object[] args) {
-      if (sql != "SELECT DB_NAME()") { return null; }
-      return Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE") == "other_book" ? "AED_XBOUNDARIES" : Database;
-    }
-  }
-}
-namespace AutoCount.Authentication {
-  public class UserSession {
-    public UserSession(AutoCount.Data.DBSetting dbSetting) {}
-    public static void Authenticate(AutoCount.Data.DBSetting dbSetting, string userID, string password) {}
-    public bool Login(string userID, string password) {
-      System.Threading.Thread.CurrentThread.CurrentUICulture = new System.Globalization.CultureInfo("en-SG");
-      return userID == "ITEMTEST" && password == "example-only";
-    }
-    public void SetAsCurrent() {}
-  }
-}
-'@
-$stock = @'
-using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
-using System.Linq;
-using AutoCount.Data;
-namespace AutoCount.Stock.Item {
-  public enum ItemEntryAction { New, Edit, View }
-#if FULL
-  public class UDFRecord {
-    internal Dictionary<string, object> Values = new Dictionary<string, object>();
-    internal string[] Names;
-    public object this[string name] {
-      get { return Values[name]; }
-      set {
-        if (!Names.Contains(name)) { throw new ArgumentException("vendor text: no such column " + name); }
-        if (name == "StockSize" && ItemDataAccess.Mode == "udf_refused") { throw new ArgumentException("vendor text: violates the MaxLength limit of this column."); }
-        Values[name] = value;
-      }
-    }
-  }
-#endif
-  public class ItemUomEntity {
-    public string Uom { get; set; }
-    public decimal Rate { get; set; }
-    public decimal? StandardCost { get; set; }
-    public decimal? StandardSellingPrice { get; set; }
-#if FULL
-    public string BarCode { get; set; }
-    private UDFRecord udf = new UDFRecord { Names = new[] { "AutoSync" } };
-    public UDFRecord UDF { get { return udf; } }
-#endif
-  }
-  public class ItemEntity {
-    internal bool IsNew;
-    private string code;
-    public string ItemCode {
-      get { return code; }
-      set {
-        if (ItemDataAccess.Mode == "code_refused") { throw new AppException("vendor text: Item Code is not allowed."); }
-        code = ItemDataAccess.Mode == "own_code" ? "AUTO-000001" : value;
-      }
-    }
-    public string Description { get; set; }
-    public string Desc2 { get; set; }
-    public DBString ItemGroup { get; set; }
-    public DBString ItemType { get; set; }
-    public string ItemBrand { get; set; }
-    public string ItemCategory { get; set; }
-    public string ItemClass { get; set; }
-    public bool StockControl { get; set; }
-    public bool IsActive { get; set; }
-    private ItemUomEntity unit = new ItemUomEntity { Uom = "UNIT", Rate = 1m };
-    public ItemUomEntity BaseUomRecord { get { return unit; } }
-#if FULL
-    public string LeadTime { get; set; }
-    private UDFRecord udf = new UDFRecord { Names = new[] { "StockColour", "StockSize", "StockGender" } };
-    public UDFRecord UDF { get { return udf; } }
-#else
-    public string LeadTime { get { return null; } }
-#endif
-  }
-  public class ItemDataAccess {
-    internal static string Mode { get { return Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE"); } }
-    private static string PathOf(string code) { return Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), code + ".item"); }
-    public static ItemDataAccess Create(AutoCount.Authentication.UserSession userSession, DBSetting dbSetting) { return new ItemDataAccess(); }
-    public ItemEntity NewItem() {
-      ItemEntity item = new ItemEntity { IsNew = true, StockControl = true, IsActive = true };
-      if (Mode == "reuses_last" || Mode == "ignores_sent") { FillLast(item); }
-      return item;
-    }
-    // A book that fills in the group, type and unit of the item saved before.
-    private static string LastPath { get { return Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), "last.txt"); } }
-    private static void FillLast(ItemEntity item) {
-      string[] last = File.Exists(LastPath) ? File.ReadAllLines(LastPath) : new[] { "GRP-EX", "TYPE-EX", "PAIR" };
-      item.ItemGroup = last[0]; item.ItemType = last[1]; item.BaseUomRecord.Uom = last[2];
-    }
-    public ItemEntity LoadItem(string itemCode, ItemEntryAction action) {
-      if (action != ItemEntryAction.Edit || !File.Exists(PathOf(itemCode))) { return null; }
-      return new ItemEntity { ItemCode = Mode == "loads_other" ? "ITEMA01-EX" : itemCode, IsActive = true };
-    }
-    public void SaveData(ItemEntity item) {
-      string path = PathOf(item.ItemCode);
-      if (!item.IsNew) {
-        File.WriteAllLines(path, File.ReadAllLines(path).Select(l => l.StartsWith("Item\tIsActive\t") ? "Item\tIsActive\t" + (item.IsActive ? "T" : "F") : l).ToArray());
-        return;
-      }
-#if FULL
-      if (Mode == "barcode_only") {
-        if (Directory.GetFiles(Path.GetDirectoryName(path)).Any(f => File.ReadAllLines(f).Contains("ItemUOM\tBarCode\t" + item.BaseUomRecord.BarCode))) { throw new AppException("vendor text: Bar Code already exists."); }
-        File.Delete(path);
-      }
-#endif
-      if (File.Exists(path)) { throw new AppException("vendor text: Item Code " + item.ItemCode + " already exists."); }
-      if (Mode == "null_refused" && string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new System.Data.NoNullAllowedException("vendor text: Column 'ItemGroup' does not allow nulls."); }
-      if (string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new AppException("vendor text: Item Group cannot be empty."); }
-      if (Mode == "ignores_sent") { FillLast(item); }
-      if (Mode == "reuses_last") { File.WriteAllLines(LastPath, new[] { item.ItemGroup.ToString(), item.ItemType.ToString(), item.BaseUomRecord.Uom }); }
-      List<string> lines = new List<string>();
-      Action<string, string, object> put = (table, column, value) => {
-        if (value != null && value.ToString() != null) { lines.Add(table + "\t" + column + "\t" + (value is bool ? ((bool)value ? "T" : "F") : Convert.ToString(value, CultureInfo.InvariantCulture))); }
-      };
-      put("Item", "ItemCode", item.ItemCode); put("Item", "Description", item.Description); put("Item", "Desc2", item.Desc2);
-      put("Item", "ItemGroup", item.ItemGroup); put("Item", "ItemType", item.ItemType); put("Item", "ItemBrand", item.ItemBrand);
-      put("Item", "ItemCategory", item.ItemCategory); put("Item", "ItemClass", item.ItemClass); put("Item", "LeadTime", item.LeadTime);
-      put("Item", "StockControl", item.StockControl); put("Item", "IsActive", item.IsActive); put("Item", "CostingMethod", 1);
-      put("Item", "BaseUOM", item.BaseUomRecord.Uom);
-      put("ItemUOM", "ItemCode", item.ItemCode); put("ItemUOM", "UOM", item.BaseUomRecord.Uom); put("ItemUOM", "Rate", item.BaseUomRecord.Rate);
-      put("ItemUOM", "Price", item.BaseUomRecord.StandardSellingPrice); put("ItemUOM", "Cost", item.BaseUomRecord.StandardCost);
-#if FULL
-      put("ItemUOM", "BarCode", item.BaseUomRecord.BarCode);
-      foreach (KeyValuePair<string, object> v in item.UDF.Values) { put("Item", "UDF_" + v.Key, v.Value); }
-      foreach (KeyValuePair<string, object> v in item.BaseUomRecord.UDF.Values) { put("ItemUOM", "UDF_" + v.Key, v.Value); }
-#endif
-      File.WriteAllLines(path, lines.ToArray());
-    }
-    public void SaveData(ItemEntity item, ref bool recalculate) { throw new InvalidOperationException("vendor text: the wrong overload"); }
-#if !NODELETE
-    public void Delete(string itemCode) {
-      if (Mode == "no_delete") { throw new AppException("vendor text: the item is used in a transaction."); }
-      File.Delete(PathOf(itemCode));
-    }
-#endif
-  }
-}
-'@
-$full = Join-Path $Root "full"
-New-Item -ItemType Directory -Force $full | Out-Null
-$dll = Join-Path $full "AutoCount.dll"
-Build-XbStandIn -Out $dll -Source $core
-foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint", "Accounting") {
-    Build-XbStandIn -Out (Join-Path $full "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
-}
-foreach ($name in "bare", "no-delete", "moved", "pointed") { Copy-Item -Recurse $full (Join-Path $Root $name) }
-$builds = @{ "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
-foreach ($name in $builds.Keys) {
-    $file = Join-Path $Root $(if ($name -in "moved", "pointed") { "$name\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
-    Remove-Item $file
-    Build-XbStandIn -Out $file -References $dll -Source ($builds[$name] + $stock)
-}
-$file = Join-Path $Root "pointed\AutoCount.Accounting.dll"
-Remove-Item $file
-Build-XbStandIn -Out $file -References $dll, (Join-Path $Root "pointed\AutoCount.Invoicing.dll") `
-    -Source "[assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(AutoCount.Stock.Item.ItemDataAccess))]"
-"""
-
-
-if __name__ == "__main__":
-    unittest.main()
