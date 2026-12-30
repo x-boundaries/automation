@@ -15,7 +15,8 @@ Every 15 minutes, on the AutoCount server:
 
 - **Who starts it:** Task Scheduler, `\XB\XB-ItemPoster`, at :12, :27, :42 and :57.
 - **What it writes:** new items, the results file, and its own private state folder.
-- **What it never does:** change or delete an item, write by SQL, write to the sheet, send an email, or make a purchase order. A code AutoCount already has is skipped and listed as `EXISTS`.
+- **What it never does:** delete an item, write by SQL, write to the sheet, send an email, or make a purchase order.
+- **This version makes new items only.** An item AutoCount already has is not touched: it is listed as `EXISTS`, or as `DIFFERS` with each field that is not the same. The next version will also write those fields, and then the sheet always wins over a value changed directly in AutoCount.
 - **Barcodes:** the item code is the barcode here. AutoCount's separate barcode field stays empty, as on today's items.
 - **SiteGiant auto-sync stays a separate step.** The tool writes `UDF_UOM_AutoSync` as the sheet says. That field does **not** switch on SiteGiant's auto-sync for the item: somebody still has to do that in SiteGiant, as today.
 
@@ -54,6 +55,9 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `not_taken` + `:<heading>` | held | AutoCount did not take the value, so nothing was saved. |
 | `could_not_save` | held | The item could not be saved in three tries. |
 | `made_before_and_gone` | held | This tool made the item before and somebody deleted it in AutoCount. It is not made again. |
+| `already_there` | not touched | AutoCount already has this item, the same as the sheet. |
+| `differs` + `:<heading>` | not touched | AutoCount holds another value than the sheet. This version changes nothing in it. |
+| `older_row` | not touched | The row is from before the start, so no item is made of it. |
 | `reads_back_different` + `:<heading>` | stops everything | The item was created, but AutoCount holds another value than the sheet. |
 
 - A row that misses something waits quietly for 24 hours, then it is held, so a half-typed row bothers nobody.
@@ -64,7 +68,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 
 ### Statuses
 
-| Status | Meaning | Emailed |
+| Status | Meaning | Event |
 | --- | --- | --- |
 | `WAITING` | Not settled, not complete, or a save to try again | No |
 | `HELD` | A person must correct something | Once |
@@ -72,7 +76,8 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `READY` | Passed every rule; its turn comes in a later run | No |
 | `CREATED` | This tool made it, and it reads back the same | Once |
 | `CHECK` | This tool made it, and AutoCount holds something else than the sheet | Once |
-| `EXISTS` | AutoCount had it already; not touched | No |
+| `EXISTS` | AutoCount had it already, the same as the sheet | No |
+| `DIFFERS` | AutoCount has it, and holds another value in the fields named; not touched in this version. An empty cell in the sheet never counts | No |
 | `OLDER_ROW` | From before the start; never created | No |
 
 ### What stops a run
@@ -81,6 +86,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | --- | --- |
 | `rows_file_missing` | The sheet reader has not written its file. |
 | `rows_file_too_old` | The sheet reader's file is old: the sheet is not being read. |
+| `rows_file_kind` | The sheet reader's file has a kind of line that this version does not know. |
 | `rows_file_went_back` | The sheet reader's file is older than the one before. |
 | `older_rows_not_listed` | The rows from before the start are not listed yet, so nothing is created. |
 | `ac2_rights_differ` | The tool's AutoCount user has other rights than expected, so nothing is created. |
@@ -110,13 +116,13 @@ One file, always the newest reading of the sheet:
       "UDF_StockGender", "UDF_UOM_AutoSync"
     ],
     "rows": [
-      {"row": 24951, "values": [
+      {"row": 24951, "kind": "new", "values": [
         "2000000000001", "EX_1234_Example Jacket_M_L_Blue", "Example Jacket", "GRP-EX", "TYPE-EX", "BRAND-EX",
         "CAT-EX", "CLASS-EX", "GRP-EX", "T", "UNIT", "1", "129.9", "61.25", "Blue", "L", "M", "T"
       ]}
     ]
   },
-  "payload_sha256": "c6eee86fec5fbc3529c0f6217ac5fbb00ac77b719a6e18d0bb84135693b9d4a0"
+  "payload_sha256": "a6f8492218abb3c97dd5964feb0480586ac12856aac10087bff0775a89aa4ef1"
 }
 ```
 
@@ -126,6 +132,7 @@ One file, always the newest reading of the sheet:
 | `scope` | `new`: every row with a code that AutoCount's item list does not have. `all`: every row with a code, for `compare` only |
 | `headings` | The 18 headings, spelled exactly like the sheet's. **Find each column by its heading, never by its letter.** The sheet has `UOM` and `Rate` twice: take the ones from `ItemCode` onwards. Any order is fine here |
 | `rows[].row` | The sheet's row number |
+| `rows[].kind` | What the line is for. This version knows only `new`, also in a file with `scope` `all`; any other kind refuses the whole file (`rows_file_kind`) |
 | `rows[].values` | One text for each heading, in that order. An empty cell is `""` |
 | `payload_sha256` | SHA-256, in small hex letters, of `payload` as JSON in UTF-8 with every object's keys sorted, no blanks between parts, and non-English letters left as they are |
 
@@ -146,8 +153,17 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 | `result` | `ok`, `attention` or `stopped` |
 | `problems` | `code` and `message` of everything that stopped the run |
 | `counts` | How many rows have each status |
-| `rows` | Every row now: `row`, `item_code`, `description`, `status`, `reasons`, `message` |
+| `rows` | Every row now: `row`, `kind`, `item_code`, `description`, `status`, `reasons`, `message` (the reasons as sentences) and `fields` |
 | `series`, `events` | What a person should be told. See below |
+
+**`fields`** has one entry for each field: `field` (the heading), `sheet` (the sheet's value), `autocount` (what AutoCount holds) and `before` (the value that was replaced; always `null` in this version, because a new item had none). For example `{"field": "Price", "sheet": "129.9", "autocount": "129.9", "before": null}`.
+
+| Status | `fields` |
+| --- | --- |
+| `CREATED`, `CHECK` | All 18, as written and as read back |
+| `WOULD_CREATE`, `READY` | All 18, with `autocount` `null` |
+| `DIFFERS` | Only the fields that differ |
+| Any other | Empty: the reason says why nothing went in |
 
 **To email each thing once:** an event has a number, `no`, that only goes up.
 
@@ -155,7 +171,7 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 2. Email every event with a higher `no`, then remember the new number.
 3. When `series` is another one, start again from 0.
 
-An event also has `at`, `kind` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three kinds also have `row`, `item_code` and `description`. A row that stays held gives no second event, one with another reason does. Events stay in the file for 14 days.
+An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A row that stays held gives no second event, one with another reason does. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again.
 
 **The sheet reader's side should also warn when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
 

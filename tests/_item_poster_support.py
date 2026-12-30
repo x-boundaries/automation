@@ -53,7 +53,7 @@ def row(n: int, **over: str) -> dict[str, str]:
 
 def rows_file(items: list[dict[str, str]], read_at: datetime, scope: str = "new", **over) -> dict:
     payload = {"read_at": read_at.isoformat(timespec="seconds"), "scope": scope, "headings": list(rows.HEADINGS),
-               "rows": [{"row": 100 + i, "values": [item[h] for h in rows.HEADINGS]} for i, item in enumerate(items)], **over}
+               "rows": [{"row": 100 + i, "kind": "new", "values": [item[h] for h in rows.HEADINGS]} for i, item in enumerate(items)], **over}
     return {"schema": rows.ROWS_SCHEMA, "payload": payload, "payload_sha256": ap.sha256_hex(ap.canonical_bytes(payload))}
 
 
@@ -189,8 +189,12 @@ class PosterCase(unittest.TestCase):
         self.assertEqual(len(found), 1, self.result()["rows"])
         return found[0]["status"], found[0]["reasons"]
 
-    def events(self, kind: str | None = None) -> list[dict]:
-        return [e for e in self.result()["events"] if kind in (None, e["kind"])]
+    def events(self, event: str | None = None) -> list[dict]:
+        return [e for e in self.result()["events"] if event in (None, e["event"])]
+
+    def line(self, n: int) -> dict:
+        """The whole line of made-up code n in the last results file."""
+        return next(r for r in self.result()["rows"] if r["item_code"].strip() == code(n))
 
     def audit(self) -> list[dict]:
         return [json.loads(line) for line in (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()]

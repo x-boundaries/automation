@@ -12,6 +12,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -194,9 +195,38 @@ class NeverTwice(PosterCase):
         self.book.add({**row(2), "ItemCode": "AB-2"})
         before = self.book.conn.execute("SELECT * FROM Item, ItemUOM USING (ItemCode)").fetchall()
         self.run_twice(row(1), {**row(2), "ItemCode": "ab-2"})
-        self.assertEqual([r["status"] for r in self.result()["rows"]], ["EXISTS"] * 2)
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]],
+                         [("DIFFERS", ["differs:Description", "differs:Price"]), ("EXISTS", ["already_there"])])
         self.assertEqual(self.bridge.saved, [])
         self.assertEqual(self.book.conn.execute("SELECT * FROM Item, ItemUOM USING (ItemCode)").fetchall(), before)
+
+    def test_a_line_that_differs_names_each_field_with_both_values(self):
+        self.book.add(row(1, Price="5.50", Description="Old name"))
+        self.run_twice(row(1, Cost="", LeadTime=""))  # an empty cell never counts: it would never empty a field
+        line = self.line(1)
+        self.assertEqual((line["kind"], line["status"]), ("new", "DIFFERS"))
+        self.assertEqual(line["fields"], [{"field": "Description", "sheet": GOOD["Description"], "autocount": "Old name", "before": None},
+                                          {"field": "Price", "sheet": "129.9", "autocount": "5.5", "before": None}])
+        self.assertIn("AutoCount holds another Price than the sheet. This version changes nothing in it.", line["message"])
+        self.assertEqual((self.exit, self.events(), self.bridge.saved), (0, [], []))
+        self.later()
+        self.run_twice(row(1, Price="5.5", Description="Old name"))
+        self.assertEqual((self.status(1), self.line(1)["fields"]), (("EXISTS", ["already_there"]), []))
+
+    def test_an_item_deleted_while_the_run_reads_waits_for_the_next_run(self):
+        self.book.add(row(1))
+        self.put(row(1))
+        with patch.object(poster.ItemReader, "item", lambda _self, _code: (None, [])):
+            self.main("run")
+        self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["seen_once"]), []))
+
+    def test_an_item_changed_after_this_tool_made_it_differs_and_is_not_told_again(self):
+        self.run_twice(row(1))
+        self.later()
+        self.put(row(1, Price="150"))
+        self.main("run")
+        self.assertEqual(self.status(1), ("DIFFERS", ["differs:Price"]))
+        self.assertEqual((len(self.events("created")), self.bridge.saved), (1, [code(1)]))
 
     def test_an_item_made_by_staff_during_the_run_is_left_alone(self):
         def on(fields):
@@ -207,7 +237,7 @@ class NeverTwice(PosterCase):
         self.bridge.on = on
         self.run_twice(row(1), row(2))
         self.assertEqual(self.bridge.saved, [code(1)])
-        self.assertEqual(self.status(2), ("EXISTS", []))
+        self.assertEqual(self.status(2), ("EXISTS", ["already_there"]))
 
     def crash(self, saves: bool):
         """The process dies inside the save: nothing after the intent line runs."""
@@ -236,6 +266,13 @@ class NeverTwice(PosterCase):
         self.assertEqual(self.bridge.saved, [code(1)])
         self.assertEqual(self.book.codes(), [code(1)])
         self.assertEqual(len(self.events("created")), 1)
+
+    def test_a_stop_after_the_save_is_told_also_when_the_reader_drops_the_row(self):
+        self.crash(saves=True)
+        self.later()
+        self.put(row(2))
+        self.main("run")
+        self.assertEqual([(e["item_code"], len(e["fields"])) for e in self.events("created")], [(code(1), 18)])
 
     def test_a_stop_before_the_save_waits_for_its_deadline_and_then_tries_again(self):
         self.crash(saves=False)
@@ -275,7 +312,7 @@ class NeverTwice(PosterCase):
 
         self.bridge.on = on
         self.run_twice(row(1))
-        self.assertEqual(self.status(1), ("EXISTS", []))
+        self.assertEqual(self.status(1), ("EXISTS", ["already_there"]))
         self.assertEqual(self.events(), [])
 
     def test_an_item_that_was_made_and_deleted_is_not_made_again(self):
@@ -406,11 +443,16 @@ class Brakes(PosterCase):
         self.main("run")
         self.assertEqual((self.status(1)[0], self.bridge.saved), ("CHECK", [code(1)]))
         self.assertEqual(len(self.events("check")), 1)
+        told = {f["field"]: (f["sheet"], f["autocount"]) for f in self.line(1)["fields"]}
+        self.assertEqual((told["LeadTime"], told["Price"], self.line(1)["fields"]), ((GOOD["LeadTime"], "changed by AutoCount"), ("129.9", "129.9"), self.events("check")[0]["fields"]))
         self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+        self.book.conn.execute("UPDATE Item SET LeadTime = ?", (GOOD["LeadTime"],))  # what the person put right in AutoCount
+        self.book.conn.execute("UPDATE ItemUOM SET Cost = ?", (GOOD["Cost"],))
         self.later()
         self.put(row(1), row(2))
         self.main("run")
         self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(2)])  # item 1 was told as a check
 
     def test_a_second_unit_or_another_base_unit_is_a_difference(self):
         for sql in ("UPDATE Item SET BaseUOM = 'BOX'", "INSERT INTO ItemUOM (ItemCode, UOM) VALUES ('%s', 'BOX')" % code(2)):
@@ -564,23 +606,30 @@ class TheRowsFile(PosterCase):
 
     def test_values_are_found_by_heading_not_by_place(self):
         turned = list(reversed(rows.HEADINGS))
-        self.put(headings=turned, rows=[{"row": 7, "values": [row(1)[h] for h in turned]}])
+        self.put(headings=turned, rows=[{"row": 7, "kind": "new", "values": [row(1)[h] for h in turned]}])
         self.main("run")
         self.later()
-        self.put(headings=turned, rows=[{"row": 7, "values": [row(1)[h] for h in turned]}])
+        self.put(headings=turned, rows=[{"row": 7, "kind": "new", "values": [row(1)[h] for h in turned]}])
         self.main("run")
         self.assertEqual(self.status(1), ("CREATED", []))
 
     def test_a_row_that_is_not_18_texts_refuses_the_file(self):
         values = [row(1)[h] for h in rows.HEADINGS]
-        for bad in ({"row": 1, "values": values[:-1]}, {"row": 1, "values": [*values[:-1], 1]}, {"row": 0, "values": values}, {"row": "1", "values": values},
-                    {"row": 1, "values": values, "note": "x"}):
-            self.put(rows=[bad])
+        good = {"row": 1, "kind": "new", "values": values}
+        for bad in ({"values": values[:-1]}, {"values": [*values[:-1], 1]}, {"row": 0}, {"row": "1"}, {"note": "x"}):
+            self.put(rows=[{**good, **bad}])
             self.assertEqual(self.problem(), "rows_file_row")
-        self.put(rows=[{"row": 1, "values": values}, {"row": 1, "values": values}])
+        self.put(rows=[{"row": 1, "values": values}])  # no kind
         self.assertEqual(self.problem(), "rows_file_row")
-        self.put(rows=[{"row": 1, "values": ["", *values[1:]]}])
+        self.put(rows=[good, good])
+        self.assertEqual(self.problem(), "rows_file_row")
+        self.put(rows=[{**good, "values": ["", *values[1:]]}])
         self.assertEqual(self.problem(), "rows_file_row_without_code")
+
+    def test_a_kind_of_line_this_version_does_not_know_refuses_the_file(self):
+        for kind in ("change", "NEW", "", None, ["new"]):
+            self.put(rows=[{"row": 1, "kind": kind, "values": [row(1)[h] for h in rows.HEADINGS]}])
+            self.assertEqual(self.problem(), "rows_file_kind")
 
     def test_the_example_in_the_runbook_is_a_file_this_tool_takes(self):
         text = (ROOT / "docs" / "autocount2-automation" / "item_poster_runbook.md").read_text(encoding="utf-8")
@@ -606,7 +655,7 @@ class TheResultsFile(PosterCase):
         for _ in range(3):
             self.run_twice(row(1, Price="0"))
             self.later()
-        self.assertEqual([(e["no"], e["kind"], e["reasons"]) for e in self.events()], [(1, "held", ["zero:Price"])])
+        self.assertEqual([(e["no"], e["event"], e["reasons"]) for e in self.events()], [(1, "held", ["zero:Price"])])
         self.assertIn("Price is 0.", self.events()[0]["message"])
         self.run_twice(row(1, Price="0", Cost="0"))
         self.assertEqual([e["no"] for e in self.events()], [1, 2])
@@ -627,6 +676,27 @@ class TheResultsFile(PosterCase):
             self.put(*items)
             self.main("run")
         self.assertEqual([e["item_code"] for e in self.events("created")], [code(1), code(2)])
+
+    def test_a_created_item_carries_every_field_as_written_and_as_read_back(self):
+        self.run_twice(row(1), row(2, Price="0"))
+        event = self.events("created")[0]
+        self.assertEqual(event["fields"], [{"field": h, "sheet": row(1)[h], "autocount": row(1)[h], "before": None} for h in rows.HEADINGS])
+        self.assertEqual((event["kind"], event["row"], event["description"], self.line(1)["fields"]), ("new", 100, GOOD["Description"], event["fields"]))
+        self.assertEqual((self.line(2)["fields"], self.events("held")[0]["fields"]), ([], []))
+
+    def test_a_dry_run_lists_what_it_would_write(self):
+        self.run_twice(row(1), dry_run=True)
+        self.assertEqual([(f["field"], f["sheet"], f["autocount"]) for f in self.line(1)["fields"]], [(h, row(1)[h], None) for h in rows.HEADINGS])
+
+    def test_losing_the_memory_tells_the_items_of_the_last_14_days_again_and_no_older(self):
+        self.run_twice(row(1))
+        self.later(15 * 24 * 60)
+        self.run_twice(row(2))
+        (self.tmp / "state" / "state.json").unlink()
+        self.later()
+        self.put()
+        self.main("run")
+        self.assertEqual([e["item_code"] for e in self.events("created")], [code(2)])
 
     def test_a_problem_is_told_once_until_it_is_gone(self):
         self.put(row(1), read_at=self.now - timedelta(hours=2))
@@ -685,7 +755,7 @@ class Compare(PosterCase):
         self.assertEqual(out, {"ok": True, "items": 3, "in_sheet": 2, "all_fields_equal": 1, "differs_by_field": {"LeadTime": 1, "Price": 1, "Cost": 1},
                                "rules_would_hold": {"zero:Price": 1}})
         self.assertEqual(details["not_in_sheet"], [code(4)])
-        self.assertEqual(details["items"][0]["differs"]["Cost"], {"sheet": "61.25", "autocount": "60"})
+        self.assertEqual(details["items"][0]["differs"][-1], {"field": "Cost", "sheet": "61.25", "autocount": "60", "before": None})
         self.assertEqual(details["columns_the_sheet_does_not_carry"]["IsCalcBonusPoint"], {"(empty)": 2, "T": 1})
         self.assertEqual((self.book.conn.total_changes, self.sessions), (before, 0))
         self.assertNotIn(code(2), self.text)

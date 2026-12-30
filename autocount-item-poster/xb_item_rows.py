@@ -37,6 +37,8 @@ NUMBER_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,8})?\Z")  # AutoCount keeps 8 
 ROUNDED_CODE_RE = re.compile(r"\A[0-9](?:\.[0-9]+)?[eE]\+?[0-9]+\Z")
 SHEET_ERROR_RE = re.compile(r"\A(?:#(?:REF!|N/A|VALUE!|NAME\?|DIV/0!|NUM!|NULL!|ERROR!)|Loading\.\.\.)")
 MAX_TEXT = 1000
+NEW = "new"  # the only kind of line this version knows: a new item. Another kind refuses the file
+KINDS = (NEW,)
 
 # One plain sentence for each reason a row is not created. {field} is the sheet's heading.
 REASONS = {
@@ -63,6 +65,9 @@ REASONS = {
     "not_taken": "AutoCount did not take {field}, so nothing was saved.",
     "could_not_save": "The item could not be saved in three tries.",
     "made_before_and_gone": "This tool made the item before and somebody deleted it in AutoCount. It is not made again.",
+    "already_there": "AutoCount already has this item, the same as the sheet.",
+    "differs": "AutoCount holds another {field} than the sheet. This version changes nothing in it.",
+    "older_row": "The row is from before the start, so no item is made of it.",
     "reads_back_different": "The item was created, but AutoCount holds another {field} than the sheet.",
 }
 
@@ -88,6 +93,7 @@ def match_key(value: Any) -> str:
 class SheetRow:
     row: int  # the sheet's row number, to find it again
     values: Mapping[str, str]  # by heading; every heading is there
+    kind: str = NEW
 
     @property
     def code(self) -> str:
@@ -96,7 +102,7 @@ class SheetRow:
     @property
     def digest(self) -> str:
         """Changes when any value of the row changes; moving the row in the sheet does not change it."""
-        return ap.sha256_hex(ap.canonical_bytes(dict(self.values)))
+        return ap.sha256_hex(ap.canonical_bytes({"kind": self.kind, "values": dict(self.values)}))
 
 
 @dataclass(frozen=True)
@@ -149,22 +155,24 @@ def _read_at(value: Any) -> datetime:
 
 
 def _row(raw: Any, headings: list[str]) -> SheetRow:
-    ok = (isinstance(raw, dict) and set(raw) == {"row", "values"} and type(raw["row"]) is int and raw["row"] > 0
+    ok = (isinstance(raw, dict) and set(raw) == {"row", "kind", "values"} and type(raw["row"]) is int and raw["row"] > 0
           and isinstance(raw["values"], list) and len(raw["values"]) == len(headings) and all(isinstance(v, str) and len(v) <= MAX_TEXT for v in raw["values"]))
     if not ok:
         raise ap.PosterError("rows_file_row")
+    if raw["kind"] not in KINDS:
+        raise ap.PosterError("rows_file_kind")
     # Blanks around a value mean nothing, except around a code: that is another code to everyone who looks it up.
     values = {h: v if h == "ItemCode" else v.strip(" ") for h, v in zip(headings, raw["values"])}
     if not values["ItemCode"].strip():
         raise ap.PosterError("rows_file_row_without_code")
-    return SheetRow(raw["row"], values)
+    return SheetRow(raw["row"], values, raw["kind"])
 
 
 def file_bytes(rows: Iterable[tuple[int, Mapping[str, str]]], read_at: datetime, scope: str) -> bytes:
     """A rows file as the sheet reader writes it."""
 
     payload = {"read_at": read_at.isoformat(timespec="seconds"), "scope": scope, "headings": list(HEADINGS),
-               "rows": [{"row": n, "values": [values[h] for h in HEADINGS]} for n, values in rows]}
+               "rows": [{"row": n, "kind": NEW, "values": [values[h] for h in HEADINGS]} for n, values in rows]}
     return json.dumps({"schema": ROWS_SCHEMA, "payload": payload, "payload_sha256": ap.sha256_hex(ap.canonical_bytes(payload))},
                       ensure_ascii=False, indent=1).encode("utf-8")
 
