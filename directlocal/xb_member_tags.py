@@ -347,13 +347,6 @@ def customer_number(gid: str) -> int:
 # Inputs: the two link ledgers (read only, design 1.1)
 # --------------------------------------------------------------------------
 
-LINK_CONFLICT_CODES = ("link_conflict_customer", "link_conflict_member", "link_voided_pair_active_in_sync")
-ACTIVE_CLAIMS_SQL = "SELECT customer_gid, member_no, member_no_key FROM active_claim_links"
-# G2 M2 (#155 recheck 1): the one text in this module that reads the member
-# core's raw claim_links. A voided pair is history, never a basis.
-VOIDED_PAIRS_SQL = "SELECT c.customer_gid, c.member_no_key FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id"
-
-
 def open_read_only(path: Path) -> sqlite3.Connection:
     """Another tool's ledger: SQLite ``mode=ro`` plus ``query_only``, never
     copied, never written; the caller closes it after the read."""
@@ -390,51 +383,41 @@ def _read_input(path: Path, prefix: str, versions: tuple[int, ...], config: Tags
         conn.close()
 
 
-def read_sync_links(config: TagsConfig) -> list[tuple[str, str]]:
-    """The #155 sync ledger's links ``(customer_gid, member_no)``. #268 PR-B:
-    through the sync's own reader, so a voided import link (its customer was
-    deleted) is no basis and a relink is; with no void sidecar it is the
-    ``links`` table as it is."""
+def read_sync_links(config: TagsConfig) -> sync.SyncLinks:
+    """What the #155 sync's files say about links, through the sync's own
+    reader."""
 
     root = Path(config.member_sync_state_root)
-    return _read_input(root / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None,
-                       lambda conn: [(row[0], row[1]) for row in sync.read_effective_links(conn, root)])
+    return _read_input(root / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None, lambda conn: sync.read_sync_links(conn, root))
 
 
-def read_undone_pairs(config: TagsConfig) -> list[tuple[str, str]]:
-    """#268 row 60: the pairs ``(customer_gid, member_no_key)`` whose link was
-    undone (``link-pair --undo``). No undo file: none."""
+def read_inputs(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[sync.Pair]]:
+    """``(sync_links, active_claims, voided_pairs)`` for ``build_links``: this
+    tool, the birthday fill and the XT till status all start here. Which pairs
+    are linked is the member core's own answer (``sync.links_that_count``,
+    #268 row 154). A pair that a person took apart in either ledger is left
+    out, also when the other still links it, so both tags come off, and the
+    discount with them; a pair that a person linked again is not voided any
+    more."""
 
-    root = Path(config.member_sync_state_root)
-    return _read_input(root / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None, lambda conn: sync.read_undone_pairs(conn, root))
-
-
-def read_inputs(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
-    """``(sync_links, active_claims, voided_pairs)`` for a run. #268 row 60:
-    an undone pair counts as voided while its customer has no link, so
-    without a claim both tags come off, and the discount with them."""
-
-    undone = read_undone_pairs(config)  # before the links: a pair linked again in between is a link, never voided
-    sync_links = read_sync_links(config)
-    active, voided = read_member_core(config)
-    linked = {gid for gid, _ in sync_links}
-    return sync_links, active, voided + [pair for pair in undone if pair[0] not in linked]
+    links = read_sync_links(config)
+    claims, unlinked = read_member_core(config)
+    linked = {link.pair for link in sync.links_that_count(links, claims, unlinked)[0]}
+    ours, core = ([(link.customer_gid, link.member_no) for link in rows if link.pair in linked] for rows in (links.links, claims))
+    return ours, core, [pair for pair in {**links.apart, **unlinked} if pair not in linked]
 
 
-def read_member_core(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """The member core v2 ledger: active claims ``(customer_gid, member_no)``
-    and voided pairs ``(customer_gid, member_no_key)``."""
+def read_member_core(config: TagsConfig) -> tuple[list[sync.MemberLink], dict[sync.Pair, str]]:
+    """The member core v2 ledger: ``sync.read_member_core_claims``."""
 
-    def read(conn: sqlite3.Connection) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    def read(conn: sqlite3.Connection) -> tuple[list[sync.MemberLink], dict[sync.Pair, str]]:
         # One read transaction (G2 L1): both SELECTs see one snapshot, so an
         # unlink that commits between them cannot put a pair in both lists.
         conn.execute("BEGIN")
         try:
-            active = [(row["customer_gid"], row["member_no"]) for row in conn.execute(ACTIVE_CLAIMS_SQL)]
-            voided = [(row["customer_gid"], row["member_no_key"]) for row in conn.execute(VOIDED_PAIRS_SQL)]
+            return sync.read_member_core_claims(conn)
         finally:
             conn.execute("ROLLBACK")
-        return active, voided
 
     return _read_input(Path(config.member_core_state_root) / MEMBER_CORE_LEDGER_FILE, "member_core_ledger", MEMBER_CORE_LEDGER_VERSIONS,
                        config, MEMBER_CORE_TOOL, read)
@@ -468,8 +451,8 @@ def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None
 class LinkSet:
     """``basis``: customer -> (MemberNo, ``sync155`` or ``claim``) for one
     clean link; ``conflicts``: customer -> conflict code (left alone);
-    ``voided``: customers that hold a pair the member core voided or whose
-    link in the sync was undone."""
+    ``voided``: customers that hold a pair a person took apart, in either
+    ledger, and nobody linked again."""
 
     basis: dict[str, tuple[str, str]]
     conflicts: dict[str, str]
@@ -478,10 +461,10 @@ class LinkSet:
 
 def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[str, str]], voided: Iterable[tuple[str, str]]) -> LinkSet:
     """``basis = sync links + active claims`` (keys normalised with
-    ``sync.member_no_key``); a pair in both is one clean link. A voided pair
-    is never a basis."""
+    ``sync.member_no_key``); a pair in both is one clean link. The three
+    lists: ``read_inputs``, which leaves every voided pair out of the first
+    two."""
 
-    voided_pairs = {(gid, sync.member_no_key(key)) for gid, key in voided}
     pairs: dict[tuple[str, str], dict[str, Any]] = {}
     for source, rows in (("sync155", sync_links), ("claim", claims)):
         for gid, member_no in rows:
@@ -492,20 +475,14 @@ def build_links(sync_links: Iterable[tuple[str, str]], claims: Iterable[tuple[st
     for gid, key in pairs:
         gid_keys.setdefault(gid, set()).add(key)
         key_gids.setdefault(key, set()).add(gid)
-    conflicts: dict[str, str] = {}
-    for (gid, key), entry in pairs.items():
-        if "sync155" in entry["sources"] and (gid, key) in voided_pairs:
-            conflicts[gid] = "link_voided_pair_active_in_sync"  # staff said wrong; the sync cannot void
-    for gid, keys in gid_keys.items():
-        if len(keys) > 1:
-            conflicts.setdefault(gid, "link_conflict_customer")
+    conflicts = {gid: "link_conflict_customer" for gid, keys in gid_keys.items() if len(keys) > 1}
     for key, gids in key_gids.items():
         if len(gids) > 1:
             for gid in gids:
                 conflicts.setdefault(gid, "link_conflict_member")
     basis = {gid: (entry["member_no"], "sync155" if "sync155" in entry["sources"] else "claim")
              for (gid, _key), entry in pairs.items() if gid not in conflicts}
-    return LinkSet(basis, conflicts, {gid for gid, _key in voided_pairs})
+    return LinkSet(basis, conflicts, {gid for gid, _key in voided})
 
 
 # --------------------------------------------------------------------------

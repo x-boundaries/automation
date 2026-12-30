@@ -19,6 +19,7 @@ allows.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import hmac
@@ -286,6 +287,8 @@ class Base(unittest.TestCase):
     # The privacy base check of tests/test_member_benefits.py (G2 B7, slice B1
     # T2-T5), copied for this tool: every pattern ends with \Z.
     PRIVATE_REF_RE = re.compile(r"^[cm]-[0-9a-f]{20}\Z")
+    # #268 row 149: a whole text that is a keyed reference or a run id. It is random, so it can hold any digits.
+    RANDOM_TEXT_RE = re.compile(r'"(?:[cm]-[0-9a-f]{20}|run-[0-9a-f]{32})"')
     PRIVATE_MASK_RE = re.compile(r"^\*{3,}[^*]{1,3}\Z")
     PRIVATE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
     PRIVATE_WORD_RE = re.compile(r"^[a-z0-9_:]{1,64}\Z")
@@ -330,6 +333,13 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.assert_outputs_private()
 
+    def assert_no_tail(self, text: str, secret: str, kind: str = "") -> None:
+        """No member number or customer id in this JSON text, and no tail of one longer than 3."""
+
+        text = self.RANDOM_TEXT_RE.sub('"-"', text)
+        self.assertNotIn(secret, text, kind)
+        self.assertNotIn(secret[-7:], text, kind)
+
     def assert_outputs_private(self) -> None:
         """After every test: every CLI output and every stored run summary
         carries keyed refs and masked MemberNos only; no customer GID, no full
@@ -361,8 +371,7 @@ class Base(unittest.TestCase):
             rest = json.dumps({k: v for k, v in value.items() if k != "bday_month_now"} if isinstance(value, dict) else value)
             self.assertNotRegex(rest, self.MONTH_WORD_RE, kind)
             for secret in private:
-                self.assertNotIn(secret, text, kind)
-                self.assertNotIn(secret[-7:], text, kind)  # no tail longer than 3 either
+                self.assert_no_tail(text, secret, kind)
             self.assertIsInstance(value, dict, kind)
             entries = [e for key in ("refs", "alert_refs") for e in (value.get(key) or [])]
             for entry in entries:
@@ -500,9 +509,12 @@ class Base(unittest.TestCase):
             ledger.close()
         return self.core_root / bm.LEDGER_FILE
 
+    def sync_pairs(self) -> list[tuple[str, str]]:
+        return sorted((link.customer_gid, link.member_no) for link in mt.read_sync_links(self.cfg()).links)
+
     def links(self) -> mt.LinkSet:
         config = self.cfg()
-        return mt.build_links(mt.read_sync_links(config), *mt.read_member_core(config))
+        return mt.build_links(*mt.read_inputs(config))
 
 
 # --------------------------------------------------------------------------
@@ -864,7 +876,7 @@ class LinkVoidInputTests(Base):
         self.private |= {customer_gid(1), customer_gid(2), customer_gid(3), sg(1), sg(2)}
         self.make_core()
         before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2)), (customer_gid(3), sg(1))])
+        self.assertEqual(self.sync_pairs(), [(customer_gid(2), sg(2)), (customer_gid(3), sg(1))])
         links = self.links()
         self.assertEqual(sorted(links.basis), [customer_gid(2), customer_gid(3)])
         self.assertEqual(links.conflicts, {})
@@ -875,17 +887,17 @@ class LinkVoidInputTests(Base):
         self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
         self.make_core()
         before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
-        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2))])
+        self.assertEqual(self.sync_pairs(), [(customer_gid(2), sg(2))])
         self.assertEqual(sorted(self.links().basis), [customer_gid(2)])
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
     def test_an_undone_older_member_link_is_no_basis(self):  # #268 row 53
         make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP, sync.OLDER_MEMBER_LINK_CODE)
-        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2))])
+        self.assertEqual(self.sync_pairs(), [(customer_gid(2), sg(2))])
 
     def test_no_sidecar_reads_the_links_table_as_before(self):
         self.make_sync([(1, sg(1)), (2, sg(2))])
-        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(1), sg(1)), (customer_gid(2), sg(2))])
+        self.assertEqual(self.sync_pairs(), [(customer_gid(1), sg(1)), (customer_gid(2), sg(2))])
         self.assertFalse((self.sync_root / sync.LINK_VOIDS_FILE).exists())
 
     def test_a_broken_sidecar_is_a_refusal(self):
@@ -949,12 +961,15 @@ class InputLedgerTests(Base):
                 conn.close()
         self.assertEqual({p: p.read_bytes() for p in (sync_path, core_path)}, {p: v[0] for p, v in before.items()})
 
-    def test_static_only_the_voided_pairs_join_reads_raw_claim_links(self):
-        source = (ROOT / "directlocal" / "xb_member_tags.py").read_text(encoding="utf-8")
-        self.assertEqual(source.count("FROM claim_links"), 1)
-        self.assertIn("FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id", mt.VOIDED_PAIRS_SQL)
-        self.assertIn("FROM active_claim_links", mt.ACTIVE_CLAIMS_SQL)
-        self.assertEqual(source.count("FROM active_claim_links"), 1)
+    def test_static_one_place_reads_who_is_linked(self):
+        """#268 row 154: the shared reader of the sync module, and no tool that puts the two ledgers together by itself."""
+
+        self.assertIn("FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id", sync.UNLINKED_PAIRS_SQL)
+        self.assertIn("FROM active_claim_links", sync.ACTIVE_CLAIMS_SQL)
+        raw = re.compile(r"(FROM|JOIN) (claim_links|active_claim_links|claim_unlinks)|read_effective_links|link_undos|pair_relinks|read_undone_pairs|read_answered_pairs")
+        for name in ("member_email_fill", "member_tags", "member_birthday_fill", "xt_till_status", "xt_till_moves", "member_removals"):
+            source = (ROOT / "directlocal" / f"xb_{name}.py").read_text(encoding="utf-8")
+            self.assertEqual(raw.findall(source), [], name)
 
     def test_a_pair_in_both_sources_is_one_clean_link(self):
         self.make_sync([(1, sg(1)), (2, sg(2))])
@@ -988,12 +1003,47 @@ class InputLedgerTests(Base):
         self.assertEqual(links.basis, {customer_gid(2): (sg(5), "sync155")})
         self.assertEqual(links.conflicts, {})
 
-    def test_m2_p3_the_voided_pair_reappearing_in_the_sync_is_left_alone(self):
+    def test_m2_p3_a_pair_staff_unlinked_is_voided_also_while_the_sync_still_links_it(self):
+        """#268 row 154: no conflict, so the tags come off. Staff can undo the sync's link now; they could not before."""
+
         self.make_core([(1, sg(1))], unlinks=[1])
         self.make_sync([(1, sg(1))])
         links = self.links()
-        self.assertEqual(links.conflicts, {customer_gid(1): "link_voided_pair_active_in_sync"})
-        self.assertEqual(links.basis, {})
+        self.assertEqual((links.basis, links.conflicts, links.voided), ({}, {}, {customer_gid(1)}))
+
+    def test_a_link_that_does_not_count_makes_no_conflict_for_anybody(self):
+        self.make_core([(1, sg(1)), (3, sg(3))], unlinks=[1])
+        self.make_core([(1, sg(9))])  # the customer's right member
+        self.make_sync([(1, sg(1)), (2, sg(2))])
+        links = self.links()
+        self.assertEqual(links.basis, {customer_gid(1): (sg(9), "claim"), customer_gid(2): (sg(2), "sync155"), customer_gid(3): (sg(3), "claim")})
+        self.assertEqual(links.conflicts, {})
+
+    def changing(self, times: int):
+        """The sync links one more customer while the links are read, that many times: customers 2, 3, 4 ..."""
+
+        real, seen = sync.read_voided_pairs, []
+
+        def read(conn, root):
+            if len(seen) < times:
+                seen.append(1)
+                self.make_sync([(1 + len(seen), sg(1 + len(seen)))])
+            return real(conn, root)
+        return mock.patch.object(sync, "read_voided_pairs", read)
+
+    def test_links_that_change_while_they_are_read_are_read_again_and_refused_after_five_times(self):
+        self.make_core()
+        for times in (1, 4, 5):
+            with self.subTest(times=times):
+                (self.sync_root / sync.LEDGER_FILE).unlink(missing_ok=True)
+                self.make_sync([(1, sg(1))])
+                everybody = {customer_gid(n): (sg(n), "sync155") for n in range(1, times + 2)}
+                with self.changing(times):
+                    if times < 5:
+                        self.assertEqual(self.links().basis, everybody)
+                    else:
+                        self.assertEqual(self.code(self.links), "sync_links_changing")
+                self.assertEqual(self.links().basis, everybody)  # the next run
 
     def test_m2_p4_voided_then_a_newer_active_claim_the_active_one_is_the_basis(self):
         self.make_core([(1, sg(1))], unlinks=[1])
@@ -1018,7 +1068,7 @@ class InputLedgerTests(Base):
             def execute(self, sql, *args):
                 seen.append(sql)
                 cursor = self.conn.execute(sql, *args)
-                if sql == mt.ACTIVE_CLAIMS_SQL:
+                if sql == sync.ACTIVE_CLAIMS_SQL:
                     rows = cursor.fetchall()
                     test.make_core(unlinks=[1])  # a second connection voids a pair and commits
                     return rows
@@ -1029,12 +1079,12 @@ class InputLedgerTests(Base):
 
         with mock.patch.object(mt, "open_read_only", lambda path: Interleaved(real_open(path))):
             active, voided = mt.read_member_core(self.cfg())
-        self.assertEqual(sorted(active), [(customer_gid(1), sg(1)), (customer_gid(2), sg(2))])
-        self.assertEqual(voided, [])
-        self.assertEqual(seen[-4:], ["BEGIN", mt.ACTIVE_CLAIMS_SQL, mt.VOIDED_PAIRS_SQL, "ROLLBACK"])
+        self.assertEqual(sorted(claim.pair for claim in active), [(customer_gid(1), sg(1)), (customer_gid(2), sg(2))])
+        self.assertEqual(voided, {})
+        self.assertEqual(seen[-4:], ["BEGIN", sync.ACTIVE_CLAIMS_SQL, sync.UNLINKED_PAIRS_SQL, "ROLLBACK"])
         # The next read sees the unlink in both places.
         active, voided = mt.read_member_core(self.cfg())
-        self.assertEqual((active, [gid for gid, _key in voided]), ([(customer_gid(2), sg(2))], [customer_gid(1)]))
+        self.assertEqual(([claim.pair for claim in active], list(voided)), ([(customer_gid(2), sg(2))], [(customer_gid(1), sg(1))]))
 
     def test_only_sync_v3_and_member_core_v2_are_read(self):
         # G2 L2: the versions are written out here, never read from the tool.
@@ -1064,7 +1114,7 @@ class InputLedgerTests(Base):
             self.assertIn("readonly", str(caught.exception))
         finally:
             conn.close()
-        self.assertEqual(mt.read_sync_links(self.cfg()), [(customer_gid(1), sg(1))])
+        self.assertEqual(self.sync_pairs(), [(customer_gid(1), sg(1))])
 
 
 # --------------------------------------------------------------------------
@@ -1694,6 +1744,50 @@ class EngineBase(Base):
         self.assertEqual(self.shopify.writes, [])
 
 
+class TailInAReference:
+    """#268 row 149: the privacy check after every test failed by chance, when a random reference held seven digits of a member number.
+    ``run_with_a_ref``: a real run of the tool that names customer 1 by its reference."""
+
+    KEY = hashlib.sha256(b"made-up key 18378742").hexdigest()  # with this key the reference of customer 1 holds the tail of member 1
+    TAIL = sg(1)[-7:]
+
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(self.TOOL.secrets, "token_hex", return_value=self.KEY):
+            self.engine()
+        self.output = self.run_with_a_ref()
+        self.assertIn(self.TAIL, self.ledger.ref("c", customer_gid(1)))
+        self.assertIn(self.ledger.ref("c", customer_gid(1)), [entry["ref"] for entry in self.output["refs"]])
+        self.assertIn(sg(1), self.private)
+
+    def test_a_reference_that_holds_a_tail_by_chance_is_no_leak(self):
+        self.printed().append(self.output)
+        self.assert_outputs_private()
+
+    def test_a_real_tail_outside_a_reference_is_still_refused(self):
+        tail, ref = self.TAIL, self.ledger.ref("c", customer_gid(1))
+        for label, leak in (("alone", {"note": tail}), ("a whole number", {"note": int(sg(1))}), ("a key", {tail: 1}), ("beside a reference", {"note": f"{ref} {tail}"}),
+                            ("on a reference", {"note": ref + tail}), ("a reference that is too short", {"note": "c-" + tail}),
+                            ("in capitals", {"note": "C-" + tail.rjust(20, "0")}), ("on a run id", {"note": "run-" + "0" * 32 + tail})):
+            with self.subTest(label):
+                self.printed().append({**self.output, **leak})
+                with self.assertRaises(AssertionError) as caught:
+                    self.assert_outputs_private()
+                self.assertIn(tail, str(caught.exception).split(" unexpectedly found in ")[0])
+                self.printed().pop()
+
+
+class TailInATagsReferenceTests(TailInAReference, EngineBase):
+    TOOL = mt
+
+    def printed(self) -> list:
+        return self.emitted
+
+    def run_with_a_ref(self) -> dict:
+        self.member(1)
+        return self.run_tool()
+
+
 class NF2OddMemberNoTests(EngineBase):
     """Slice NF2 (#268, G0 member-number clean-up 5.3): a linked member whose
     MemberNo is outside dl.MEMBER_NO_RE (a "+", a space, a tab) is tagged by
@@ -1751,11 +1845,12 @@ class DecisionTableTests(EngineBase):
         self.assertEqual(self.shopify.writes, [])
         self.assertEqual(result["counts"]["link_conflict_member"], 2)
 
-    def test_row01_voided_pair_active_in_sync(self):
+    def test_row13_a_pair_staff_unlinked_goes_off_also_while_the_sync_still_links_it(self):
         self.make_core([(1, sg(1))], unlinks=[1])
-        self.member(1, member_type="GUEST", tags=[TAG])
+        self.member(1, tags=[TAG])
         result = self.run_tool()
-        self.assertEqual((self.shopify.writes, result["alerts"]), ([], ["link_voided_pair_active_in_sync"]))
+        self.assertEqual((self.shopify.writes, result["alerts"]), ([("remove", customer_gid(1), [TAG])], []))
+        self.assertEqual(result["counts"]["untag_reason:link_voided"], 1)
 
     def test_row02_customer_not_found(self):
         self.member(1)
@@ -2449,28 +2544,73 @@ class BirthdayDecisionTests(BirthdayBase):
                 self.assertEqual({(row["reason"], row["basis"]) for row in self.rows()}, {("link_voided", "voided")})
                 self.assertEqual(result["alerts"], [])
 
-    def test_an_undone_link_with_a_claim_or_linked_again_keeps_the_tags(self):  # #268 row 60
-        for what in ("claim", "linked again"):
-            with self.subTest(what=what):
-                self.tearDown()
-                self.setUp()
-                make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
-                self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
-                if what == "claim":
-                    self.make_core([(1, sg(1))])
-                else:
-                    ledger = sync.SyncLedger(self.sync_root, check_custody=False)
-                    try:
-                        with ledger.tx() as conn:  # the row link-pair --apply adds after an undo
-                            conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
-                                         (customer_gid(1), sg(1), sync.member_no_key(sg(1)), sync.LINK_PAIR_CODE, "2026-12-01T00:00:00Z"))
-                    finally:
-                        ledger.close()
-                for n in (1, 2):
-                    self.shopify.add(n, [TAG, BDAY], birthday=NOV)
-                    self.book.add(sg(n))
-                result = self.run_tool()
-                self.assertEqual((self.shopify.writes, result["alerts"]), ([], []))
+    def link_again(self, at: str = "2026-12-01T00:00:00Z") -> None:
+        """What ``link-pair --apply`` adds after an undo."""
+
+        ledger = sync.SyncLedger(self.sync_root, clock=lambda: dl.parse_ts(at), check_custody=False)
+        try:
+            sync._add_hand_link(ledger, customer_gid(1), sg(1), lambda: None)
+        finally:
+            ledger.close()
+
+    def test_a_pair_only_one_ledger_undid_is_not_linked_until_a_person_links_it_again(self):
+        """#268 rows 60, 154 and 155, by the member core's own answer: the member core's claim that is left keeps no tag,
+        and a link by hand after either undo keeps both."""
+
+        off = [("remove", customer_gid(1), [BDAY]), ("remove", customer_gid(1), [TAG])]
+        for claim in (None, "left", "unlinked too"):
+            for again in (False, True):
+                with self.subTest(claim=claim, again=again):
+                    self.tearDown()
+                    self.setUp()
+                    make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+                    self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+                    if claim is not None:
+                        self.make_core([(1, sg(1))], unlinks=[1] if claim == "unlinked too" else [])
+                    if again:
+                        self.link_again()
+                    for n in (1, 2):
+                        self.shopify.add(n, [TAG, BDAY], birthday=NOV)
+                        self.book.add(sg(n))
+                    result = self.run_tool()
+                    self.assertEqual((sorted(self.shopify.writes), result["alerts"]), ([] if again else off, []))
+
+    def test_a_claim_of_a_pair_called_not_same_keeps_no_tag(self):
+        self.make_sync([(2, sg(2))])
+        self.make_core([(1, sg(1))])
+        ledger = sync.SyncLedger(self.sync_root, check_custody=False)
+        try:
+            ledger.record_missed_match(customer_gid(1), sg(1), "match_same_mobile_other_name", signed_up=self.now, member_created=None, names_match=True)
+            case, = ledger.open_cases(gid=customer_gid(1))
+            ledger.dismiss_missed_match(sync._missed_match_view(case, ledger.meta()["ref_key"])["case_ref"], apply=True)
+        finally:
+            ledger.close()
+        for n in (1, 2):
+            self.shopify.add(n, [TAG, BDAY], birthday=NOV)
+            self.book.add(sg(n))
+        self.run_tool()
+        self.assertEqual(sorted(self.shopify.writes), [("remove", customer_gid(1), [BDAY]), ("remove", customer_gid(1), [TAG])])
+
+    def test_the_tags_tool_and_the_member_core_name_the_same_pairs(self):
+        """Every way two ledgers can disagree, at once: the tags tool's own links are the member core's ``basis``."""
+
+        make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)  # 1 undone, 2 linked
+        ledger = sync.SyncLedger(self.sync_root, check_custody=False)
+        try:
+            with ledger.tx() as conn:
+                for n in (3, 4):
+                    ledger.add_link(conn, customer_gid(n), sg(n), "matched", "test")
+        finally:
+            ledger.close()
+        self.make_core([(n, sg(n)) for n in (1, 2, 3, 5, 6)], unlinks=[3, 6])
+        core = bm.BenefitsLedger(self.core_root, clock=lambda: self.now)
+        try:
+            engine = bm.BenefitsEngine(self.core_config(), core, shopify=None, ac2=None)
+            engine._load_links()
+            self.assertEqual(self.links().basis, engine.basis)
+            self.assertEqual(sorted(engine.basis), [customer_gid(n) for n in (2, 4, 5)])
+        finally:
+            core.close()
 
     def test_d13_a_tag_with_no_basis_is_left_with_an_alert(self):
         self.shopify.add(1, [BDAY], birthday=NOV)

@@ -13,7 +13,7 @@ Does, on each run:
 
 1. Reads two link ledgers read-only, before any network call (SQLite `mode=ro` and `query_only`; never copied, never written, no lock taken):
    - the #155 sign-up sync ledger `member_sync.sqlite3` (schema v3): its `links`, through the sync's own reader: when the member import's link void sidecar `link_voids.sqlite3` exists beside it (also opened `mode=ro`), a voided import link (its customer was deleted) is no basis and the member's new link is; without the sidecar, the `links` table as it is;
-   - the #268 member core ledger `member_benefits.sqlite3` (schema v2): its **active** claim links (`active_claim_links`) and, separately, its **voided** pairs (a claim link joined to its `claim_unlinks` row), both in one read transaction, so one run sees one state. A voided pair is never a basis.
+   - the #268 member core ledger `member_benefits.sqlite3` (schema v2): its **active** claim links (`active_claim_links`) and, separately, its **voided** pairs (a claim link joined to its `claim_unlinks` row), both in one read transaction, so one run sees one state. A voided pair is never a basis, also when the sign-up sync still links it.
 2. Checks the Shopify session: store GID, shop domain, and the app's scopes, which must be exactly `{write_customers}` or exactly `{read_customers, write_customers}` (output `scope_set`: `write_only` or `read_write`).
 3. Reads AutoCount read-only through the type move's guarded reads (`ac2_member_type_move_bridge.ps1`, profile `type_move_p1`): a scan of `MEMBER`, `GUEST` and `Default` (MemberNo, IsActive, ExpiryDate, 500 a page), one `type-move-counts` read after the scans (the book's member counts by type and the AutoCount server's local time), and one single read of a linked member found in no scan (at most `max_member_reads_per_run`). The read client admits only those three read operations and refuses every write before any child starts.
 4. Reads each linked customer by ID in Shopify (tags; whether `membership.start_date` exists, never its value; and `membership.birthday_month`, read only to compare with this month, never stored or printed), and searches for customers carrying each tag (two searches); each one found is also read by ID before any decision.
@@ -28,14 +28,14 @@ Never:
 ## 2. The rule for `member-qualified`
 
 - **On** only for one clean link to an AutoCount `MEMBER` with `IsActive` `T` and an `ExpiryDate` that is readable and on or after **today in Singapore** (valid through the expiry day; off from the next day).
-- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core or undone in the sign-up sync (`link-pair --undo`).
+- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core, or undone or called NOT SAME in the sign-up sync. One of the two ledgers is enough, also when the other still holds a link of that pair; it counts again only through a link that a person makes after that.
 - Everything else is left alone with an alert.
 
 An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as unreadable, never as expired.
 
 | # | Case | Action | Code |
 |---|---|---|---|
-| 1 | customer in a link conflict | leave alone | `link_conflict_customer`, `link_conflict_member` (every customer of that member), `link_voided_pair_active_in_sync` |
+| 1 | customer in a link conflict | leave alone | `link_conflict_customer`, `link_conflict_member` (every customer of that member) |
 | 2 | customer not found in Shopify | leave alone | `customer_not_found` |
 | 3 | a tag equal to ours ignoring case or spaces, not exactly ours | leave alone | `tag_case_variant` |
 | 4 | `MEMBER`, active `T`, expiry today or later | on | `would_tag` / `tagged` / `kept_tagged` |
@@ -51,7 +51,7 @@ An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as 
 | 11c | in no scan; single read cap reached | leave alone | `member_reads_capped` |
 | 11d | in no scan; single read: the XT traveller type (only with `xt_status_config`; XT till status slice S3) | off | `untag_reason:member_traveller` |
 | 12 | member in two scans (moved while the scans ran) | leave alone | `member_reads_conflict` |
-| 13 | carries the tag, no basis, the member core voided a pair for this customer or the sign-up sync's link was undone | off | `untag_reason:link_voided` |
+| 13 | carries the tag, no basis, the member core voided a pair for this customer (also when the sign-up sync still links that pair) or the sign-up sync's link was undone | off | `untag_reason:link_voided` |
 | 14 | carries the tag, no basis, no voided pair | leave alone; off only with the C2 switch (section 4) | `tag_without_basis` / `untag_reason:tag_without_basis` |
 | 15 | desired state already true | nothing | `kept_tagged`, `no_change_untagged` |
 | 16 | an open write that could not be settled this run | leave alone | `write_unresolved` |

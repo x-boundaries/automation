@@ -533,6 +533,89 @@ class CheckTests(Base):
         self.assertEqual(self.book.lookups, [20, 20, 5])
 
 
+class SameAnswerTests(Base):
+    """#268 row 154: the step asks the member core whether a pair is linked. It reads no link by itself, so a pair that
+    only one of the two ledgers undid is not linked here either."""
+
+    APART = ("undone in the sync", "called NOT SAME in the sync", "unlinked in the member core")
+
+    def linked_twice(self, how: str) -> str:
+        """The same pair in both ledgers; a pair the sync asks about has only the member core's link."""
+
+        no = self.signed_up(linked=how != "called NOT SAME in the sync")
+        self.engine()
+        self.ledger.add_claim(core.customer_gid(1), no, "order", "claimed")
+        self.settings()
+        return no
+
+    def take_apart(self, how: str) -> None:
+        if how == "undone in the sync":
+            self.undo_link(1)
+        elif how == "unlinked in the member core":
+            self.engine().unlink(customer_ref=self.pair()["customer_ref"], member_last3=core.sg(1)[-3:], reason="wrong_person", accept_applied=False,
+                                 apply=True)
+        else:
+            self.sync_ledger.record_missed_match(core.customer_gid(1), core.sg(1), "match_same_mobile_other_name", signed_up=self.now,
+                                                 member_created=None, names_match=True)
+            case, = self.sync_ledger.open_cases(gid=core.customer_gid(1))
+            self.sync_ledger.dismiss_missed_match(sync._missed_match_view(case, self.sync_ledger.meta()["ref_key"])["case_ref"], apply=True)
+
+    def each(self, check) -> None:
+        for how in self.APART:
+            with self.subTest(how):
+                check(how, self.linked_twice(how))
+            self.tearDown()
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_pair_that_only_one_ledger_undid_gets_no_email(self):
+        def check(how, no):
+            self.take_apart(how)
+            self.run_apply()
+            self.assertEqual((self.email_of(no), self.book.email_saves), (None, []))
+            with self.assertRaises(dl.DirectLocalError) as refused:
+                self.engine().email_fill(**self.pair(), apply=False, max_members=1)
+            self.assertEqual(refused.exception.code, "email_fill_pair_not_linked")
+
+        self.each(check)
+
+    def test_an_email_written_before_only_one_ledger_undid_the_pair_is_taken_back(self):
+        def check(how, no):
+            self.run_apply()
+            self.assertEqual(self.email_of(no), email(1))
+            self.later()
+            self.take_apart(how)
+            self.run_apply()
+            self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+
+        self.each(check)
+
+    def test_a_pair_a_person_linked_again_gets_its_email(self):
+        def check(how, no):
+            self.take_apart(how)
+            self.advance(minutes=1)
+            if how == "unlinked in the member core":
+                self.undo_link(1)  # the sync's own link stands: ``link-pair`` asks for its undo first
+            sync._add_hand_link(self.sync_ledger, core.customer_gid(1), no, lambda: None)
+            self.run_apply()
+            self.assertEqual(self.email_of(no), email(1))
+
+        self.each(check)
+
+    def test_both_linked_is_filled_and_the_step_and_the_core_name_the_same_pairs(self):
+        no = self.linked_twice("undone in the sync")
+        self.signed_up(2)
+        self.signed_up(3)
+        self.ledger.add_claim(core.customer_gid(3), core.sg(3), "order", "claimed")
+        self.undo_link(3)
+        engine = self.engine()
+        engine._load_links()
+        self.assertEqual({pair for pair in engine._email_links().in_use}, {(gid, sync.member_no_key(number)) for gid, (number, _) in engine.basis.items()})
+        self.run_apply()
+        self.assertEqual([self.email_of(core.sg(n)) for n in (1, 2, 3)], [email(1), email(2), None])
+        self.assertEqual(self.email_of(no), email(1))
+
+
 # --------------------------------------------------------------------------
 # Taking back, and a save whose result is unknown
 # --------------------------------------------------------------------------
@@ -576,10 +659,10 @@ class TakeBackTests(Base):
         self.engine().unlink(customer_ref=self.pair()["customer_ref"], member_last3=no[-3:], reason="wrong_person", accept_applied=False, apply=True)
 
     def test_an_undo_from_before_the_email_is_no_proof_either(self):
-        """Row 76: unlinked here, linked again by the sync, filled; then the sync's file is lost."""
+        """Row 76: unlinked here, linked again by a person, filled; then the sync's file is lost."""
 
         no = self.claimed_and_unlinked()
-        self.sync_link(1, no)
+        self.sync_link(1, no, code=sync.LINK_PAIR_CODE)
         self.settings()
         self.run_apply()
         self.assertEqual(self.email_of(no), email(1))
@@ -591,7 +674,7 @@ class TakeBackTests(Base):
 
     def test_a_new_undo_after_an_old_one_takes_the_email_back(self):
         no = self.claimed_and_unlinked()
-        self.sync_link(1, no)
+        self.sync_link(1, no, code=sync.LINK_PAIR_CODE)
         self.settings()
         self.run_apply()
         self.assertEqual(self.email_of(no), email(1))
@@ -1156,7 +1239,7 @@ class SwitchTests(Base):
         with self.assertRaises(direct.ShopifyDirectError):
             self.shopify.contact(core.customer_gid(9), MONTH_FIELD)
         self.shopify.contacts.clear()
-        for value in (ef.Contact("Fake", "Member", email(1), None), ef.EmailRead(True, email_digest="x"), ef.Link("gid", "no", "o", "c", "t")):
+        for value in (ef.Contact("Fake", "Member", email(1), None), ef.EmailRead(True, email_digest="x"), sync.MemberLink("gid", "no", "o", "c", "t")):
             self.assertRegex(repr(value), r"^[A-Za-z]+\(\)$")
 
 

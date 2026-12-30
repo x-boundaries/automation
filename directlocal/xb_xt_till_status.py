@@ -2351,7 +2351,7 @@ class XtEngine:
         self.ac2 = ac2
         self.writer_probe = writer_probe
         self.move_lock = move_lock or (lambda: type_move_lock(config))
-        self._inputs = inputs or (lambda: (tags.read_sync_links(config), *tags.read_member_core(config)))
+        self._inputs = inputs or (lambda: tags.read_inputs(config))
         self._core_traveller = core_traveller or (lambda: tags.read_member_core_traveller_type(config))
         # #508: false while add-use checks a receipt (reads only: no traveller
         # row and no review row is written).

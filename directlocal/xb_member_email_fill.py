@@ -82,7 +82,6 @@ COVERED_LINK_CODES = frozenset({
 # means there was none, or staff cleared it.
 NOT_COVERED_LINK_CODES = frozenset({sync.XT_CREATED_LINK_CODE, "linked_existing_shopify_customer_by_email"})
 CREATED_ORIGINS = frozenset({"created_in_ac2", "created_in_shopify"})
-CLAIM_LINK_CODE = "member_core_claim"  # the member core's own link
 
 KINDS = ("fill", "take_back")
 SAVE_SKIP_CODES = frozenset({"member_not_found", "type_not_in_scope_now", "changed_since_read", "email_not_blank_now", "email_not_ours_now"})
@@ -93,8 +92,8 @@ _STORED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _SALT_RE = re.compile(r"^[0-9a-f]{32}\Z")
 
-Pair = tuple[str, str]  # (customer GID, MemberNo key)
 Binding = tuple[str, str, str]  # (account book, store GID, shop domain)
+Pair, Link = sync.Pair, sync.MemberLink
 
 
 # --------------------------------------------------------------------------
@@ -186,25 +185,12 @@ class EmailRead:
 
 
 @dataclass(frozen=True)
-class Link:
-    customer_gid: str
-    member_no: str
-    origin: str
-    code: str
-    created_at: str
-
-    def __repr__(self) -> str:
-        return "Link()"
-
-    @property
-    def pair(self) -> Pair:
-        return self.customer_gid, sync.member_no_key(self.member_no)
-
-
-@dataclass(frozen=True)
 class Links:
-    """The links in use, and the pairs whose undo is on record, each with
-    the time of the last one (UTC, as ``dl.ts``)."""
+    """The links that count, and the pairs whose undo is on record, each with
+    the time of the last one (UTC, as ``dl.ts``). Both come from the member
+    core (``BenefitsEngine._email_links``): this module reads no link itself,
+    so no email is written on a link the member core does not count (#268 row
+    154)."""
 
     in_use: Mapping[Pair, tuple[Link, ...]]
     undone: Mapping[Pair, str]
@@ -213,54 +199,14 @@ class Links:
         return "Links()"
 
     @classmethod
-    def of(cls, links: Iterable[Link], undone: Iterable[tuple[str, str, str]]) -> "Links":
+    def of(cls, links: Iterable[Link], *undone: Mapping[Pair, str]) -> "Links":
         in_use: dict[Pair, tuple[Link, ...]] = {}
         for link in links:
             in_use[link.pair] = in_use.get(link.pair, ()) + (link,)
         last: dict[Pair, str] = {}
-        for gid, key, at in undone:
-            last[gid, key] = max(at, last.get((gid, key), ""))
+        for pair, at in (item for pairs in undone for item in pairs.items()):
+            last[pair] = max(at, last.get(pair, ""))
         return cls(in_use, last)
-
-
-@contextmanager
-def open_sync_ledger(root: str | Path, binding: Binding) -> Iterator[sqlite3.Connection]:
-    """The #155 sync ledger, opened read-only (SQLite ``mode=ro`` and
-    ``query_only``), never copied, never written, and only after its book,
-    store and domain match."""
-
-    path = Path(root) / sync.LEDGER_FILE
-    if not path.is_file():
-        raise dl.DirectLocalError("sync_ledger_missing")
-    try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-    except sqlite3.Error:
-        raise dl.DirectLocalError("sync_ledger_unreadable") from None
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        meta = conn.execute("SELECT autocount_book, store_gid, shop_domain FROM meta WHERE id = 1").fetchone()
-        if meta is None or tuple(meta) != binding:
-            raise dl.DirectLocalError("sync_ledger_binding_mismatch")
-        yield conn
-    except sqlite3.Error:
-        raise dl.DirectLocalError("sync_ledger_unreadable") from None
-    finally:
-        conn.close()
-
-
-def read_sync_links(root: str | Path, binding: Binding) -> tuple[list[Link], list[tuple[str, str, str]]]:
-    """The sync's links in use, and every void or undo row as ``(customer
-    GID, MemberNo key, time)``."""
-
-    with open_sync_ledger(root, binding) as conn:
-        links = [Link(gid, member_no, origin, code, created) for gid, member_no, _key, origin, code, created in sync.read_effective_links(conn, root)]
-        undone: list[tuple[str, str, str]] = []
-        if sync.attach_link_voids_read_only(conn, root):
-            undone += [tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key, created_at FROM lv.link_voids")]
-        if sync.attach_link_undos_read_only(conn, root):
-            undone += [tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key, created_at FROM lu.link_undos")]
-        return links, undone
 
 
 # --------------------------------------------------------------------------
@@ -285,7 +231,7 @@ def link_code(links: Iterable[Link]) -> str | None:
     for link in links:
         if link.origin in CREATED_ORIGINS or link.code in NOT_COVERED_LINK_CODES:
             return None
-        if link.code == CLAIM_LINK_CODE or link.code in COVERED_LINK_CODES:
+        if link.code == sync.CLAIM_LINK_CODE or link.code in COVERED_LINK_CODES:
             codes.add(link.code)
     # The owner's own word on the pair counts before any other link of it.
     return sync.LINK_PAIR_CODE if sync.LINK_PAIR_CODE in codes else min(codes, default=None)
