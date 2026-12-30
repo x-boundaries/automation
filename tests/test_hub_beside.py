@@ -18,10 +18,12 @@ LAYER = [("LAYER-S", "S", 1), ("LAYER-L", "L", 2), ("LAYER-M", "M", 3), ("LAYER-
 WORK = r"""
     const rows = () => all(".xbc-beside > .xbc-rows > .xbc-row"), part = () => all(".xbc-panel")[0], text = (q) => { const e = part() && part().querySelector(q); return e ? words(e) : ""; };
     const now = () => ({ lines: rows().map(words), picked: rows().findIndex((e) => e.getAttribute("aria-expanded") === "true"), parts: all(".xbc-panel").length, title: text("h3"), about: part() ? [...part().querySelectorAll(".xbc-panel-head p")].map(words) : [],
-      best: all(".xbc-best > .xbc-row").map(words), open: all('.xbc-best > [aria-expanded="true"]').length, detail: text(".xbc-detail"), goes: text(".xbc-split"), tables: all(".xbc-sizes table").map((t) => [words(t.caption), ...[...t.rows].map(cells)]), links: all(".xbc-panel .xbc-link").map(words) });
+      best: all(".xbc-best > .xbc-row").map(words), open: all('.xbc-best > [aria-expanded="true"]').length, detail: text(".xbc-detail"), goes: text(".xbc-split .xbc-legend"), tables: all(".xbc-sizes table").map((t) => [...t.rows].map(cells)), big: words(part() && part().querySelector(".xbc-big") || document.createElement("i")), links: all(".xbc-panel .xbc-link").map(words) });
     const pick = (name) => { const e = rows().find((x) => words(x).includes(name)); e.click(); return e; }, best = (name) => all(".xbc-best > .xbc-row").find((x) => words(x).includes(name)).click(), link = (t) => { const e = all(".xbc-link").find((x) => words(x).startsWith(t)); if (e) e.click(); };
     const at = () => ({ list: box(all(".xbc-beside")[0]), rows: rows().map(box), part: part() && box(part()), wide: wide(), tall: innerHeight }), to = async (y) => { scrollTo(0, y); for (let i = 0; i < 3; i++) await tick(); };
-    const list = (o, side) => { on = "top"; tv = topOf(o); sel.groupBy = o.groupBy || "product"; sel.side = side || {}; draw(); }, items = (tab, channel, more) => { on = "items"; iv = itemsOf(channel || "all"); Object.assign(isel, { tab, sides: {}, query: "", brand: "", sort: "", open: "" }, more); draw(); };
+    // In a narrow window nothing is open until a line is pressed, so the first one is pressed here (it opens over the page there: xb_layer.js).
+    const fresh = [], first = (line) => { fresh.push(all(".xbc-panel").length); if (window.XBCharts.narrow() && !part() && rows().length) { (rows().find((e) => line && e.getAttribute("data-xbc-key").endsWith("|" + line)) || rows()[0]).click(); } }; out.fresh = fresh;
+    const list = (o, side) => { on = "top"; tv = topOf(o); sel.groupBy = o.groupBy || "product"; sel.side = side || {}; draw(); first(sel.side.line); }, items = (tab, channel, more) => { on = "items"; iv = itemsOf(channel || "all"); Object.assign(isel, { tab, sides: {}, query: "", brand: "", sort: "", open: "" }, more); draw(); first(); };
     const key = (k) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })), here = () => document.activeElement.getAttribute("data-xbc-key") || words(document.activeElement);
     const wait_ = async () => { for (let i = 0; i < 3; i++) await tick(); };
     const folded = () => all('.xbc-fold > [aria-expanded="true"]').length;
@@ -148,7 +150,7 @@ class Beside(unittest.TestCase):
             self.assertEqual((open_["open"], shut["open"], shut["detail"]), (1, 0, ""))
             self.assertEqual((open_["title"], len(open_["best"])), ("ZZ BETA", 5), "the others stay where they are")
             self.assertRegex(open_["goes"], r"^Cost S\$[\d,.]+ Shopee and Lazada fees S\$[\d,.]+ Left S\$[\d,.]+, \d+\.\d%$")
-            net = self.cents(re.search(r"S\$([\d,.]+) net sale", open_["detail"]).group(1))
+            net = self.cents(re.search(r"Where the S\$([\d,.]+) goes net sale", open_["detail"]).group(1))
             self.assertEqual(sum(self.cents(x) for x in re.findall(r"S\$([\d,]+\.\d\d)", open_["goes"])), net, "its parts are the whole net sale")
             for said in ("Every figure, by size and colour", "Each step from price to margin", "Its orders"):
                 self.assertIn(said, open_["links"])
@@ -159,7 +161,7 @@ class Beside(unittest.TestCase):
             for x in (top, items):
                 self.assertEqual((x["title"], x["best"]), ("MADE-UP JACKET", []))
                 self.assertIn("Left S$", x["goes"])
-                self.assertEqual(x["tables"], [["MENS MADE-UP JACKET \u00b7 Men \u00b7 J-10", ["Colour", "M"], ["Red", "31 4 left"]], ["Women's Made-up Jacket \u00b7 Women \u00b7 J-11", ["Colour", "L"], ["Blue", "25 none left"]]])
+                self.assertEqual(x["tables"], [[["MENS MADE-UP JACKET \u00b7 Men \u00b7 J-10 , by colour", "M"], ["Red", "31 4 left"]], [["Women's Made-up Jacket \u00b7 Women \u00b7 J-11 , by colour", "L"], ["Blue", "25 none left"]]])
             self.assertEqual((single["title"], len(single["tables"])), ("Made-up Jacket M", 1))
             self.assertEqual(top["goes"], items["goes"], "both pages say the same")
 
@@ -180,8 +182,8 @@ class Beside(unittest.TestCase):
     def test_the_head_of_the_picked_one_has_its_margin_after_fees_and_the_change(self):
         for where, r, top, five, brands in self.each("first", "five", "brands"):
             alpha = next(x for x in r["table"]["rows"] if "ZZ ALPHA" in x[0])
-            self.assertEqual(top["about"][1], alpha[3] + " margin after Shopee and Lazada fees")
-            self.assertRegex(five["about"][1], r"^\d+\.\d% margin after Shopee and Lazada fees$")
+            self.assertTrue(top["about"][0].endswith(", " + alpha[3] + " after Shopee and Lazada fees"), top["about"])
+            self.assertRegex(five["about"][0], r"margin before fees, \d+\.\d% after Shopee and Lazada fees$")
             was, change = next(x for x in r["brandsRows"] if x[0] == "ZZ ALPHA")[3:5]
             self.assertEqual(brands["about"][2], "Up %s against Sep 2026, S$%s" % (change, was))
 
@@ -197,15 +199,15 @@ class Beside(unittest.TestCase):
                 mine, other = ("SHOPEE", "LAZADA") if "shopee" in name else ("LAZADA", "SHOPEE")
                 self.assertGreater(sum(o.startswith(mine) for o in x["orders"]), 5)
                 self.assertEqual([o for o in x["orders"] if o.startswith(other)], [], name)
-                net = re.search(r"S\$([\d,.]+) net sale", x["steps"]).group(1)
+                net = re.search(r"Where the S\$([\d,.]+) goes net sale", x["steps"]).group(1)
                 self.assertEqual(re.search(r"Net sale ([\d,.]+) 100\.0% of net sale", x["steps"]).group(1), net, "the steps end at the net sale of its own channel")
                 self.assertEqual(x["channels"][1:], [mine.capitalize()], "and have no column of another one")
 
     def test_a_grid_adds_up_two_items_of_one_size_and_has_the_sizes_in_their_order(self):
         for where, r, top, items in self.each("layer", "layerItems"):
             for x in (top, items):
-                self.assertEqual(x["tables"], [[LONG + " \u00b7 Unisex \u00b7 Y-1", ["Colour", "S", "M", "L"], ["Green", "1 2 left", "5 7 left", "2 none left"]]])
-                self.assertIn(", 9 in stock", x["about"][1], "the stock of all its sizes")
+                self.assertEqual(x["tables"], [[["Unisex \u00b7 Y-1 , by colour", "S", "M", "L"], ["Green", "1 2 left", "5 7 left", "2 none left"]]])
+                self.assertEqual(x["big"], "8 units 9 in stock", "the stock of all its sizes")
 
     def test_none_left_is_red(self):
         for where, r, cells, red in self.each("cells", "red"):
@@ -359,7 +361,7 @@ class OnTheHub(unittest.TestCase):
 
     def test_the_menu_and_the_heading_are_as_high_as_on_the_hub(self):
         for (kind, h), r in self.mouse.items():
-            self.assertTrue(175 <= r["top"] <= 215, (kind, h, r["top"]))
+            self.assertTrue(160 <= r["top"] <= 215, (kind, h, r["top"]))
             self.assertGreater(r["top"] - r["menu"], 30, "with the heading under the menu")
 
     def test_all_lines_stay_in_view_while_the_part_beside_them_is_read(self):
@@ -375,8 +377,8 @@ class OnTheHub(unittest.TestCase):
                 self.assertEqual((r["over"], r["onBar"]), (0, 0), "no word is cut off or on another line")
         self.assertEqual({len(self.mouse[k, 650]["rows"]) for k in ("product", "brands")}, {10})
 
-    def test_the_lines_are_as_high_as_before_where_there_is_room(self):
-        self.assertEqual([round(self.mouse[k, 900]["rows"][0]["height"]) for k in ("product", "brands")], [59, 50])
+    def test_the_lines_have_their_full_height_where_there_is_room(self):
+        self.assertEqual([round(self.mouse[k, 900]["rows"][0]["height"]) for k in ("product", "brands")], [48, 50])
 
     def test_the_keyboard_never_goes_to_a_line_that_is_out_of_view(self):
         for (kind, h, touch, key), r in self.end.items():

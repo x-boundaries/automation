@@ -115,6 +115,20 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 @media (pointer: coarse), (max-width: 640px) { details.more > summary, details.rows > summary { padding: 11px 0; min-height: 44px; } label.ctl input, label.ctl select { min-height: 44px; } }
 @media print { .vers, .verbar { display: none !important; } }
 
+/* One colour for a button that does something, also in the shared parts: the accent of the headings. */
+body { --action: var(--accent); --on-action: var(--surface); }
+/* The main numbers side by side: one box with a line between them. */
+.calm-kpis { gap: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius); }
+.calm-kpi { border: 0; border-radius: 0; margin: -1px 0 0 -1px; border-top: 1px solid var(--line); border-left: 1px solid var(--line); padding: 10px 14px 11px; }
+.calm > section.panel, #view > section.panel { gap: 14px; } .calm-headline { text-wrap: pretty; font-size: clamp(1.3rem, 1rem + 1.1vw, 1.65rem); } section.panel > .calm-scope + .calm-headline { margin-top: -12px; }
+.sum-lead { font-size: clamp(1.25rem, 1rem + .9vw, 1.5rem); }
+.calm-kpi .c > * { white-space: nowrap; } .calm-kpi .c > .muted { white-space: normal; }
+/* Where sales came from: a bar under each name. */
+table.from > tbody > tr > * { padding-block: 7px; vertical-align: middle; border-bottom: 1px solid var(--line); } table.from > tbody > tr:not(.total) > td:nth-child(2) { font-weight: 600; }
+table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-strong); } table.from > tbody th { font: inherit; color: var(--ink); white-space: normal; } table.from > tbody > tr.total > * { font-weight: 600; } @media (min-width: 641px) { table.from th:first-child { width: 52%; } } @media (max-width: 640px) { table.from > * > tr > * { padding-inline: 6px; } }
+.from-bar { display: flex; height: 7px; margin-top: 4px; } .from-bar i { display: block; min-width: 3px; } .from-bar i:last-child { border-radius: 0 4px 4px 0; }
+
+[data-endline] { max-width: none; }
 /* Main figures stay in one piece (#292 row 130): Home's four numbers are in whole dollars, on one line. */
 .calm-kpi .v { white-space: nowrap; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
 @media (max-width: 380px) { .calm-kpi .v { font-size: 1.25rem; } }
@@ -133,7 +147,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 @media (max-width: 1080px) {
   #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
   #view .scroll.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent), var(--head-line); }
-  #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--sunk); }
+  #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--cream); }
 }
 @media (max-width: 640px) {
   /* The name column takes the room the last whole column leaves over (--name, set by XBHubFit), so no figure is cut at the edge. */

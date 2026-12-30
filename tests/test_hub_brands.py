@@ -88,7 +88,7 @@ class HandSums(unittest.TestCase):
         self.assertEqual([(b["brand"], b["units"], b["net"], b["cost"], b["fees"]) for b in v["parts"][0]["brands"]], [("ZZ ECHO", 2, 10000, 5000, None)])
         self.assertEqual(v["parts"][0]["total"]["margin"], 0.5)
         self.assertIn("AutoCount has no fees for MG store, so there is no Margin after fees here.", v["notes"])
-        h = self.one(fn="html", month="2026-10", channel="mg").split("</details>")[-1]      # past the guide
+        h = self.one(fn="html", month="2026-10", channel="mg").split("<details")[0]      # above the guide
         self.assertNotIn("Margin after fees<", h)
         self.assertIn(">50.0%<", h)
 
@@ -992,8 +992,8 @@ class ItemMarginPages(unittest.TestCase):
             self.assertTrue(all(got), key)
             self.assertEqual(got[0].group(0), got[1].group(0))
         self.assertEqual(len(re.findall(r'<tr class="ord"', a)), 10, "the latest ten first")
-        order = b.index('class="prod"'), b.index("itemSteps"), b.index('class="sku"'), b.index("itemOrders")
-        self.assertEqual(list(order), sorted(order), "its steps, its sizes, its orders")
+        order = b.index('class="prod"'), b.index('class="sku"'), b.index("itemSteps"), b.index("itemOrders")
+        self.assertEqual(list(order), sorted(order), "its sizes, its steps, its orders")
 
     def test_the_panel_opens_an_order_card(self):
         orders = self.fx.run({"fn": "orders"})[0]
@@ -1136,10 +1136,12 @@ class ItemMarginPages(unittest.TestCase):
         calls += [dict(self.OCT, fn="topHtml", channels=c, sel={"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}) for c in ([], ["marketplace"], ["shopify"])]
         for call, h in zip(calls, self.fx.run(*calls)):
             self.assertNotRegex(h, r"undefined|NaN|>null<|\[object", str(call))
-            flat = h
-            while re.search(r"<td[^>]*>(?:(?!<td|</td>|<table).)*<table", flat, re.S) and '<table class="in' in flat:       # a table inside a row is counted on its own
-                flat = re.sub(r'<table class="in(?:(?!<table).)*?</table>', "", flat, count=1, flags=re.S)
-            for t in re.findall(r"<table.*?</table>", flat, re.S) + re.findall(r'<table class="in.*?</table>', h, re.S):
+            tables, inner = [], re.compile(r"<table(?:(?!<table).)*?</table>", re.S)
+            while inner.search(h):       # a table inside a row is counted on its own
+                tables += inner.findall(h)
+                h = inner.sub("", h)
+            self.assertTrue(tables, call)
+            for t in tables:
                 n = len(re.findall(r"<th[ >]", t.split("</thead>")[0]))
                 for row in re.findall(r"<tr[^>]*>(.*?)</tr>", t.split("<tbody>")[1], re.S):
                     wide = sum(int(x) for x in re.findall(r'colspan="(\d+)"', row))

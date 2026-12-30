@@ -84,7 +84,19 @@
     function esc(v) { return String(v).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
     function meanings(list) { return list.map(function (x) { return "<div><dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd></div>"; }).join(""); }
     // The title's own words, without the sort arrow.
-    function plainHead(th) { return th.textContent.replace(/\s+/g, " ").replace(/ ?[\u2191\u2193]$/, "").trim(); }
+    function plainHead(th) { var t = th.querySelector(".xb-own") || th; return t.textContent.replace(/\s+/g, " ").replace(/ ?[\u2191\u2193]$/, "").trim(); }
+    // The heading right over a table goes into its band, in front of the first column's own name (xb_headings.css shows one of the two).
+    // What stood between them, a line of text, goes into the box under the table. null: no such heading, all stays.
+    function band(t, th, wrap) {
+      var lines = [], at = wrap.previousElementSibling, title;
+      if (!wrap.matches(".scroll:not(.xbc-away)") || t.tHead.rows.length > 1 || !th) return null;
+      while (at && at.matches("p.note, p.say")) { lines.unshift(at); at = at.previousElementSibling; }
+      title = at && (at.matches("h3, h4") ? at : at.matches(".tbar") ? at.querySelector("h3, h4") : null);
+      if (!title || title.querySelector("button, .pill")) return null;
+      th.innerHTML = '<span class="xb-band" data-xskip aria-hidden="true">' + esc(title.textContent.trim()) + '</span><span class="xb-own">' + th.innerHTML + "</span>";
+      title.classList.add("xb-told");
+      return lines.map(function (p) { p.remove(); return p.outerHTML; });
+    }
     function dress(view, headText) {
       headText = headText || plainHead;
       Array.prototype.forEach.call(view.querySelectorAll("table:not([data-dressed])"), function (t) {
@@ -99,8 +111,9 @@
           if (!th.hasAttribute("tabindex")) th.setAttribute("tabindex", "0");
           list.push([label, m]);
         });
-        var say = info(key).say, bar = wrap.previousElementSibling, named = bar && bar.classList.contains("tbar") && bar.querySelector("h2, h3");
-        if (say && named) {
+        var say = info(key).say, bar = wrap.previousElementSibling, named = bar && bar.classList.contains("tbar") && bar.querySelector("h2, h3"), aside = band(t, head.cells[0], wrap);
+        if (aside) { if (say) aside.push("<p>" + esc(say) + "</p>"); }
+        else if (say && named) {
           if (named.parentNode === bar) { var holder = document.createElement("div"); bar.replaceChild(holder, named); holder.appendChild(named); }
           named.insertAdjacentHTML("afterend", '<p class="say">' + esc(say) + "</p>");
         }
@@ -114,10 +127,11 @@
         // The box under the table: the same words, then how it is worked out, then the notes that used to stand open.
         // Tables that stand together (Shopee and Lazada) share the one box under the last of them.
         var set = t.closest(".pair"), box = (set || wrap).nextElementSibling;
-        while (box && !(box.classList.contains("how-box"))) { if (/^(TABLE|H2|H3|SECTION)$/.test(box.tagName) || box.classList.contains("scroll") || box.classList.contains("tbar")) { box = null; break; } box = box.nextElementSibling; }
+        while (box && !(box.classList.contains("how-box"))) { if (box.matches(".xb-end")) { box = box.querySelector(":scope > .how-box"); break; } if (/^(TABLE|H2|H3|SECTION)$/.test(box.tagName) || box.classList.contains("scroll") || box.classList.contains("tbar")) { box = null; break; } box = box.nextElementSibling; }
         if (box && box.querySelector("dl.colmeans")) return;
-        if (list.length && !box) { wrap.insertAdjacentHTML("afterend", '<details class="how-t how-box"><summary>How this is worked out</summary></details>'); box = wrap.nextElementSibling; }
+        if ((list.length || (aside && aside.length)) && !box) { wrap.insertAdjacentHTML("afterend", '<details class="how-t how-box"><summary>How this is worked out</summary></details>'); box = wrap.nextElementSibling; }
         if (list.length) box.querySelector("summary").insertAdjacentHTML("afterend", '<dl class="colmeans">' + meanings(list) + "</dl>");
+        if (aside && aside.length) box.querySelector("summary").insertAdjacentHTML("afterend", aside.join(""));
         if (box) while (box.nextElementSibling && box.nextElementSibling.matches("ul.notes")) box.appendChild(box.nextElementSibling);
       });
       plainDates(view);

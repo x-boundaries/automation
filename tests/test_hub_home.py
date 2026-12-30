@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = r"""
-const H = require(process.argv[1]), ui = { esc: (t) => String(t).replace(/</g, '&lt;'), arrow: (c) => (c > 0 ? 'up ' : 'down ') + Math.abs(c * 100).toFixed(1), how: (t) => '<how>' + t + '</how>' };
+const H = require(process.argv[1]), ui = { esc: (t) => String(t).replace(/</g, '&lt;'), arrow: (c) => (c > 0 ? 'up ' : 'down ') + Math.abs(c * 100).toFixed(1), parts: (key, cents) => [{ v: cents, c: 'other' }], charts: require(require('path').join(process.argv[1], '../../shared/xb_charts.js')), how: (t) => '<how>' + t + '</how>' };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => { const j = JSON.parse(s);
   if (j.at && j.off) j.off.forEach((k) => { j.at[k] = undefined; });
   process.stdout.write(JSON.stringify({ files: () => H.files(j.at), rows: () => H.channelRows(j.table, (k) => 'Name of ' + k, ui), list: () => H.topSellersHtml(j.list, { period: 'PERIOD', channels: 'All <channels', seg: '<seg>' }, ui), fees: () => H.FEES, consign: () => j.cases.map((c) => { const r = H.consignmentAt(c); return r === undefined ? 'not waited for' : r; }) }[j.fn]())); });
@@ -76,10 +76,11 @@ class ConsignmentFile(unittest.TestCase):
 class ChannelRows(unittest.TestCase):
     def test_one_short_row_for_each_channel_that_sold(self):
         row = lambda key, sales, share, change: {"key": key, "now": None, "totals": {"sales": sales}, "share": share, "change": change}  # noqa: E731
-        got = node("rows", table={"rows": [row("esales", 1234550, .755, .101), row("mg", 400000, .245, None), row("jbm", 0, 0, -1), row("other", -5000, -.003, -.5)]})
-        cells = [re.sub(r"<[^>]+>", "|", r).strip("|") for r in re.findall(r"<tr>(.*?)</tr>", got)]
-        self.assertEqual([re.sub(r"\|+", "|", c) for c in cells], ["Name of esales|S$12,346|75.5%|up 10.1", "Name of mg|S$4,000|24.5%", "Name of other|-S$50|-0.3%|down 50.0"])
+        got = node("rows", table={"rows": [row("esales", 1234550, .755, .101), row("mg", 400000, .245, None), row("jbm", 0, 0, -1), row("other", -5000, -.003, -.5)], "total": row("all", 1629550, 1, .05)})
+        cells = [re.sub(r"<[^>]+>", "|", r).strip("|") for r in re.findall(r"<tr[^>]*>(.*?)</tr>", got.split("<tbody>")[1])]
+        self.assertEqual([re.sub(r"\|+", "|", c) for c in cells], ["Name of esales|S$12,346|75.5%|up 10.1", "Name of mg|S$4,000|24.5%", "Name of other|-S$50|-0.3%|down 50.0", "All channels|S$16,296|100.0%|up 5.0"])
         self.assertNotIn("calm-mix-bar", got)
+        self.assertEqual(re.findall(r"width:([\d.]+)%", got), ["100.00", "32.40"], "a bar for each amount over zero, against the largest")
         self.assertEqual(node("rows", table={"rows": []}), "")
 
     def test_margin_after_fees_says_which_fees_are_in_it(self):

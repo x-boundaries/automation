@@ -15,8 +15,12 @@ tr:has(> td > .xb-layered) > td { padding: 0 !important; border: 0 !important; l
 @media (max-width: 640px) {
   .xb-layer { width: 100%; max-height: 88dvh; margin: auto 0 0; border-width: 1px 0 0; border-radius: var(--radius) var(--radius) 0 0; }
   .xb-layer-head { padding-left: 14px; } .xb-layer-head h2 { font-size: 1.15rem; }
+  .xb-layer .xbc-panel-head { margin: -12px -14px 0; padding-inline: 14px; }
   .xb-layer-body { padding: 12px 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
 }
+/* Its title names the part, so the part's own first heading rests; a word about a bar under it does too. A table's titles stop at its top. */
+.xb-layer :is(.sc-month > h4:first-child, .xbc-panel-head h3) { display: none; } body:has(.xb-layer[open]) .xbc-tip:not(.xb-layer .xbc-tip) { visibility: hidden; }
+.xb-layer .xbc-panel { border: 0; } .xb-layer .xbc-panel-head { margin: -14px -18px 0; padding-inline: 18px; } .xb-layer .xbc-panel > .xbc-detail { padding-inline: 0; }
 /* It comes in once, not again when the page draws it again. */
 @media (prefers-reduced-motion: no-preference) {
   .xb-layer:not(.still) { transition: transform .18s ease-out, opacity .18s ease-out; }

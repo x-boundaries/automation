@@ -76,7 +76,7 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
     '<div class="pair"><div><table data-tkey="pair-a"><thead><tr><th class="n">Units</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table></div></div>';
   cols.listen($("#view")); cols.dress($("#view")); cols.dress($("#view"));
   var th = $$("#t1 th"); th[2].focus();
-  out.table = { say: $$(".say").map(function (p) { return p.textContent; }), title: $("h3").textContent, means: th.map(function (t) { return t.getAttribute("data-mean"); }), transform: getComputedStyle(th[0]).textTransform, extra: getComputedStyle(th[4]).display,
+  out.table = { say: $$("#view > details.how-box:first-of-type > p").map(function (p) { return p.textContent; }), title: $("h3").textContent, means: th.map(function (t) { return t.getAttribute("data-mean"); }), transform: getComputedStyle(th[0]).textTransform, extra: getComputedStyle(th[4]).display,
     box: $$("#view > details.how-box:first-of-type dt").map(function (x) { return x.textContent; }), boxes: $$("details.how-box").length, notesIn: !!$("details.how-box ul.notes"), tip: $("#colTip").textContent, tipShown: !$("#colTip").hidden,
     raw: [$("#t1 td").textContent, $("#t1 td").getAttribute("data-v")], cell: [$("#t1 td:nth-child(4)").textContent, $("#t1 td:nth-child(4)").getAttribute("data-v")], pin: getComputedStyle($("#t1 td")).position, wide: document.documentElement.scrollWidth - document.documentElement.clientWidth };
   key(document, "Escape"); out.table.tipGone = $("#colTip").hidden;
@@ -110,7 +110,7 @@ button, input { font: inherit; } button { min-height: 34px; padding: 6px 12px; c
   var words = {}; words[bad] = bad + " means";
   XBColumns.make({ common: words, tables: { h: { say: bad + " says" } } }).dress($("#view2"));
   out.hostile = { made: $$("#bar2 img, #view2 img").length, options: $$("#bar2 .fb-opt").map(function (o) { return o.querySelector("span:last-child").textContent; }), picked: $("#bar2 .fb-v").textContent, bad: bad, value: b2.value("one") === bad,
-    say: $("#view2 .say").textContent, term: $("#view2 dt").textContent, means: $("#view2 dd").textContent };
+    say: $("#view2 .how-box > p").textContent, term: $("#view2 dt").textContent, means: $("#view2 dd").textContent };
 
   // A tap on a title shows its words.
   $("#t1").scrollIntoView();

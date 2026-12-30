@@ -8,7 +8,7 @@
  *   layer.sync();   after every drawing of the page, before the focus is put back: what was open is shown again, as it was
  *   layer.shut();   shuts the open one, for example before another page
  *
- * boxes: closed <details> of the page: their line opens them as a pop-up; only their words are read, nothing is drawn again.
+ * boxes: closed <details> of the page: their line opens them as a pop-up, named by it or by its data-title; only their words are read, nothing is drawn again.
  * parts: what the page itself draws once its opener was pressed (an order, a month, a product). It is there: the pop-up opens. A close
  *   presses the opener again, so the page's own state is the only one. when() false: the part stays in its place, for example beside its list.
  * One at a time: a part or a box inside an open pop-up opens in it, in its own place.
@@ -79,7 +79,7 @@
     function boxAt(b) { return all(o.boxes).filter(function (x) { return words(lineOf(x)) === b.words; })[b.at] || null; }
     function openBox(box, still) {
       var name = words(lineOf(box)), same = all(o.boxes).filter(function (x) { return words(lineOf(x)) === name; });
-      show(box, name, { box: { words: name, at: same.indexOf(box) } }, still);
+      show(box, lineOf(box).getAttribute("data-title") || name, { box: { words: name, at: same.indexOf(box) } }, still);
     }
     // The part the page shows now: the outermost one, for a month's part can hold an order's.
     function partNow() {

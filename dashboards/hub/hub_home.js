@@ -39,12 +39,14 @@
     return l.state === "not_ready" ? undefined : c.asOf;
   }
 
+  // Where sales came from: a line for each channel with its bar, and the sum of them all. ui: { esc, arrow, parts(key, cents): what a channel's bar is made of, [{ v, c }] }
   function channelRows(table, name, ui) {
-    var esc = ui.esc, rows = table.rows.filter(function (r) { return r.share !== null && r.totals.sales !== 0; });
+    var esc = ui.esc, rows = table.rows.filter(function (r) { return r.share !== null && r.totals.sales !== 0; }), most = Math.max.apply(null, rows.map(function (r) { return r.totals.sales; }));
     if (!rows.length) return "";
-    return '<table class="calm-from" data-dressed><caption>Where sales came from</caption><tbody>' + rows.map(function (r) {
-      return '<tr><th scope="row">' + esc(name(r.key)) + '</th><td class="n">' + esc(HM.wholeDollars(r.totals.sales)) + '</td><td class="n">' + esc(HM.formatPct(r.share, 1)) + '</td><td class="n">' + (r.change === null ? "" : ui.arrow(r.change)) + "</td></tr>";
-    }).join("") + "</tbody></table>";
+    var cells = function (r) { return '<td class="n">' + esc(HM.wholeDollars(r.totals.sales)) + '</td><td class="n">' + esc(r.share === null ? "n/a" : HM.formatPct(r.share, 1)) + '</td><td class="n">' + (r.change === null ? "" : ui.arrow(r.change)) + "</td></tr>"; };
+    var bar = function (r) { return '<span class="from-bar" aria-hidden="true">' + ui.parts(r.key, r.totals.sales).filter(function (p) { return p.v > 0; }).map(function (p) { return '<i class="xbc-bar" style="width:' + (p.v / most * 100).toFixed(2) + "%;--c:var(--xbc-" + p.c + ')"></i>'; }).join("") + "</span>"; };
+    return '<div class="scroll"><table class="from" data-dressed data-noexport><thead><tr><th scope="col" data-nosort><h2 class="xb-head">Where sales came from</h2></th>' + ["Net sales", "Share", "Change"].map(function (t) { return '<th scope="col" class="n" data-nosort>' + t + "</th>"; }).join("") + "</tr></thead><tbody>" +
+      rows.map(function (r) { return '<tr><th scope="row">' + esc(name(r.key)) + bar(r) + "</th>" + cells(r); }).join("") + '<tr class="total"><th scope="row">All channels</th>' + cells(table.total) + "</tbody></table></div>";
   }
 
   function topSellers(view, index, purchasing) {

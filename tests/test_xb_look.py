@@ -90,7 +90,7 @@ class SharedLookInTheBrowser(unittest.TestCase):
                 self.assertEqual(t["means"][:5], [None, "Pieces, this table's own words.", "What the customers paid.", "Sales in Oct 2026.", None])
                 self.assertEqual(t["box"], ["Units", "Net sales", "Oct 2026"])
                 self.assertEqual((t["tip"], t["tipShown"], t["tipGone"]), ("What the customers paid.", True, True))
-                self.assertEqual(t["say"], ["How much each shop sold."], "dressing twice adds nothing")
+                self.assertEqual(t["say"], ["How much each shop sold.", "Units x price."], "the table's line stands first in its box, and dressing twice adds nothing")
                 self.assertEqual(t["boxes"], 2)
                 self.assertTrue(t["notesIn"])
 
