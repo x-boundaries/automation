@@ -2,7 +2,7 @@
 
 Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
 
-**Status: passed on the test book (24 Dec 2026, second run, with the order below).** Every field is proved, group, type and unit included; for `Rate`, AutoCount's own value is enough. AutoCount refuses a duplicate code, and the delete works. The first run that day could not tell a group, type or unit that was sent from one that AutoCount filled in by itself; the order below can. No code in these runs had a blank at its start or end. The probe works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
+**Status: passed on the test book (24 Dec 2026, second run, with the order below).** Every field is proved, group, type and unit included; for `Rate`, AutoCount's own value is enough. AutoCount refuses a duplicate code, and the delete works. The first run that day could not tell a group, type or unit that was sent from one that AutoCount filled in by itself; the order below can. No code in these runs had a blank at its start or end. The probe works on the test book `AED_TESTINGAPI` and has no live switch. This probe answers the questions that the [item poster](item_poster_runbook.md) (product sheet to AutoCount) is built on.
 
 ## What it does
 
@@ -21,6 +21,8 @@ So there is never more than one fake item in the book. The master codes (group, 
 - **What it never does:** write by SQL, open another book, or touch an item whose code is not `XBPROBE-` and 14 digits.
 
 ## Fields
+
+The letters are from before 24 Dec 2026, when the sheet got more columns. The tools go by the heading, never by the letter.
 
 | Sheet column | Field | AutoCount column |
 | --- | --- | --- |

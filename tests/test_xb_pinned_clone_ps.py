@@ -41,6 +41,7 @@ VM_INSTALLERS = (
     "install_xt_till_status_task.ps1",
     "install_write_proof_task.ps1",
     "install_autocount_ap_poster_task.ps1",
+    "install_autocount_item_poster_task.ps1",
 )
 
 POWERSHELL = shutil.which("powershell")
