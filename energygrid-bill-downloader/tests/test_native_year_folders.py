@@ -83,6 +83,17 @@ class FiledByYearTests(YearBase):
         self.assertEqual(sorted([name_of(EB, EB_DEC), name_of(TN, TN_DEC)]), self.n8n.inside(FLAT))
         self.assertEqual({None}, set(self.n8n.asked))
 
+    def test_only_bills_up_to_the_year_in_the_settings_lie_loose_and_a_later_one_never_does(self) -> None:
+        self.assertEqual([None, None, "2027", "2028"],
+                         [bridge.folder_year(self.cfg, year) for year in ("2025", "2026", "2027", "2028")])
+        old = ("EB Invoice 0001.pdf", "2025-12-31")
+        self.day(old, TN_DEC)
+        loose = sorted([name_of(EB, old), name_of(TN, TN_DEC)])
+        self.assertEqual((loose, {None}), (self.n8n.inside(FLAT), set(self.n8n.asked)))
+        self.day(EB_JAN, TN_DEC)
+        self.assertEqual((loose, loose), (self.n8n.inside(FLAT), self.on_pc()), "no folder for 2027: it waits")
+        self.assertEqual(["DRIVE_YEAR_FOLDER_MISSING_2027"], self.told())
+
     def test_without_loose_years_a_bill_of_2026_needs_its_folder_too(self) -> None:
         self.cfg = self.make_config(drive=self.drive_settings(bills_in_parent_until_year=None))
         self.day(EB_DEC, TN_DEC)
@@ -363,6 +374,19 @@ class PreCheckTests(YearBase):
     def test_before_the_new_year_it_looks_at_the_first_folder_the_program_will_need(self) -> None:
         self.clock = int(datetime(2026, 12, 20, 11, 30).timestamp() * 1000)
         self.assertEqual(["drive_verify_2027"], [name for name in self.check()["holds"] if name.startswith("drive_verify")])
+
+    def test_the_loose_year_can_be_emptied_once_the_last_bills_of_both_kinds_have_their_folder(self) -> None:
+        self.n8n.make_folder("2027")
+        filed_by = self.cfg
+        emptied = self.make_config(drive=self.drive_settings(bills_in_parent_until_year=None))
+        for eb, tn, outcome in ((EB_DEC, TN_DEC, "HOLD"), (EB_JAN, TN_DEC, "HOLD"), (EB_JAN, TN_JAN, "PASS")):
+            with self.subTest(eb=eb, tn=tn):
+                self.cfg = filed_by
+                self.assertEqual("DRAINED", self.day(eb, tn)["status_outcome"])
+                self.cfg = emptied
+                self.n8n.asked.clear()
+                self.assertEqual(outcome, self.check()["outcome"])
+                self.assertNotIn(None, self.n8n.asked, "version 1 is no longer asked")
 
     def test_it_holds_on_everything_that_would_file_in_the_wrong_place(self) -> None:
         def another_file() -> None:

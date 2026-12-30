@@ -73,8 +73,11 @@ The key `drive` says where the bills go, for both bill types:
 
 - `parent_folder_id` and `year_folder_path` must be the same as the two constants of **Plan Year Folder** in Drive Verify
   (section 3.4). An answer with others is refused.
-- `bills_in_parent_until_year`: bills up to and including this year lie loose in the parent folder. With `null` every year
-  has its folder. Never change it once a bill of that year is filed.
+- `bills_in_parent_until_year`: the last year whose bills lie loose in the parent folder. It is a year as text or `null`;
+  anything else, or no such key, is refused at the start. A bill of a later year always goes through the question for its
+  year, and never falls back to the parent folder when its folder is missing. It is `2026` for the live step
+  ([section 11.5](#115-the-program-files-each-bill-in-the-folder-of-its-year-not-live-yet)), and `null` after
+  [section 11.6](#116-later-the-setting-for-the-loose-bills-is-emptied). Do not change it at any other time.
 
 Refusals at load (closed shape, nothing coerced):
 
@@ -246,7 +249,8 @@ email. Nobody has to do anything, and no folder for 2026 is asked for or made.
 - **Folder ready in Drive, but not on the PC yet:** nothing is written and the bill stays `PENDING`. The next run looks again.
 - **Folder not ready:** nothing is written or made. The bill waits, the owner gets one email with the year and what to do
   (section 4.2), and the other bill type goes on. Every run looks again. Once the folder is ready, the bill is filed by
-  itself, the oldest one first. A new cause is told once more. A newer bill behind the waiting one gets its own email.
+  itself, the oldest one first. A new cause is told once more. A newer bill behind the waiting one gets its own email,
+  with the year of the folder that both wait for.
 - **A file that is written already is never written again,** also when its folder gets another name before Google has confirmed
   it. The owner is told once ([an upload that waits](#an-upload-that-waits)). When the folder has its old name again, the next
   run confirms the file.
@@ -850,5 +854,17 @@ that Drive Verify does not know, and an email about a missing folder is refused 
 `native.daily.json`; the state files are the same for both.
 
 **The undo ends with the first bill of 2027,** as soon as one waits or is filed. The old copy does not know years: it would put
-that bill loose in the parent folder, or look for it there. From then on stop the task and repair forward. Version 1 and
-`FOLDER_ID` stay in Drive Verify as long as `bills_in_parent_until_year` is set, also after that.
+that bill loose in the parent folder, or look for it there. From then on stop the task and repair forward.
+
+### 11.6 Later: the setting for the loose bills is emptied
+
+**When:** once the newest filed bill of **both** types is of 2027 (after about 25 February 2027). From then on the program
+fetches no bill of 2026 any more (section 3.4). It is a live step of its own, with the owner's OK. Nothing is wrong if it waits.
+
+1. Copy `native.daily.year-folders.json` to a check file with the same locks, with `"bills_in_parent_until_year": null`.
+2. Run `daily-preflight` of the installed copy with the check file. It holds as long as the newest filed bill of a type is of
+   2026. Go on only with exit 0.
+3. Put `null` into the live file, keep the old one with its SHA-256, and remove the check file. **Undo:** put the old one back.
+
+**Version 1 of the question and `FOLDER_ID` stay in Drive Verify until this is done:** the program asks version 1 for the loose
+bills. The later clean-up that takes them out waits for this step.

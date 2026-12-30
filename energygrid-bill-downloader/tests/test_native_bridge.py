@@ -947,7 +947,7 @@ class ConfigTests(unittest.TestCase):
                 "parent folder not an id": lambda r: r["drive"].update(parent_folder_id="My Drive/Bills"),
                 "synced parent in the checkout": lambda r: r["drive"].update(synced_parent_folder=str(REPO_ROOT / "x")),
                 **{f"bills in the parent folder until {year!r}": lambda r, year=year: r["drive"].update(
-                    bills_in_parent_until_year=year) for year in (2026, "", "26", "1999", "2026 ", True)},
+                    bills_in_parent_until_year=year) for year in (2026, "", "26", "1999", "2026 ", "2026-12", "null", ["2026"], True)},
                 **{f"way down {way!r}": lambda r, way=way: r["drive"].update(year_folder_path=way) for way in (
                     "", None, 2027, "2027", "Bills", "/{YYYY}", "{YYYY}/", "{YYYY}//Bills", "../{YYYY}", "{YYYY}/..",
                     "{YYYY}/.", "{YYYY}\\Bills", "C:/{YYYY}", "{YYYY} ", "{YYYY}.", "{YYYY}/Bills.", "{YYYY}/*",
