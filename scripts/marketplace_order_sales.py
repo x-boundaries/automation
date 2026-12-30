@@ -30,7 +30,7 @@ ITEM_COLUMNS = ("code", "units", "back", "back_in_stock") + SALE + FEES + ("cost
 MONTH_CENTS = 5  # how far SiteGiant's orders may be from the month's net sales before the cents are fitted to it
 DAY_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])")
 
-Month = namedtuple("Month", "confirmed open")
+Month = namedtuple("Month", "confirmed open source")
 Order = namedtuple("Order", "platform number day source items")  # items: [(item code or None, cents without GST)]
 Block = namedtuple("Block", "read_on months orders")  # months: {(YYYY-MM, platform): Month}
 AutoCountLine = namedtuple("AutoCountLine", "platform number day code cents")  # code None: on no item
@@ -100,7 +100,9 @@ def _net_sales(raw):
             _need(_figure(o[2:5], what)[1] or o[5], what + " order without what it waits for")
             waiting += bool(o[5])
         _need((len(m["orders"]), waiting) == (m["orders_count"], m["open"]), what + " orders do not match their count")
-        months[month, platform] = (cents, Month(confirmed, waiting))
+        source = m.get("source", SITEGIANT)
+        _need(isinstance(source, str) and source not in ("", AUTOCOUNT), what + " source")
+        months[month, platform] = (cents, Month(confirmed, waiting, source))
     return months
 
 
@@ -141,7 +143,7 @@ def _block(part, months):
     _need(isinstance(gst, (int, float)) and not isinstance(gst, bool) and 0 <= gst < 100, "no GST rate")
     order_at = _columns(part["order_columns"], ORDER_COLUMNS, "order columns")
     item_at = _columns(part["item_columns"], ITEM_COLUMNS, "item columns")
-    held, orders, numbers = {}, [], set()
+    held, orders, numbers = {}, [], set()  # a month can name the platform's own file as its source: then its orders are from there
     for m in _list(part["months"], "months"):
         key = month, platform = m["month"], m["platform"]
         what = "SiteGiant's %s %s" % key
@@ -166,7 +168,7 @@ def _block(part, months):
               what + " orders do not add up")
         _need(abs(totals["net_sale"] * 100 / (100 + gst) - figure) <= MONTH_CENTS, what + " is not the month's net sales")
         cents = iter(fit([net for _, _, lines in mine for _, net, _ in lines], 100 + gst, figure))
-        orders += [Order(platform, number, day, SITEGIANT, [(code, next(cents)) for code, _, _ in lines])
+        orders += [Order(platform, number, day, held[key].source, [(code, next(cents)) for code, _, _ in lines])
                    for number, day, lines in mine]
     return Block(_day(part["reports_read_on"], "reports_read_on"), held, orders)
 
@@ -249,13 +251,21 @@ class MarketSales:
                 out[o.day.strftime("%Y-%m"), o.platform] += 1
         return {key: (n, key in self.held) for key, n in out.items()}
 
+    def own_files(self, first, last):
+        """[(month, [the platforms' own files its figures come from])], oldest first: the months that SiteGiant does not have."""
+        out = defaultdict(set)
+        for o in self._between(first, last):
+            if o.source not in (SITEGIANT, AUTOCOUNT):
+                out[o.day.strftime("%Y-%m")].add(o.source)
+        return [(month, sorted(files, reverse=True)) for month, files in sorted(out.items())]
+
     def states(self, month, autocount_states):
         """{platform: "final" or "provisional"}, as the Hub says it: a month of SiteGiant's is final once it is Confirmed,
         no order of it can still change and no order is AutoCount's alone. A month without one keeps AutoCount's word."""
         out = dict(autocount_states)
         for platform in PLATFORMS:
             sources = [o.source for o in self.orders if o.platform == platform and o.day.strftime("%Y-%m") == month]
-            if SITEGIANT in sources:
+            if set(sources) - {AUTOCOUNT}:
                 word = self.held[month, platform]
                 out[platform] = "final" if word.confirmed and not word.open and AUTOCOUNT not in sources else "provisional"
         return out

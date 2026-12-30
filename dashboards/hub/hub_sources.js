@@ -51,13 +51,13 @@
       fails: LATE_LINE + " If the files do not fit each other when the Hub opens, it shows no figure at all and says so." },
     { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("Gross sale", "Voucher share", "Number of sales", "Average basket"),
       what: "What buyers paid for the goods, and what the platform pays for its own vouchers, after our discounts and returns.",
-      from: "SiteGiant: its payment reports and its return list, order by order. AutoCount for the months before those, and for orders without a payout yet. The number of sales counts orders with goods sold.", gst: "Without GST. SiteGiant's amounts have it, so it comes off here.",
+      from: "SiteGiant: its payment reports and its return list, order by order. A month that SiteGiant does not have comes from Shopee's income file and Lazada's income report. AutoCount for orders without a payout yet, and for a month that none of these has. The number of sales counts orders with goods sold.", gst: "Without GST. SiteGiant's amounts have it, so it comes off here.",
       age: "New once a week. " + late("weekly"),
       against: "AutoCount, order by order: an order with a difference stays open until its reason is known. An order is Confirmed once it is paid out, its return days are over, no return is open, and AutoCount agrees or the reason is known. Shopee also against Shopee's own income and balance files.",
-      open: "Lazada is not compared with Lazada's own report. AutoCount's months and new orders are compared with nothing, and can read too high until their returns are in.",
+      open: "Lazada is not compared with Lazada's own report. AutoCount's figures of a month and of new orders are compared with nothing, and can read too high until their returns are in.",
       fails: "Shopee and Lazada show AutoCount's figures on every page, and a line there says so, with a reference when the file did not add up." },
     { id: "fees", name: "Shopee and Lazada fees", names: Object.keys(FE.KINDS).map(function (k) { return FE.KINDS[k].name; }).concat("All fees", "Fee share", "Late fee share", "Platform fees", "Total expenses (net)", "Expenses as % of sales"),
-      what: "What the platforms take off each order. Other channels have no fees on the Hub.", from: "SiteGiant's payment reports. AutoCount for orders without a payout yet.", gst: NO_GST, age: "New once a week, with the sales. " + late("weekly"),
+      what: "What the platforms take off each order. Other channels have no fees on the Hub.", from: "SiteGiant's payment reports, or the platform's own file, for a month that SiteGiant does not have. AutoCount for orders without a payout yet.", gst: NO_GST, age: "New once a week, with the sales. " + late("weekly"),
       against: "The payout in the same report: the sale of each order, less its fees, must lead to it. Where the two differ, the order says why, such as a refund after the payout.",
       open: "The fees on a refund after the payout are our own working: we take off the same part of the percentage fees. Which item of an order an affiliate commission, a shipping cost or a correction belongs to is our own estimate. AutoCount's fees are compared with nothing.",
       fails: "The fees are AutoCount's, under AutoCount's own names, and the page says so." },
@@ -73,10 +73,10 @@
       against: "Shopify's own orders, one by one, every morning. An order that is less than 10 cents off is left as rounding, at most S$1.00 in a month.",
       open: "An order that AutoCount changed after the check keeps AutoCount's figures until the next one. Shopify's payment fees are in no figure of the Hub.", fails: "The sales are AutoCount's, and a line on the page says why. A check more than " + HS.OLDEST_DAYS + " days old is not used." },
     { id: "units", name: "Units sold", names: ["Units", "Qty", "Units sold", "Units without free gifts", "Units before", "Qty vs prev"],
-      what: "Pieces sold, after returns. The Buying pages leave free gifts out, and every sale without a known item, so their units can be lower than those of Top sellers.", from: "AutoCount. What came back on Shopee and Lazada is SiteGiant's return list, and Shopify is put right with Shopify's own orders.", gst: UNITS, age: "As the sales of the channel.",
+      what: "Pieces sold, after returns. The Buying pages leave free gifts out, and every sale without a known item, so their units can be lower than those of Top sellers.", from: "AutoCount. What came back on Shopee and Lazada is SiteGiant's return list, or the platform's own file, for a month that SiteGiant does not have, and Shopify is put right with Shopify's own orders.", gst: UNITS, age: "As the sales of the channel.",
       against: "The orders: outside Shopee and Lazada they must have the same units for each day, channel and item. It is as good as the sales and the orders.", open: "Not compared with what the shops and the warehouse handed out.", fails: "As for the sales of the channel." },
     { id: "orders", name: "Orders", names: ["Orders", "Still open", "Waiting for", "Status"],
-      what: "The orders behind the figures, and whether an order can still change.", from: "SiteGiant for Shopee and Lazada, AutoCount for every other channel.", gst: "Without GST. On an order's card, SiteGiant's lines are with GST and say so.", age: "As the sales of the channel.",
+      what: "The orders behind the figures, and whether an order can still change.", from: "SiteGiant for Shopee and Lazada, or the platform's own file, for a month that SiteGiant does not have. AutoCount for every other channel.", gst: "Without GST. On an order's card, the lines of SiteGiant or of the platform's own file are with GST and say so.", age: "As the sales of the channel.",
       against: "The items: outside Shopee and Lazada, the orders of each day, channel and item must add up to them, to the cent. On Shopee and Lazada the items are made from the orders. A final month is compared as it was last read.", open: "On Shopee and Lazada they are only as good as the sales there. A Shopify order that changed in AutoCount after the morning's check keeps AutoCount's figure until the next one.",
       fails: "Order lookup says that the orders could not be loaded. The sales on the other pages stay." },
     { id: "cost", name: "Cost", names: ["Cost"],
@@ -115,7 +115,7 @@
   ];
   var LANES = [
     { from: ["AutoCount"], check: "Every month and channel added up every night, to the cent; a final month as it was last read", rows: ["shops"] },
-    { from: ["SiteGiant", "AutoCount", "Shopee's own files"], check: "Each order against AutoCount and its payout, and Shopee against its own files", rows: ["market", "fees", "payout", "export"] },
+    { from: ["SiteGiant", "AutoCount", "Shopee's and Lazada's own files"], check: "Each order against AutoCount and its payout, and Shopee against its own files", rows: ["market", "fees", "payout", "export"] },
     { from: ["AutoCount", "Shopify"], check: "Each order against Shopify's own, every morning", rows: ["shopify"] },
     { from: ["AutoCount", "SiteGiant"], check: "The orders must add up to the items, for each day and channel; a final month as it was last read", rows: ["orders", "units"] },
     { from: ["AutoCount"], check: "The cost of a final month against AutoCount's cost now, every night", rows: ["cost", "margin"] },
@@ -182,13 +182,13 @@
         !p.sg.received ? state("idle", "Not known", "The weekly file does not say how new the list of goods received back is.") : p.sg.warning ? state("warn", "Late", p.sg.warning) : null;
     },
     shopeeFiles: function (p) {
-      var not = p.sg.on ? p.sg.months.filter(function (m) { return shopeeShort(p, m.month, m.platform); }).map(function (m) { return m.month; }).sort() : [];
+      var not = p.sg.on ? p.sg.months.filter(function (m) { return shopeeShort(p, m); }).map(function (m) { return m.month; }).sort() : [];
       return not.length ? state("info", SHOPEE_SHORT, "Shopee's own files do not reach the end of " + and(not.map(HM.monthLabel)) + ".") : null;
     }
   };
   var SHOPEE_SHORT = "Shopee's files missing";
-  // Is this a past month that Shopee's own files do not have to its end? Lazada has no such files, and the running month cannot have them yet.
-  function shopeeShort(p, ym, platform) { return platform === "Shopee" && past(p, ym) && !(p.shopeeTo && HM.dayNum(p.shopeeTo) >= lastDay(ym)); }
+  // Is this a past month that Shopee's own files do not have to its end? Lazada has no such files, the running month cannot have them yet, and a month from such a file is whole.
+  function shopeeShort(p, m) { return m.platform === "Shopee" && !m.source && past(p, m.month) && !(p.shopeeTo && HM.dayNum(p.shopeeTo) >= lastDay(m.month)); }
   // Was this month over when the weekly file was made?
   function past(p, ym) { return ym < p.sg.readOn.slice(0, 7); }
   // Is it in the figures now? The weekly file and what is in it are left to OTHER.
@@ -229,7 +229,7 @@
   // One month of Shopee or Lazada, by the rule of the Marketplace report: Confirmed only when no order of it can change any more.
   function marketCell(p, m, platform) {
     var x = p.sg.on && p.sg.months.filter(function (y) { return y.month === m.month && y.platform === platform; })[0];
-    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? (shopeeShort(p, m.month, platform) ? state("info", SHOPEE_SHORT) : state("ok", "Confirmed")) : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
+    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? (shopeeShort(p, x) ? state("info", SHOPEE_SHORT) : state("ok", "Confirmed")) : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
   }
   function named(platforms, of, label) { return platforms.length === of.length ? label : and(platforms) + " of " + label; }
   function soldOn(m) { return MARKET.filter(function (x) { return m.platforms[x].orders || m.platforms[x].sales; }); }
@@ -245,7 +245,8 @@
       });
       if (alone.length) not.push(named(alone, sold, m.label));
     });
-    var now = "Read on " + day(sg.readOn) + ". " + (open ? open.toLocaleString("en-SG") + " of " + count(all, "order", "orders") + (open === 1 ? " is" : " are") + " still open. " : "") + (not.length ? "AutoCount's figures, compared with nothing: " + and(not) + ". " : "") +
+    var own = p.feed.months.map(function (m) { return { label: m.label, files: MARKET.map(function (p) { return sg.months.filter(function (x) { return x.month === m.month && x.platform === p; }).map(function (x) { return x.source; })[0]; }).filter(Boolean) }; }).filter(function (m) { return m.files.length; });
+    var now = "Read on " + day(sg.readOn) + ". " + own.map(function (m) { return m.label + " is from " + and(m.files) + ". "; }).join("") + (open ? open.toLocaleString("en-SG") + " of " + count(all, "order", "orders") + (open === 1 ? " is" : " are") + " still open. " : "") + (not.length ? "AutoCount's figures, compared with nothing: " + and(not) + ". " : "") +
       (p.shopeeTo ? "Shopee is checked against its own files up to " + day(p.shopeeTo) + "." : "Shopee is not checked against its own files yet.");
     return trouble(p, "weekly") ? state("warn", "Late", now) : done && done === cells ? state("ok", "Confirmed", now) : done ? state("info", "Partly confirmed", now) : state("info", "Still open", now);
   }
@@ -273,11 +274,12 @@
   function monthsOf(parts) { return parts.map(function (m) { return m.month; }).filter(function (ym, i, a) { return a.indexOf(ym) === i; }).sort(); }
   // The past months of a platform that the reports do not have: the file names them, or AutoCount has sales there after its first month.
   function monthsGone(p, data) {
-    var all = monthsOf(data.months.concat(data.missing)), has = function (list, ym, x) { return list.some(function (m) { return m.month === ym && m.platform === x; }); };
-    p.feed.months.forEach(function (m) { if (all.indexOf(m.month) < 0 && m.month > all[0] && past(p, m.month)) all.push(m.month); });
+    var own = data.missing.filter(function (m) { return m.source; }), missing = data.missing.filter(function (m) { return !m.source; });      // a month from the platforms' own files is not waited for
+    var all = monthsOf(data.months.concat(missing)), has = function (list, ym, x) { return list.some(function (m) { return m.month === ym && m.platform === x; }); };
+    p.feed.months.forEach(function (m) { if (all.indexOf(m.month) < 0 && !own.some(function (x) { return x.month === m.month; }) && m.month > all[0] && past(p, m.month)) all.push(m.month); });
     var out = all.sort().map(function (ym) {
       var sold = p.feed.months.filter(function (m) { return m.month === ym; }).reduce(function (l, m) { return l.concat(soldOn(m)); }, []);
-      var off = MARKET.filter(function (x) { return !has(data.months, ym, x) && (has(data.missing, ym, x) || sold.indexOf(x) >= 0); });
+      var off = MARKET.filter(function (x) { return !has(data.months, ym, x) && (has(missing, ym, x) || sold.indexOf(x) >= 0); });
       return off.length ? named(off, MARKET, HM.monthLabel(ym)) : "";
     }).filter(Boolean);
     return out.length ? state("info", "Months missing", and(out) + (out.length === 1 ? " is" : " are") + " not in the reports.") : null;

@@ -715,6 +715,18 @@ class MissingOldAndDamaged(unittest.TestCase):
         self.assertEqual((snap["months_missing"], snap["platforms"]), (["Sep 2026 Shopee", "Sep 2026 Lazada"], []))
         self.assertIn("SiteGiant's lines of Sep 2026 are not here yet, for Shopee.", self.fx.ask({"fn": "file", "month": "2026-09"}, net=one)[0][0]["notes"])
 
+    def test_a_month_from_the_platforms_own_files_says_so_and_is_not_waited_for(self):
+        """#520 row 235: SiteGiant will never have these lines, so the page does not say "not yet"."""
+        net, why = self.without(("2026-09", SHOP), ("2026-09", LAZ)), "SiteGiant does not have this month: its figures come from %s"
+        files = {SHOP: "Shopee's income file", LAZ: "Lazada's income report"}
+        net["payment_reports"]["months_missing"] = [{"month": "2026-09", "platform": p, "source": files[p], "why": why % files[p]} for p in files]
+        page, other, snap, book = self.fx.ask({"fn": "html", "month": "2026-09"}, dict(OCT, fn="html"), dict(OCT, fn="snapshot"), {"fn": "read"}, net=net)
+        self.assertIn(" ".join("%s: %s." % (p, why % files[p]) for p in files), plain(page))
+        self.assertNotIn("not here yet", page)
+        self.assertNotIn("Months without", other)
+        self.assertEqual(snap["months_missing"], ["Sep 2026 %s: %s" % (p, why % files[p]) for p in files])
+        self.assertEqual(book["why"], "")
+
     def test_the_other_months_name_it_too(self):
         both, one = self.without(("2026-09", SHOP), ("2026-09", LAZ)), self.without(("2026-09", SHOP))
         says = "Months without these lines yet: Sep 2026 (Shopee and Lazada)."

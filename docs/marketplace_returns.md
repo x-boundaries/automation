@@ -101,6 +101,36 @@ SiteGiant is the source of the monthly figures, and no month needs Shopee's file
 
 Vouchers that Shopee pays back to the shop and marketing packages belong to no order, so they are in no figure here.
 
+### A month from the platforms' own files
+
+SiteGiant's figures start in September 2026. August 2026 can come from Shopee's income file and Lazada's income report, order by order: sales, returns and fees. The cost stays AutoCount's, less the goods that came back into stock. **Status:** built, not switched on yet.
+
+**One setting decides it**, in the private copy of `config/marketplace_match.example.json`. Without it nothing changes:
+
+```json
+"own_files": {"month": "2026-08", "Shopee": ["C:/private/own-files-2026-08/income_1.xlsx", "C:/private/own-files-2026-08/income_2.xlsx"], "Lazada": ["C:/private/own-files-2026-08/lazada_income_report.xlsx"]}
+```
+
+- **Which month an order is in:** the month it was placed, also when it was paid out later. An order that SiteGiant's months have stays there, so each order counts once and no other month moves.
+- **A refund after the payout** comes off the month of the order, by the same rule as in SiteGiant's months.
+- **Which source a reader sees:** the month in `marketplace_net_sales.json` has a `source` with the name of its file. The Hub and the sales emails take the figures and that name from there. Nothing else decides it.
+- **An order that only AutoCount has** counts from AutoCount, is named as not in the file, and keeps the month Provisional.
+- **An item or a cost that is not known** is named as not known, never 0.
+- **From payout to margin and From order export to net sales** are made of SiteGiant's reports. They say that SiteGiant does not have this month.
+- **The month is worked out again in every run** and is not in `reported.json`, so taking the setting away is the whole undo.
+
+**The run stops, and writes nothing,** when a file is not there, does not hold the whole month, has a gap up to its last day (a refund could be missing), or has money in a column that no such month ever had. It also stops when the month is before `created_from`, or when SiteGiant's figures have it.
+
+#### Switching it on (live steps)
+
+1. Publish the Hub's page of this version, and update the scripts that the weekly job and the sales emails run. Older ones do not know `source`: they would call the month SiteGiant's.
+2. Copy the files into one new private folder on this computer, for example `C:/private/own-files-2026-08`. Do not point the setting at the shared drive: a drive that is not there would stop every weekly run. Compare the copies with the originals by sha256.
+3. Keep a copy of the settings file, then add `own_files` to it.
+4. Run the weekly job with `--no-hub`. The screen must say `2026-08 Shopee: from Shopee's income file` and `2026-08 Lazada: from Lazada's income report`. In the file it wrote, every other month must equal the one on the Hub, apart from what the week itself changed.
+5. Run it without `--no-hub`. On the Hub, open August 2026 under Sales & margin: the line under the total names the two files.
+
+**Undo:** take `own_files` out of the settings and run the weekly job again. When there is no new set of files yet, `undo-hub-copy` puts back the Hub's file from before the last copy, which also takes back that week's figures. Take the setting out before going back to an older version of the scripts.
+
 ### Shopee coins
 
 Some old orders can only settle when it is known how many Shopee coins the buyer used. SiteGiant shows them on the order page, but not in any export. **Shopee's income file has what the buyer paid, so with [Shopee's own files](#shopees-own-files-an-extra-check) nobody looks them up.** Nothing is guessed: until the coins are known, the order stays Provisional.

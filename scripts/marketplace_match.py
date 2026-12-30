@@ -59,6 +59,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import marketplace_items  # noqa: E402
+import marketplace_own_files  # noqa: E402
 import marketplace_sales  # noqa: E402
 import marketplace_shopee_files  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
@@ -125,12 +126,13 @@ class Settings:
     gst_percent: Decimal
     platforms: dict  # platform -> {setting: value}
     return_days: int  # the usual return time, in days after the order
+    own_files: marketplace_own_files.OwnFiles = None  # the month that comes from the platforms' own files; None when no month does
 
 
 def load_settings(raw):
     """AutoCount's item codes are private, so they come from a settings file, not from this repository."""
     try:
-        if set(raw) - {"notes"} != {"created_from", "gst_percent", "platforms", "return_days"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
+        if set(raw) - {"notes", "own_files"} != {"created_from", "gst_percent", "platforms", "return_days"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
             raise ValueError
         platforms = {}
         for name, keys in PLATFORM_KEYS.items():
@@ -144,7 +146,8 @@ def load_settings(raw):
             raise ValueError
         if type(raw["return_days"]) is not int or raw["return_days"] < 1:
             raise ValueError
-        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms, raw["return_days"])
+        own_files = marketplace_own_files.OwnFiles.load(raw["own_files"]) if raw.get("own_files") is not None else None
+        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms, raw["return_days"], own_files)
     except (AttributeError, InvalidOperation, KeyError, TypeError, ValueError):
         raise MatchError("the settings file is incomplete or has an unknown key; compare it with "
                          "config/marketplace_match.example.json") from None
@@ -1106,15 +1109,20 @@ def run_sales(args, today):
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
-    margins = _item_margins(args, settings, sales, extract.orders, read_on, data, today) if args.sales_feed else None
+    own = _own_month(settings, sales, comparer, extract.orders, read_on)
+    margins = _item_margins(args, settings, sales, own, extract.orders, read_on, data, today) if args.sales_feed else None
     reports = marketplace_sales.payment_reports_json(sales, _plain(settings.gst_percent))
     finance = marketplace_sales.finance_exports_json(sales, _plain(settings.gst_percent), reports)
     # The figures are the same whatever else is given: that follows.
-    net_sales = marketplace_sales.with_long_parts(json.dumps(marketplace_sales.net_sales_json(sales), indent=1), sitegiant=margins, payment_reports=reports, finance_exports=finance)
+    figures, with_own = marketplace_sales.net_sales_json(sales), own.named_missing if own else lambda part: part
+    figures["months"] = [*(own.months_json() if own else ()), *figures["months"]]
+    net_sales = marketplace_sales.with_long_parts(json.dumps(figures, indent=1), sitegiant=margins, payment_reports=with_own(reports), finance_exports=with_own(finance))
     files[marketplace_sales.NET_SALES_FILE] = net_sales.encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_returns, read_on, again)
+    for line in own.says() if own else ():
+        print(line)
     _print_margins(margins)
     _print_payment_reports(reports, set(map(str, sales.months)))
     _print_finance_exports(finance, sales)
@@ -1125,7 +1133,20 @@ def run_sales(args, today):
         sorted({m["month"] for m in reports["months_missing"]}))
 
 
-def _item_margins(args, settings, sales, booked, read_on, data, today):
+def _own_month(settings, sales, comparer, booked, read_on):
+    """The month of the setting `own_files`, or None when there is none."""
+    if not settings.own_files:
+        return None
+    month = settings.own_files.month
+    if month.first < settings.created_from:
+        raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {month} cannot come from the platforms' own files")
+    if month in sales.all_months():
+        raise MatchError(f"SiteGiant's figures have {month}, so it cannot come from the platforms' own files too: take own_files out of the settings")
+    elsewhere = {(money.platform, money.number) for orders in sales.order_money().values() for money in orders}
+    return marketplace_own_files.OwnMonth(settings.own_files, comparer, booked, Booked(), read_on, settings.return_days, elsewhere)
+
+
+def _item_margins(args, settings, sales, own, booked, read_on, data, today):
     """The key `sitegiant` of the net sales file: every order of every month, item by item."""
     costs = read_sales_feed(args.sales_feed, read_on)
     received = read_stock_receives(args.stock_receives, today) if args.stock_receives else None
@@ -1134,8 +1155,12 @@ def _item_margins(args, settings, sales, booked, read_on, data, today):
     def goods_of(key):
         return marketplace_items.Goods.of(key, booked.get(key, Booked()), costs.get(key, {}), bundle_code)
 
-    split = marketplace_items.item_margins(sales.order_money(), goods_of, received, marketplace_items.ItemRule(settings.gst_percent))
+    rule = marketplace_items.ItemRule(settings.gst_percent)
+    split = marketplace_items.item_margins(sales.order_money(), goods_of, received, rule)
     figures = {(month, platform): entry["net_sales"] for month, platforms in sales.all_months().items() for platform, entry in platforms.items()}
+    if own:  # it gets what SiteGiant's months left of the goods received back, so none of those moves
+        split.update(marketplace_items.item_margins(own.order_money(), goods_of, received, rule))
+        figures.update(own.figures())
     exported = max((order.exported for order in data.orders.values() if order.exported), default=read_on)
     return marketplace_items.block(split, figures, _plain(settings.gst_percent), exported, read_on, received)
 

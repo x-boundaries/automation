@@ -454,7 +454,10 @@ class ReceivedGoods:
 
     def __init__(self, read_on, received):
         """`received`: (item, day, units) of every line. `read_on`: the day the list was made."""
-        self.read_on, self._received = read_on, received
+        self.read_on = read_on
+        self._left = defaultdict(list)  # item -> [day, units that no order has used yet], the oldest first
+        for item, day, units in sorted(received, key=lambda line: line[1]):
+            self._left[_key(item)].append([day, units])
 
     def warning(self, cost_read_on, orders):
         """One sentence when the list is too old to know everything that is back, else nothing."""
@@ -469,13 +472,13 @@ class ReceivedGoods:
         return said + "Read a new one from AutoCount"
 
     def match(self, wanted):
-        """{(order, item): units seen back} of `wanted`: (order, item, units, day of the return). The oldest return comes first."""
-        left = defaultdict(list)
-        for item, day, units in sorted(self._received, key=lambda line: line[1]):
-            left[_key(item)].append([day, units])
+        """{(order, item): units seen back} of `wanted`: (order, item, units, day of the return). The oldest return comes first.
+
+        A second call gets what the first one left.
+        """
         found = {}
         for order, item, units, returned in sorted(wanted, key=lambda want: (want[3], want[0], want[1])):
-            for receive in left[_key(item)]:
+            for receive in self._left[_key(item)]:
                 if units and receive[1] and returned - RECEIVED_BEFORE <= receive[0] <= returned + RECEIVED_AFTER:
                     taken = min(units, receive[1])
                     receive[1] -= taken
@@ -491,7 +494,8 @@ class ReceivedGoods:
 def item_margins(months, goods_of, received, rule):
     """{(month, platform): [SplitOrder]} of every month at once, because a received unit counts for one order only.
 
-    `months`: {(month, platform): [OrderMoney]}. `goods_of`: gives the Goods of (platform, number). `received` can be None.
+    `months`: {(month, platform): [OrderMoney]}. `goods_of`: gives the Goods of (platform, number). `received` can be None: once it
+    was used here it has only what is left, so a second call with other months never changes the first.
     """
     split = {key: [rule.split(money, goods_of((money.platform, money.number))) for money in orders] for key, orders in months.items()}
     if received:

@@ -1002,6 +1002,19 @@ class ItemMarginPages(unittest.TestCase):
         self.assertEqual(h.count('data-tkey="orderCard"'), 1)
         self.assertIn(pick["number"], h)
 
+    def test_the_card_of_an_order_from_the_platforms_own_file_names_that_file(self):
+        """#520 row 235: such an order has every line of SiteGiant's, and the name of its file in place of SiteGiant's."""
+        fx = MadeUp()
+        fx.orders.append(("Shopee", "OLD-AUGUST", "2026-08-20", [["CAP-ONE", 2, 1, 0, 6540, -654, -3270, 300, 100, 90, 0, 0, 0, 2000]]))
+        fx.net = fx.file(fx.orders)
+        next(m for m in fx.net["months"] if m["month"] == "2026-08")["source"] = "Shopee's income file"
+        orders, card, other = fx.run({"fn": "orders"}, {"fn": "card", "number": "OLD-AUGUST"}, {"fn": "card", "number": "PART-RETURN"})
+        self.assertEqual([o["source"] for o in orders if o["number"] == "OLD-AUGUST"], ["Shopee's income file"])
+        for part in ("With GST, as Shopee&#39;s income file shows it", "Payout in Shopee&#39;s income file"):
+            self.assertIn(part, card.replace("'", "&#39;"))
+        self.assertNotIn("SiteGiant", card)
+        self.assertIn("With GST, as SiteGiant shows it", other)
+
     def test_the_order_card_adds_up_and_says_how(self):
         orders = self.fx.run({"fn": "orders"})[0]
         pick = next(o for o in orders if o["source"] == "SiteGiant" and len(o["lines"]) == 3 and o["figures"]["total"]["affiliate"])

@@ -89,6 +89,7 @@ SHOPEE_COLUMNS = {
     "Shipping Fee Saver Program Fee": OTHER,
     "Ads Escrow Top Up Fee": OTHER,
 }
+SHOPEE_FEES = {"commission": "Commission fee (Incl. GST)", "payment": "Transaction Fee (Incl. Gst)", "programme": "Service Fee (incl. GST)"}
 SHOPEE_TOTAL = "Total Released Amount (S$)"
 SHOPEE_AFTER_AMOUNTS = "Username (Buyer)"
 SHOPEE_BUYER_PAID = "Amount Paid By Buyer"

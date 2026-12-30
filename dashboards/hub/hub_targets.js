@@ -42,7 +42,7 @@
   // EMAILS_SHOPIFY goes when the emails also read the check against Shopify.
   var EMAILS = "The sales emails count Shopee and Lazada from SiteGiant too.";
   var EMAILS_SHOPIFY = "The sales emails count Shopify as AutoCount has it, without the check against Shopify, so its share of a target can differ.";
-  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS + " " + EMAILS_SHOPIFY;
+  var SALES_FROM = "The Hub counts Shopee and Lazada from SiteGiant, or from their own files for a month that SiteGiant does not have. Orders that SiteGiant's file does not have yet count from AutoCount. " + EMAILS + " " + EMAILS_SHOPIFY;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function ymOf(y, m) { return y + "-" + (m < 10 ? "0" : "") + m; }

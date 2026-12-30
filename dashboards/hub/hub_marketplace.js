@@ -24,6 +24,7 @@
   "use strict";
 
   var SCHEMA = "xb.marketplace.net_sales", VERSION = 1;
+  var SITE = "SiteGiant", BOOKS = "AutoCount";      // where an order's figures come from; a month can also name the platform's own file
   var PROVISIONAL = "Provisional", CONFIRMED = "Confirmed", NET_SALES = "Net sales", CHANGED = "Changed after Confirmed";
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -53,8 +54,9 @@
     var months = list(raw.months, "months").map(function (m) {
       var what = m.month + " " + m.platform;
       if (!isDay(m.month + "-01") || typeof m.platform !== "string" || !m.platform || seen[what]) throw bad("month " + what);
+      if (m.source !== undefined && (typeof m.source !== "string" || !m.source || m.source === BOOKS)) throw bad(what + " source");
       seen[what] = 1;
-      var out = { month: m.month, label: monthLabel(m.month), platform: m.platform, figure: figure(list(m.figure, what), what), noReason: whole(m.no_reason, what),
+      var out = { month: m.month, label: monthLabel(m.month), platform: m.platform, source: m.source || "", figure: figure(list(m.figure, what), what), noReason: whole(m.no_reason, what),
         days: list(m.days, what + " days").map(function (d) {
           if (!isDay(d[0]) || d[0].slice(0, 7) !== m.month) throw bad(what + " day " + d[0]);
           return { day: d[0], figure: figure(d.slice(1), what + " " + d[0]) };
@@ -125,7 +127,7 @@
     return Object.keys(n).map(function (w) { return { why: w, orders: n[w] }; }).sort(function (a, b) { return b.orders - a.orders || (a.why < b.why ? -1 : 1); });
   }
 
-  // ---- SiteGiant's figures per order and item.
+  // ---- The figures per order and item: SiteGiant's, or the platform's own file for a month that names it as its source.
   var FEES = ["commission", "payment", "programme", "shipping", "affiliate", "other"], SALE = ["price", "discounts", "returns"];
   var ORDER_COLUMNS = ["number", "day", "payout", "net_sale", "not_in_payout", "note", "split", "items"];
   var ITEM_COLUMNS = ["code", "units", "back", "back_in_stock"].concat(SALE, FEES, ["cost"]);
@@ -165,9 +167,9 @@
     var orders = flat(list(b.months, "sitegiant months").map(function (m) {
       var what = "sitegiant " + m.month + " " + m.platform, above = data.months.filter(function (x) { return x.month === m.month && x.platform === m.platform; })[0];
       if (!above || months[what]) throw bad(what + (above ? " twice" : " has no net sales"));
-      months[what] = { month: m.month, platform: m.platform, confirmed: above.figure.status === CONFIRMED, open: above.open, orders: above.orders.length };
+      months[what] = { month: m.month, platform: m.platform, source: above.source, confirmed: above.figure.status === CONFIRMED, open: above.open, orders: above.orders.length };
       var mine = list(m.orders, what + " orders").map(function (r) {
-        var o = { platform: m.platform, number: r[O.number], day: r[O.day], payout: whole(r[O.payout], what + " payout"), notInPayout: whole(r[O.not_in_payout], what + " not in payout"), note: String(r[O.note] || ""), split: String(r[O.split] || "") };
+        var o = { platform: m.platform, source: above.source || SITE, number: r[O.number], day: r[O.day], payout: whole(r[O.payout], what + " payout"), notInPayout: whole(r[O.not_in_payout], what + " not in payout"), note: String(r[O.note] || ""), split: String(r[O.split] || "") };
         var key = o.platform + "|" + o.number, net = whole(r[O.net_sale], what + " net sale");
         if (typeof o.number !== "string" || !o.number || numbers[key] || !isDay(o.day) || o.day.slice(0, 7) !== m.month) throw bad(what + " order twice or of another month");
         numbers[key] = 1;
@@ -200,7 +202,8 @@
       });
       return mine;
     }));
-    return { readOn: b.reports_read_on, received: b.stock_receives_read_on, warning: b.stock_receives_warning || "", gst: b.gst_percent, first: Object.keys(months).sort()[0].slice(10, 17), has: function (ym, platform) { return !!months["sitegiant " + ym + " " + platform]; }, months: Object.keys(months).map(function (k) { return months[k]; }), orders: orders };
+    var site = Object.keys(months).filter(function (k) { return !months[k].source; }).map(function (k) { return months[k].month; });
+    return { readOn: b.reports_read_on, received: b.stock_receives_read_on, warning: b.stock_receives_warning || "", gst: b.gst_percent, first: (site.length ? site : Object.keys(months).map(function (k) { return months[k].month; })).sort()[0], of: function (ym, platform) { return months["sitegiant " + ym + " " + platform]; }, months: Object.keys(months).map(function (k) { return months[k]; }), orders: orders };
   }
   /* items(raw, data): raw = the file, data = parse(raw) -> { block, why, detail }. why: "" read, "absent" (a file from
    * before it; the page says "missing" when there is no file at all), "refused" (it does not add up; detail says where, without an order number). */
@@ -211,10 +214,11 @@
   }
 
   /* shared(days, feed, read) -> { on, why, detail, days, orders, first, readOn, received, warning, gst, months }: days = sales_item_days as read, feed = the margin
-   * feed as read, read = items(). months = [{ month, platform, confirmed, open, orders }]: the word and the open orders of each month above. Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
+   * feed as read, read = items(). months = [{ month, platform, source, confirmed, open, orders }]: the platform's own file it comes from, "" for SiteGiant's, the word and the open orders of each month above. Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
    * show AutoCount's figures and say why; that way can go once every file has the key. With it, its orders give the marketplace rows, on the day of the order. An order of the feed that is not in it counts
    * with AutoCount's sale, fees and cost on the day of its first document, so a credit note stays with its order; its gap says why SiteGiant's part
-   * has no figures for it: "before" those start, a past "month" that is not in the file, or "new". received = the day of the list
+   * has no figures for it: "before" those start, a past "month" that is not in the file, "new", or a month from the platform's own "file", which
+   * lacks it (lacks = that file). An order's source is SITE, BOOKS or the name of such a file: the weekly file alone says which months have one. received = the day of the list
    * of goods received back, null without a list, undefined in a file that does not say; warning = the tool's sentence when that list is
    * too old, else "". */
   function shared(days, feed, read) {
@@ -283,15 +287,16 @@
       known[k] = 1;
       var had = found[k] ? giftsOf(found[k].feed) : {};
       o.lines.forEach(function (l) { l.gift = keptGifts(l, had[l.code.trim().toUpperCase()]); });
-      add(Object.assign({}, o, { source: "SiteGiant", docs: found[k] ? found[k].docs : [], feed: [] }));
+      add(Object.assign({}, o, { docs: found[k] ? found[k].docs : [], feed: [] }));
     });
     docs.forEach(function (o) {
       if (known[o.platform + "|" + o.number]) return;
       var c = function (v) { return Math.round((v || 0) * 100); }, loose = { discounts: 0, fees: 0 };
-      o.source = "AutoCount"; o.lines = []; o.note = ""; o.split = ""; o.payout = null; o.notInPayout = 0;
+      o.source = BOOKS; o.lines = []; o.note = ""; o.split = ""; o.payout = null; o.notInPayout = 0;
       o.day = o.docs.map(function (d) { return d.day; }).sort()[0];
-      var ym = o.day.slice(0, 7);
-      o.gap = ym < block.first ? "before" : ym < block.readOn.slice(0, 7) && !block.has(ym, o.platform) ? "month" : "new";
+      var ym = o.day.slice(0, 7), held = block.of(ym, o.platform);
+      o.gap = held && held.source ? "file" : ym < block.first ? "before" : ym < block.readOn.slice(0, 7) && !held ? "month" : "new";
+      if (o.gap === "file") o.lacks = held.source;
       o.feed.forEach(function (f) {
         f.documents.forEach(function (d) {
           if (d.date > days.data_to) return;
@@ -330,5 +335,5 @@
   }
 
   return { parse: parse, monthRows: monthRows, dayRows: dayRows, orderRows: orderRows, reasons: reasons, rule: rule, snapshot: snapshot, items: items, shared: shared, FEES: FEES,
-    PROVISIONAL: PROVISIONAL, CONFIRMED: CONFIRMED };
+    PROVISIONAL: PROVISIONAL, CONFIRMED: CONFIRMED, SITE: SITE, BOOKS: BOOKS };
 });

@@ -144,7 +144,7 @@
       return a;
     }
     var months = list(b.months, "months").map(function (m) { return readMonth(m, above(m)); });
-    var missing = list(b.months_missing, "missing months").map(function (m) { above(m); return { month: m.month, platform: m.platform }; });
+    var missing = list(b.months_missing, "missing months").map(function (m) { above(m); return { month: m.month, platform: m.platform, source: m.source || "", why: m.source ? text(m.why, "missing month") : "" }; });
     need(net.months.every(function (m) { return has(seen, m.month + " " + m.platform); }), "a month is not named");
     return { gst: b.gst_percent, notIncluded: left, months: months, missing: missing };
   }
@@ -169,7 +169,7 @@
   function view(data, sel) {
     var mine = function (m) { return m.month === sel.month && (!sel.platform || sel.platform === "all" || m.platform === sel.platform); };
     var rank = function (a, b) { return a.platform < b.platform ? 1 : -1; };      // Shopee before Lazada, as on every page
-    var parts = data.months.filter(mine).sort(rank), n = parts.length, v = { month: sel.month, label: monthLabel(sel.month), gst: data.gst, notIncluded: data.notIncluded, parts: parts, readOn: n ? dayText(parts.map(function (p) { return p.readOn; }).sort()[0]) : "", missing: data.missing.filter(mine).sort(rank).map(function (m) { return m.platform; }), gone: goneOf(data.missing, sel).sort(function (a, b) { return a.month < b.month ? -1 : a.month > b.month ? 1 : rank(a, b); }), lines: [], noCost: 0, margin: { on: false, why: "off" } };
+    var parts = data.months.filter(mine).sort(rank), n = parts.length, v = { month: sel.month, label: monthLabel(sel.month), gst: data.gst, notIncluded: data.notIncluded, parts: parts, readOn: n ? dayText(parts.map(function (p) { return p.readOn; }).sort()[0]) : "", missing: data.missing.filter(mine).sort(rank).map(function (m) { return m.platform; }), whys: data.missing.filter(mine).sort(rank).filter(function (m) { return m.source; }).map(function (m) { return m.platform + ": " + m.why + "."; }), gone: goneOf(data.missing, sel).sort(function (a, b) { return a.month < b.month ? -1 : a.month > b.month ? 1 : rank(a, b); }), lines: [], noCost: 0, margin: { on: false, why: "off" } };
     function make(key, words, more) { return Object.assign({ key: key, title: words[0], means: words[1] || "", total: false, unit: "money", cells: parts.map(function () { return null; }), orders: parts.map(function () { return 0; }), behind: null, lines: null }, more); }
     function add(l) { v.lines.push(l); return l; }
     // rows: [{ order, cents }] per platform. A line of nothing on every platform is left out by kept().
@@ -351,7 +351,7 @@
   // The other months without lines, one after the other.
   function elsewhere(v) {
     var by = {};
-    v.gone.forEach(function (m) { if (m.month !== v.month) (by[m.month] = by[m.month] || []).push(m.platform); });
+    v.gone.forEach(function (m) { if (m.month !== v.month && !m.source) (by[m.month] = by[m.month] || []).push(m.platform); });
     var months = Object.keys(by).map(function (m) { return monthLabel(m) + " (" + both(by[m]) + ")"; });
     return months.length ? "Months without these lines yet: " + months.join(", ") + "." : "";
   }
@@ -361,7 +361,7 @@
       return p.platform + " is " + p.status + (p.changed ? ", and S$" + money(p.changed) + " of net sales changed after that. It is in these figures." : p.open ? ": " + many(p.open, "order") + " can still change." : ".");
     }).join(" ");
   }
-  function gone(v) { return "SiteGiant's lines of " + v.label + " are not here yet, for " + both(v.missing) + "."; }
+  function gone(v) { return v.whys.length ? v.whys.join(" ") : "SiteGiant's lines of " + v.label + " are not here yet, for " + both(v.missing) + "."; }
   function notIn(v) { return ["The margin is before ads.", "SiteGiant does not have these costs, so they are in no line here: " + v.notIncluded.join(", ") + "."]; }
   function html(v, sel, ui) {
     var none = !v.parts.length, says = notIn(v);
@@ -393,7 +393,7 @@
   /* snapshot(view): the same month for Ask Claude, in dollars, without order numbers. */
   function snapshot(v) {
     var clean = function (l, i) { return l.unit === "pct" ? { line: l.title, ratio: l.cells[i] } : Object.assign({ line: l.title, sgd: l.cells[i] / 100 }, l.orders[i] ? { orders: l.orders[i] } : {}); };
-    return { month: v.label, what: "SiteGiant's payment reports, with GST down to Net sales with GST, then without GST to the margin of the other pages.", margin_is_before: "ads", not_in_it: v.notIncluded, months_missing: v.gone.map(function (m) { return monthLabel(m.month) + " " + m.platform; }),
+    return { month: v.label, what: "SiteGiant's payment reports, with GST down to Net sales with GST, then without GST to the margin of the other pages.", margin_is_before: "ads", not_in_it: v.notIncluded, months_missing: v.gone.map(function (m) { return monthLabel(m.month) + " " + m.platform + (m.why ? ": " + m.why : ""); }),
       margin_note: !v.parts.length || v.margin.on ? noCost(v) : "The margin is not here: " + MARGIN_OFF[v.margin.why] + ".",
       platforms: v.parts.map(function (p, i) {
         return { platform: p.platform, status: p.status, orders_still_open: p.open, read_on: p.readOn, lines: v.lines.filter(function (l) { return l.cells[i] !== null; }).map(function (l) {
