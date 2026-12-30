@@ -25,7 +25,7 @@ __CSS__</style><p id="far">Far from the top</p><div id="view"></div><p id="end">
     const on = document.activeElement && document.activeElement.id;
     view.innerHTML = '<details class="how"><summary>How this is worked out</summary><ul><li>Sales less <button id="again" type="button">draw again</button></li></ul><details class="deep"><summary>Each column</summary><p>Units: pieces</p></details></details>' +
       '<button id="oct" type="button" aria-expanded="' + (st.month === "oct") + '">Oct</button><button id="nov" type="button" aria-expanded="' + (st.month === "nov") + '">Nov</button>' +
-      (st.month ? '<div class="month"><p>All of ' + st.month + '</p><div class="tall"></div><button id="more" type="button">' + (st.more ? "Less" : "More") + "</button></div>" : "") +
+      (st.month ? '<div class="month sc-month"><h4>Month ' + st.month + '</h4><p>All of ' + st.month + '</p><div class="tall"></div><button id="more" type="button">' + (st.more ? "Less" : "More") + "</button></div>" : "") +
       '<table><tbody><tr id="a1" tabindex="0" aria-expanded="' + (st.order === "a1") + '"><td>A-1</td></tr>' + (st.order ? '<tr class="opened"><td><div class="inrow"><p>Card of ' + st.order + "</p></div></td></tr>" : "") + '<tr id="a2"><td>A-2</td></tr></tbody></table>' +
       '<details class="how"><summary>How this is worked out</summary><p>The second one</p></details><details class="own"><summary>Stays</summary><p>in the page</p></details>';
     layer.sync();
@@ -112,7 +112,7 @@ class OnAPage(unittest.TestCase):
     def test_what_a_press_draws_in_the_page_opens_over_it(self):
         for _, r in self.each():
             self.assertEqual((r["month"]["title"], r["month"]["high"], r["month"]["y"], r["month"]["entry"]), ("Month nov", r["shut"]["high"], r["shut"]["y"], True))
-            self.assertIn("All of nov", r["month"]["body"])
+            self.assertTrue(r["month"]["body"].startswith("All of nov"), "the title names the month, so its own heading rests")
             self.assertEqual((r["order"]["title"], r["order"]["body"], r["order"]["high"]), ("Order a1", "Card of a1", r["shut"]["high"]))
             self.assertAlmostEqual(r["rows"][0], r["rows"][1], delta=1, msg="the opened row takes no room in the table")
 
