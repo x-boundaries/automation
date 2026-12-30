@@ -848,23 +848,87 @@ class TheResultsFile(PosterCase):
         super().setUp()
         self.start()
 
-    def test_a_held_row_is_told_once_and_again_only_when_its_reason_changes(self):
-        for _ in range(3):
-            self.run_twice(row(1, Price="0"))
-            self.later()
-        self.assertEqual([(e["no"], e["event"], e["reasons"]) for e in self.events()], [(1, "held", ["zero:Price"])])
+    def cycle(self, *items, **over) -> None:
+        """One quarter of an hour: a fresh reading and a run."""
+        self.put(*items)
+        self.main("run", **over)
+        self.later()
+
+    def told(self, n: int = 1) -> list[list[str]]:
+        """The reasons of each time code n was told as held."""
+        return [e["reasons"] for e in self.events("held") if e["item_code"] == code(n)]
+
+    def test_a_held_row_is_told_once_for_each_reason(self):
+        for _ in range(4):
+            self.cycle(row(1, Price="0"))
+        self.assertEqual([(e["no"], e["event"], e["reasons"], e["copy"]) for e in self.events()], [(1, "held", ["zero:Price"], 1)])
         self.assertIn("Price is 0.", self.events()[0]["message"])
-        self.run_twice(row(1, Price="0", Cost="0"))
-        self.assertEqual([e["no"] for e in self.events()], [1, 2])
-        self.later()
-        self.put(row(1, Price="0", Cost="0"), row(2, Price="0", Cost="0"))
-        self.main("run")
-        self.put()
-        self.run_twice(row(2))
-        self.later()
-        self.run_twice(row(1, Price="0", Cost="0"))  # fixed (gone), then wrong again: a new event
-        self.assertEqual([e["no"] for e in self.events("held")][-1], self.result()["events"][-1]["no"])
-        self.assertEqual(len([e for e in self.events("held") if e["item_code"] == code(1)]), 3)
+        for item in (row(1, Price="0", Cost="0"), row(1, Cost="0"), row(1, Price="0"), row(1, Price="0", Cost="0")):  # one more reason, then fewer, then back
+            for _ in range(2):
+                self.cycle(item)
+            self.assertEqual(self.status(1)[0], "HELD")
+        self.assertEqual(self.told(), [["zero:Price"], ["zero:Price", "zero:Cost"]])
+
+    def test_another_edit_of_a_held_row_tells_nothing_again(self):
+        for colour in ("Blue", "Red", "Green"):
+            self.cycle(row(1, Price="0", UDF_StockColour=colour, ItemBrand="BRAND-EX"))
+            self.assertEqual(self.status(1), ("WAITING", ["seen_once"]))
+            self.cycle(row(1, Price="0", UDF_StockColour=colour, ItemBrand="BRAND-EX"))
+            self.assertEqual(self.status(1)[0], "HELD")
+        self.assertEqual(self.told(), [["zero:Price"]])
+
+    def test_a_passing_bad_reading_tells_nothing_again(self):
+        items = [row(n, Price="0") for n in range(1, 4)]
+        bad = {"empty": [], "half read": items[:1], "formulas that load": [row(n, Price="Loading...") for n in range(1, 4)]}
+        for name, reading in bad.items():
+            with self.subTest(name):
+                for lines in (items, items, reading, items, items):
+                    self.cycle(*lines)
+                self.assertEqual([self.told(n) for n in (1, 2, 3)], [[["zero:Price"]]] * 3)
+
+    def test_a_row_filled_in_cell_by_cell_is_told_once(self):
+        cells = ["Price", "Cost", "ItemCategory", "UDF_StockColour"]
+        self.cycle(row(1, **dict.fromkeys(cells, "")))
+        self.later(24 * 60)
+        for n in range(len(cells)):
+            for _ in range(2):
+                self.cycle(row(1, **dict.fromkeys(cells[n:], "")))
+        self.assertEqual(len(self.told()), 1)
+        for _ in range(2):
+            self.cycle(row(1))
+        self.assertEqual((self.status(1)[0], len(self.told())), ("CREATED", 1))
+
+    def test_a_row_that_went_on_and_is_held_again_is_told_again(self):
+        for _ in range(2):
+            self.cycle(row(1, Price="0"))
+        self.assertEqual(self.told(), [["zero:Price"]])
+        for _ in range(2):  # put right: a dry run would create it, a run that writes would have
+            self.cycle(row(1), dry_run=True)
+        self.assertEqual(self.status(1)[0], "WOULD_CREATE")
+        for _ in range(2):
+            self.cycle(row(1, Price="0"))
+        self.assertEqual(self.told(), [["zero:Price"]] * 2)
+
+    def test_what_a_dry_run_told_is_told_once_more_by_the_real_runs(self):
+        for dry_run in (True, False, True, False):
+            for _ in range(2):
+                self.cycle(row(1, Price="0"), dry_run=dry_run)
+        self.assertEqual([e["dry_run"] for e in self.events("held")], [True, False])
+
+    def test_a_row_that_was_gone_for_14_days_is_new_again_and_an_outage_forgets_nothing(self):
+        for days, reading, times in ((13, True, 0), (15, False, 0), (15, True, 1)):
+            with self.subTest(days=days, reading=reading):
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                self.later(days * 24 * 60)
+                if reading:
+                    self.put(row(2))
+                self.main("run")
+                self.later()
+                known = {e["no"] for e in self.events()}
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                self.assertEqual(len([e for e in self.events("held") if e["no"] not in known]), times)
 
     def test_a_created_item_is_told_once_also_when_the_reader_drops_and_sends_it_again(self):
         self.run_twice(row(1))
