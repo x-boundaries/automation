@@ -5,9 +5,12 @@
  * it with Node over fake data. Fields are always read by name, never by position.
  *
  * Inputs (read by the page through the viewer's own Google Drive connector):
- *   - finance/sales_item_days.json.gz   xb.ac2.sales_item_days v1: AC2 sales lines per day x channel
- *     x item. The ONLY source of demand (owner ruling R1, 8 Dec 2026): units are net of returns, and
- *     giveaway units (lines with a zero subtotal) are left out.
+ *   - finance/sales_item_days.json.gz   xb.ac2.sales_item_days v1: sales per day x channel x item. The ONLY source of
+ *     demand is sales, never stock movements (owner ruling R1, 8 Dec 2026): units are net of returns, and giveaway units
+ *     (pieces at price nothing) are left out. Since 30 Dec 2026 (INT-AUT292-063) the page gives demand the Hub's own
+ *     version of this file: Shopee and Lazada with SiteGiant's returns off, Shopify as Shopify has it, every other
+ *     channel as AutoCount has it. So there are two models (hub_buying.js, models): that one for every tool here, and
+ *     AutoCount's own units for applyAdjustRule only, because it weighs AutoCount's own stock corrections.
  *   - stock_item_index.json.gz          xb.ac2.stock_item_index v1: brand, gender, category, size,
  *     colour and style per item.
  *   - analysis_stock_state.json.gz      xb.ac2.analysis_stock_state v1: per item and pool, the first
@@ -77,7 +80,7 @@
   var NOTE_ADJUST = "Days in stock come from stock balances, which include manual adjustments and stock takes.";
   var NOTE_ADJUST_EX = "Days in stock leave out manual adjustments and stock takes.";
   var NOTE_SELL_OUT_DAY = "Days in stock include the day it sold out: that day opened with stock.";
-  var NOTE_DEMAND ="Demand is AC2 sales lines only: units net of returns, giveaways left out.";
+  var NOTE_DEMAND = "Demand is sales only, never stock movements: units after returns, without free gifts.";
   var NOTE_STORE_POOLS = "Store tills count days in stock across both store pools (retail network and outlets).";
 
   function fail(code, detail) {
@@ -135,7 +138,11 @@
   }
 
   // ---- Readers
-  function parseItemDays(raw) {
+  /* parseItemDays(raw, opts): opts.leaveOut = [[code, words for one, words for more]]: made-up items that stand for sales without a known item. They are
+   * in no row and no total; leftOutNote() counts them. opts.whose and opts.standIn = whose units these are and what stands in for a missing file, in words. notBack = units that came
+   * back and are not in AutoCount's stock (not_back: SiteGiant's return list; shopify_not_back: Shopify's own orders). */
+  function parseItemDays(raw, opts) {
+    var out = (opts && opts.leaveOut) || [], leftOut = [];
     checkSchema(raw, "xb.ac2.sales_item_days", "version", 1, "item_days");
     var RF = fieldMap(raw.row_fields, ["day", "channel", "item", "units", "giveaway_units", "returned_units"], "item days row");
     var IF = fieldMap(raw.item_fields, ["code"], "item days item");
@@ -147,11 +154,22 @@
       var ch = channels[r[RF.channel]], code = items[r[RF.item]];
       if (ch === undefined || code === undefined) throw fail("shape", "item days row points outside channels or items");
       if (EXCLUDE_CODES.indexOf(codeKey(code)) >= 0) return;
-      var units = num(r[RF.units]), give = num(r[RF.giveaway_units]);
-      rows.push({ day: start + r[RF.day], channel: ch, item: code, demand: units - give, giveaway: give, returned: num(r[RF.returned_units]) });
+      var units = num(r[RF.units]), give = num(r[RF.giveaway_units]), made = out.filter(function (x) { return codeKey(x[0]) === codeKey(code); })[0];
+      if (made) { leftOut.push({ day: start + r[RF.day], channel: ch, kind: made, units: units }); return; }
+      rows.push({ day: start + r[RF.day], channel: ch, item: code, demand: units - give, giveaway: give, returned: num(r[RF.returned_units]),
+        notBack: (RF.not_back === undefined ? 0 : num(r[RF.not_back])) + (RF.shopify_not_back === undefined ? 0 : num(r[RF.shopify_not_back])) });
     });
-    return { dataFrom: start, dataTo: dayNum(raw.data_to), channels: channels, rows: rows };
+    return { dataFrom: start, dataTo: dayNum(raw.data_to), channels: channels, rows: rows, leaveOut: out, leftOut: leftOut, whose: (opts && opts.whose) || "", standIn: (opts && opts.standIn) || "" };
   }
+  // One line on the sales without a known item, for the days and channels shown; [] when there are none.
+  function leftOutNote(model, from, to, channels) {
+    var words = model.leaveOut.map(function (k) {
+      var n = model.leftOut.reduce(function (t, r) { return r.kind === k && r.day >= from && r.day <= to && channels.indexOf(r.channel) >= 0 ? t + r.units : t; }, 0);
+      return n ? n.toLocaleString("en-SG") + " " + (n === 1 ? k[1] : k[2]) : "";
+    }).filter(Boolean);
+    return words.length ? ["In no row and no total here, because nobody can tell which item it was: " + words.join(", and ") + "."] : [];
+  }
+  function whoseNote(model) { return [model.whose, model.standIn].filter(Boolean); }
 
   function parseItemIndex(raw) {
     checkSchema(raw, "xb.ac2.stock_item_index", "schema_version", 1, "index");
@@ -218,8 +236,8 @@
 
   // ---- L8 rule (G0 R1, #441 G2 LATER 1): per item and pool, the closes without manual adjustments are
   // used unless the removed adjustments moved adjustShare (10%) or more of the row's units sold plus
-  // received; then the real closes are used and the row is flagged. Units sold per pool come from the AC2
-  // sales lines of the channels that sell from that pool (CHANNEL_POOLS) over the whole sales file; a pool
+  // received; then the real closes are used and the row is flagged. Units sold per pool come from AutoCount's own
+  // sales lines, never the corrected units, of the channels that sell from that pool (CHANNEL_POOLS) over the whole sales file; a pool
   // no channel sells from (wholesale) counts received units only. Returns a new state; the input is kept.
   function applyAdjustRule(state, model, opts) {
     opts = opts || {};
@@ -486,11 +504,11 @@
     // Demand per item and day (all days held, for sell-out spells). Sell-through counts every channel:
     // stock moves between places by transfer (the e-sales place receives no goods directly), so only the
     // whole company's sales over the whole company's stock is a fair ratio.
-    var demand = {}, codes = {}, life = {};
+    var demand = {}, codes = {}, life = {}, gone = {};
     model.rows.forEach(function (r) {
       var k = codeKey(r.item);
       if (!passes(opts.filter, attrsOf(index, r.item))) return;
-      if (r.day >= lo && r.day <= hi) life[k] = (life[k] || 0) + r.demand;
+      if (r.day >= lo && r.day <= hi) { life[k] = (life[k] || 0) + r.demand; gone[k] = (gone[k] || 0) + r.notBack; }
       if (channels.indexOf(r.channel) < 0) return;
       codes[k] = r.item;
       var e = demand[k] = demand[k] || { byDay: {}, units: 0, returned: 0, giveaway: 0 };
@@ -510,13 +528,13 @@
     Object.keys(codes).sort().forEach(function (k) {
       var code = codes[k], a = attrsOf(index, code), g = level === "product" ? productGroup(index, code, a) : groupOf(level, code, a);
       var G = groups[g.key] = groups[g.key] || {
-        key: g.key, label: g.label, items: 0, units: 0, returned: 0, giveaway: 0, life: 0, opening: 0, received: 0,
+        key: g.key, label: g.label, items: 0, units: 0, returned: 0, giveaway: 0, life: 0, notBack: 0, opening: 0, received: 0,
         qtyNow: 0, onOrder: purchasing ? 0 : null, days: null, byDay: {}, flags: {}
       };
       var e = demand[k] || { byDay: {}, units: 0, returned: 0, giveaway: 0 };
       var sd = itemDays(state, code, pools);
       G.items++;
-      G.units += e.units; G.returned += e.returned; G.giveaway += e.giveaway; G.life += life[k] || 0;
+      G.units += e.units; G.returned += e.returned; G.giveaway += e.giveaway; G.life += life[k] || 0; G.notBack += gone[k] || 0;
       Object.keys(e.byDay).forEach(function (d) { G.byDay[d] = (G.byDay[d] || 0) + e.byDay[d]; });
       // Stock now and the negative check follow the picked channels' places; the stock base for
       // sell-through and the source check take every place. Each place is counted once.
@@ -540,7 +558,8 @@
       var G = groups[gk], row = {
         key: G.key, label: G.label, items: G.items, units: G.units, returned: G.returned, giveaway: G.giveaway,
         inStockDays: null, outDays: null, soldWhileOut: null, speed: null, sellOutDays: null, soldOutOn: null, lostDemand: false, lostUnits: 0, signal: "",
-        sellThrough: { sold: G.life, base: G.opening + G.received, pct: G.opening + G.received > 0 ? G.life / (G.opening + G.received) : null },
+        // notBack: units that came back and are not in AutoCount's stock, so they are neither sold nor in stock now.
+        sellThrough: { sold: G.life, notBack: G.notBack, base: G.opening + G.received, pct: G.opening + G.received > 0 ? G.life / (G.opening + G.received) : null },
         qtyNow: G.qtyNow, onOrder: G.onOrder, flags: [], ranked: false, rank: null
       };
       if (G.days) {
@@ -598,18 +617,19 @@
     });
     var all = ranked.concat(unranked);
     if (sort === "missed") all.sort(SPEED_SORTS.missed);   // also those with no day in stock in the picked dates, which have no rank
-    var tot = { items: 0, units: 0, returned: 0, giveaway: 0, sold: 0, base: 0, qtyNow: 0, onOrder: purchasing ? 0 : null };
+    var tot = { items: 0, units: 0, returned: 0, giveaway: 0, sold: 0, notBack: 0, base: 0, qtyNow: 0, onOrder: purchasing ? 0 : null };
     all.forEach(function (r) {
       tot.items += r.items; tot.units += r.units; tot.returned += r.returned; tot.giveaway += r.giveaway;
-      tot.sold += r.sellThrough.sold; tot.base += r.sellThrough.base; tot.qtyNow += r.qtyNow;
+      tot.sold += r.sellThrough.sold; tot.notBack += r.sellThrough.notBack; tot.base += r.sellThrough.base; tot.qtyNow += r.qtyNow;
       if (purchasing) tot.onOrder += r.onOrder;
     });
-    var notes = [NOTE_DEMAND, state.trusted ? NOTE_ADJUST_EX : NOTE_ADJUST, NOTE_SELL_OUT_DAY,
+    var notes = [NOTE_DEMAND].concat(whoseNote(model), leftOutNote(model, from, to, channels), [state.trusted ? NOTE_ADJUST_EX : NOTE_ADJUST, NOTE_SELL_OUT_DAY,
       "Speed = units sold in the period / days in stock in the period. Ranked with at least " + minDays + " days in stock, or with fewer when it sold out and is still out (lost demand); fewer than " + fewSales + " units is marked few sales.",
       "Lost demand = sold out within " + lostWithin + " days of stocking and still out on " + dayIso(state.closeDay) + "; open PO units are shown beside it.",
       stockNowNote(state, now, whole),
       "Sell-through counts all channels and every place for the items listed; the channel you pick only decides which items are listed. It is units sold from " + dayIso(lo) + " to " + dayIso(hi) + " / (stock at go-live + goods received), each place counted once (" + whole.places.join(", ") + ").",
-      "Stock source unclear = stocked, but no go-live stock and no goods receipt in any pool (a manual adjustment, or a transfer from a location outside the pools)."];
+      "Stock source unclear = stocked, but no go-live stock and no goods receipt in any pool (a manual adjustment, or a transfer from a location outside the pools)."]);
+    if (tot.notBack) notes.push(tot.notBack.toLocaleString("en-SG") + (tot.notBack === 1 ? " unit" : " units") + " came back and " + (tot.notBack === 1 ? "is" : "are") + " not in AutoCount's stock. They count as neither sold nor in stock, so sell-through can be below 100% with nothing left. Check whether the goods are on the shelf.");
     notes.push("Stock at go-live is the close on the go-live day; any sales between go-live and " + dayIso(lo) + " are not counted, so sell-through may read low.");
     if (state.fallbackRows) notes.push(state.fallbackRows + " stock rows had no adjusted intervals, so their raw intervals were used.");
     if (state.heavyRows) notes.push(adjustNote(state));
@@ -652,7 +672,7 @@
     });
     if (by === "size") rows.sort(bySizeThenKey);
     else rows.sort(function (a, b) { return a.units !== b.units ? b.units - a.units : a.key < b.key ? -1 : 1; });
-    return { by: by, period: { from: dayIso(from), to: dayIso(to) }, channels: channels, rows: rows, totals: tot, notes: [NOTE_DEMAND] };
+    return { by: by, period: { from: dayIso(from), to: dayIso(to) }, channels: channels, rows: rows, totals: tot, notes: [NOTE_DEMAND].concat(whoseNote(model), leftOutNote(model, from, to, channels)) };
   }
 
   // ---- Tool: season history. AC1 (before go-live) and AC2 rows are kept apart, even for the same
@@ -712,7 +732,7 @@
       return {
         // firstMonth: what a table sorts the season by (#292 row 11), since "25FW" before "25SS" as text is wrong.
         season: E.season, firstMonth: seasonMonths(E.season)[0], source: E.source, complete: complete, months: months, rows: rows, total: E.total,
-        note: E.source === "AC1" ? "Before go-live; the shops only; no stock-out correction possible." : "AC2 sales lines (" + channels.join(", ") + ")."
+        note: E.source === "AC1" ? "Before go-live; the shops only; no stock-out correction possible." : "Sales since go-live (" + channels.join(", ") + ")."
       };
     });
     var order = function (s) { return +s.season.slice(0, 2) * 2 + (s.season.slice(2) === "FW" ? 1 : 0); };
@@ -723,6 +743,7 @@
         ? unmapped + " AC1 units could not be matched to today's item list, so filtered views leave them out."
         : unmapped + " AC1 units are on items not in today's item list.");
     }
+    if (model) notes = notes.concat(whoseNote(model), leftOutNote(model, model.dataFrom, model.dataTo, channels));
     return { by: by, seasons: seasons, notes: notes };
   }
 
@@ -1247,7 +1268,7 @@
     var leadMonths = monthsBetween(monthOf(model.dataTo), tSpan.first);
     var sel = activeFilterKeys(opts.filter).map(function (k) { return k + " " + opts.filter[k]; }).join(", ") || "every item";
     var baseWords = base.source === "AC2"
-      ? (base.running ? "AC2 sales lines, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "AC2 sales lines, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")")
+      ? (base.running ? "sales since go-live, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "sales since go-live, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")")
       : "AC1 history, " + base.season + " (" + seasonMonths(base.season)[0] + " to " + seasonMonths(base.season)[5] + ")";
     var methodWords = base.source === "AC2"
       ? "units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
@@ -1293,7 +1314,7 @@
       { name: "Data as of", value: "sales to " + dayIso(model.dataTo) + "; stock close " + dayIso(state.closeDay) }
     ];
     result.assumptions = [
-      "Demand is AC2 sales lines only (units net of returns, giveaways left out), or AC1 units (the shops only) before go-live; never stock movements.",
+      base.source === "AC1" ? "Demand is the old AutoCount's units (the shops only), as sold before go-live; never stock movements." : [NOTE_DEMAND].concat(model.whose || []).join(" "),
       "The target season sells like the base season, times the growth you type.",
       "A colour that sold in the base season is counted as needed again, even if it is no longer made.",
       "Stock now and open PO units are all still on hand for the target season; nothing sells or arrives before it starts.",
@@ -1315,6 +1336,8 @@
     var negative = stock.rows.reduce(function (n, r) { return picked(attrsOf(index, r.key)) ? n + r.negative : n; }, 0);
     if (counted && negative < 0) result.notes.push("Stock now includes negative balances (" + negative + " units). They never add to the order: check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
+    result.standIn = base.source === "AC2" ? model.standIn : "";
+    if (base.source === "AC2") result.notes = result.notes.concat(result.standIn || [], leftOutNote(model, base.from, base.to, channels));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
     if (needOk && tot.need === 0 && demand > 0) {
       var left = units.reduce(function (n, u) { var l = unitLeft(u, 1 + growth / 100); return n + Object.keys(l).filter(shown).reduce(function (m, z) { return m + l[z]; }, 0); }, 0);

@@ -240,10 +240,10 @@ class BuyingViews(unittest.TestCase):
         views = self.run_(*[dict(fn="sizes", s={"period": p["value"], "hist": hist}) for p in periods for hist in ("size", "colour")])
         totals = self.run_(*[dict(fn="rows", by="item", s={"period": p["value"]}) for p in periods for _ in (1, 2)])
         grids = 0
-        for h, t in zip(views, totals):
+        for p, h, t in zip([p for p in periods for _ in (1, 2)], views, totals):
             self.assertIsInstance(h, str, h)
             self.assertNotRegex(h, r"undefined|NaN|Infinity")
-            self.assertIn("%s units sold" % format(round(t["total"]), ","), words(h))
+            self.assertIn(("%s units sold" if "season" in p else "%s units without free gifts") % format(round(t["total"]), ","), words(h))
             grid = re.search(r'<table id="szGrid".*?</table>', h, re.S)
             if grid:
                 grids += 1
@@ -256,7 +256,7 @@ class BuyingViews(unittest.TestCase):
         h = words(self.run_(dict(fn="sizes", s={"period": old["value"], "channels": ["mg_pos"], "channelLabel": "MG store"}))[0])
         self.assertIn("the shops only (the old AutoCount holds no online or wholesale sales)", h)
         self.assertIn("Old AutoCount before that, the shops only.", h)
-        self.assertIn("This season comes from the old AutoCount (AC1), as sold, for the shops only.", h)
+        self.assertIn("Units = pieces as sold in the old AutoCount (AC1), for the shops only.", h)
         self.assertNotIn("all channels", h)
         self.assertIn("MG store", h, "the new book's seasons still follow the channel")
 

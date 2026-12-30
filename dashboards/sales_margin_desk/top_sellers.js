@@ -32,8 +32,8 @@
   var NO_CATEGORY = "(No category)";
   var NO_BRAND = "(No brand)";
   var CSGN_GROUP = "CSGN";
-  // AutoCount's placeholder item, left out of every view (owner, 8 Nov 2026; same list as the stock dashboard).
-  var EXCLUDE_CODES = ["DEFAULT ITEM", "NOT IN AUTOCOUNT YET"];
+  // AutoCount's placeholder item, left out of every view (owner, 8 Nov 2026; same list as the stock dashboard), and the weekly file's for a sale without an invoice yet.
+  var NOT_YET = "NOT IN AUTOCOUNT YET", EXCLUDE_CODES = ["DEFAULT ITEM", NOT_YET];
   var PACKAGING = ["PKG", "BOX", "PEG"];   // how an item is packed, typed into AutoCount's size field (#292 row 143)
   // Stock now leaves out stock that is not available to sell: in-transit and defective locations.
   var NOT_SELLABLE_RE = /transit|defect/i;
@@ -779,7 +779,7 @@
 
   return {
     html: html, GROUPS: GROUPS, products: products, styles: styles, GENDERS: GENDERS, WORDS: WORDS, pick: pick, CHART: CHART,
-    ITEM_DAYS_SCHEMA: ITEM_DAYS_SCHEMA, INDEX_SCHEMA: INDEX_SCHEMA, NO_CATEGORY: NO_CATEGORY, CSGN_GROUP: CSGN_GROUP,
+    ITEM_DAYS_SCHEMA: ITEM_DAYS_SCHEMA, INDEX_SCHEMA: INDEX_SCHEMA, NOT_YET: NOT_YET, NO_CATEGORY: NO_CATEGORY, CSGN_GROUP: CSGN_GROUP,
     dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex, sizeOf: sizeOf,
     presets: presets, previousPeriod: previousPeriod, marginPct: marginPct, marginAfterFeesPct: marginAfterFeesPct,
     weeksOfCover: weeksOfCover, buildView: buildView, monthlyByChannel: monthlyByChannel,

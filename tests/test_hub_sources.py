@@ -528,12 +528,17 @@ class TheStateFollowsTheFiles(Case):
         self.assertIn("The weakest part of it: Sales on Shopify.", got["states"]["orders"]["now"])
         self.assertEqual(self.state(self.page(shopify=self.shopify_list(), **self.all_confirmed()), "orders"), ("ok", "Adds up"))
 
-    def test_the_speed_is_as_weak_as_the_nightly_sales(self):
-        self.assertEqual(self.state(self.page(), "days"), ("ok", "Adds up"))
-        for keys in (("feed", "itemDays"), ("itemDays",)):
-            got = self.page(at=self.sales_late(*keys))
-            self.assertEqual(self.state(got, "days"), ("warn", "Late"), keys)
-            self.assertIn("The weakest part of it: Sales in the stores, wholesale and Metro.", got["states"]["days"]["now"])
+    def test_the_speed_is_as_weak_as_the_sales_in_it(self):
+        """Since the Buying pages count the Hub's corrected units (INT-AUT292-063), SiteGiant's and Shopify's files are in them."""
+        self.assertEqual(self.state(node(self.good())[0], "days"), ("ok", "Adds up"))
+        for at, name in ((self.sales_late("feed", "itemDays"), "Sales and margin figures"), (self.sales_late("itemDays"), "Sales by item and day")):
+            got = self.page(at=at)
+            self.assertEqual(self.state(got, "days"), ("warn", "Late"), name)
+            self.assertIn(name, got["states"]["days"]["now"])
+        got = self.page(**self.ten_days_on())
+        self.assertEqual(self.state(got, "days"), ("warn", "Late"))
+        self.assertIn("SiteGiant's weekly figures", got["states"]["days"]["now"])
+        self.assertEqual(self.state(self.page(net=None), "days"), ("ok", "Adds up"), "all units are AutoCount's then")
 
     def test_no_figure_with_autocounts_sales_in_it_is_green_while_those_are_late(self):
         """New orders, the cost and the days to check against Shopify come from the nightly files."""
@@ -576,7 +581,8 @@ class TheStateFollowsTheFiles(Case):
                 self.assertEqual(self.state(got, "suggest"), ("warn", word), key)
                 self.assertIn(name, got["states"]["suggest"]["now"])
         late = self.ten_days_on()
-        self.assertEqual(self.state(self.page(**late), "suggest"), ("idle", "A suggestion"), "no figure of SiteGiant is in it")
+        self.assertEqual(self.state(self.page(**late), "suggest"), ("warn", "Late"), "its past sales are SiteGiant's too")
+        self.assertEqual(self.state(self.page(net=None), "suggest"), ("idle", "A suggestion"), "all units are AutoCount's then")
         self.assertEqual(self.state(self.page(at=self.sales_late("index")), "suggest"), ("idle", "A suggestion"), "the stock in it is the stock history's")
 
     def test_the_profit_after_marketing_is_as_weak_as_the_fees_and_the_cost(self):
@@ -812,12 +818,12 @@ class EveryFileOfEveryFigure(Case):
     NIGHT, WEEK = {"feed", "itemDays"}, {"weekly", "shopeeFiles"}
     TRACE = {"shops": NIGHT, "market": NIGHT | WEEK, "fees": NIGHT | WEEK, "payout": NIGHT | WEEK | {"received"}, "export": WEEK, "shopify": NIGHT | {"shopify"},
              "units": NIGHT | WEEK | {"shopify", "orders"}, "orders": NIGHT | WEEK | {"shopify", "orders"}, "cost": NIGHT | WEEK | {"received", "shopify"}, "margin": NIGHT | WEEK | {"received", "shopify"},
-             "stock": NIGHT | WEEK | {"index", "shopify", "state"}, "days": NIGHT | {"state"}, "po": {"purchasing"}, "suggest": {"itemDays", "state", "purchasing"}, "consign": {"consignment"}, "old": {"ac1Money"},
+             "stock": NIGHT | WEEK | {"index", "shopify", "state"}, "days": NIGHT | WEEK | {"received", "shopify", "state"}, "po": {"purchasing"}, "suggest": NIGHT | WEEK | {"shopify", "state", "purchasing"}, "consign": {"consignment"}, "old": {"ac1Money"},
              "marketing": NIGHT | WEEK | {"costs", "received"}, "targets": {"targets"}}
     GREEN = {"shops", "market", "fees", "payout", "export", "shopify", "units", "orders", "cost", "margin", "stock", "days", "consign", "old"}
     # Without these files the page shows other figures, or none: AutoCount's own ones, which the nightly check has, or no Buying page.
-    STAYS = {("weekly", "missing"): {"cost", "stock"}, ("weekly", "damaged"): {"cost", "stock"}, ("received", "damaged"): {"cost", "stock"},
-             ("shopify", "missing"): {"cost", "stock", "orders"}, ("shopify", "damaged"): {"cost", "stock", "orders"}, ("state", "missing"): {"stock"}}
+    STAYS = {("weekly", "missing"): {"cost", "stock", "days"}, ("weekly", "damaged"): {"cost", "stock", "days"}, ("received", "damaged"): {"cost", "stock", "days"},
+             ("shopify", "missing"): {"cost", "stock", "days", "orders"}, ("shopify", "damaged"): {"cost", "stock", "days", "orders"}, ("state", "missing"): {"stock"}}
 
     def behind(self, row):
         """Every file of a figure in BEHIND, with those of the figures in it."""

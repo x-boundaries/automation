@@ -12,7 +12,8 @@
  * reads and checks it on its own: when it is wrong it is refused as a whole and the figures above still show. shared()
  * gives the nightly item file back in the same shape with Shopee and Lazada replaced by those figures, so Top sellers
  * and Items and brands read one set of rows. GST comes off there, once per month and platform, to whole cents that add
- * up to the month above; every view only adds after that.
+ * up to the month above; every view only adds after that. The weekly file adds the free pieces of an item to the sold ones,
+ * so giveaway_units is counted on AutoCount's documents (keptGifts).
  */
 (function (root, factory) {
   "use strict";
@@ -222,6 +223,22 @@
     try { return replaced(days, feed, read.block); }
     catch (e) { return off("refused", e.code ? e.message : "not in the agreed shape"); }
   }
+  // What AutoCount's documents of an order have of each item: { ITEM: { pieces: invoiced, gifts: those at price nothing, credited: gifts on a credit note } }.
+  function giftsOf(feedOrders) {
+    var by = {};
+    feedOrders.forEach(function (o) { o.documents.forEach(function (d) { d.products.forEach(function (p) {
+      var k = String(p[0]).trim().toUpperCase(), t = by[k] = by[k] || { pieces: 0, gifts: 0, credited: 0 }, free = Math.round(p[3] * 100) === 0;
+      if (p[2] > 0) { t.pieces += p[2]; if (free) t.gifts += p[2]; } else if (free) t.credited -= p[2];
+    }); }); });
+    return by;
+  }
+  /* The free pieces of an item that the buyer still has. Of an item both sold and given, what came back is the gift when its credit note says so,
+   * else the sold piece first, so the units without gifts are never below nothing. Without an invoice here, an item whose whole price is nothing is a gift. */
+  function keptGifts(l, had) {
+    var kept = l.units - l.back;
+    if (!had || !had.pieces) return l.price ? 0 : kept;
+    return Math.max(0, Math.min(kept, had.gifts - Math.min(had.credited, Math.max(0, had.pieces - kept))));
+  }
   function replaced(days, feed, block) {
     var DAY = 864e5, start = Date.parse(days.data_from), last = (Date.parse(days.data_to) - start) / DAY, F = {}, IF = {}, U = {}, at = {}, orders = [], rows, off, known = {};
     days.row_fields.forEach(function (f, i) { F[f] = i; });
@@ -246,7 +263,7 @@
         var row = days.row_fields.map(function () { return 0; }).concat(none), put = function (f, v) { if (F[f] !== undefined) row[F[f]] = v; }, extra = { platform: o.platform, order: orders.length, no_cost: l.cost === null ? 1 : 0, back: l.back, not_back: l.back - l.inStock };
         put("day", day); put("channel", market); put("item", itemAt(l.code, l.description)); put("customer_group", null);
         put("units", l.units - l.back); put("gross", l.price); put("discount", l.discounts + l.returns); put("net_sale", l.net); put("cost", l.cost || 0); put("fees", -feesOf(l) || 0);
-        put("returned_units", l.back); put("returned_sales", -l.returns || 0);
+        put("returned_units", l.back); put("returned_sales", -l.returns || 0); put("giveaway_units", l.gift || 0);
         EXTRA.forEach(function (k, i) { row[days.row_fields.length + i] = k in extra ? extra[k] : FEES.indexOf(k) < 0 || l[k] === null ? l[k] : -l[k] || 0; });
         rows.push(row);
       });
@@ -264,6 +281,8 @@
     block.orders.forEach(function (o) {
       var k = o.platform + "|" + o.number;
       known[k] = 1;
+      var had = found[k] ? giftsOf(found[k].feed) : {};
+      o.lines.forEach(function (l) { l.gift = keptGifts(l, had[l.code.trim().toUpperCase()]); });
       add(Object.assign({}, o, { source: "SiteGiant", docs: found[k] ? found[k].docs : [], feed: [] }));
     });
     docs.forEach(function (o) {
@@ -279,7 +298,7 @@
           d.discounts.forEach(function (x) { loose.discounts += c(x[1]); });
           d.fees.forEach(function (x) { loose.fees += c(x[1]); });
           d.products.forEach(function (p) {     // [code, description, qty, gross, cost, voucher share, fees, late fees]
-            var gross = c(p[3]), share = c(p[5]), credit = p[2] < 0, l = { code: String(p[0]), description: String(p[1] || ""), units: credit ? 0 : p[2], back: credit ? -p[2] : 0, inStock: credit ? -p[2] : 0, price: credit ? 0 : gross, discounts: credit ? 0 : share, returns: credit ? gross + share : 0, net: gross + share };
+            var gross = c(p[3]), share = c(p[5]), credit = p[2] < 0, l = { code: String(p[0]), description: String(p[1] || ""), units: credit ? 0 : p[2], back: credit ? -p[2] : 0, inStock: credit ? -p[2] : 0, price: credit ? 0 : gross, discounts: credit ? 0 : share, returns: credit ? gross + share : 0, net: gross + share, gift: gross ? 0 : p[2] };
             FEES.forEach(function (k) { l[k] = null; });            // AutoCount has one fee figure: which kind it is, is not known
             l.other = -c(p[6]) || 0;
             l.cost = c(p[4]) === 0 && l.net > 0 ? null : c(p[4]);
