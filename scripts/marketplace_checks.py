@@ -57,7 +57,6 @@ SHARES = {"affiliate": ("Affiliate commission", Fraction(3, 100), 30000), "shipp
 FEES = {"commission": "commission", "payment": "payment fee", "programme": "programme fee"}
 # What a fee is a part of: the price less our own vouchers, with Shopee's rebate, without Lazada's share. [Fits every order tried]
 SHOPEE_BASE = (ms.SHOPEE_PRICE, "Rebate Provided by Shopee", "Voucher Sponsored by Seller", "Cofund Voucher Sponsored by Seller")
-SHOPEE_FEES = {"commission": "Commission fee (Incl. GST)", "payment": "Transaction Fee (Incl. Gst)", "programme": "Service Fee (incl. GST)"}
 LAZADA_BASE = tuple(column for column in sg.LAZADA_SALE if column not in sg.LAZADA_CO_FUND)
 # What a platform books when it pays an order: any column of Shopee's Income sheet, and the price or one of the FEES of Lazada.
 SETTLES = {SHOPEE: tuple(ms.SHOPEE_COLUMNS), LAZADA: (ms.ITEM_SOLD, *(charged for charged, _ in sg.LAZADA_NAMED_FEES.values()))}
@@ -358,7 +357,7 @@ class NewFee(Check):
         lines, orders, parts = self._files.shopee.programmes, self._files.shopee.orders, Counter()
         for line in lines:
             parts[line.number] += line.cents
-        unnamed = [order for order in orders.values() if any(Month.of(line.day) == month for line in order.lines) and sum(line.cents for line in order.named(SHOPEE_FEES["programme"])) != parts[order.number]]
+        unnamed = [order for order in orders.values() if any(Month.of(line.day) == month for line in order.lines) and sum(line.cents for line in order.named(ms.SHOPEE_FEES["programme"])) != parts[order.number]]
         if unnamed:
             gaps.append(f"the sheet {ms.SHOPEE_PROGRAMMES} does not name the whole programme fee of {_orders(len(unnamed))}")
         return lines, [line for line in lines if self._files.month_of(SHOPEE, orders[line.number]) == month], gaps
@@ -534,7 +533,7 @@ class Rates(Check):
         total = lambda *names: sum(line.cents for line in order.named(*names))  # noqa: E731
         if order.named(ms.SHOPEE_REFUND) or not total(ms.SHOPEE_PRICE):  # after a refund Shopee works its fees out again
             return Seen(order.number, order.created, SHOPEE, why=REFUND if order.named(ms.SHOPEE_REFUND) else NO_PRICE)
-        return self._seen(order, order.created, SHOPEE, [(total(*SHOPEE_BASE), {fee: -total(name) for fee, name in SHOPEE_FEES.items()})])
+        return self._seen(order, order.created, SHOPEE, [(total(*SHOPEE_BASE), {fee: -total(name) for fee, name in ms.SHOPEE_FEES.items()})])
 
     def _of_lazada(self, order):
         """Item by item. An item that came back is left out, the others are not."""

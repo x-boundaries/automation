@@ -463,7 +463,7 @@ class Words(unittest.TestCase):
         page, ask = js(self.HTML + "return [show([]), T.askView(T.read(HEAD), 2027, () => null).sales_from];")
         self.assertNotIn("the same way", page)
         for said in (page, ask):
-            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from SiteGiant too. ", said)
+            self.assertIn("The Hub counts Shopee and Lazada from SiteGiant, or from their own files for a month that SiteGiant does not have. Orders that SiteGiant's file does not have yet count from AutoCount. The sales emails count Shopee and Lazada from SiteGiant too. ", said)
             self.assertNotIn("for now", said)
 
     def test_the_emails_count_shopify_from_autocount(self):

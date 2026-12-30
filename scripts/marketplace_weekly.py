@@ -693,7 +693,10 @@ def _confirmed(months):
 
 
 class NetSales:
-    """The content of marketplace_net_sales.json: how far it goes, and what is Confirmed in it."""
+    """The content of marketplace_net_sales.json: how far it goes, and what is Confirmed in it.
+
+    A month with a `source` is not of SiteGiant's: it is worked out again in every run and the runs keep nothing of it, so it can also go.
+    """
 
     def __init__(self, data):
         raw = _json(data)
@@ -702,7 +705,7 @@ class NetSales:
                 raise ValueError
             self.read_on = date.fromisoformat(raw["autocount_read_on"])
             self.confirmed = {}
-            for entry in raw["months"]:
+            for entry in (m for m in raw["months"] if "source" not in m):
                 figures = {("month", ""): entry["figure"], **{("day", d[0]): d[1:] for d in entry["days"]},
                            **{("order", o[0]): o[2:5] for o in entry["orders"]}}
                 self.confirmed.update({(entry["month"], entry["platform"], *key): shown for key, (shown, status, _) in figures.items()

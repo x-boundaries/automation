@@ -37,7 +37,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -61,6 +61,7 @@ CUSTOMER_SHIPPING = "Shipping Fee (Paid By Customer)"
 REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
+SHOPEE_VOUCHERS = ("Voucher Sponsored by Seller", "Cofund Voucher Sponsored by Seller", "Rebate Provided by Shopee")  # beside the price of a product
 SHOPEE_LATER_REFUND = "Refund after the payout"
 SHOPEE_PART_REFUND = "Refund for a part quantity after the payout"
 SHOPEE_LATER_REFUNDS = (SHOPEE_LATER_REFUND, SHOPEE_PART_REFUND)
@@ -89,6 +90,7 @@ SHOPEE_COLUMNS = {
     "Shipping Fee Saver Program Fee": OTHER,
     "Ads Escrow Top Up Fee": OTHER,
 }
+SHOPEE_FEES = {"commission": "Commission fee (Incl. GST)", "payment": "Transaction Fee (Incl. Gst)", "programme": "Service Fee (incl. GST)"}
 SHOPEE_TOTAL = "Total Released Amount (S$)"
 SHOPEE_AFTER_AMOUNTS = "Username (Buyer)"
 SHOPEE_BUYER_PAID = "Amount Paid By Buyer"
@@ -260,6 +262,15 @@ class Amount:
     sku: str = ""
 
 
+@dataclass(frozen=True, order=True)
+class Product:
+    """One product of a Shopee order, as its Income sheet has it below the order. The sheet gives neither our item code nor the units."""
+
+    price: int  # cents of all its units, after a bundle discount
+    refund: int  # what went back of it in the payout, a minus amount
+    vouchers: int  # what the price is less than, a minus amount
+
+
 @dataclass
 class Order:
     platform: str
@@ -267,6 +278,7 @@ class Order:
     created: date
     lines: list = field(default_factory=list)
     buyer_paid: int = None  # Shopee only: cents, shipping included. None when the file does not say, or not clearly
+    products: tuple = ()  # Shopee only: a Product for each row of one. They say which item came back; no amount of the order comes from them
 
     @property
     def last(self):
@@ -522,10 +534,10 @@ def read_shopee(paths, unknown=None):
     """
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
     adjustments, covered, buyer_paid = Counter(), [], {}
-    parts, unclassified, changed = Counter(), Counter(), []
+    parts, unclassified, changed, products = Counter(), Counter(), [], {}
     for path in paths:
         name = Path(path).name
-        header, gone = None, []
+        header, gone, rows = None, [], defaultdict(list)
         for n, cells in enumerate(_workbook_rows(path, _shopee_sheet("Income", gone)), 1):
             if n < 3:
                 continue
@@ -534,9 +546,12 @@ def read_shopee(paths, unknown=None):
                 changed += _changed_headings(name, header, (*SHOPEE_OTHER_COLUMNS, *SHOPEE_COLUMNS))
                 continue
             get = lambda column: cells.get(header[column], "").strip()  # noqa: B023, E731
+            where = f"{name} row {n}"
+            if get("View By") == "Sku":
+                price, refund, *vouchers = (to_cents(c in header and get(c) or "0", f"{where}, {c}") for c in (SHOPEE_PRICE, SHOPEE_REFUND, *SHOPEE_VOUCHERS))
+                rows[_identifier(get("Order ID"))].append(Product(price, refund, sum(vouchers)))
             if get("View By") != "Order":
                 continue
-            where = f"{name} row {n}"
             amounts = {c: to_cents(get(c) or "0", f"{where}, {c}") for c in SHOPEE_COLUMNS if c in header}
             if sum(amounts.values()) != to_cents(get(SHOPEE_TOTAL), f"{where}, {SHOPEE_TOTAL}"):
                 raise DoesNotAddUp(f"{where}: the amount columns do not add up to the payout")
@@ -552,6 +567,7 @@ def read_shopee(paths, unknown=None):
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
         found, not_known, period, headings = _shopee_adjustments(path, unknown)
+        products |= rows  # files can cover the same days, and one file has all rows of an order
         adjustments |= found
         unclassified |= not_known
         covered.append(period)
@@ -572,6 +588,8 @@ def read_shopee(paths, unknown=None):
         if number not in orders:
             orders[number] = Order("Shopee", number, _shopee_day(number))
         orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
+    for number, order in orders.items():
+        order.products = tuple(sorted(products.get(number, ())))
     for number, amounts in buyer_paid.items():
         orders[number].buyer_paid = next(iter(amounts)) if len(amounts) == 1 else None
     statement = _statement("Shopee", orders, covered)

@@ -139,7 +139,7 @@
             changesHtml(v.after, i ? nameOf(r.list[i - 1], r.list) : "") + "</li>";
         }).join("") + "</ol>" + (shown.length < r.list.length ? '<button type="button" class="link" data-allvers>Show all ' + r.list.length + " versions</button>" : "") + "</details>";
     }
-    function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : r.readOn ? "SiteGiant's figures of " + env.dayOf(r.readOn) + ", AutoCount's of " + env.timeOf(r.asOf) : "AutoCount sales as of " + env.timeOf(r.asOf); }
+    function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : r.own && r.own.length ? "From " + r.own.join(" and ") + ", AutoCount's figures of " + env.timeOf(r.asOf) : r.readOn ? "SiteGiant's figures of " + env.dayOf(r.readOn) + ", AutoCount's of " + env.timeOf(r.asOf) : "AutoCount sales as of " + env.timeOf(r.asOf); }
     // Months whose latest figures could not be stored, whatever month or version is on screen.
     function notKeptHtml(failed) {
       var ms = Object.keys(failed || {}).sort();
@@ -147,7 +147,7 @@
       return '<div class="banner" role="status">The latest figures of ' + esc(ms.map(HM.monthLabel).join(" and ")) + " could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: " +
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
-    /* html({ view, old (the version on screen, or null), list (versions()), asOf, readOn (the day of SiteGiant's figures, or none), moved { platform: [ISO] }, ready, canRead,
+    /* html({ view, old (the version on screen, or null), list (versions()), asOf, readOn (the day of SiteGiant's figures, or none), own (the platforms' own files that the month is from, or none), moved { platform: [ISO] }, ready, canRead,
      * trouble (code), open, all, notKept (keeper's failed()), costs: { marketing: what the report took as supplied.marketing, months: [the
      * report's months] } or none }) */
     function html(r) {

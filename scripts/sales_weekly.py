@@ -1162,7 +1162,10 @@ class ReportContext:
             late = (self.snap.as_of.date() - market.read_on).days > SITEGIANT_LATE_DAYS
             start = "SiteGiant's file of %s is late. " if late else ""
             start = (start + ("Not in it" if late else "Not in SiteGiant's file of %s yet")) % short_day(market.read_on)
-            missing = _not_in_file(market, month_bounds(months[0])[0], self.end)
+            first = month_bounds(months[0])[0]
+            facts += ["%s is from %s, because SiteGiant does not have that month." % (month_label(month), " and ".join(files))
+                      for month, files in market.own_files(first, self.end)]
+            missing = _not_in_file(market, first, self.end)
             if missing:
                 facts.append(_listed(start + ", so from AutoCount: %s.", missing))
             elif late:
