@@ -6,8 +6,9 @@ The run drives the Core functions in one fixed order, with no model in the loop:
 
     new run folder -> acquire -> acquire.json
     bounded loop of `next_step`:
-        DRIVE_PRECHECK           Drive Verify listing -> drive_seal (the Core writes the synced file)
-                                 -> poll Drive Verify -> drive_record once Google's SHA-256 matches
+        DRIVE_PRECHECK           Drive Verify listing of the folder of the bill's year -> drive_seal (the Core
+                                 writes the synced file) -> poll Drive Verify -> drive_record once Google's
+                                 SHA-256 matches. Folder not ready: nothing is written, the owner is told once
         RECONCILE (from seal)    drive_adopt with the same listing (exact bytes only)
         DRIVE_RECONCILE_PENDING  the same bounded poll for an earlier run's sealed-but-unrecorded upload
         NOTIFY_DRAFT             one PROBE, then seal_n8n -> one POST -> record
@@ -72,6 +73,24 @@ def client_for(cfg: bridge.NativeConfig) -> loopback.LoopbackClient:
     return loopback.LoopbackClient(cfg.daily.n8n_port, cfg.daily.token_file, cfg.daily.header_name)
 
 
+def ask_drive_verify(cfg: bridge.NativeConfig, client: Any, year: str | None, now_iso: str) -> tuple[dict | None, dict]:
+    """One question to Drive Verify, for the folder of `year` or for the parent folder itself (None).
+
+    Returns (the listing, recorded as Core evidence, {}) or (None, why not): UNAVAILABLE (no clear answer), REFUSED
+    (an answer the Core does not accept) or NOT_READY (the folder of the year is not ready, with its cause)."""
+    nonce = bridge.new_nonce()
+    answer = client.post(loopback.VERIFY_PATH, bridge.listing_request(nonce, year), loopback.VERIFY_TIMEOUT_SECONDS)
+    if answer.outcome != loopback.OK:
+        return None, {"outcome": "UNAVAILABLE", "support_ref": answer.support_ref or "EG_DAILY_VERIFY_UNAVAILABLE",
+                      "http_status": answer.status}
+    try:
+        return bridge.record_remote_listing(cfg, nonce, answer.body, now_iso, year=year), {}
+    except bridge.YearFolderNotReady as exc:
+        return None, {"outcome": "NOT_READY", "support_ref": exc.support_ref, "cause": exc.cause, "year": exc.year}
+    except AppError as exc:
+        return None, {"outcome": "REFUSED", "support_ref": getattr(exc, "support_ref", None)}
+
+
 def _line(result: dict) -> bytes:
     return (json.dumps(result, sort_keys=True) + "\n").encode("utf-8")
 
@@ -102,6 +121,7 @@ class DailyRun:
         self.email: dict[str, Any] = {"probe": None, "sent": 0, "uncertain": 0, "held": 0}
         self.email_ready: bool | None = None
         self.tried: set[str] = set()  # Drive intents that had their one attempt in this run
+        self.year_waits: dict[str, str] = {}  # {Drive intent: reference}: the folder of its year is not ready
 
     # -- small helpers -----------------------------------------------------
 
@@ -124,30 +144,24 @@ class DailyRun:
 
     # -- Drive Verify --------------------------------------------------------
 
-    def listing(self) -> dict | None:
-        """One Drive Verify answer recorded as Core evidence, or None (unavailable or refused)."""
-        nonce = bridge.new_nonce()
-        answer = self.client.post(loopback.VERIFY_PATH, {"schema": bridge.LISTING_REQUEST_SCHEMA, "nonce": nonce},
-                                  loopback.VERIFY_TIMEOUT_SECONDS)
-        if answer.outcome != loopback.OK:
-            self.note("drive-verify", "UNAVAILABLE", support_ref=answer.support_ref or "EG_DAILY_VERIFY_UNAVAILABLE",
-                      http_status=answer.status)
-            return None
-        try:
-            return bridge.record_remote_listing(self.cfg, nonce, answer.body, bridge._iso(self.now()))
-        except AppError as exc:
-            self.note("drive-verify", "REFUSED", support_ref=getattr(exc, "support_ref", None))
-            return None
+    def ask(self, year: str | None) -> tuple[dict | None, dict]:
+        """`ask_drive_verify`, with a note of every answer that is not a listing."""
+        listing, problem = ask_drive_verify(self.cfg, self.client, year, bridge._iso(self.now()))
+        if listing is None:
+            self.note("drive-verify", **problem)
+        return listing, problem
 
-    def await_verified(self, intent_id: str, title: str, stream: str) -> None:
+    def await_verified(self, step: dict) -> None:
         """Bounded poll after a seal (or for a sealed-but-unrecorded upload): record once Google's SHA-256
         and the local mirror match. It can end without a record (duplicates, or the window ended): the intent
-        then stays as it is, and the next run offers it again."""
+        then stays as it is, and the next run offers it again. A folder of the year that is no longer ready counts as
+        "not there yet": the file is written, so nothing but the look goes on."""
+        intent_id, title, stream = step["intent_id"], step["display_filename"], step["stream"]
         window_end = min(self.deadline_ms, self.now() + self.cfg.daily.verify_window_minutes * 60_000)
         polls = 0
         while True:
             polls += 1
-            listing = self.listing()
+            listing, _problem = self.ask(step["folder_year"])
             if listing is not None:
                 occupants = bridge.name_occupants(listing, title)
                 if len(occupants) > 1:
@@ -172,9 +186,11 @@ class DailyRun:
 
     def precheck(self, step: dict) -> None:
         """DRIVE_PRECHECK: file one bill. Whatever stops it, the bill stays as it is for the next run."""
-        intent_id, stream, title = step["intent_id"], step["stream"], step["display_filename"]
-        listing = self.listing()
+        intent_id, stream = step["intent_id"], step["stream"]
+        listing, problem = self.ask(step["folder_year"])
         if listing is None:
+            if problem["outcome"] == "NOT_READY":
+                self.tell_year_folder(step, problem["cause"])
             return
         evidence = {"listing_nonce": listing["nonce"]}
         sealed = self.core("drive-seal", bridge.drive_seal, self.state, self.cfg, intent_id, evidence,
@@ -182,12 +198,22 @@ class DailyRun:
         outcome = sealed["outcome"]
         self.note("drive-seal", outcome, stream=stream, intent_id=intent_id, support_ref=sealed.get("support_ref"))
         if outcome == "SEALED":
-            self.await_verified(intent_id, title, stream)
+            self.await_verified(step)
         elif outcome == "RECONCILE":
             adopted = self.core("drive-adopt", bridge.drive_adopt, self.state, self.cfg, intent_id, evidence,
                                 run_id=self.run_id, now_ms=self.now())
             self.note("drive-adopt", adopted["outcome"], stream=stream, intent_id=intent_id,
                       support_ref=adopted.get("support_ref"))
+
+    def tell_year_folder(self, step: dict, cause: str) -> None:
+        """The bill waits for the folder of its year. Only once its email is recorded does the report call it
+        BLOCKED, so that the monitor leaves it to that email; else it stays PENDING and the monitor tells."""
+        told = self.core("year-folder", bridge.year_folder_wait, self.state, self.cfg, step["intent_id"], cause,
+                         run_id=self.run_id, now_ms=self.now())
+        self.note("year-folder", told["outcome"], stream=step["stream"], intent_id=step["intent_id"],
+                  support_ref=told.get("support_ref"))
+        if told["outcome"] == "YEAR_FOLDER_WAIT":
+            self.year_waits[step["intent_id"]] = told["support_ref"]
 
     # -- owner email ---------------------------------------------------------
 
@@ -235,7 +261,7 @@ class DailyRun:
                 self.precheck(step)
             elif outcome == "DRIVE_RECONCILE_PENDING":
                 self.tried.add(step["intent_id"])
-                self.await_verified(step["intent_id"], step["display_filename"], step["stream"])
+                self.await_verified(step)
             elif outcome == "RETRY_LATER":
                 # This bill cannot start now (no named copy, or no synced folder). The other one may.
                 self.tried.add(step["intent_id"])
@@ -352,7 +378,7 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
         else:
             daily.withhold("EG_DAILY_ACQUIRE_REFUSED")
         try:
-            status = bridge.status(state, cfg, clock.now_ms())
+            status = bridge.status(state, cfg, clock.now_ms(), daily.year_waits)
         except AppError as exc:
             status = _refusal("status", exc)
             daily.withhold("EG_DAILY_STATUS_REFUSED")
@@ -386,7 +412,12 @@ def run(cfg: bridge.NativeConfig, adapters: Callable[[], dict], *, client: Any =
 def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | None = None) -> dict:
     """Stateful cutover check (docs/native_daily_claude_free.md section 8). It does not latch, but it is not
     read-only: it may create the provenance remote-verification tables, writes one listing file and one
-    `drive_remote_listing` row, and runs two live n8n executions (an Owner Email PROBE and Drive Verify)."""
+    `drive_remote_listing` row per folder it looks at, and runs live n8n executions (an Owner Email PROBE and one
+    Drive Verify per folder).
+
+    It proves that the settings name the folders in use: no upload is open, the last confirmed bill of each stream is
+    where the settings say, in Google Drive (SHA-256 and the file id of its receipt) and on this PC, and the folder
+    for the bills of this year is ready."""
     import sqlite3
 
     from .native_notify import store_path
@@ -398,13 +429,16 @@ def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | Non
     now_ms = now_ms if now_ms is not None else Clock().now_ms()
     checks: dict[str, str] = {}
     with StateV4Store(cfg.state_path) as state:
-        verified = []
+        verified, open_uploads = [], 0
         for stream in bridge.STREAM_LABELS:
             rows = [row for row in state.invoices_for_stream(stream)
                     if state.intents_for_invoice(row["invoice_key"])["DRIVE_UPLOAD"]["state"] == "VERIFIED"]
+            open_uploads += sum(state.intents_for_invoice(row["invoice_key"])["DRIVE_UPLOAD"]["state"]
+                                in ("PENDING", "DISPATCHED", "UNKNOWN") for row in state.invoices_for_stream(stream))
             verified.extend(rows)
             checks[f"latest_verified_{stream}"] = "PRESENT" if rows else "NONE"
-        latest = {stream: [row for row in verified if row["stream"] == stream][-1:] for stream in bridge.STREAM_LABELS}
+        checks["open_uploads"] = "PASS" if open_uploads == 0 else "HOLD_UPLOAD_OPEN"
+        latest = {row["stream"]: (row, bridge.verified_drive_file_id(state, row)) for row in verified}  # the last one stands
         notifications_path = store_path(cfg)
         if not notifications_path.exists():
             checks["notification_history"] = "HOLD_MISSING" if verified else "PASS_EMPTY"
@@ -427,26 +461,29 @@ def preflight(cfg: bridge.NativeConfig, *, client: Any = None, now_ms: int | Non
     checks["n8n_health"] = "PASS" if client.health() else "HOLD_UNHEALTHY"
     verdict = probe_email(cfg, client)
     checks["owner_email_probe"] = "PASS" if verdict == "READY" else "HOLD_" + verdict
-    nonce = bridge.new_nonce()
-    answer = client.post(loopback.VERIFY_PATH, {"schema": bridge.LISTING_REQUEST_SCHEMA, "nonce": nonce},
-                         loopback.VERIFY_TIMEOUT_SECONDS)
-    listing = None
-    if answer.outcome == loopback.OK:
-        try:
-            listing = bridge.record_remote_listing(cfg, nonce, answer.body, bridge._iso(now_ms))
-        except AppError as exc:
-            checks["drive_verify"] = "HOLD_" + str(getattr(exc, "support_ref", "EG_DRIVE_LISTING_INVALID"))
-    else:
-        checks["drive_verify"] = "HOLD_" + str(answer.support_ref or answer.status)
-    if listing is not None:
-        checks["drive_verify"] = "PASS"
-        for stream, rows in latest.items():
-            if not rows:
-                continue
-            occupants = bridge.name_occupants(listing, rows[0]["display_filename"])
-            verdict = bridge.remote_verdict(cfg, rows[0], occupants[0]) if len(occupants) == 1 else "NOT_UNIQUE"
+    # The folder the next bills need: of this year, or of the first year that has a folder of its own.
+    until = cfg.drive.bills_in_parent_until_year
+    this_year = str(max(datetime.fromtimestamp(now_ms / 1000).year, int(until) + 1 if until else 0))
+    listings: dict[str | None, dict | None] = {}
+    for year in [this_year, *(bridge.bill_folder_year(cfg, row) for row, _file_id in latest.values())]:
+        if year in listings:
+            continue
+        listings[year], problem = ask_drive_verify(cfg, client, year, bridge._iso(now_ms))
+        name = "drive_verify" if year is None else f"drive_verify_{year}"
+        checks[name] = "PASS" if listings[year] is not None else "HOLD_" + str(
+            problem.get("support_ref") or problem.get("http_status"))
+    for stream, (row, file_id) in latest.items():
+        listing = listings[bridge.bill_folder_year(cfg, row)]
+        if listing is not None:
+            occupants = bridge.name_occupants(listing, row["display_filename"])
+            verdict = (bridge.remote_verdict(row, occupants[0], listing["folder_id"]) if len(occupants) == 1
+                       else "NOT_UNIQUE" if occupants else "NOT_THERE")
+            if verdict == "MATCH" and occupants[0]["id"] != file_id:
+                verdict = "OTHER_FILE"
             checks[f"google_sha256_{stream}"] = "PASS" if verdict == "MATCH" else "HOLD_" + verdict
+        mirror = bridge._local_mirror_verdict(cfg, row)
+        checks[f"synced_file_{stream}"] = "PASS" if mirror else "HOLD_NOT_THERE" if mirror is None else "HOLD_DIFFERENT"
     holds = sorted(name for name, value in checks.items() if value.startswith("HOLD"))
     return bridge._result("daily-preflight", "PASS" if not holds else "HOLD",
                           bridge.EXIT_OK if not holds else bridge.EXIT_HOLD, schema_detail=PREFLIGHT_SCHEMA,
-                          checks=checks, holds=holds, listing_nonce=listing["nonce"] if listing else None)
+                          checks=checks, holds=holds)

@@ -129,6 +129,24 @@ VALIDATED = {"route": "OK", "nonce": NONCE, "folder_id": FOLDER}
 YEAR_READS = ("Get Account For Year", "Open Parent Folder", "Look For Year Folder", "List Year Folder")
 
 
+def core_accepts(response: dict, *, year: str | None = None, parent: str = FOLDER, way: str = "{YYYY}") -> dict:
+    """The Python Core's own checks of the answer to a question for `year` (None: the fixed folder)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cfg = bridge.NativeConfig(
+            mode=bridge.MODE_UAT_SYNTHETIC, state_path=root / "s.sqlite", archive_root=root / "a",
+            named_archive_root=root / "n", temp_root=root / "t", outbox_root=root / "o",
+            drive=bridge.NativeDriveSettings(parent_folder_id=parent, year_folder_path=way,
+                                             synced_parent_folder=root / "y", bills_in_parent_until_year="2026"),
+            gmail=bridge.NativeGmailSettings(account="s@example.com", to=("r@example.com",), subject_prefix="EG"),
+            max_drive_uploads=1, max_gmail_sends=1, synthetic_root=root / "p",
+            daily=bridge.NativeDailySettings(runs_root=root / "r", drive_reader_account=READER, n8n_port=5678,
+                                             token_file=root / "k", header_name="X-EnergyGrid-Monitor-Key",
+                                             verify_window_minutes=20, verify_poll_seconds=60,
+                                             run_deadline_minutes=75))
+        return bridge.record_remote_listing(cfg, NONCE, response, "2026-10-20T03:30:00Z", year=year)
+
+
 class StaticContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -275,23 +293,6 @@ class CodeNodeTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return result["output"][0]["json"]
 
-    def core_accepts(self, response: dict) -> dict:
-        """The Python Core's own listing checks, on a disposable private config."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cfg = bridge.NativeConfig(
-                mode=bridge.MODE_UAT_SYNTHETIC, state_path=root / "s.sqlite", archive_root=root / "a",
-                named_archive_root=root / "n", temp_root=root / "t", outbox_root=root / "o",
-                drive=bridge.NativeDriveSettings(folder_ids={"EB_BILL": FOLDER, "TENANT_BILL": FOLDER},
-                                                 sync_folders={"EB_BILL": root / "y", "TENANT_BILL": root / "y"}),
-                gmail=bridge.NativeGmailSettings(account="s@example.com", to=("r@example.com",), subject_prefix="EG"),
-                max_drive_uploads=1, max_gmail_sends=1, synthetic_root=root / "p",
-                daily=bridge.NativeDailySettings(runs_root=root / "r", drive_reader_account=READER, n8n_port=5678,
-                                                 token_file=root / "k", header_name="X-EnergyGrid-Monitor-Key",
-                                                 verify_window_minutes=20, verify_poll_seconds=60,
-                                                 run_deadline_minutes=75))
-            return bridge.record_remote_listing(cfg, NONCE, response, "2026-10-20T03:30:00Z")
-
     def test_single_page_is_complete_and_accepted_by_the_core(self) -> None:
         out = self.assemble([page([drive_file("A.pdf", b"%PDF a"), drive_file("B.pdf", b"%PDF b")])])
         self.assertEqual(200, out["response_code"])
@@ -301,14 +302,14 @@ class CodeNodeTests(unittest.TestCase):
                                                            response["next_page_token_present"],
                                                            response["reader_account"]))
         self.assertNotIn("appProperties", response["files"][0], "only the listed fields pass through")
-        listing = self.core_accepts(response)
+        listing = core_accepts(response)
         self.assertEqual(2, len(listing["files"]))
         self.assertEqual(hashlib.sha256(b"%PDF a").hexdigest(), listing["files"][0]["sha256Checksum"])
 
     def test_multi_page_listing_is_concatenated(self) -> None:
         out = self.assemble([page([drive_file("A.pdf", b"a")], token="T1"), page([drive_file("B.pdf", b"b")])])
         self.assertEqual((True, 2, 2), (out["response"]["complete"], out["response"]["pages"], len(out["response"]["files"])))
-        self.core_accepts(out["response"])
+        core_accepts(out["response"])
 
     def test_page_cap_or_incomplete_search_is_never_complete_and_the_core_refuses(self) -> None:
         capped = [page([drive_file(f"F{i}.pdf", b"x")], token=f"T{i}") for i in range(20)]
@@ -318,7 +319,7 @@ class CodeNodeTests(unittest.TestCase):
                 response = self.assemble(pages)["response"]
                 self.assertIs(False, response["complete"])
                 with self.assertRaises(bridge.NativeRefusal) as caught:
-                    self.core_accepts(response)
+                    core_accepts(response)
                 self.assertEqual("EG_DRIVE_LISTING_INCOMPLETE", caught.exception.support_ref)
 
     def test_google_errors_are_unavailable_never_a_listing(self) -> None:
@@ -471,7 +472,7 @@ def walk(cases: list[dict], way: str = "{YYYY}") -> list[dict]:
 
 
 class OldQuestionTests(unittest.TestCase):
-    """A question of version 1: the installed program and its undo ask it. It is answered exactly as before."""
+    """A question of version 1: the program asks it for the bills that lie loose in the fixed folder, and so do earlier copies."""
 
     body = {"schema": "energygrid.drive_verify.request.v1", "nonce": NONCE}
     bills = [drive_file("A.pdf", b"a"), drive_file("B.pdf", b"b")]
@@ -522,6 +523,25 @@ class YearQuestionTests(unittest.TestCase):
                     **self.head, "folder_ready": True, "folder_id": YEAR_2027, "complete": True, "pages": pages,
                     "incomplete_search": False, "next_page_token_present": False,
                     "files": [{key: item[key] for key in PASSED} for item in (JAN, FEB)]}), (got["code"], got["body"]))
+
+    def test_the_program_takes_each_answer_for_what_it_says(self) -> None:
+        way = "{YYYY}/03 Bills"
+        deep = [HOLDER, folder("MADEUPLEVEL001", "2027", PARENT), folder(YEAR_2027, "03 Bills", "MADEUPLEVEL001"), JAN]
+        (one,), (two,) = walk([{"body": question()}]), walk([{"body": question(), "drive": deep}], way=way)
+        for got, down, names in ((one, "{YYYY}", [JAN["name"], FEB["name"]]), (two, way, [JAN["name"]])):
+            with self.subTest(way=down):
+                listing = core_accepts(got["body"], year="2027", parent=PARENT, way=down)
+                self.assertEqual((YEAR_2027, "2027", names),
+                                 (listing["folder_id"], listing["year"], [item["name"] for item in listing["files"]]))
+        waits = {"PARENT_NOT_OPEN": [], "FOLDER_MISSING": [HOLDER],
+                 "FOLDER_TWICE": [*DRIVE, folder("MADEUPYEARTWO1", "2027", PARENT)],
+                 "FOLDER_READ_ONLY": [HOLDER, folder(YEAR_2027, "2027", PARENT, may_add=False)]}
+        self.assertEqual(set(waits), bridge.YEAR_FOLDER_CAUSES)
+        for cause, got in zip(waits, walk([{"body": question(), "drive": drive} for drive in waits.values()])):
+            with self.subTest(cause=cause):
+                with self.assertRaises(bridge.YearFolderNotReady) as caught:
+                    core_accepts(got["body"], year="2027", parent=PARENT)
+                self.assertEqual((cause, "2027"), (caught.exception.cause, caught.exception.year))
 
     def test_the_searches_are_built_from_the_fixed_parent_and_way_down(self) -> None:
         look = "mimeType = 'application/vnd.google-apps.folder' and trashed = false and "

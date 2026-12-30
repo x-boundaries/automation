@@ -284,12 +284,12 @@ class GoogleVerificationTests(DailyBase):
 
     def test_tampered_listing_evidence_is_refused(self) -> None:
         self.acquire()
-        listing = daily.DailyRun(self.cfg, None, self.n8n, self.fake_clock).listing()
-        path = self.cfg.outbox_root / f"{listing['nonce']}.drive-listing.json"
+        nonce = self.host.listing()
+        path = self.cfg.outbox_root / f"{nonce}.drive-listing.json"
         path.write_bytes(path.read_bytes().replace(b'"files":[]', b'"files":[ ]'))
         intent = self.intents()[0]["intent_id"]
         with self.assertRaises(NativeRefusal) as caught:
-            self.call(bridge.drive_seal, intent, {"listing_nonce": listing["nonce"]})
+            self.call(bridge.drive_seal, intent, {"listing_nonce": nonce})
         self.assertEqual("EG_DRIVE_LISTING_TAMPERED", caught.exception.support_ref)
 
 
@@ -968,6 +968,7 @@ class PreflightTests(DailyBase):
             first = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick())
             self.assertEqual("NO", first["checks"]["remote_policy_latched"])
         self.run_daily()
+        self.n8n.make_folder("2027")  # the first folder of a year that this program will need
         result = daily.preflight(self.cfg, client=self.n8n, now_ms=self.tick())
         self.assertEqual(("PASS", []), (result["outcome"], result["holds"]))
         self.assertEqual("PASS", result["checks"]["google_sha256_EB_BILL"])
@@ -1023,10 +1024,7 @@ class DailyConfigTests(unittest.TestCase):
             cases = {
                 "extra key": lambda r: r["daily"].update(extra=1),
                 "bad schema": lambda r: r["daily"].update(schema="x"),
-                "native upload": lambda r: r.update(drive={"account": "uat@example.com", "mode": "NATIVE_UPLOAD",
-                                                           "folder_ids": {EB: FLAT, TN: FLAT}}),
-                "two folders": lambda r: r["drive"].update(folder_ids={EB: FLAT, TN: "FOLDER_TN_SYNTHETIC_0002"},
-                                                          sync_folders={EB: str(root / "a"), TN: str(root / "b")}),
+                "native upload": lambda r: r["drive"].update(mode="NATIVE_UPLOAD"),
                 "attach pdf": lambda r: r["gmail"].update(attach_pdf=True),
                 "window too long": lambda r: r["daily"].update(verify_window_minutes=61),
                 "window not inside deadline": lambda r: r["daily"].update(verify_window_minutes=60,
@@ -1056,7 +1054,8 @@ class DailyCliTests(unittest.TestCase):
             path = root / "native.json"
             path.write_text(json.dumps(ConfigTests().raw(root)), encoding="utf-8")
             for command in ("daily", "daily-preflight", "drive-verify"):
-                code, result, _printed = run_cli(command, "--config", str(path))
+                year = ("--year", "2027") if command == "drive-verify" else ()
+                code, result, _printed = run_cli(command, "--config", str(path), *year)
                 with self.subTest(command=command):
                     self.assertEqual((64, "EG_DAILY_CONFIG_REQUIRED"), (code, result["support_ref"]))
             self.assertFalse((root / "runs").exists())

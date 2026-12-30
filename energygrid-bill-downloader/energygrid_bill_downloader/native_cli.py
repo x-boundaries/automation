@@ -231,24 +231,35 @@ def _dispatch(args) -> dict:
 
         return native_daily.preflight(cfg)
     if command == "drive-verify":
-        # Operator only: one Drive Verify listing, recorded as Core evidence for a later command.
+        # Operator only: the folder for the bills of one year. Its listing is recorded as Core evidence for a
+        # later command. "Not ready" records nothing.
         from . import native_daily
 
         if cfg.daily is None:
             raise bridge.NativeRefusal("EG_DAILY_CONFIG_REQUIRED")
-        listing = native_daily.DailyRun(cfg, None, native_daily.client_for(cfg), native_daily.Clock()).listing()
+        if not bridge.is_year(args.year):
+            raise bridge.NativeRefusal("EG_DRIVE_YEAR_INVALID")
+        year = bridge.folder_year(cfg, args.year)
+        listing, problem = native_daily.ask_drive_verify(cfg, native_daily.client_for(cfg), year, bridge._iso(now))
+        place = "PARENT_FOLDER" if year is None else "FOLDER_OF_THE_YEAR"
+        if listing is None and problem["outcome"] == "NOT_READY":
+            return bridge._result("drive-verify", "NOT_READY", bridge.EXIT_RETRY, bill_year=args.year, place=place,
+                                  support_ref=problem["support_ref"])
         if listing is None:
             raise bridge.NativeRefusal("EG_DAILY_VERIFY_UNAVAILABLE", exit_code=bridge.EXIT_RETRY)
-        return bridge._result("drive-verify", "RECORDED", bridge.EXIT_OK, listing_nonce=listing["nonce"],
-                              files=len(listing["files"]))
+        return bridge._result("drive-verify", "RECORDED", bridge.EXIT_OK, bill_year=args.year, place=place,
+                              listing_nonce=listing["nonce"], files=len(listing["files"]))
     raise bridge.NativeRefusal("EG_NATIVE_COMMAND_UNKNOWN")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="energygrid-native", add_help=True)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("init-uat", "acquire", "status", "daily", "daily-preflight", "drive-verify"):
+    for name in ("init-uat", "acquire", "status", "daily", "daily-preflight"):
         sub.add_parser(name).add_argument("--config", required=True)
+    verify = sub.add_parser("drive-verify")
+    verify.add_argument("--config", required=True)
+    verify.add_argument("--year", required=True, metavar="YYYY", help="the year of the bills whose folder is listed")
     fixture = sub.add_parser("make-synthetic-fixture")
     fixture.add_argument("--config", required=True)
     fixture.add_argument("--listing")
