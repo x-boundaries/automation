@@ -9,15 +9,11 @@
   "synthetic_root": "C:\\EnergyGridUAT\\synthetic-portal",
   "drive": {
     "account": "drive-account@example.com",
-    "folder_ids": {
-      "EB_BILL": "REPLACE_WITH_FLAT_DRIVE_FOLDER_ID",
-      "TENANT_BILL": "REPLACE_WITH_FLAT_DRIVE_FOLDER_ID"
-    },
     "mode": "LOCAL_SYNC",
-    "sync_folders": {
-      "EB_BILL": "G:\\My Drive\\REPLACE_WITH_SYNCED_FOLDER",
-      "TENANT_BILL": "G:\\My Drive\\REPLACE_WITH_SYNCED_FOLDER"
-    }
+    "parent_folder_id": "REPLACE_WITH_YEARS_PARENT_FOLDER_ID",
+    "year_folder_path": "{YYYY}",
+    "synced_parent_folder": "G:\\My Drive\\REPLACE_WITH_SYNCED_PARENT_FOLDER",
+    "bills_in_parent_until_year": "2026"
   },
   "gmail": {
     "account": "default-send-as-address@example.com",

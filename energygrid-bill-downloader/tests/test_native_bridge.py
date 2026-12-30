@@ -69,18 +69,19 @@ class StepHost:
             run.loop()
         return run.steps
 
-    def listing(self) -> str:
-        """The nonce of a new Drive Verify listing, recorded by the daily run's own code."""
+    def listing(self, year: str | None = None) -> str:
+        """The nonce of a new Drive Verify listing of the folder of `year` (None: of the parent folder itself),
+        recorded by the daily run's own code."""
         t = self.test
-        found = daily.DailyRun(t.cfg, None, t.n8n, t.fake_clock).listing()
+        found, _problem = daily.DailyRun(t.cfg, None, t.n8n, t.fake_clock).ask(year)
         t.assertIsNotNone(found, "the fake Drive Verify answers with an acceptable listing")
         return found["nonce"]
 
-    def seal(self, intent_id: str) -> dict:
-        return self.test.call(bridge.drive_seal, intent_id, {"listing_nonce": self.listing()})
+    def seal(self, intent_id: str, year: str | None = None) -> dict:
+        return self.test.call(bridge.drive_seal, intent_id, {"listing_nonce": self.listing(year)})
 
-    def record(self, intent_id: str) -> dict:
-        return self.test.call(bridge.drive_record, intent_id, {"outcome": "CREATED", "listing_nonce": self.listing()})
+    def record(self, intent_id: str, year: str | None = None) -> dict:
+        return self.test.call(bridge.drive_record, intent_id, {"outcome": "CREATED", "listing_nonce": self.listing(year)})
 
     def drive_step(self, step: dict) -> dict:
         t = self.test
@@ -141,8 +142,7 @@ class NativeBridgeBase(unittest.TestCase):
         values = dict(
             mode=bridge.MODE_UAT_SYNTHETIC, state_path=self.db, archive_root=self.root / "archive",
             named_archive_root=self.root / "bills", temp_root=self.root / "temp", outbox_root=self.root / "outbox",
-            drive=bridge.NativeDriveSettings(folder_ids={EB: FLAT, TN: FLAT},
-                                             sync_folders={EB: self.sync_dir, TN: self.sync_dir}),
+            drive=self.drive_settings(),
             gmail=bridge.NativeGmailSettings(account=SENDER, to=(RECIPIENT,), subject_prefix="EnergyGrid UAT"),
             max_drive_uploads=self.ceilings[0], max_gmail_sends=self.ceilings[1], synthetic_root=self.root / "portal",
             daily=bridge.NativeDailySettings(
@@ -152,6 +152,12 @@ class NativeBridgeBase(unittest.TestCase):
         )
         values.update(changes)
         return bridge.NativeConfig(**values)
+
+    def drive_settings(self, **changes) -> bridge.NativeDriveSettings:
+        """As on the server PC: the bills of 2026 lie in the parent folder itself, later ones in the folder of their year."""
+        return bridge.NativeDriveSettings(**{"parent_folder_id": FLAT, "year_folder_path": "{YYYY}",
+                                             "synced_parent_folder": self.sync_dir, "bills_in_parent_until_year": "2026",
+                                             **changes})
 
     def config_file(self) -> Path:
         """The private settings file (without `daily`) for this test's own state, archive and folders."""
@@ -874,8 +880,9 @@ class ConfigTests(unittest.TestCase):
             "state_path": str(root / "s.sqlite"), "archive_root": str(root / "a"),
             "named_archive_root": str(root / "n"), "temp_root": str(root / "t"),
             "outbox_root": str(root / "o"), "synthetic_root": str(root / "p"),
-            "drive": {"account": "uat@example.com", "folder_ids": {EB: FLAT, TN: FLAT}, "mode": "LOCAL_SYNC",
-                      "sync_folders": {EB: str(root / "sync"), TN: str(root / "sync")}},
+            "drive": {"account": "uat@example.com", "mode": "LOCAL_SYNC", "parent_folder_id": FLAT,
+                      "year_folder_path": "{YYYY}", "synced_parent_folder": str(root / "sync"),
+                      "bills_in_parent_until_year": "2026"},
             "gmail": {"account": SENDER, "to": [RECIPIENT], "subject_prefix": "EnergyGrid", "attach_pdf": False},
             "effect_ceiling": {"drive_uploads": 2, "gmail_sends": 2},
         }
@@ -884,9 +891,22 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cfg = bridge.load_native_config(self.raw(Path(directory)), checkout_root=REPO_ROOT)
         self.assertEqual((RECIPIENT,), cfg.gmail.to)
-        self.assertEqual(cfg.drive.folder_ids[EB], cfg.drive.folder_ids[TN])
         for secret in (RECIPIENT, SENDER, FLAT):
             self.assertNotIn(secret, repr(cfg))
+
+    def test_the_way_down_to_the_year_folder_follows_the_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bill = {"invoice_date": "2027-01-01", "display_filename": "JAN 2027 - x.pdf"}
+            for way, until, expected in (
+                    ("{YYYY}", "2026", ("sync", "2027")), ("{YYYY}/Made-up Bills", None, ("sync", "2027", "Made-up Bills")),
+                    ("Bills {YYYY}/{YYYY}", "2026", ("sync", "Bills 2027", "2027")), ("{YYYY}", "2027", ("sync",)),
+                    ("{YYYY}", "2028", ("sync",))):
+                raw = self.raw(root)
+                raw["drive"].update(year_folder_path=way, bills_in_parent_until_year=until)
+                cfg = bridge.load_native_config(raw, checkout_root=REPO_ROOT)
+                with self.subTest(way=way, until=until):
+                    self.assertEqual(root.joinpath(*expected, bill["display_filename"]), bridge.sync_path(cfg, bill))
 
     def test_committed_example_config_loads(self) -> None:
         example = REPO_ROOT / "energygrid-bill-downloader" / "config" / "energygrid.native_uat.example.json"
@@ -918,12 +938,20 @@ class ConfigTests(unittest.TestCase):
                 "named root missing": lambda r: r.pop("named_archive_root"),
                 "drive mode missing": lambda r: r["drive"].pop("mode"),
                 "unknown drive mode": lambda r: r["drive"].update(mode="SMTP"),
-                "direct upload": lambda r: r.update(drive={"account": "uat@example.com", "mode": "NATIVE_UPLOAD",
-                                                           "folder_ids": {EB: FLAT, TN: FLAT}}),
-                "direct upload with sync folders": lambda r: r["drive"].update(mode="NATIVE_UPLOAD"),
-                "sync mode without folders": lambda r: r["drive"].pop("sync_folders"),
-                "sync folders not one to one": lambda r: r["drive"].update(
-                    sync_folders={EB: str(root / "s1"), TN: str(root / "s2")}),
+                "direct upload": lambda r: r["drive"].update(mode="NATIVE_UPLOAD"),
+                "the settings before the year folders": lambda r: r.update(drive={
+                    "account": "uat@example.com", "mode": "LOCAL_SYNC", "folder_ids": {EB: FLAT, TN: FLAT},
+                    "sync_folders": {EB: str(root / "sync"), TN: str(root / "sync")}}),
+                "no synced parent folder": lambda r: r["drive"].pop("synced_parent_folder"),
+                "no word on the bills in the parent folder": lambda r: r["drive"].pop("bills_in_parent_until_year"),
+                "parent folder not an id": lambda r: r["drive"].update(parent_folder_id="My Drive/Bills"),
+                "synced parent in the checkout": lambda r: r["drive"].update(synced_parent_folder=str(REPO_ROOT / "x")),
+                **{f"bills in the parent folder until {year!r}": lambda r, year=year: r["drive"].update(
+                    bills_in_parent_until_year=year) for year in (2026, "", "26", "1999", "2026 ", "2026-12", "null", ["2026"], True)},
+                **{f"way down {way!r}": lambda r, way=way: r["drive"].update(year_folder_path=way) for way in (
+                    "", None, 2027, "2027", "Bills", "/{YYYY}", "{YYYY}/", "{YYYY}//Bills", "../{YYYY}", "{YYYY}/..",
+                    "{YYYY}/.", "{YYYY}\\Bills", "C:/{YYYY}", "{YYYY} ", "{YYYY}.", "{YYYY}/Bills.", "{YYYY}/*",
+                    "{YYYY}/a/b/c/d", "{YYYY}/" + "x" * 120, "{yyyy}")},
                 "named root equals archive": lambda r: r.update(named_archive_root=r["archive_root"]),
                 "named root inside archive": lambda r: r.update(named_archive_root=str(Path(r["archive_root"]) / "x")),
                 "archive inside named root": lambda r: r.update(archive_root=str(Path(r["named_archive_root"]) / "x")),

@@ -13,7 +13,8 @@ Email is optional owner feedback in native_notify.py and never gates Drive work.
     drive_adopt     the existing same-name file, exact bytes -> VERIFIED with no upload
     hold_release    operator only: one audited release of a held upload
 
-The Core writes the PDF into the folder that Google Drive for desktop syncs to the destination.
+The Core writes the PDF into the folder of the bill's own year, which Google Drive for desktop syncs. The year is
+the one in front of the file name. The Core never makes a folder: a bill whose folder is not ready waits.
 Every Drive step names a listing that this Core recorded from Drive Verify (n8n); nothing a caller
 says about Drive is taken as evidence.
 
@@ -61,6 +62,9 @@ _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2
 _DRIVE_ID_RE = re.compile(r"[A-Za-z0-9_-]{10,200}", re.ASCII)
 _PROVIDER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,200}", re.ASCII)
 _INTENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,128}", re.ASCII)
+YEAR_MARK = "{YYYY}"
+_YEAR_RE = re.compile(r"20[0-9]{2}", re.ASCII)
+_FOLDER_NAME_RE = re.compile(r"[A-Za-z0-9 ._()&+,-]+", re.ASCII)
 
 # Exit codes follow the v3 core contract: 0 done or nothing to do, 10 retryable,
 # 20 HOLD or uncertainty recorded, 64 refused with no state change.
@@ -87,9 +91,15 @@ DRIVE_LOCAL_SYNC = "LOCAL_SYNC"
 
 @dataclass(frozen=True)
 class NativeDriveSettings:
-    folder_ids: dict[str, str] = field(repr=False)
-    # The local folder Google Drive for desktop keeps in sync with each stream's folder.
-    sync_folders: dict[str, Path] = field(repr=False)
+    """Where the bills of both streams go: into the folder of their own year, below one parent folder."""
+
+    parent_folder_id: str = field(repr=False)
+    # The way down from the parent: 1 to 4 folder names with "/" between them and {YYYY} for the year.
+    year_folder_path: str = field(repr=False)
+    # The local folder Google Drive for desktop keeps in sync with the parent folder.
+    synced_parent_folder: Path = field(repr=False)
+    # Bills up to and including this year lie in the parent folder itself; None: every year has its folder.
+    bills_in_parent_until_year: str | None
 
 
 @dataclass(frozen=True)
@@ -190,6 +200,28 @@ def _private_path(value: Any, label: str, checkout_root: Path | tuple[Path, ...]
     return path
 
 
+def _drive_settings(value: Any, checkout_root: Path | tuple[Path, ...] | None) -> NativeDriveSettings:
+    raw = _closed(value, {"account", "mode", "parent_folder_id", "year_folder_path", "synced_parent_folder",
+                          "bills_in_parent_until_year"}, "drive")
+    if raw["mode"] != DRIVE_LOCAL_SYNC:
+        raise ConfigError("drive.mode must be LOCAL_SYNC")
+    _email(raw["account"], "drive.account")  # for whoever reads the config: the owner of the Drive folder
+    parent, path, until = raw["parent_folder_id"], raw["year_folder_path"], raw["bills_in_parent_until_year"]
+    if type(parent) is not str or not _DRIVE_ID_RE.fullmatch(parent):
+        raise ConfigError("drive.parent_folder_id is invalid")
+    # The rule of Drive Verify (Plan Year Folder), and no name that Windows would change: it drops an end dot.
+    names = path.split("/") if type(path) is str else []
+    if (not 1 <= len(names) <= 4 or len(path) > 120 or YEAR_MARK not in path
+            or not all(_FOLDER_NAME_RE.fullmatch(name.replace(YEAR_MARK, "2027")) and name == name.strip()
+                       and not name.endswith(".") for name in names)):
+        raise ConfigError("drive.year_folder_path must be 1 to 4 plain folder names with {YYYY} for the year")
+    if until is not None and not is_year(until):
+        raise ConfigError("drive.bills_in_parent_until_year must be a year as text, or null")
+    return NativeDriveSettings(
+        parent_folder_id=parent, year_folder_path=path, bills_in_parent_until_year=until,
+        synced_parent_folder=_private_path(raw["synced_parent_folder"], "drive.synced_parent_folder", checkout_root))
+
+
 def _ceiling(value: Any, label: str) -> int:
     if type(value) is not int or not 0 <= value <= MAX_EFFECT_CEILING:
         raise ConfigError(f"{label} must be an integer from 0 to {MAX_EFFECT_CEILING}")
@@ -219,24 +251,7 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
     named = paths["named_archive_root"].resolve(strict=False)
     if internal == named or internal in named.parents or named in internal.parents:
         raise ConfigError("named_archive_root must be separate from archive_root")
-    drive_raw = _closed(data["drive"], {"account", "folder_ids", "mode", "sync_folders"}, "drive")
-    if drive_raw["mode"] != DRIVE_LOCAL_SYNC:
-        raise ConfigError("drive.mode must be LOCAL_SYNC")
-    _email(drive_raw["account"], "drive.account")  # for whoever reads the config: the owner of the Drive folder
-    folders_raw = _closed(drive_raw["folder_ids"], {"EB_BILL", "TENANT_BILL"}, "drive.folder_ids")
-    folders: dict[str, str] = {}
-    for stream, folder in folders_raw.items():
-        if type(folder) is not str or not _DRIVE_ID_RE.fullmatch(folder):
-            raise ConfigError(f"drive.folder_ids.{stream} is invalid")
-        folders[stream] = folder
-    # Both streams may share one flat folder (Web #226:6168238127); the precheck guards name collisions.
-    sync_raw = _closed(drive_raw["sync_folders"], {"EB_BILL", "TENANT_BILL"}, "drive.sync_folders")
-    sync_folders = {stream: _private_path(value, f"drive.sync_folders.{stream}", checkout_root)
-                    for stream, value in sync_raw.items()}
-    same_folder = folders["EB_BILL"] == folders["TENANT_BILL"]
-    same_sync = sync_folders["EB_BILL"].resolve(strict=False) == sync_folders["TENANT_BILL"].resolve(strict=False)
-    if same_folder != same_sync:
-        raise ConfigError("drive.sync_folders must map one to one onto drive.folder_ids")
+    drive = _drive_settings(data["drive"], checkout_root)
     gmail_raw = _closed(data["gmail"], {"account", "to", "subject_prefix", "attach_pdf"}, "gmail")
     to = gmail_raw["to"]
     if type(to) is not list or len(to) != 1:
@@ -268,12 +283,9 @@ def load_native_config(raw: Any, *, checkout_root: Path | tuple[Path, ...] | Non
     daily = None
     if "daily" in data:
         daily = _daily_settings(data["daily"], checkout_root)
-        # Drive Verify lists one fixed folder (section 2 of the daily doc).
-        if folders["EB_BILL"] != folders["TENANT_BILL"]:
-            raise ConfigError("daily needs one Drive folder for both streams")
     return NativeConfig(
         mode=mode,
-        drive=NativeDriveSettings(folder_ids=folders, sync_folders=sync_folders),
+        drive=drive,
         gmail=NativeGmailSettings(
             account=_email(gmail_raw["account"], "gmail.account"), to=recipients, subject_prefix=subject_prefix,
         ),
@@ -600,8 +612,37 @@ def _named_archive_state(cfg: NativeConfig, invoice: dict) -> str:
     return _file_state(named_archive_path(cfg, invoice), invoice)
 
 
+def is_year(value: Any) -> bool:
+    """A year as Drive Verify takes it: text of four digits that starts with 20."""
+    return type(value) is str and _YEAR_RE.fullmatch(value) is not None
+
+
+def folder_year(cfg: NativeConfig, year: str) -> str | None:
+    """The year whose folder takes the bills of `year`, or None: they lie in the parent folder itself."""
+    until = cfg.drive.bills_in_parent_until_year
+    return None if until is not None and year <= until else year
+
+
+def bill_folder_year(cfg: NativeConfig, invoice: dict) -> str | None:
+    """`folder_year` of one bill. Its year is the one in front of its file name: both come from the stored
+    invoice date, never from the day the bill arrives."""
+    return folder_year(cfg, invoice["invoice_date"][:4])
+
+
+def year_sync_folder(cfg: NativeConfig, year: str | None) -> Path:
+    """The synced folder of a year, or the synced parent folder itself (None). It is never made here: a person makes
+    it in Google Drive."""
+    parent = cfg.drive.synced_parent_folder
+    return parent if year is None else parent.joinpath(*cfg.drive.year_folder_path.replace(YEAR_MARK, year).split("/"))
+
+
+def sync_folder(cfg: NativeConfig, invoice: dict) -> Path:
+    """The synced folder this bill belongs in."""
+    return year_sync_folder(cfg, bill_folder_year(cfg, invoice))
+
+
 def sync_path(cfg: NativeConfig, invoice: dict) -> Path:
-    return cfg.drive.sync_folders[invoice["stream"]] / invoice["display_filename"]
+    return sync_folder(cfg, invoice) / invoice["display_filename"]
 
 
 def _file_state(path: Path, invoice: dict) -> str:
@@ -903,8 +944,10 @@ def hash_provenance(cfg: NativeConfig | None, intent_id: str) -> str:
 # ---------------------------------------------------------------------------
 # Google-side verification (C2, C3)
 #
-# Drive Verify (n8n) lists the one fixed folder completely and returns Google's own metadata,
-# including sha256Checksum. The Core alone decides: a listing is recorded write-once (outbox file
+# Drive Verify (n8n) lists one folder completely and returns Google's own metadata, including
+# sha256Checksum: the folder of the year that the question names, or the parent folder itself when the
+# question names no year (bills_in_parent_until_year). No question can name a folder. The Core alone
+# decides: a listing is recorded write-once (outbox file
 # plus a digest row) and every Drive step names it by nonce, so no step trusts a caller's word.
 # VERIFIED needs Google's SHA-256 equal to the Core hash plus the exact local mirror; md5 or size
 # alone never verify. This code has no other way to file a bill. An older installed copy has one, so
@@ -916,6 +959,10 @@ REMOTE_POLICY = "GOOGLE_SHA256_REQUIRED"
 REMOTE_ATTESTED = "GOOGLE_SHA256"
 LISTING_REQUEST_SCHEMA = "energygrid.drive_verify.request.v1"
 LISTING_RESPONSE_SCHEMA = "energygrid.drive_verify.response.v1"
+YEAR_REQUEST_SCHEMA = "energygrid.drive_verify.request.v2"
+YEAR_RESPONSE_SCHEMA = "energygrid.drive_verify.response.v2"
+# Why the folder of a year is not ready (docs/native_daily_claude_free.md section 3.4). A fault at Google is never one.
+YEAR_FOLDER_CAUSES = frozenset({"PARENT_NOT_OPEN", "FOLDER_MISSING", "FOLDER_TWICE", "FOLDER_READ_ONLY"})
 MAX_LISTING_FILES = 5000
 MAX_LISTING_PAGES = 20
 # A precheck or adoption listing older than this is stale; a record listing must postdate the seal.
@@ -926,10 +973,28 @@ _LISTING_FILE_KEYS = {"id", "name", "mimeType", "parents", "size", "sha256Checks
                       "shortcutDetails"}
 _LISTING_KEYS = {"schema", "nonce", "folder_id", "reader_account", "complete", "pages", "incomplete_search",
                  "next_page_token_present", "files"}
+_YEAR_KEYS = {"schema", "nonce", "year", "parent_folder_id", "year_folder_path", "reader_account", "folder_ready"}
+_YEAR_READY_KEYS = _YEAR_KEYS | _LISTING_KEYS
+_YEAR_NOT_READY_KEYS = _YEAR_KEYS | {"cause"}
+
+
+class YearFolderNotReady(NativeRefusal):
+    """Drive Verify's clear answer that the folder of a year cannot take a bill now. Nothing was recorded."""
+
+    def __init__(self, cause: str, year: str) -> None:
+        super().__init__(f"EG_DRIVE_YEAR_{cause}", exit_code=EXIT_RETRY)
+        self.cause, self.year = cause, year
 
 
 def new_nonce() -> str:
     return uuid.uuid4().hex
+
+
+def listing_request(nonce: str, year: str | None) -> dict:
+    """The question to Drive Verify: for the folder of `year`, or for the parent folder itself (None)."""
+    if year is None:
+        return {"schema": LISTING_REQUEST_SCHEMA, "nonce": nonce}
+    return {"schema": YEAR_REQUEST_SCHEMA, "nonce": nonce, "year": year}
 
 
 def remote_policy_latched(cfg: NativeConfig) -> bool:
@@ -945,14 +1010,6 @@ def latch_remote_policy(cfg: NativeConfig, now_iso: str) -> None:
     with _provenance(cfg, create=True) as connection:
         connection.execute("INSERT OR IGNORE INTO remote_verify_policy (policy, latched_at) VALUES (?,?)",
                            (REMOTE_POLICY, now_iso))
-
-
-def _daily_folder(cfg: NativeConfig) -> str:
-    # load_native_config guarantees one folder for both streams when `daily` is set.
-    folders = set(cfg.drive.folder_ids.values())
-    if len(folders) != 1:
-        raise NativeRefusal("EG_DRIVE_REMOTE_FOLDER_NOT_SINGLE")
-    return next(iter(folders))
 
 
 def _listing_file(item: Any, folder: str) -> dict:
@@ -977,30 +1034,56 @@ def _listing_path(cfg: NativeConfig, nonce: str) -> Path:
     return _outbox(cfg) / f"{nonce}.drive-listing.json"
 
 
-def record_remote_listing(cfg: NativeConfig, nonce: str, response: Any, now_iso: str) -> dict:
-    """Accept one Drive Verify answer for `nonce` and record it write-once. Returns the listing.
+def _answered_folder(cfg: NativeConfig, year: str | None, response: Any) -> str:
+    """The id of the folder an answer lists, once its shape fits the question and its settings are ours."""
+    invalid = NativeRefusal("EG_DRIVE_LISTING_INVALID", exit_code=EXIT_RETRY)
+    if type(response) is not dict:
+        raise invalid
+    if year is None:
+        if (set(response) != _LISTING_KEYS or response["schema"] != LISTING_RESPONSE_SCHEMA
+                or response["folder_id"] != cfg.drive.parent_folder_id):
+            raise invalid
+        return response["folder_id"]
+    ready = response.get("folder_ready")
+    if (type(ready) is not bool or set(response) != (_YEAR_READY_KEYS if ready else _YEAR_NOT_READY_KEYS)
+            or response["schema"] != YEAR_RESPONSE_SCHEMA or response["year"] != year
+            or response["parent_folder_id"] != cfg.drive.parent_folder_id
+            or response["year_folder_path"] != cfg.drive.year_folder_path):
+        raise invalid
+    if not ready:
+        if type(response["cause"]) is not str or response["cause"] not in YEAR_FOLDER_CAUSES:
+            raise invalid
+        return ""
+    if type(response["folder_id"]) is not str or not _DRIVE_ID_RE.fullmatch(response["folder_id"]):
+        raise invalid
+    return response["folder_id"]
 
-    Refused (EXIT_RETRY, nothing recorded) unless it is complete, echoes the nonce, names the configured
-    folder and the configured reader account, and every file is well-formed and in the folder."""
+
+def record_remote_listing(cfg: NativeConfig, nonce: str, response: Any, now_iso: str, *, year: str | None) -> dict:
+    """Accept one Drive Verify answer to `listing_request(nonce, year)` and record it write-once. Returns the listing.
+
+    Refused (EXIT_RETRY, nothing recorded) unless it is complete, echoes the nonce and the year, names the
+    configured folders and the configured reader account, and every file is well-formed and in the folder.
+    Raises YearFolderNotReady when the answer says clearly that the folder of the year is not ready."""
     if cfg.daily is None or type(nonce) is not str or not _NONCE_RE.fullmatch(nonce):
         raise NativeRefusal("EG_DRIVE_LISTING_INVALID")
-    folder = _daily_folder(cfg)
-    if type(response) is not dict or set(response) != _LISTING_KEYS:
-        raise NativeRefusal("EG_DRIVE_LISTING_INVALID", exit_code=EXIT_RETRY)
-    files = response["files"]
+    folder = _answered_folder(cfg, year, response)
     reader = response["reader_account"]
-    pages = response["pages"]
-    if (response["schema"] != LISTING_RESPONSE_SCHEMA or response["nonce"] != nonce
-            or response["folder_id"] != folder or type(reader) is not str
-            or reader.lower() != cfg.daily.drive_reader_account.lower()
-            or type(pages) is not int or not 1 <= pages <= MAX_LISTING_PAGES
+    if (response["nonce"] != nonce or type(reader) is not str
+            or reader.lower() != cfg.daily.drive_reader_account.lower()):
+        raise NativeRefusal("EG_DRIVE_LISTING_INVALID", exit_code=EXIT_RETRY)
+    if year is not None and not response["folder_ready"]:
+        raise YearFolderNotReady(response["cause"], year)
+    files, pages = response["files"], response["pages"]
+    if (type(pages) is not int or not 1 <= pages <= MAX_LISTING_PAGES
             or type(files) is not list or len(files) > MAX_LISTING_FILES):
         raise NativeRefusal("EG_DRIVE_LISTING_INVALID", exit_code=EXIT_RETRY)
     if (response["complete"] is not True or response["incomplete_search"] is not False
             or response["next_page_token_present"] is not False):
         # An incomplete listing can never prove absence or uniqueness.
         raise NativeRefusal("EG_DRIVE_LISTING_INCOMPLETE", exit_code=EXIT_RETRY)
-    listing = {"schema": LISTING_RESPONSE_SCHEMA, "nonce": nonce, "folder_id": folder,
+    listing = {"schema": response["schema"], "nonce": nonce, "folder_id": folder, "year": year,
+               "parent_folder_id": cfg.drive.parent_folder_id, "year_folder_path": cfg.drive.year_folder_path,
                "files": [_listing_file(item, folder) for item in files], "obtained_at": now_iso}
     data = json.dumps(listing, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
@@ -1048,9 +1131,8 @@ def name_occupants(listing: dict, title: str) -> list[dict]:
     return [item for item in listing["files"] if display_key(item["name"]) == key]
 
 
-def remote_verdict(cfg: NativeConfig, invoice: dict, item: dict) -> str:
-    """Google's view of the one occupant: MATCH, PENDING (no SHA-256 or size yet) or MISMATCH."""
-    folder = cfg.drive.folder_ids[invoice["stream"]]
+def remote_verdict(invoice: dict, item: dict, folder: str) -> str:
+    """Google's view of the one occupant of a listing's `folder`: MATCH, PENDING (no SHA-256 or size yet) or MISMATCH."""
     if (item["name"] != invoice["display_filename"] or item["parents"] != [folder] or item["mimeType"] != PDF_MIME
             or item.get("trashed") is True or "shortcutDetails" in item):
         return "MISMATCH"
@@ -1060,14 +1142,16 @@ def remote_verdict(cfg: NativeConfig, invoice: dict, item: dict) -> str:
     return "MATCH" if sha == invoice["sha256"] and size == str(invoice["byte_size"]) else "MISMATCH"
 
 
-def _listing_evidence(cfg: NativeConfig, evidence: dict, keys: set[str], folder: str, *, now_ms: int,
+def _listing_evidence(cfg: NativeConfig, evidence: dict, keys: set[str], invoice: dict, *, now_ms: int,
                       not_before_iso: str | None = None) -> dict:
-    """The recorded listing named by the evidence, which has exactly `keys`. Fresh for a precheck or adoption;
-    obtained at or after the seal for a record or late release."""
+    """The recorded listing named by the evidence, which has exactly `keys`, of the folder this bill belongs in.
+    Fresh for a precheck or adoption; obtained at or after the seal for a record or late release."""
     if type(evidence) is not dict or set(evidence) != keys:
         raise NativeRefusal("EG_DRIVE_REMOTE_VERIFY_REQUIRED")
     listing = load_remote_listing(cfg, evidence.get("listing_nonce"))
-    if listing["folder_id"] != folder:
+    drive = cfg.drive
+    if (listing.get("year") != bill_folder_year(cfg, invoice) or listing.get("parent_folder_id") != drive.parent_folder_id
+            or listing.get("year_folder_path") != drive.year_folder_path):
         raise NativeRefusal("EG_DRIVE_LISTING_FOLDER_MISMATCH")
     obtained = ms_from_iso(listing["obtained_at"])
     if not_before_iso is None:
@@ -1350,7 +1434,8 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
                 return _result("next", outcome if outcome == "HOLD" else "RETRY_LATER",
                                EXIT_HOLD if outcome == "HOLD" else EXIT_RETRY, run_id=run_id, intent_id=intent_id,
                                stream=stream, support_ref=reference)
-            problem = sync_folder_problem(cfg.drive.sync_folders[stream])
+            # The folder of the year is asked for in Drive first: while it is missing there, it is missing here too.
+            problem = sync_folder_problem(cfg.drive.synced_parent_folder)
             if problem is not None:
                 # P-2: no precheck that cannot be completed. No state change.
                 return _result("next", "RETRY_LATER", EXIT_RETRY, run_id=run_id, intent_id=intent_id,
@@ -1358,7 +1443,7 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
             state.set_cursor(stream, now_iso=now_iso)
             return _result(
                 "next", "DRIVE_PRECHECK", EXIT_OK, run_id=run_id, recovered_unknown=recovered, intent_id=intent_id,
-                stream=stream, display_filename=invoice["display_filename"],
+                stream=stream, display_filename=invoice["display_filename"], folder_year=bill_folder_year(cfg, invoice),
             )
         packet = None
         if plan_notifications:
@@ -1374,6 +1459,7 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
         return _result(
             "next", "DRIVE_RECONCILE_PENDING", EXIT_OK, **common, intent_id=intent["intent_id"], stream=stream,
             intent_state=intent["state"], display_filename=invoice["display_filename"],
+            folder_year=bill_folder_year(cfg, invoice),
         )
     if drive_capped:
         outcome = "CEILING_REACHED"
@@ -1382,6 +1468,27 @@ def next_step(state, cfg: NativeConfig, *, run_id: str, now_ms: int, plan_notifi
     else:
         outcome = "IDLE"
     return _result("next", outcome, EXIT_OK, **common, streams=stream_report(state, cfg, now_ms))
+
+
+def year_folder_wait(state, cfg: NativeConfig, intent_id: str, cause: str, *, run_id: str, now_ms: int) -> dict:
+    """The folder of this bill's year is not ready in Google Drive. Nothing is written or sealed: the bill stays
+    PENDING and the next run looks again. The owner is told once per bill and cause, also of a newer bill of the
+    same stream: it queues behind this one and would otherwise wait in silence."""
+    from . import native_notify
+
+    intent_id = _check_intent_id(intent_id)
+    with _session(state, now_ms, cfg):
+        _intent, invoice = _current_step(state, intent_id, "DRIVE_UPLOAD")
+        year, stream = bill_folder_year(cfg, invoice), invoice["stream"]
+        if year is None or cause not in YEAR_FOLDER_CAUSES:
+            raise NativeRefusal("EG_DRIVE_YEAR_CAUSE_INVALID")
+        queue = [(row, state.intents_for_invoice(row["invoice_key"])["DRIVE_UPLOAD"])
+                 for row in state.invoices_for_stream(stream)]
+        with _notification_store(cfg) as store:
+            native_notify.year_folder_incidents(
+                store, [pair for pair in queue if pair[1]["state"] == "PENDING"], cause, year, _iso(now_ms))
+    return _result("year-folder", "YEAR_FOLDER_WAIT", EXIT_OK, run_id=run_id, intent_id=intent_id, stream=stream,
+                   support_ref=f"EG_DRIVE_YEAR_{cause}")
 
 
 def drive_seal(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_id: str, now_ms: int) -> dict:
@@ -1393,9 +1500,8 @@ def drive_seal(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         _intent, invoice = _current_step(state, intent_id, "DRIVE_UPLOAD")
-        folder = cfg.drive.folder_ids[invoice["stream"]]
-        # C3: occupancy from a complete fixed-folder listing; the Core alone applies the name rules.
-        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
+        # C3: occupancy from a complete listing of the bill's folder; the Core alone applies the name rules.
+        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, invoice, now_ms=now_ms)
         occupants = name_occupants(listing, invoice["display_filename"])
         _check_ceiling(state, cfg, "DRIVE_UPLOAD", now_ms)
         payload = _verified_payload(state, cfg, intent_id, invoice, run_id, now_iso)
@@ -1416,10 +1522,11 @@ def drive_seal(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run_
             state.hold_pending(intent_id, support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED", run_id=run_id, now_iso=now_iso)
             return _result("drive-seal", "HOLD", EXIT_HOLD, intent_id=intent_id,
                            support_ref="EG_NATIVE_DRIVE_NAME_OCCUPIED")
-        folder_path = cfg.drive.sync_folders[invoice["stream"]]
+        folder_path = sync_folder(cfg, invoice)
         problem = sync_folder_problem(folder_path)
         if problem is not None:
-            # P-2: Drive for desktop not mounted (or the path is unsafe). No seal, no effect, no HOLD.
+            # P-2: Drive for desktop not mounted, the folder of the year not on this PC yet, or an unsafe path.
+            # No seal, no effect, no HOLD.
             return _result("drive-seal", "RETRY_LATER", EXIT_RETRY, intent_id=intent_id, support_ref=problem)
         clean_stale_stages(folder_path)
         if _local_mirror_verdict(cfg, invoice) is False:
@@ -1464,9 +1571,8 @@ def drive_record(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, ru
         if evidence.get("outcome") != "CREATED":
             # The Core wrote the synced file itself; there is no provider call to have been denied or lost.
             raise NativeRefusal("EG_DRIVE_REMOTE_OUTCOME_INVALID")
-        folder = cfg.drive.folder_ids[invoice["stream"]]
         sealed_at = state.dispatch_row(intent_id)["sealed_at_utc"]
-        listing = _listing_evidence(cfg, evidence, {"outcome", "listing_nonce"}, folder, now_ms=now_ms,
+        listing = _listing_evidence(cfg, evidence, {"outcome", "listing_nonce"}, invoice, now_ms=now_ms,
                                     not_before_iso=sealed_at)
         occupants = name_occupants(listing, invoice["display_filename"])
         if not occupants:
@@ -1475,7 +1581,7 @@ def drive_record(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, ru
             raise NativeRefusal("EG_DRIVE_REMOTE_NAME_NOT_UNIQUE")
         item = occupants[0]
         provider_ref = "gdrive:" + item["id"]
-        verdict = remote_verdict(cfg, invoice, item)
+        verdict = remote_verdict(invoice, item, listing["folder_id"])
         if verdict == "PENDING":
             raise NativeRefusal("EG_DRIVE_REMOTE_SHA256_UNAVAILABLE", exit_code=EXIT_RETRY)
         mirror = _local_mirror_verdict(cfg, invoice) if verdict == "MATCH" else False
@@ -1507,10 +1613,9 @@ def drive_adopt(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, run
     now_iso = _iso(now_ms)
     with _session(state, now_ms, cfg):
         _intent, invoice = _current_step(state, intent_id, "DRIVE_UPLOAD")
-        folder = cfg.drive.folder_ids[invoice["stream"]]
-        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, folder, now_ms=now_ms)
+        listing = _listing_evidence(cfg, evidence, {"listing_nonce"}, invoice, now_ms=now_ms)
         occupants = name_occupants(listing, invoice["display_filename"])
-        verdict = remote_verdict(cfg, invoice, occupants[0]) if len(occupants) == 1 else "MISMATCH"
+        verdict = remote_verdict(invoice, occupants[0], listing["folder_id"]) if len(occupants) == 1 else "MISMATCH"
         if not occupants:
             # The name is free after all: nothing to adopt. `next` offers a fresh precheck.
             raise NativeRefusal("EG_DRIVE_REMOTE_FILE_NOT_LISTED", exit_code=EXIT_RETRY)
@@ -1581,11 +1686,10 @@ def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, re
             if reason_code != "LATE_EVIDENCE_VERIFIED" or state.dispatch_row(intent_id) is None:
                 raise NativeRefusal("EG_V5_RELEASE_WITHOUT_EVIDENCE")
             # C2: the same Google-side proof as drive_record, from a listing obtained after the seal.
-            folder = cfg.drive.folder_ids[invoice["stream"]]
-            listing = _listing_evidence(cfg, evidence, {"mode", "listing_nonce"}, folder, now_ms=now_ms,
+            listing = _listing_evidence(cfg, evidence, {"mode", "listing_nonce"}, invoice, now_ms=now_ms,
                                         not_before_iso=state.dispatch_row(intent_id)["sealed_at_utc"])
             occupants = name_occupants(listing, invoice["display_filename"])
-            if (len(occupants) != 1 or remote_verdict(cfg, invoice, occupants[0]) != "MATCH"
+            if (len(occupants) != 1 or remote_verdict(invoice, occupants[0], listing["folder_id"]) != "MATCH"
                     or _local_mirror_verdict(cfg, invoice) is not True):
                 raise NativeRefusal("EG_NATIVE_DRIVE_READBACK_REQUIRED")
             provider_ref = "gdrive:" + occupants[0]["id"]
@@ -1601,11 +1705,13 @@ def hold_release(state, cfg: NativeConfig, intent_id: str, evidence: dict, *, re
                    evidence_sha256=evidence_sha)
 
 
-def stream_report(state, cfg: NativeConfig | None = None, now_ms: int | None = None) -> dict[str, dict]:
+def stream_report(state, cfg: NativeConfig | None = None, now_ms: int | None = None,
+                  year_waits: dict[str, str] | None = None) -> dict[str, dict]:
     """Per-stream Core truth (Drive only), read only: DRAINED, PENDING (next step) or BLOCKED.
 
     A stream whose next Drive step is held back by the effect ceiling is BLOCKED with
-    EG_NATIVE_EFFECT_CEILING_REACHED, not PENDING (P-4)."""
+    EG_NATIVE_EFFECT_CEILING_REACHED, not PENDING (P-4). So is one whose next bill is in `year_waits`
+    ({intent: reference}): this run found the folder of its year not ready and told the owner."""
     import time
 
     from .state import V4_STREAMS
@@ -1614,8 +1720,10 @@ def stream_report(state, cfg: NativeConfig | None = None, now_ms: int | None = N
     capped = cfg is not None and _at_ceiling(state, cfg, "DRIVE_UPLOAD", now_ms)
     report: dict[str, dict] = {}
     for stream in V4_STREAMS:
-        kind, reference, _invoice, _intent = drive_stream_step(state, stream)
-        if kind == "STEP" and capped:
+        kind, reference, _invoice, intent = drive_stream_step(state, stream)
+        if kind == "STEP" and intent["intent_id"] in (year_waits or {}):
+            kind, reference = "BLOCKED", year_waits[intent["intent_id"]]
+        elif kind == "STEP" and capped:
             kind, reference = "BLOCKED", "EG_NATIVE_EFFECT_CEILING_REACHED"
         detail = []
         for row in state.invoices_for_stream(stream):
@@ -1657,12 +1765,13 @@ def ceiling_report(state, cfg: NativeConfig, store, now_ms: int) -> dict:
     }
 
 
-def status(state, cfg: NativeConfig | None = None, now_ms: int | None = None) -> dict:
+def status(state, cfg: NativeConfig | None = None, now_ms: int | None = None,
+           year_waits: dict[str, str] | None = None) -> dict:
     """Core outcome from Drive truth only; notifications are reported beside it and never change it."""
     import time
 
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    report = stream_report(state, cfg, now_ms)
+    report = stream_report(state, cfg, now_ms, year_waits)
     order = ("BLOCKED", "PENDING", "DRAINED")
     overall = min((row["state"] for row in report.values()), key=order.index)
     notifications = None

@@ -14,7 +14,7 @@ notices with one flat Drive folder (#226:6168238127).
 ## 1. Who does what
 
 - The **Core** owns every decision: latest selection, admission, archive integrity, the dispatch seal, verification and
-  the receipt. It writes the PDF into the folder that Google Drive for desktop syncs.
+  the receipt. It writes the PDF into the folder of the bill's own year, which Google Drive for desktop syncs.
 - The **daily run** (`native_daily.py`) calls the Core's steps in one fixed order and carries the answers of two n8n
   workflows. It decides nothing.
 
@@ -32,8 +32,9 @@ the state (`<state>.notifications.sqlite`).
   - SUCCESS: once per invoice when its Drive upload is VERIFIED; the body carries the Drive link built
     from the Core receipt (`https://drive.google.com/file/d/<id>/view`).
   - FAILURE: once per incident: a Drive intent in HOLD or UNKNOWN (once per intent and state; a bill held
-    again after a `hold-release` is a new incident), or a failed acquisition (once until the stream acquires
-    successfully again; a later failure is a new incident).
+    again after a `hold-release` is a new incident), a failed acquisition (once until the stream acquires
+    successfully again; a later failure is a new incident), or a bill that waits for the folder of its year (once per
+    bill and cause).
     The body holds only the stream, a status word and the closed `EG_` support reference.
   - The email never carries the PDF.
 
@@ -62,8 +63,9 @@ effect outside the state.
 
 | Step | What the Core does |
 |---|---|
-| `next_step` | Recovers what a crash left behind, then plans one step: a Drive step first (the streams take turns, oldest bill first), then the oldest waiting notification, then a second look at an upload that was sealed but never recorded (section 4c). A bill that already had its attempt in this run is not offered again. Never seals. Outcomes: `DRIVE_PRECHECK`, `NOTIFY_DRAFT`, `DRIVE_RECONCILE_PENDING`, `HOLD`, `RETRY_LATER` (also when the synced folder is unavailable), `CEILING_REACHED`, `NOTIFY_CEILING_REACHED`, `IDLE`. |
-| `drive_seal` | Needs a complete listing of the Drive folder. Name free: seals, then writes the synced file once. Exactly one file with the name: `RECONCILE`, nothing changed. Several: HOLD. |
+| `next_step` | Recovers what a crash left behind, then plans one step: a Drive step first (the streams take turns, oldest bill first), then the oldest waiting notification, then a second look at an upload that was sealed but never recorded (section 4c). A bill that already had its attempt in this run is not offered again. Never seals. Outcomes: `DRIVE_PRECHECK`, `NOTIFY_DRAFT`, `DRIVE_RECONCILE_PENDING`, `HOLD`, `RETRY_LATER` (also when the synced parent folder is unavailable), `CEILING_REACHED`, `NOTIFY_CEILING_REACHED`, `IDLE`. |
+| `year_folder_wait` | Drive Verify says that the folder of the bill's year is not ready. Records one owner notice per waiting bill and cause. The bill stays PENDING: nothing is sealed, written or made. |
+| `drive_seal` | Needs a complete listing of the folder of the bill's year; a listing of any other folder is refused. Name free: seals, then writes the synced file once. Exactly one file with the name: `RECONCILE`, nothing changed. Several: HOLD. |
 | `drive_record` | Google's SHA-256, the exact metadata and the local mirror match: VERIFIED. A file that differs: REJECTED, HOLD. Not there yet or no SHA-256 yet: a retry. |
 | `drive_adopt` | After `RECONCILE`: takes the file that is there as this bill's upload only when it is exactly the same. Otherwise HOLD; nothing is overwritten. |
 | `seal_n8n`, `record` | One notification: sealed, sent once through n8n, and its outcome recorded. |
@@ -74,7 +76,8 @@ resolves it (late receipt).
 
 ## 4c. Production hardening (Web #226:6186622535)
 
-- **Synced folder unavailable (P-2).** Before any Drive seal, the synced folder must exist, be a directory and have no reparse point in its path.
+- **Synced folder unavailable (P-2).** Before any Drive seal, the synced folder of the bill's year must exist, be a directory and have no reparse point in its path.
+  - The Core never makes that folder. `next_step` looks at the synced parent folder only: the folder of the year is asked for in Google Drive first.
   - Otherwise `next_step` and `drive_seal` answer `RETRY_LATER` (exit 10) with `EG_NATIVE_SYNC_FOLDER_UNAVAILABLE` or `EG_NATIVE_SYNC_FOLDER_UNSAFE`. Nothing is sealed, no effect is counted and there is no HOLD.
 - **Staged publication (H-4).** The synced file is first written and flushed under a Core staging name (`.eg-stage-<32 hex>.part`) in the same folder.
   - They are then moved to the final name with `MoveFileExW` (no replace, write-through), so a crash never leaves a partial file under the final name.
@@ -125,7 +128,7 @@ The configured `state_path` never changes. The notification store (`<state>.noti
    - **Limit:** notification and backfill rows added after the switch are protected by their own stores, exactly as in version 4. Putting an older copy of a store back after the switch is not detected for those later rows.
 4. **Release the HOLD** with `hold-release`. Each release writes one audit row bound to the HOLD's exact version, so it is one-time, and triggers re-check the same rules for any direct SQL write.
    - `{"mode": "NO_DISPATCH"}` returns a HOLD to PENDING only if the intent was never dispatched, never received a receipt and never passed through DISPATCHED, UNKNOWN or VERIFIED. It stages exactly one owner notice (`hold released`, reference `EG_V5_HOLD_RELEASED`) to the configured recipient. The next daily run sends it like any other notice; the operator command never sends it. It is derived from the audit row, so a crash right after the release is healed once by the next run.
-   - `{"mode": "LATE_EVIDENCE", "listing_nonce": "..."}` with reason `LATE_EVIDENCE_VERIFIED` makes a dispatched HOLD VERIFIED only with the same proof as `drive_record`: Google's SHA-256, exact metadata and the exact local mirror. `drive-verify` prints the nonce of a fresh listing. There is no new effect, and the normal success notification follows.
+   - `{"mode": "LATE_EVIDENCE", "listing_nonce": "..."}` with reason `LATE_EVIDENCE_VERIFIED` makes a dispatched HOLD VERIFIED only with the same proof as `drive_record`: Google's SHA-256, exact metadata and the exact local mirror. `drive-verify --year <year of the bill>` prints the nonce of a fresh listing. There is no new effect, and the normal success notification follows.
 5. **Re-enable** the scheduled task. The next run is `IDLE` unless a released intent is now PENDING; such an intent is uploaded once.
 6. **Rollback:** `migrate-hold-recovery --rollback <v4_backup path>`, with the task disabled. It undoes the switch only. It refuses in two cases:
    - `EG_V5_ROLLBACK_AFTER_DISPATCH`: the v5 file holds a dispatch or provider receipt that the backup lacks, so restoring would forget an effect.
@@ -188,10 +191,12 @@ configuration. Failures use the closed `EG_TENANT_*` support references.
   different file at that name is never overwritten and HOLDs that invoice's Drive step
   (`EG_NATIVE_NAMED_ARCHIVE_CONFLICT`). A transient I/O failure is `RETRY_LATER`. It is a precondition of
   every Drive seal or adoption. The internal immutable `archive_root` identity stays `YYYY-MM-DD.pdf`.
-- Drive: `drive.folder_ids` may name the same existing folder for both streams (the owner's flat folder).
+- Drive: both bill types go into the folder of the bill's own year, below one parent folder. The year is the one in the
+  display name, never the day of arrival. The settings can keep the bills up to a year in the parent folder itself
+  ([the daily guide, section 3.4](native_daily_claude_free.md#34-the-folder-of-a-year-version-2-of-the-question)).
   No folder is created. Collisions are guarded by the precheck: a same-name file is adopted only when its
   bytes are identical; otherwise the invoice HOLDs and nothing is overwritten, renamed or duplicated.
-- Google Drive for desktop syncs `drive.sync_folders[stream]` with the destination folder. For a folder shared with the
+- Google Drive for desktop syncs `drive.synced_parent_folder` with the parent folder. For a folder shared with the
   account, add it to My Drive as a shortcut; Drive for desktop then mirrors it under
   `G:\.shortcut-targets-by-id\<folder id>\<folder name>`. The Core creates the file there once (exclusive create, never
   overwrite), and Google's own sync client uploads it.
@@ -213,7 +218,7 @@ UNC), free of reparse points and outside the Git checkout (and the main checkout
 `UAT_SYNTHETIC` (`synthetic_root`) or `UAT_PORTAL` (`portal_config_path`, the existing private dual-stream
 config used to build the reviewed direct-HTTP adapters). `UAT_PORTAL` alone accepts one optional key,
 `tenant_config_path` (section 4b), with the single-stream portal config only. There is no production mode. `gmail` is
-`{account, to: [one recipient], subject_prefix, attach_pdf}` with `attach_pdf: false`, and `drive.mode` is `LOCAL_SYNC`; any other value is refused. `effect_ceiling` caps sealed Drive
+`{account, to: [one recipient], subject_prefix, attach_pdf}` with `attach_pdf: false`, and `drive.mode` is `LOCAL_SYNC`; any other value is refused. The folder settings of `drive` are in [the daily guide, section 2](native_daily_claude_free.md#2-daily-configuration-block). `effect_ceiling` caps sealed Drive
 dispatches and sealed notifications (0 to 20) for the whole database. The real recipient and folder IDs
 belong only in the private config, never in this public repository.
 
@@ -223,5 +228,6 @@ belong only in the private config, never in this public repository.
   Drive for desktop: both streams, newer bills, hand-filed files, crashes, wrong files, notifications, ceilings,
   settings and command line.
 - `tests/test_native_daily.py`: the whole daily run, its listings, its emails and its reports.
+- `tests/test_native_year_folders.py`: the folder of the bill's own year, the wait for it, the pre-check and `drive-verify`.
 - `tests/test_latest_bill_admission.py`: which bill is the latest, and what is refused.
 - `tests/test_production_hardening.py`: sections 4c and 4d.
