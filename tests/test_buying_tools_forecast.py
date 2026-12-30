@@ -1112,7 +1112,7 @@ class PlacesCountedOnceTests(unittest.TestCase):
             out = self.one("speed", channels, level="item")
             for r in out["rows"]:
                 k = r["key"]
-                self.assertEqual(r["sellThrough"], {"sold": sold[k], "base": base[k], "pct": sold[k] / base[k]}, (channels, k))
+                self.assertEqual(r["sellThrough"], {"sold": sold[k], "notBack": 0, "base": base[k], "pct": sold[k] / base[k]}, (channels, k))
 
     def test_the_suggested_order_takes_off_each_place_once(self):
         for channels, places in (self.PICKS[0], self.PICKS[4]):   # picks that sold in the base season

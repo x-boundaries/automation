@@ -23,8 +23,9 @@
   "use strict";
   var SCHEMA = "xb.shopify_differences.v1", CHANNEL = "shopify", OLDEST_DAYS = 3, LINE = ["day", "item_code", "units", "net_sale", "cost"];
   var NO_CODE = "No code in Shopify", NO_NAME = "Not in the item list";
-  // The two fields a row of the per-item file gets: the place of its order in the list (from 1; 0 for AutoCount's own rows), and whether AutoCount has no cost for the item.
-  var ORDER_FIELD = "shopify_order", NO_COST_FIELD = "shopify_no_cost";
+  // The fields a row of the per-item file gets: the place of its order in the list (from 1; 0 for AutoCount's own rows), whether AutoCount has no cost for
+  // the item, and the units of the order that AutoCount still has as sold and Shopify does not: they came back, and AutoCount's stock does not have them.
+  var ORDER_FIELD = "shopify_order", NO_COST_FIELD = "shopify_no_cost", NOT_BACK_FIELD = "shopify_not_back";
   var WHY = { refund_twice: "Refund taken off twice", replacement_not_invoiced: "Exchanged item never invoiced", credit_note_at_list_price: "Credit note at the price before the discount",
     no_gst: "Sold without GST, but AutoCount took GST off", gift_card: "Gift card invoiced as a sale", money_on_no_item: "Money on no item in AutoCount", credit_note_on_another_day: "Credit note on another day",
     never_in_autocount: "Never reached AutoCount", not_in_autocount_yet: "Not in AutoCount yet", no_order_number: "Document without an order number", not_in_shopify: "Order number that Shopify does not know", not_explained: "No reason found" };
@@ -35,6 +36,7 @@
   function list(v, what) { if (!Array.isArray(v)) throw bad(what + " missing"); return v; }
   function sum(rows, k) { return rows.reduce(function (n, r) { return n + r[k]; }, 0); }
   function near(a, b) { return Math.abs(a - b) < 1e-6; }
+  function same(a, b) { return a.trim().toUpperCase() === b.trim().toUpperCase(); }
   function words(why) { return WHY[why] || String(why).replace(/_/g, " "); }
   function dayText(n) { var d = HM.dayIso(n); return +d.slice(8) + " " + HM.monthLabel(d.slice(0, 7)); }
   function s(c) { return "S$" + HM.formatCents(c); }
@@ -62,6 +64,7 @@
       if (!near(amount(had[0], what) + sum(items, "units"), amount(has[0], what)) || whole(had[1], what) + sum(items, "net") !== whole(has[1], what)) throw bad(what + " does not lead from AutoCount's sale to Shopify's");
       var sold = list(o.autocount_lines, what + " AutoCount lines").map(function (l) { return { day: start + whole(l[0], what + " day"), code: String(l[1]), units: amount(l[2], what + " units"), net: whole(l[3], what + " net sale") }; });
       if (!near(sum(sold, "units"), had[0]) || sum(sold, "net") !== had[1]) throw bad(what + " has other lines in AutoCount than its sale");
+      items.forEach(function (l) { var mine = sold.filter(function (x) { return x.day === l.day && same(x.code, l.code); }); l.had = { units: sum(mine, "units"), net: sum(mine, "net") }; });
       return { number: o.order, document: o.document, why: o.why.map(String), right: o.to_put_right === true, sold: perItem(sold), documents: whole(o.autocount_documents, what + " documents"), onNoItem: items.length < lines.length,
         lines: lines.filter(function (l) { return l.code !== null || l.net; }) };       // money on no item that cancels out has nothing to add
     });
@@ -135,15 +138,26 @@
       if (at[k] === undefined) { at[k] = items.length; items.push(days.item_fields.map(function (f) { return f === "code" ? name : known[f] || (f === "description" && index ? NO_NAME : ""); })); }
       return at[k];
     }
+    var G = F.indexOf("giveaway_units"), given = {};      // AutoCount's own free gifts, by day and item
+    days.rows.forEach(function (r) { if (G >= 0 && r[G] && r[F.indexOf("channel")] === channel) given[r[F.indexOf("day")] + "|" + r[F.indexOf("item")]] = r[G]; });
+    // What a line changes in the free gifts. In Shopify a piece at nothing is one; what AutoCount has at nothing is one only where its row says so.
+    function gifts(x, at1) {
+      var was = x.had.net ? 0 : Math.min(Math.max(x.had.units, 0), given[(x.day - start) + "|" + at1] || 0), now = x.had.net + x.net ? 0 : Math.max(x.had.units + x.units, 0);
+      return now - was;
+    }
     l.orders.forEach(function (o, n) {
+      var inFile = o.lines.filter(function (x) { return x.code !== null && x.day >= start && x.day <= end; }), last = {};
+      inFile.forEach(function (x) { if (x.units < 0) last[x.code.trim().toUpperCase()] = x; });
       o.lines.forEach(function (x) {
         if (x.day < start || x.day > end) return;       // the per-item file does not have that day
         if (x.code === null) { var ym = HM.dayIso(x.day).slice(0, 7); loose[ym] = (loose[ym] || 0) + x.net; return; }
-        var v = { day: x.day - start, channel: channel, item: item(x.code), units: x.units, gross: x.net, net_sale: x.net, cost: x.cost || 0, customer_group: null };
-        added.push(F.map(function (f) { return f in v ? v[f] : 0; }).concat([n + 1, x.cost === null ? 1 : 0]));
+        var it = item(x.code), v = { day: x.day - start, channel: channel, item: it, units: x.units, gross: x.net, net_sale: x.net, cost: x.cost || 0, giveaway_units: gifts(x, it), customer_group: null };
+        // The whole order counts: a credit note on another day takes the units off here and there, and nothing is missing in the stock.
+        var gone = last[x.code.trim().toUpperCase()] !== x ? 0 : Math.max(0, -sum(inFile.filter(function (y) { return same(y.code, x.code); }), "units"));
+        added.push(F.map(function (f) { return f in v ? v[f] : 0; }).concat([n + 1, x.cost === null ? 1 : 0, gone]));
       });
     });
-    return Object.assign({}, days, { items: items, row_fields: F.concat([ORDER_FIELD, NO_COST_FIELD]), rows: days.rows.map(function (r) { return r.concat([0, 0]); }).concat(added),
+    return Object.assign({}, days, { items: items, row_fields: F.concat([ORDER_FIELD, NO_COST_FIELD, NOT_BACK_FIELD]), rows: days.rows.map(function (r) { return r.concat([0, 0, 0]); }).concat(added),
       unallocated: days.unallocated.concat(Object.keys(loose).sort().map(function (ym) {
         var v = { month: ym, channel: channel, discounts: loose[ym], customer_group: null };
         return days.unallocated_fields.map(function (f) { return f in v ? v[f] : 0; });
@@ -238,5 +252,5 @@
       help: "What the Hub adds to AutoCount's sales to show Shopify's own, without GST, up to " + dayText(l.last) + ". An order leaves this list by itself once it is right in AutoCount. Its items are in Order lookup." };
   }
 
-  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, unseen: unseen, cardNote: cardNote, month: month, words: words, OLDEST_DAYS: OLDEST_DAYS, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD };
+  return { read: read, issue: issue, apply: apply, stores: stores, says: says, storesNote: storesNote, unseen: unseen, cardNote: cardNote, month: month, words: words, OLDEST_DAYS: OLDEST_DAYS, CHANNEL: CHANNEL, NO_CODE: NO_CODE, ORDER_FIELD: ORDER_FIELD, NO_COST_FIELD: NO_COST_FIELD, NOT_BACK_FIELD: NOT_BACK_FIELD };
 });

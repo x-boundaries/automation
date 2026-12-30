@@ -366,16 +366,17 @@
   function reading(f) {
     return !f.siteOrders && !f.newOrders && !f.monthOrders ? [] : [age(f)].concat(f.warning ? [f.warning + (/[.!?]$/.test(f.warning) ? "" : ".")] : []);
   }
-  // The figures that are AutoCount's, and why.
-  function autocounts(f) {
-    var out = [];
-    if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use AutoCount's vouchers and fees until it is there.");
-    if (f.market && f.why === "failed") out.push("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use AutoCount's vouchers and fees until it is.");
-    if (f.market && f.why === "absent") out.push("Shopee and Lazada use AutoCount's vouchers and fees: SiteGiant's figures per item are not in the weekly file yet.");
-    if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use AutoCount's vouchers and fees until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
-    if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's fees.");
-    if (f.monthOrders) out.push(many(f.monthOrders, "order uses", "orders use") + " AutoCount's vouchers and fees: SiteGiant's figures do not have " + f.monthsGone.join(", ") + ".");
-    if (f.oldOrders) out.push(many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + " AutoCount's vouchers and fees: SiteGiant's figures start there.");
+  // The figures that are AutoCount's, and why. of = what a page takes from them: MONEY, or the units of the Buying pages (hub_figures.js, units).
+  var MONEY = { all: "vouchers and fees", fresh: "fees" }, UNITS = { all: "units", fresh: "units" };
+  function autocounts(f, of) {
+    var out = [], w = of || MONEY, uses = " AutoCount's " + w.all;
+    if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use" + uses + " until it is there.");
+    if (f.market && f.why === "failed") out.push("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use" + uses + " until it is.");
+    if (f.market && f.why === "absent") out.push("Shopee and Lazada use" + uses + ": SiteGiant's figures per item are not in the weekly file yet.");
+    if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use" + uses + " until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
+    if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's " + w.fresh + ".");
+    if (f.monthOrders) out.push(many(f.monthOrders, "order uses", "orders use") + uses + ": SiteGiant's figures do not have " + f.monthsGone.join(", ") + ".");
+    if (f.oldOrders) out.push(many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + uses + ": SiteGiant's figures start there.");
     return out;
   }
   function withoutCost(f) {
@@ -798,6 +799,6 @@
     return names.length ? { names: names, all: !Object.keys(no).length } : null;
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, brandNames: brandNames, notes: notes, facts: facts, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, brandNames: brandNames, notes: notes, facts: facts, reading: reading, autocounts: autocounts, UNITS: UNITS, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
     join: join, noDocs: noDocs, panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });
