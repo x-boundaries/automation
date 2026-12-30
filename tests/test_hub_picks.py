@@ -31,7 +31,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
   const day = (d) => Math.round(Date.parse(d) / 864e5);
-  out.speed = BV.speedPeriods({ btModel: { dataFrom: day('2026-08-01'), dataTo: day('2026-11-30'), channels: [], rows: [] }, btIndex: { byCode: {} }, ac1: null, stockState: { day0: day('2026-08-01'), closeDay: day('2026-11-30') } })[0];
+  out.speed = BV.speedPeriods({ btModel: { dataFrom: day('2026-08-01'), dataTo: day('2026-11-30'), channels: [], rows: [], leaveOut: [], leftOut: [] }, btIndex: { byCode: {} }, ac1: null, stockState: { day0: day('2026-08-01'), closeDay: day('2026-11-30') } })[0];
   process.stdout.write(JSON.stringify(out));
 });
 """

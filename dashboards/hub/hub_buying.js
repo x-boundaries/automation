@@ -1,7 +1,7 @@
 /* XB Performance Hub: two Buying views, Sizes and colours and Clear speed, and their periods (#292 rows 85 and 87).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js, top_sellers.js, buying_tools.js
- * and xb_columns.js. tests/test_hub_buying.py runs it with Node on made-up data. Pure: no DOM, no network, no clock.
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js, top_sellers.js, buying_tools.js,
+ * hub_shopify.js, hub_figures.js and xb_columns.js. tests/test_hub_buying.py runs it with Node on made-up data. Pure: no DOM, no network, no clock.
  * Every figure comes from buying_tools.js; this file picks the days, puts the figures in words and draws them.
  *
  *   var BV = XBHubBuying.make(ui);
@@ -11,20 +11,30 @@
  *   s  = what is picked { period, size, colour, hist, brand, gender, category, style, styleName, channels (null = all),
  *        channelLabel, level, sort (one of SORTS), col and dir (the column pressed, "" for none), showAll {}, show ("soldOut": Clear speed has the products of Home's sold-out alert only) }
  *
- * Sizes and colours reads days of the new AutoCount book or one whole season of the old one, never both. Clear speed
- * needs sales and stock, so it reads the new book only: the days that both files hold. Own dates may start before
+ * models(figures, days) makes d.btModel, the demand of every Buying figure, from the Hub's corrected sales (INT-AUT292-063), and
+ * the model of AutoCount's own units, which only BT.applyAdjustRule may read.
+ *
+ * Sizes and colours reads days since the go-live of the new AutoCount or one whole season of the old one, never both. Clear speed
+ * needs sales and stock, so it reads the days since go-live only: the days that both files hold. Own dates may start before
  * them; the view then says from which day the figures run.
  */
 (function (root, factory) {
   "use strict";
   var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_metrics.js") : root.XBHubMetrics,
     node ? require("../sales_margin_desk/top_sellers.js") : root.XBTopSellers, node ? require("../sales_margin_desk/buying_tools.js") : root.XBBuyingTools,
-    node ? require("../shared/xb_columns.js") : root.XBColumns);
+    node ? require("../shared/xb_columns.js") : root.XBColumns, node ? require("./hub_shopify.js") : root.XBHubShopify, node ? require("./hub_figures.js") : root.XBHubFigures);
   if (node) module.exports = api;
   else root.XBHubBuying = api;
-})(typeof self !== "undefined" ? self : this, function (HM, TS, BT, XC) {
+})(typeof self !== "undefined" ? self : this, function (HM, TS, BT, XC, HS, HF) {
   "use strict";
   var LEVELS = [["product", "Whole product"], ["style", "Style"], ["colour", "Colour"], ["size", "Size"], ["item", "Item"]], MAX_ROWS = 100;
+  // Made-up items that stand for sales without a known item: nobody can buy them.
+  var NO_ITEM = [[TS.NOT_YET, "Shopee or Lazada order that is not in AutoCount yet", "Shopee and Lazada orders that are not in AutoCount yet"], [HS.NO_CODE, "Shopify unit without an item code", "Shopify units without an item code"]];
+  /* models(figures, days) -> { demand, stock }. figures = XBHubFigures.of(), days = AutoCount's own item file on the same finished days.
+   * demand: what buyers paid for and kept, for every Buying figure. stock: AutoCount's own units, for BT.applyAdjustRule, which weighs
+   * AutoCount's own stock corrections against AutoCount's own sales. */
+  function models(figures, days) { return { demand: BT.parseItemDays(figures.sg.days, Object.assign({ leaveOut: NO_ITEM }, HF.units(figures))), stock: BT.parseItemDays(days) }; }
+
   // The orders of Clear speed: [key, button, what the line under the title says].
   var SORTS = [["speed", "Fastest first", "Fastest first."], ["slowest", "Slowest first", "Slowest first: what is in stock now, then what is gone."], ["units", "Most units first", "Most units first."],
     ["missed", "Missed sales only", "Only what sold out fast and is still out, the most units first."]];
@@ -85,7 +95,7 @@
   function sizePeriods(d) {
     var m = d.btModel, lo = TS.dayIso(m.dataFrom), hi = TS.dayIso(m.dataTo), old = seasonsOf(d).filter(function (s) { return s.source === "AC1"; });
     var group = old.length ? "Old AutoCount, whole seasons (" + monthsWords(old[old.length - 1].months[0].month, old[0].months[old[0].months.length - 1].month) + ")" : "";
-    return dayPeriods(d, lo, hi, "New AutoCount, any day since " + dayWords(lo)).concat(old.map(function (s) {
+    return dayPeriods(d, lo, hi, "Any day since " + dayWords(lo)).concat(old.map(function (s) {
       var gap = s.months.filter(function (x) { return x.gap; }).map(function (x) { return HM.monthLabel(x.month); });
       return { value: "s|" + s.season, label: s.season, note: monthsWords(s.months[0].month, s.months[s.months.length - 1].month) + (gap.length ? ", " + gap.join(" and ") + " missing" : ""), group: group, season: s.season, gap: gap };
     }));
@@ -143,10 +153,10 @@
   function orderWords(r) {
     var n = function (v) { return Math.round(v).toLocaleString("en-SG"); }, need = r.totals.need;
     var lead = r.mix ? r.mix.lead : (need !== null ? "Order " + n(need) : "Target demand " + n(r.demand)) + " units for " + r.target;
-    var notes = [r.baseNote, r.mix && r.mix.note].filter(Boolean), st = orderStyles(r.styles);
+    var notes = [r.baseNote, r.standIn, r.mix && r.mix.note].filter(Boolean), st = orderStyles(r.styles);
     var left = !st.more ? null : st.units === null ? "This file holds the " + st.shown.length + " largest of " + n(r.styles.length) + " styles."
       : "This file holds the " + st.shown.length + " styles with the most to order. The other " + n(st.more) + (st.more === 1 ? " style comes to " : " styles come to ") + n(st.units) + " units to order.";
-    var styleLines = [r.baseNote, left].filter(Boolean);
+    var styleLines = [r.baseNote, r.standIn, left].filter(Boolean);
     return { lead: lead, notes: notes, sizesFile: notes.length ? { title: lead, lines: notes } : null,
       stylesFile: styleLines.length ? { title: "Order for " + r.target + ", by style", lines: styleLines } : null };
   }
@@ -203,6 +213,9 @@
 
   function make(ui) {
     var esc = ui.esc, cls = ui.cls, pct = ui.pct, tbar = ui.tbar, segHtml = ui.segHtml, moreBtn = ui.moreBtn, moreCls = ui.moreCls, allBtn = ui.allBtn, howBox = ui.howBox, notesList = ui.notesList;
+    // What stands in for a missing file, in plain sight; the notes on the page then do not say it again.
+    function standInHtml(d) { return d.btModel.standIn ? '<p class="facts" data-standin>' + esc(d.btModel.standIn) + "</p>" : ""; }
+    function notesBut(notes, said) { return notesList(notes.filter(function (x) { return said.indexOf(x) < 0; })); }
     function filterOf(s) { var f = {}; ["brand", "gender", "category", "style"].forEach(function (k) { if (s[k]) f[k] = s[k]; }); return f; }
     function sizeFilter(s, skip) {
       var f = filterOf(s);
@@ -213,9 +226,9 @@
     /* sizeRows(d, s, by, filter, p) -> { rows, total }: units by size, colour, style or item for the picked period. */
     function sizeRows(d, s, by, filter, p) {
       var sold = function (x) { return x.units !== 0; };
-      if (!p.season) { var r = BT.salesByAttribute(d.btModel, d.btIndex, { by: by, channels: s.channels, from: p.a, to: p.b, filter: filter }); return { rows: r.rows.filter(sold), total: r.totals.units }; }
+      if (!p.season) { var r = BT.salesByAttribute(d.btModel, d.btIndex, { by: by, channels: s.channels, from: p.a, to: p.b, filter: filter }); return { rows: r.rows.filter(sold), total: r.totals.units, notes: r.notes }; }
       var h = BT.seasonHistory(null, d.ac1, d.btIndex, { by: by, filter: filter }).seasons.filter(function (x) { return x.season === p.season && x.source === "AC1"; })[0];
-      return { rows: h ? h.rows.filter(sold) : [], total: h ? h.total : 0 };
+      return { rows: h ? h.rows.filter(sold) : [], total: h ? h.total : 0, notes: [] };
     }
     function topOf(rows, n) { var keep = rows.slice().sort(byUnits).slice(0, n).map(function (r) { return r.key; }); return rows.filter(function (r) { return keep.indexOf(r.key) >= 0; }); }
     /* sizesHtml(d, s) -> the Sizes and colours view. */
@@ -230,7 +243,7 @@
         : topS && topC ? what + ": size " + topS.key + " and " + attrWord("colour", topC.key).toLowerCase() + " sold most."
         : what + ": " + nf(all.total) + " units sold.";
       if (!all.rows.length) head = what + ": nothing sold in this period.";
-      var line = nf(all.total) + " units sold, " + p.note + ", " + chanLine + ".";
+      var line = nf(all.total) + (p.season ? " units sold, " : " units without free gifts, ") + p.note + ", " + chanLine + ".";
       var sAll = S.rows.filter(function (r) { return attrReal(r.key); }), cAll = C.rows.filter(function (r) { return attrReal(r.key); });
       var sR = topOf(sAll, s0.showAll.szS ? sAll.length : 10), cR = cAll.slice().sort(byUnits).slice(0, s0.showAll.szC ? cAll.length : 10);
       var mS = Math.max.apply(null, sR.map(function (r) { return r.units; }).concat([1])), mC = Math.max.apply(null, cR.map(function (r) { return r.units; }).concat([1]));
@@ -246,11 +259,11 @@
         var n = rows.length - shown.length, none = all1.filter(function (r) { return !attrReal(r.key); });
         return (none.length ? '<p class="small muted">Not in the bars: ' + none.map(function (r) { return esc(attrWord(id === "szS" ? "size" : "colour", r.key).toLowerCase()) + " " + nf(r.units); }).join(", ") + ".</p>" : "") + (n > 0 || s0.showAll[id] ? '<p class="small">' + (n > 0 ? n + " more " + (n === 1 ? what1.slice(0, -1) : what1) + ", " + nf(sumUnits(rows) - sumUnits(shown)) + " units. " : "") + allBtn(id, rows.length, what1) + "</p>" : "");
       }
-      return '<div class="calm-head"><h2 class="calm-headline sum-lead">' + esc(head) + '</h2><p class="calm-line">' + esc(line) + "</p></div>" +
+      return '<div class="calm-head"><h2 class="calm-headline sum-lead">' + esc(head) + '</h2><p class="calm-line">' + esc(line) + "</p></div>" + (p.season ? "" : standInHtml(d)) +
         (S.rows.length || C.rows.length ? '<div class="sz-two"><div' + (s0.size ? ' class="picked"' : "") + "><h3>Sizes" + (s0.colour ? " in " + esc(attrWord("colour", s0.colour).toLowerCase()) : "") + '</h3><p class="small muted">Smallest to largest. Press a size to see its colours.</p><div class="sz-run">' + run + "</div>" + rest(S.rows, sAll, sR, "szS", "sizes") + "</div>" +
           "<div" + (s0.colour ? ' class="picked"' : "") + "><h3>Colours" + (s0.size ? " in size " + esc(s0.size) : "") + '</h3><p class="small muted">Most sold first. Press a colour to see its sizes.</p><div class="cls">' + cols + "</div>" + rest(C.rows, cAll, cR, "szC", "colours") + "</div></div>" : '<p class="empty">Pick another period, or clear a filter.</p>') +
-        howBox("Units = pieces sold on sales documents, less returns; free gifts are not counted. " + (p.season ? "This season comes from the old AutoCount (AC1), as sold, for the shops only." : "These days come from the new AutoCount (AC2) sales lines.") + " The two books are never added together. Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
-        gridHtml(all, s0) + (s0.style ? "" : stylesHtml(all, s0)) + seasonsHtml(d, s0) + splitHtml(d, s0);
+        howBox((p.season ? "Units = pieces as sold in the old AutoCount (AC1), for the shops only." : "Units without free gifts = pieces sold, less what came back, without the free ones. Top sellers counts the free ones too, so its units can be higher. " + all.notes.slice(1).filter(function (x) { return x !== d.btModel.standIn; }).join(" ")) + " Sales before and after the go-live of the new AutoCount are never added together. Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
+        gridHtml(all, s0) + (s0.style ? "" : stylesHtml(all, s0, p)) + seasonsHtml(d, s0) + splitHtml(d, s0);
     }
     // Size by colour from the item rows of the same rule; its total must be the total above, or no table shows.
     function gridHtml(all, s0) {
@@ -276,7 +289,7 @@
       return '<div class="split">' + tbar("Sizes and colours together", cols.length > 10 ? allBtn("szGrid", cols.length, "colours") : "") + '<div class="scroll"><table id="szGrid" class="pin1" data-tkey="szGrid"><thead><tr><th data-nosort>Colour</th>' + top10.map(function (s) { return '<th class="n" data-nosort>' + esc(attrWord("size", s)) + "</th>"; }).join("") + (restS ? '<th class="n" data-nosort>' + restS + (restS === 1 ? " other size</th>" : " other sizes</th>") : "") + '<th class="n" data-nosort>Total</th></tr></thead><tbody>' + body +
         line("Total", function (s) { return su[s]; }, all.total, "total") + "</tbody></table></div></div>";
     }
-    function stylesHtml(all, s0) {
+    function stylesHtml(all, s0, p) {
       var by = {};
       all.rows.forEach(function (r) {
         var l = r.label, k = l.style ? (l.brand + "|" + l.style).toUpperCase() : "";
@@ -287,7 +300,7 @@
       var list = Object.keys(by).map(function (k) { return by[k]; }).filter(function (s) { return s.units > 0; }).sort(byUnits), rows = list.slice(0, s0.showAll.szStyles ? 100 : 10);
       if (!rows.length) return "";
       function best(o, kind, u) { var k = Object.keys(o).filter(attrReal).sort(function (a, b) { return o[b] - o[a]; })[0]; return k ? esc(attrWord(kind, k)) + ' <span class="muted small">' + pc1(o[k], u) + "</span>" : '<span class="muted">' + (kind === "size" ? "No size" : "No colour") + "</span>"; }
-      return '<div class="split">' + tbar("Styles that sold", list.length > 10 ? allBtn("szStyles", Math.min(100, list.length), "styles") : "") + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">Units</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
+      return '<div class="split">' + tbar("Styles that sold", list.length > 10 ? allBtn("szStyles", Math.min(100, list.length), "styles") : "") + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">' + (p.season ? "Units, old AutoCount" : "Units without free gifts") + '</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
         return '<tr><td data-raw><button type="button" class="nmb" data-pickstyle="' + esc(s.l.style) + '" data-brand="' + esc(s.l.brand) + '">' + esc(s.l.styleName ? nice(s.l.styleName) : s.l.style) + '</button><span class="under" data-xsub="Style code">' + esc((s0.brand ? "" : nice(s.l.brand) + " \u00b7 ") + s.l.style) + '</span></td><td class="n">' + nf(s.units) + '</td><td class="n">' + pc1(s.units, all.total) + "</td><td>" + best(s.s, "size", s.units) + "</td><td>" + best(s.c, "colour", s.units) + "</td></tr>";
       }).join("") + "</tbody></table></div></div>";
     }
@@ -309,8 +322,8 @@
       function book(src, words) { var l = ss.filter(function (s) { return s.source === src; }); return l.length ? '<tr class="book"><td colspan="' + n + '">' + words + "</td></tr>" + l.map(line).join("") : ""; }
       var old = ss.filter(function (s) { return s.source === "AC1"; }), first = old.length ? old[old.length - 1].months[0].month : "";
       return '<div class="split">' + tbar("Season by season", segHtml("data-hist", [["size", "Sizes"], ["colour", "Colours"]], by, "Columns")) + '<div class="scroll"><table id="szSeasons" class="pin1"><thead><tr><th data-nosort>Season</th>' + keys.map(function (k) { return '<th class="n" data-nosort>' + esc(attrWord(by, k)) + "</th>"; }).join("") + (more > 0 ? '<th class="n" data-nosort>' + more + " others</th>" : "") + '<th class="n" data-nosort>Total</th></tr></thead><tbody>' +
-        book("AC2", "New AutoCount <span>since " + dayWords(TS.dayIso(d.btModel.dataFrom)) + ", " + esc(s0.channelLabel) + "</span>") + book("AC1", "Old AutoCount <span>before that, the shops only. The history starts in " + esc(first ? HM.monthLabel(first) : "") + ".</span>") + "</tbody></table></div>" +
-        howBox("The two AutoCount books are shown apart and never added together. A month that is missing has no figure; it is not 0.") + notesList(h.notes.slice(2)) + "</div>";
+        book("AC2", "Since go-live <span>from " + dayWords(TS.dayIso(d.btModel.dataFrom)) + ", " + esc(s0.channelLabel) + "</span>") + book("AC1", "Old AutoCount <span>before that, the shops only. The history starts in " + esc(first ? HM.monthLabel(first) : "") + ".</span>") + "</tbody></table></div>" +
+        howBox("Sales before and after go-live are shown apart and never added together. Free gifts are left out only since go-live. A month that is missing has no figure; it is not 0.") + notesBut(h.notes.slice(2), [d.btModel.whose, d.btModel.standIn]) + "</div>";
     }
     function splitHtml(d, s0) {
       var sp = BT.sizeSplit(d.btModel, d.ac1, d.btIndex, d.stockState, { by: "size", channels: s0.channels, filter: filterOf(s0) });
@@ -328,10 +341,13 @@
       var r = BT.salesClearSpeed(d.btModel, d.btIndex, d.stockState, d.purchasing, { level: s.level, sort: s.sort, channels: s.channels, filter: filterOf(s), from: days.from, to: days.to, keep: s.show === "soldOut" ? HM.soldOut : null });
       return Object.assign(r, { rows: byColumn(r.rows, s.col, s.dir) });
     }
+    // Under a sell-through: goods that came back and that AutoCount's stock does not have.
+    function notBackHtml(n) { return n > 0 ? '<span class="under w" data-xsub="Came back, not in AutoCount&#39;s stock">' + units(n) + " came back, not in AutoCount&#39;s stock</span>" : ""; }
     /* speedHtml(d, s) -> the Clear speed view. */
     function speedHtml(d, s) {
       var days = speedPicked(d, s), head = ui.head("Clear speed" + (days.held ? ", " + daysWords(days.from, days.to) : ""), (s.show === "soldOut" ? "Only products that sold " + HM.DEFAULTS.soldOutMin + " or more, ran out fast and are still out, with a sound stock record. " : "What sells fastest while it is in stock. ") + (s.col ? "" : SORTS.filter(function (o) { return o[0] === s.sort; })[0][2]));
       if (days.note) head += '<p class="facts" data-dates>' + esc(days.note) + "</p>";
+      head += standInHtml(d);
       if (!days.held) return head + '<p class="empty">Pick dates with sales and stock data.</p>';
       var r = speedResult(d, s), shown = r.rows.slice(0, MAX_ROWS), lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
       var th = function (key, text, c) {
@@ -342,17 +358,17 @@
         var look = (x.lostDemand ? '<span class="pill warn">Missed sales</span> ' : "") + (x.soldOutOn && x.qtyNow <= 0 ? '<span class="small">Sold out ' + esc(dayWords(x.soldOutOn)) + "</span>" : x.qtyNow < 0 ? '<span class="small">Below zero in AutoCount</span>' : "");
         return '<tr><td class="n muted">' + (x.rank || "") + '</td><td data-raw>' + ((s.level === "style" || s.level === "product") && x.label && x.label.styleName ? '<span class="nm">' + esc(nice(x.label.styleName)) + '</span><span class="under" data-xsub="' + (s.level === "product" ? "Brand and sizes" : "Brand and code") + '">' + esc([s.brand ? "" : nice(x.label.brand), s.level === "product" ? nf(x.items) + (x.items === 1 ? " size or colour" : " sizes and colours") : x.label.style].filter(Boolean).join(" \u00b7 ")) + "</span>" : '<span class="nm">' + esc(ui.rowName(x)) + "</span>") + "</td>" +
           '<td class="n' + cls(x.units) + '">' + units(x.units) + '</td><td class="n"><strong>' + (x.speed == null ? "n/a" : x.speed.toFixed(1)) + '</strong></td><td class="n' + cls(x.qtyNow) + '">' + units(x.qtyNow) + '</td><td class="n">' + (x.onOrder == null ? "n/a" : units(x.onOrder)) + "</td><td>" + look + "</td>" +
-          '<td class="n x">' + units(x.inStockDays) + '</td><td class="n x">' + units(x.outDays) + '</td><td class="x">' + esc(x.soldOutOn || "") + '</td><td class="x small">' + (x.lostDemand ? esc(x.signal) : "") + '</td><td class="n x">' + (x.sellThrough.pct == null ? "n/a" : pct(x.sellThrough.pct, 0)) + '</td><td class="x small">' + esc(ui.flagWords(x.flags).join(", ")) + "</td></tr>";
+          '<td class="n x">' + units(x.inStockDays) + '</td><td class="n x">' + units(x.outDays) + '</td><td class="x">' + esc(x.soldOutOn || "") + '</td><td class="x small">' + (x.lostDemand ? esc(x.signal) : "") + '</td><td class="n x">' + (x.sellThrough.pct == null ? "n/a" : pct(x.sellThrough.pct, 0)) + notBackHtml(x.sellThrough.notBack) + '</td><td class="x small">' + esc(ui.flagWords(x.flags).join(", ")) + "</td></tr>";
       }).join("");
-      var how = "Speed = units sold " + r.period.from + " to " + r.period.to + " (" + r.period.days + " days, " + s.channelLabel + ") / days in stock in the same days, in the pools " + r.pools.join(", ") +
+      var how = "Speed = units without free gifts, sold " + r.period.from + " to " + r.period.to + " (" + r.period.days + " days, " + s.channelLabel + ") / days in stock in the same days, in the pools " + r.pools.join(", ") +
         ". " + r.counts.ranked + " of " + r.counts.rows + " rows ranked, " + r.counts.lostDemand + " with lost demand, " + r.counts.fewDays + " with too few days in stock. Totals: " + units(t.units) + " units, stock now " + units(t.qtyNow) + (r.places.length ? " at " + r.places.join(", ") + " (each place counted once)" : "") + (t.onOrder == null ? "" : ", on order " + units(t.onOrder)) + ".";
       return head +
         '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", SORTS, s.col ? "" : s.sort, "Order") + "</div>" + tbar("", moreBtn("bSpeed")) +
-        (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n" data-nosort>#</th>' + th("name", esc(lv), "") + th("units", "Units sold", "n") + th("speed", "Sold per day", "n") + th("qtyNow", "Stock now", "n") + th("onOrder", "On order", "n") + '<th data-nosort>Look at</th>' + th("inStockDays", "Days in stock", "n x") + th("outDays", "Days without stock", "n x") + th("soldOutOn", "Sold out on", "x") + th("lostUnits", "Sales missed", "x") + th("sellThrough", "Sell-through", "n x") + '<th class="x" data-nosort>Checks</th></tr></thead><tbody>' +
-          body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + '</td><td class="x"></td></tr></tbody></table></div>' +
+        (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n" data-nosort>#</th>' + th("name", esc(lv), "") + th("units", "Units without free gifts", "n") + th("speed", "Sold per day", "n") + th("qtyNow", "Stock now", "n") + th("onOrder", "On order", "n") + '<th data-nosort>Look at</th>' + th("inStockDays", "Days in stock", "n x") + th("outDays", "Days without stock", "n x") + th("soldOutOn", "Sold out on", "x") + th("lostUnits", "Sales missed", "x") + th("sellThrough", "Sell-through", "n x") + '<th class="x" data-nosort>Checks</th></tr></thead><tbody>' +
+          body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + notBackHtml(t.notBack) + '</td><td class="x"></td></tr></tbody></table></div>' +
           (r.rows.length > MAX_ROWS ? '<p class="note">The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them. Use the filters to see the rest.</p>" : "")
           : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : s.sort === "missed" ? '<p class="empty">Nothing sold out fast and is still out.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
-        howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesList(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]));
+        howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesBut(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]), [d.btModel.standIn]);
     }
     /* askView(d, s, view, order, level) -> what Ask Claude reads of one Buying view ("seasons", "speed", "stock" or
      * "forecast"): the page's own figures for the picks, cut to what one reading holds. order = { target, growthPct }. */
@@ -367,6 +383,6 @@
     }
     return { sizeRows: sizeRows, sizeFilter: sizeFilter, askView: askView, filterOf: filterOf, sizesHtml: sizesHtml, speedResult: speedResult, speedHtml: speedHtml };
   }
-  return { LEVELS: LEVELS, SORTS: SORTS, make: make, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, orderWords: orderWords, rowCls: rowCls, askOrder: askOrder,
+  return { LEVELS: LEVELS, SORTS: SORTS, make: make, models: models, sizePeriods: sizePeriods, speedPeriods: speedPeriods, speedDays: speedDays, speedDates: speedDates, period: period, isLong: isLong, firstBars: firstBars, orderStyles: orderStyles, orderWords: orderWords, rowCls: rowCls, askOrder: askOrder,
     attrWord: attrWord, attrReal: attrReal, genderWord: genderWord, nice: nice, dayWords: dayWords };
 });
