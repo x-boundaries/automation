@@ -1,6 +1,6 @@
 """The website checks' shared code, queries, export and runbook (#325 row 49).
 
-How the workflow behaves as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
+How the two workflows behave as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
 """
 
 import json
@@ -35,12 +35,14 @@ def shared(call):
     return result["output"][0]["json"]["out"]
 
 
-class ExportTests(unittest.TestCase):
+class ExportRules:
+    """What holds for both exports. Each class below says what is its own: PATH, WORDS, NAMED, MINUTE, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
+
     @classmethod
     def setUpClass(cls):
-        cls.workflow = load(same_day.WORKFLOW)
+        cls.workflow = load(cls.PATH)
         cls.nodes = {node["name"]: node for node in cls.workflow["nodes"]}
-        cls.text = same_day.WORKFLOW.read_text(encoding="utf-8")
+        cls.text = cls.PATH.read_text(encoding="utf-8")
 
     def of_type(self, kind):
         return [node for node in self.workflow["nodes"] if node["type"] == "n8n-nodes-base." + kind]
@@ -54,16 +56,10 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(len(queries), 2)
         words = set(re.findall(r"[A-Za-z]+", " ".join(queries)))
         # Every word of both queries, so that a new field fails here until somebody has looked at it.
-        self.assertEqual(words, {
-            "query", "CancelledOrders", "NoStockItems", "String", "ID", "search", "recent", "after", "first", "sortKey", "id",
-            "orders", "order", "pageInfo", "hasNextPage", "endCursor", "nodes", "name", "cancelledAt", "cancelReason", "updatedAt",
-            "createdAt", "lineItems", "title", "variantTitle", "sku", "quantity", "variant", "sellableOnlineQuantity",
-            "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location", "fulfillsOnlineOrders",
-            "quantities", "names", "available"})
-        # `name` is only ever the order's number, a shop, or a kind of quantity.
+        self.assertEqual(words, self.WORDS)
+        # `name` is only ever the order's number, a shop, a kind of quantity or the heading of a column.
         flat = " ".join(queries)
-        self.assertEqual(sorted(re.findall(r"(\w+(?:\([^)]*\))?) \{ (?:id )?name\b", flat)),
-                         ["location", "nodes", 'quantities(names: ["available"])'])
+        self.assertEqual(sorted(re.findall(r"(\w+(?:\([^)]*\))?) \{ (?:id )?name\b", flat)), self.NAMED)
         for word in ("customer", "email", "phone", "address", "note", "billing", "shipping", "displayname", "firstname", "lastname"):
             self.assertNotIn(word, flat.lower())
 
@@ -85,19 +81,18 @@ class ExportTests(unittest.TestCase):
                           settings["saveExecutionProgress"], settings["timezone"]), ("none", "none", False, False, "Asia/Singapore"))
         values = {a["name"]: a["value"] for a in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
         self.assertEqual(values, {"DRY_RUN": True, "API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
-                                  "LOOK_BACK_DAYS": 3, "STARTED_AT": "={{ Date.now() }}"})
+                                  "LOOK_BACK_DAYS": 3, "STARTED_AT": "={{ Date.now() }}", **self.SETTINGS})
         self.assertEqual(self.nodes["Every Hour"]["parameters"]["rule"]["interval"],
-                         [{"field": "hours", "hoursInterval": 1, "triggerAtMinute": 20}])
+                         [{"field": "hours", "hoursInterval": 1, "triggerAtMinute": self.MINUTE}])
         setup = self.nodes["Setup"]["parameters"]["content"]
         for placeholder in set(re.findall(r"REPLACE_WITH_[A-Z_]+", self.text)):
             self.assertIn(placeholder, setup)
 
     def test_emails_leave_only_through_our_own_alert_sender(self):
         kinds = {node["type"].split(".")[-1] for node in self.workflow["nodes"]}
-        self.assertEqual(kinds, {"scheduleTrigger", "manualTrigger", "set", "httpRequest", "dataTable", "code", "if", "splitInBatches",
-                                 "executeWorkflow", "stickyNote"})
+        self.assertEqual(kinds, {"scheduleTrigger", "manualTrigger", "set", "httpRequest", "dataTable", "code", "if", "executeWorkflow", "stickyNote"} | self.KINDS)
         senders = self.of_type("executeWorkflow")
-        self.assertEqual([n["name"] for n in senders], ["Send No-Stock Email", "Send Did-Not-Run Email"])
+        self.assertEqual([n["name"] for n in senders], self.SENDERS)
         for node in senders:
             self.assertEqual(node["parameters"]["workflowId"]["value"], "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
             self.assertEqual(node["parameters"]["workflowInputs"]["value"]["system"], "WEBSITE")
@@ -105,20 +100,20 @@ class ExportTests(unittest.TestCase):
 
     def test_a_failed_step_goes_on_except_the_one_that_writes_the_run(self):
         for node in self.of_type("httpRequest") + self.of_type("dataTable") + self.of_type("code") + self.of_type("executeWorkflow"):
-            expected = None if node["name"] == "Save This Run" else "continueRegularOutput"
+            expected = None if node["name"] == self.SAVE else "continueRegularOutput"
             self.assertEqual(node.get("onError"), expected, node["name"])
             self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), 1, node["name"])
 
     def test_the_code_steps_fit_n8ns_limits(self):
         steps = self.of_type("code")
-        self.assertEqual([node["name"] for node in steps], [same_day.CHOOSE, same_day.DECIDE])
+        self.assertEqual([node["name"] for node in steps], self.CODE)
         marks = []
         for node in steps:
             code = runtime.code_only(node["parameters"]["jsCode"])
             for name in runtime.MISSING_NAMES + ("require",):
                 self.assertNotRegex(code, r"(?<![.\w$])%s\b" % re.escape(name), node["name"])
             marks.append(re.search(r"const MARK = '([^']+)'", node["parameters"]["jsCode"]).group(1))
-        self.assertEqual(len(set(marks)), 2, "a step that hands on the other step's result must not look like its own")
+        self.assertEqual(len(set(marks)), len(steps), "a step that hands on the other step's result must not look like its own")
         for mark in marks:
             self.assertIn("$json.mark === '%s'" % mark, self.text)
 
@@ -147,6 +142,43 @@ class ExportTests(unittest.TestCase):
         for node in self.workflow["nodes"]:
             for value in values(node["parameters"]):
                 self.assertEqual(value.count("{{"), value.count("}}"), (node["name"], value[:80]))
+
+
+class ExportTests(ExportRules, unittest.TestCase):
+    PATH = same_day.WORKFLOW
+    WORDS = {
+        "query", "CancelledOrders", "NoStockItems", "String", "ID", "search", "recent", "after", "first", "sortKey", "id",
+        "orders", "order", "pageInfo", "hasNextPage", "endCursor", "nodes", "name", "cancelledAt", "cancelReason", "updatedAt",
+        "createdAt", "lineItems", "title", "variantTitle", "sku", "quantity", "variant", "sellableOnlineQuantity",
+        "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location", "fulfillsOnlineOrders",
+        "quantities", "names", "available"}
+    NAMED = ["location", "nodes", 'quantities(names: ["available"])']
+    MINUTE, SETTINGS, KINDS = 20, {}, {"splitInBatches"}
+    SENDERS, SAVE, CODE = ["Send No-Stock Email", "Send Did-Not-Run Email"], "Save This Run", [same_day.CHOOSE, same_day.DECIDE]
+
+
+class SecondExportTests(ExportRules, unittest.TestCase):
+    PATH = same_day.SECOND
+    WORDS = {
+        "query", "NewOrders", "VisitorCounts", "String", "search", "recent", "after", "first", "sortKey", "ID", "id", "orders", "pageInfo",
+        "hasNextPage", "endCursor", "nodes", "name", "createdAt", "cancelledAt", "displayFulfillmentStatus", "risk", "recommendation",
+        "assessments", "riskLevel", "by", "day", "country", "days", "countries", "shopifyqlQuery", "parseErrors", "parseWarnings",
+        "tableData", "columns", "rows"}
+    NAMED = ["columns", "columns", "nodes"]
+    MINUTE, KINDS = 40, {"splitOut"}
+    SETTINGS = {"HIGH_RISK_ON": True, "CHECKOUTS_ON": False, "COUNTRY_LIMIT": 20, "DAY_LIMIT": 50}
+    SENDERS, SAVE, CODE = ["Send Website Email", "Send Did-Not-Run Email"], "Save The Runs", [same_day.TELL]
+
+    def test_the_question_about_visitors_leaves_nobody_out(self):
+        """Card testing is done by bots, so a filter for human visitors would hide it."""
+        dates = self.nodes["Work Out Dates"]["parameters"]["assignments"]["assignments"][0]["value"]
+        self.assertEqual(len(re.findall(r"FROM sessions SHOW", dates)), 2)
+        self.assertNotRegex(self.text, r"(?i)\bWHERE\s+\w+\s*(?:=|IN\b|IS\b|!=)|human_or_bot|session_is_human")
+
+    def test_the_two_apps_never_mix(self):
+        for step, token in ((same_day.NEW_ORDERS, same_day.ORDERS_TOKEN), (same_day.COUNTS, same_day.COUNTS_TOKEN)):
+            headers = json.dumps(self.nodes[step]["parameters"]["headerParameters"])
+            self.assertEqual(re.findall(r"\$\('([^']+)'\)", headers), [token])
 
 
 class SharedCodeTests(unittest.TestCase):
@@ -180,7 +212,7 @@ class SharedCodeTests(unittest.TestCase):
                 self.assertEqual(shared("xbShopProblem(%s)" % json.dumps(answer)), code)
 
     def test_text_of_the_shop_fits_the_sender(self):
-        for value, text in [("Fake Tent", "Fake Tent"), (None, "none"), ("\u767b\u5c71", "none"), ("Caf\u00e9 \u2013 2\u00d73", "Cafe - 2x3"),
+        for value, text in [("Fake Tent", "Fake Tent"), (None, "none"), ("\u767b\u5c71", "none"), ("Caf\u00e9 \u2013 2\u00d73", "Cafe - 2x3"), ("C\u00f4te", "Cote"),
                             ("HEALTH bar", "Health bar"), ("A" * 40, "A" * 30 + "..."), ("two\n lines", "two lines")]:
             with self.subTest(value=value):
                 self.assertEqual(shared("xbShopText(%s, 30, 'none')" % json.dumps(value)), text)
@@ -192,14 +224,15 @@ class RunbookTests(unittest.TestCase):
         cls.text = RUNBOOK.read_text(encoding="utf-8")
 
     def rows(self, heading):
-        part = self.text[self.text.index(heading):]
+        part = self.text[self.text.index(heading):]  # up to the next table
         return dict(re.findall(r"(?m)^\| `([a-z_]+)` \| (string|number|boolean) \|", part.split("\n\n**", 1)[0].split("\n## ", 1)[0]))
 
     def test_the_tables_are_the_ones_the_workflow_writes(self):
         self.assertEqual(self.rows("**`xb_website_check_runs`**"), same_day.RUNS)
         self.assertEqual(self.rows("**`xb_orders_no_stock`**"), same_day.ORDERS)
         nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
-        for name, columns in (("Save This Run", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+        nodes.update({node["name"]: node for node in load(same_day.SECOND)["nodes"] if node["name"] == "Save The Runs"})
+        for name, columns in (("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
             self.assertEqual(schema, {key: kind for key, kind in columns.items() if key != "cause"}, name)
             self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
@@ -208,26 +241,42 @@ class RunbookTests(unittest.TestCase):
         part = self.text[self.text.index("## The states of an order"):self.text.index("## When a check did not run")]
         listed = re.findall(r"(?m)^\| `([a-z]+)` \| ", part)
         code = "\n".join(node["parameters"].get("jsCode", "") for node in load(same_day.WORKFLOW)["nodes"])
-        used = set(re.findall(r"state: (?:reminder >= REMINDERS \? )?'([a-z]+)'", code)) | set(re.findall(r"state === '([a-z]+)'", code))
+        used = set(re.findall(r"state: (?:(?:reminder|order\.reminders) >= REMINDERS \? )?'([a-z]+)'", code)) | set(re.findall(r"state === '([a-z]+)'", code))
         self.assertEqual(sorted(set(listed)), sorted(used))
         self.assertIn("**14 days**", part)
         self.assertIn("const WATCH_DAYS = 14;", code)
 
     def test_every_code_has_a_row_and_words_for_the_email(self):
         listed = set(re.findall(r"(?m)^\| `([a-z0-9_]+)` \| ", self.text[self.text.index("## When a check did not run"):self.text.index("## The two tables")]))
-        nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
-        words = nodes["Build Did-Not-Run Email"]["parameters"]["assignments"]["assignments"][0]["value"]
-        self.assertEqual(set(re.findall(r"[{,] ([a-z0-9_]+): '", words[words.index("words = "):words.index("}[code]")])), listed)
-        code = "\n".join([SHARED.read_text(encoding="utf-8")] + [nodes[name]["parameters"]["jsCode"] for name in (same_day.CHOOSE, same_day.DECIDE)])
+        text = SHARED.read_text(encoding="utf-8")
+        words = text[text.index("const XB_NOT_RUN_WORDS"):text.index("const xbNotRunAlert")]
+        self.assertEqual(set(re.findall(r"(?m)^  ([a-z0-9_]+): '", words)), listed)
+        nodes = [node for path in (same_day.WORKFLOW, same_day.SECOND) for node in load(path)["nodes"]]
+        code = "\n".join([text] + [node["parameters"]["jsCode"] for node in nodes if "jsCode" in node["parameters"]])
         used = set(re.findall(r"(?:stop|fault)\('([a-z0-9_]+)'", code)) | set(re.findall(r"return '([a-z]+_[a-z0-9_]+)'", code))
-        used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", SHARED.read_text(encoding="utf-8")))
-        used |= {a["value"] for name in ("Note List Not Saved", "Note Email Not Sent") for a in nodes[name]["parameters"]["assignments"]["assignments"] if a["name"] == "problem"}
+        used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", re.sub(r"(?m)^// .*$", "", text)))
+        used |= {a["value"] for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "problem"}
+        used |= {code for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "result"
+                 for code in re.findall(r"code: (?:on \? )?'([a-z_]+)'", a["value"])}
         self.assertEqual(used, listed)
 
     def test_the_apps_rights_and_customer_data_are_the_smallest(self):
         self.assertIn("exactly four rights: `read_orders`, `read_products`, `read_inventory` and `read_locations`", self.text)
         self.assertNotRegex(self.text, r"`write_\w+`|`read_all_orders`|`read_customers`")
         self.assertIn("**level 1** of protected customer data", self.text)
+        self.assertIn("exactly one right: `read_reports`", self.text)
+        self.assertIn("**level 2** of protected customer data", self.text)
+
+    def test_the_limits_and_settings_of_the_second_workflow_are_the_ones_of_the_runbook(self):
+        nodes = {node["name"]: node for node in load(same_day.SECOND)["nodes"]}
+        part = self.text[self.text.index("## Settings"):self.text.index("## Live steps")]
+        listed = set(re.findall(r"(?m)^\| `([A-Z_]+)` \| ", part))
+        values = {a["name"]: a["value"] for a in nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(listed, set(values) - {"STARTED_AT"})
+        self.assertIn("**%d or more** visitors at the checkout and no order" % values["COUNTRY_LIMIT"], self.text)
+        self.assertIn("**more than %d** visitors at the checkout" % values["DAY_LIMIT"], self.text)
+        self.assertIn("const JUDGE_FROM = 8;", nodes[same_day.TELL]["parameters"]["jsCode"])
+        self.assertIn("from 08:00", self.text[self.text.index("## High-risk orders and checkouts"):])
 
     def test_ci_runs_these_tests_when_a_part_changes(self):
         ci = CI.read_text(encoding="utf-8")

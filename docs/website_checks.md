@@ -1,19 +1,39 @@
 # Website checks
 
-The website checks look at the web shop by themselves and email our own mailbox when a person has to do something. The first one is here: **a web order that was cancelled because there was no stock.** More checks follow one by one.
+The website checks look at the web shop by themselves and email our own mailbox when a person has to do something. Three are here, in two n8n workflows that do not need each other:
+
+| Workflow | Check | You get an email when |
+| --- | --- | --- |
+| `XB Website Checks - Same Day` | No stock | a web order was cancelled because there was no stock |
+| `XB Website Checks - Orders And Checkouts` | High-risk orders | Shopify marks a new order as high risk |
+| the same | Checkouts | many visitors go to the checkout and nobody buys, which can be somebody testing stolen cards, or a broken checkout |
+
+More checks follow one by one.
 
 **Status:** built, not live. Nothing runs until the [live steps](#live-steps) are done, each with the owner's OK.
 
 ## For the owner
 
+**Cancelled without stock:**
+
 - When a web order is cancelled with the reason "not enough stock", you get one email within the hour. It names the order, the item, its code, the shop, and how many the website still offers.
 - What to do: look for the item, or pass the email to the shop. If the item is not there, set it to 0 in AutoCount, so that the next customer cannot buy it.
 - When the website offers none at that moment, the email says so. Such an item can go back on sale by itself later, so the check keeps looking until 14 days after the cancellation, and emails you when the website offers it again. The same goes for an item that was set to 0.
 - While the website still offers the item, one reminder comes each next morning, three in a row at most.
-- If the check itself could not look, you get one email that day. It names the orders it could not finish. Forward it to Claude.
-- To stop it, ask Claude to switch it off. Nothing else depends on it.
+- **After the 14 days** nothing new starts. Reminders that have begun still finish. An item that came back before the check looked its last time is told once more, and that email says it is the last one. Then the order waits, and until the Monday email is built **nobody is reminded of it again**. To see which orders wait: the rows with the state `monday` in the n8n table `xb_orders_no_stock`.
 
-## How it works
+**High-risk order:** do not send it. Open it in Shopify, read the fraud analysis, and cancel and refund it when the payment looks wrong. Each order is told once.
+
+**Unusual checkouts:** look at that day's orders and abandoned checkouts in Shopify, and hold any order that looks strange. The email names each country once a day.
+
+**Two days with checkouts but no order:** try the checkout yourself, up to the payment page. One email each morning while it lasts.
+
+**All of them:**
+
+- If a check itself could not look, you get one email that day. It names what it could not finish. Forward it to Claude.
+- To stop one, ask Claude to switch it off. Nothing else depends on it.
+
+## How the no-stock check works
 
 The n8n workflow is `XB Website Checks - Same Day` ([`xb_website_checks_same_day.workflow.json`](../n8n-workflows/xb_website_checks_same_day.workflow.json)). It runs every hour at 20 past, day and night.
 
@@ -33,52 +53,73 @@ The check watches an order until **14 days** after its cancellation, that day in
 | State | What it means | What moves it on | When it ends |
 | --- | --- | --- | --- |
 | `new` | On the list, first email not sent yet | The first look that can read it sends the first email: offered -> `open`; none offered -> `watch`, or `closed` when the 14 days are over | With the first email |
-| `watch` | Told, and the website offers none of its items now | An item is offered again: "still on the website" email at once -> `open`, reminder 1 | At the first look after the 14 days that finds none offered -> `closed`, no email |
-| `open` | Told, and the website offers an item | Each next morning from 08:00: a reminder; with the third -> `monday`. None offered any more -> `watch` (`closed` after the 14 days), no email. Another item comes back: email at once, and the reminders count from 1 again | With the third reminder, or when none is offered |
-| `monday` | Three reminders sent, and the website still offers an item. No fourth reminder | Until the 14 days are over the check still looks: none offered -> `watch`; an item comes back -> email, `open`, reminder 1 | After the 14 days this workflow is finished with it. It waits for a later Monday email. **Until that email is built, nobody is reminded again** |
+| `watch` | Told, and the website offers none of its items now | An item is offered again: "still on the website" email at once -> `open`, reminder 1. When the email must wait or does not leave -> `back` | At the first look after the 14 days that finds none offered -> `closed`, no email |
+| `open` | Told, and the website offers an item | Each next morning from 08:00: a reminder; with the third -> `monday`. None offered any more -> `watch` (`closed` after the 14 days), no email. Another item comes back: email at once, and the reminders count from 1 again; when that email must wait or does not leave -> `back` | With the third reminder, or when none is offered |
+| `back` | The check saw an item come back, and that was not told yet: today's email about the order had left already, or the sender was down | The check looks every hour, **also after the 14 days**. When the email leaves -> `open`, reminder 1; after the 14 days it is the last email -> `monday`. The item left again before it was told -> no email, and the order goes on as before | When it was told, or when the item is gone |
+| `monday` | Told for the last time, and the website still offers an item: three reminders were sent, or the item came back too late for a new count | Until the 14 days are over the check still looks: none offered -> `watch`; an item comes back -> email, `open`, reminder 1 (or `back`) | After the 14 days this workflow is finished with it. It waits for a later Monday email. **Until that email is built, nobody is reminded again** |
 | `closed` | Finished | Nothing | It is the end |
 
 Two rules for every state:
 
-- At most one "still on the website" email a day for one order. An item that comes back later the same day is told by the first run of the next day, if it is still offered then.
-- An order that Shopify no longer shows (deleted, or more than 60 days old) gets one last email with what to do, and is `closed`. "No such order" is not believed for an order that Shopify has just listed as cancelled, nor when another order could not be read in the same run: that run says `order_not_read` or the other fault, and the next one looks again.
+- At most one "still on the website" email a day for one order, and three in a row. An item that comes back later the same day is told by the first run of the next day, if it is still offered then.
+- After the 14 days no new count starts. So two items that take turns cannot bring an email a day for weeks: after the last day an order gets at most the reminders that had begun and one last email.
+- An order that Shopify no longer shows (deleted, or more than 60 days old) gets one last email with what to do, and is `closed`. "No such order" is believed only when Shopify gave no page of the order at all. It is not believed for an order that Shopify has just listed as cancelled, nor when another order could not be read in the same run: that run says `order_not_read` or the other fault, and the next one looks again.
+
+## High-risk orders and checkouts
+
+The n8n workflow is `XB Website Checks - Orders And Checkouts` ([`xb_website_checks_orders_checkouts.workflow.json`](../n8n-workflows/xb_website_checks_orders_checkouts.workflow.json)). It runs every hour at 40 past, day and night, and looks at the last three days each time, so missed runs heal.
+
+| Check | Email when | How often |
+| --- | --- | --- |
+| **High-risk orders** | A new order is not cancelled, and Shopify's fraud analysis says "high" or advises to cancel it | Each order once |
+| **Checkouts, one country** | **20 or more** visitors at the checkout and no order from that country on one day | Each country once a day |
+| **Checkouts, all together** | **more than 50** visitors at the checkout on one day, whether anybody bought or not | Once a day |
+| **Checkouts, no order** | Two full days in a row on which visitors went to the checkout and nobody bought. Judged from 08:00 the next morning, when the day's counts are complete. One such day alone is normal | Once a day while it lasts |
+
+- **All visitors count, bots too.** Card testing is done by bots. A count of people only would show a normal day while it goes on, so no question to Shopify may ever leave a kind of visitor out. A test guards this.
+- **What was told already** is read from the log of `XB Ops Alert Email` (`xb_alert_email_log`), by the email's key. There is no second list. An email that did not leave is not in that log, so the next run sends it. The rows of the last week must stay in it.
+- **Each check stands alone:** its own switch, its own Shopify app, its own row and its own code. A fault in one never stops the other.
+- It only reads from Shopify and never asks for a buyer's name, phone, email or address, nor for the reasons that Shopify gives for a risk, because those can hold such details.
 
 ## When a check did not run
 
-Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`. A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again. When the table of runs itself cannot be read, that email leaves at 09:20 only, so that it never comes every hour; the daily health check says the same at 07:30.
+Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the checks of the second workflow also as `off` (switched off in `Run Settings`). A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again. When n8n's own note of that email cannot be read (the table of runs, or for the second workflow the sender's log), it leaves at 09:20 or 09:40 only, so that it never comes every hour; the daily health check says the same at 07:30.
 
 | Code | What happened | First look |
 | --- | --- | --- |
 | `could_not_sign_in` | The sign-in to Shopify failed | The credential in n8n, and whether the app is still installed |
-| `shop_refused` | Shopify refused the read | The app's four rights, and its access to customer data (steps W2 and W3) |
+| `shop_refused` | Shopify refused the read | The rights of the app and its access to customer data (steps W2 and W3, or C5 and C6) |
 | `shop_busy` | Too many requests at once | Nothing if the next hour is fine |
 | `shop_error` | Shopify answered with another error | Shopify's status page; then whether version `2026-10` of its interface still answers |
 | `no_answer` | No usable answer | The server PC's internet; then as `shop_error` |
 | `answer_cut` | A part of the answer was missing or had another shape. When it is about one order, the email names it | Run by hand with `DRY_RUN` on and look at the answers |
+| `query_refused` | Shopify did not understand the question about visitors, or warned about it | The two questions in `Work Out Dates` against Shopify's documentation |
+| `no_visitors` | Shopify showed a whole day without a visitor, which cannot be right | Shopify's own visitor report for that day |
 | `search_ignored` | Shopify ignored the search and sent other orders | The search text in `Work Out Dates` against Shopify's documentation |
 | `no_orders_14_days` | Shopify showed no order at all for 14 days, which cannot be right | The app's right `read_orders` and the shop name in `Run Settings` |
 | `order_not_read` | Shopify gave no answer that fits an order; the others were handled. The email names it | The order in Shopify |
 | `list_not_read` | The table `xb_orders_no_stock` could not be read | The table and its ID in `Read No-Stock List` |
+| `told_not_read` | The log of sent emails could not be read, so nobody knows what was told. No email about an order or a checkout leaves until it can | The table `xb_alert_email_log` and its ID in `Read Told Emails` |
 | `list_not_saved` | An order could not be written in that table | The table's columns, and n8n's space for tables |
-| `email_not_sent` | An email about an order did not leave | The newest `WEBSITE` rows in `xb_alert_email_log` |
+| `email_not_sent` | An email did not leave | The newest `WEBSITE` rows in `xb_alert_email_log` |
 | `step_not_run` | n8n could not run a Code step and handed on its input | n8n's task runner; restart n8n with the owner's OK |
 
 When a run cannot even write its own row, it ends as failed in n8n and no email leaves. The daily health check sees that as "no new run" after three hours, under [Website checks](daily_health_check.md#website-checks).
 
 ## The two tables in n8n
 
-Both are n8n data tables. Create them with exactly these columns (n8n adds `id`, `createdAt` and `updatedAt`).
+Both are n8n data tables. The second workflow needs only the first one, and reads the sender's `xb_alert_email_log`, which is there already. Create them with exactly these columns (n8n adds `id`, `createdAt` and `updatedAt`).
 
 **`xb_website_check_runs`**: one row per check and run.
 
 | Column | Type | Holds |
 | --- | --- | --- |
-| `check_name` | string | `no_stock` |
+| `check_name` | string | `no_stock`, `high_risk` or `checkouts` |
 | `ran_at` | string | When the run started (UTC) |
 | `day` | string | The day in Singapore, `YYYY-MM-DD` |
-| `result` | string | `ok`, `found` or `did_not_run` |
-| `found` | number | Orders that need a person: told for the first time, still offered, or not readable |
-| `looked_at` | number | Cancelled orders Shopify returned |
+| `result` | string | `ok`, `found`, `did_not_run` or `off` |
+| `found` | number | What needs a person, told before or not. No stock: orders told for the first time, still offered, or not readable. High risk: orders. Checkouts: lines over a limit in the last three days |
+| `looked_at` | number | Orders that Shopify returned; for `checkouts` the days |
 | `code` | string | The code above, or empty |
 | `emailed` | boolean | This run sent the day's "did not run" email |
 
@@ -98,22 +139,30 @@ Both are n8n data tables. Create them with exactly these columns (n8n adds `id`,
 | `closed_at` | string | When the check finished with the order (UTC). Empty until `closed` |
 | `cause` | string | Why the stock was wrong. Empty: a later job fills it, and this workflow never writes it |
 
-One row an hour is about 8,800 small rows a year. Rows older than a year may be deleted.
+The two workflows write three rows an hour, about 26,000 small rows a year. Rows older than a year may be deleted.
 
 ## Settings
 
-All in `Run Settings`:
+All in `Run Settings` of each workflow:
 
 | Name | Value |
 | --- | --- |
 | `DRY_RUN` | `true` in this file: nothing is written or sent. Only `false` switches the writing and sending on |
 | `API_VERSION` | `2026-10` |
 | `SHOP_DOMAIN` | The store's myshopify domain, set privately |
-| `LOOK_BACK_DAYS` | 3. The trial uses 60 |
+| `LOOK_BACK_DAYS` | 3. The trials use 60, and 89 for the checkouts |
+| `HIGH_RISK_ON` | Second workflow only. `true` in this file |
+| `CHECKOUTS_ON` | Second workflow only. `false` in this file, until the second Shopify app is there |
+| `COUNTRY_LIMIT` | Second workflow only. 20 |
+| `DAY_LIMIT` | Second workflow only. 50 |
 
 ## Live steps
 
 Each step needs the owner's OK of its own. Steps marked **owner** are done by the owner; the rest by Claude.
+
+**The two workflows do not wait for each other.** W1 to W9 switch on the no-stock check and need nothing of the second workflow. C1 to C9 come after W5; C1 to C4 (high-risk orders) use the app of W2 and do not wait for the second app.
+
+### The no-stock check
 
 | # | Step | Undo |
 | --- | --- | --- |
@@ -128,15 +177,31 @@ Each step needs the owner's OK of its own. Steps marked **owner** are done by th
 | HW1 | **The daily health check learns the row** ([steps HW1 and HW2](daily_health_check.md#website-checks)), any day between W6 and W9 | As written there |
 | W9 | **Switch on.** The first run must look back to W8, else the orders cancelled in between are never seen: when W8 was more than two days ago, first run once by hand with `DRY_RUN` `false` and `LOOK_BACK_DAYS` the days since W8 plus one. Then `LOOK_BACK_DAYS` 3, `DRY_RUN` `false`, activate. After the next 20 past: one new row with `ok` or `found`. The same day step HW2. Then a look at the rows every day for the first week | Deactivate the workflow, then set `website_checks` to `off` in the health settings |
 
-The text of the credential in step W4:
+The text of the credential in steps W4 and C7:
 
 ```json
 { "body": { "client_id": "<the app's client ID>", "client_secret": "<the app's client secret>" } }
 ```
 
+**When the no-stock check was already imported from an older version** (before the state `back` was in the table of states): update it from `main` before C1. Backup, drift check, a private import copy with the live settings, credential, table and workflow IDs, save only if nobody changed it meanwhile, read back. No table changes, and orders on the list go on as they are. Undo: put the backup back.
+
+### High-risk orders and checkouts
+
+| # | Step | Undo |
+| --- | --- | --- |
+| C1 | **Import, switched off.** Needs W1 to W5. Bind the credential of W4 on `Get Token For Orders` only. Set `SHOP_DOMAIN`, the ID of `xb_alert_email_log` in `Read Told Emails`, the ID of `xb_website_check_runs` in `Save The Runs`, and the ID of `XB Ops Alert Email`. Read back: switched off, `DRY_RUN` `true`, `HIGH_RISK_ON` `true`, `CHECKOUTS_ON` `false`, no saved executions | Archive the workflow |
+| C2 | **The 60-day trial for orders, read only.** `LOOK_BACK_DAYS` 60, `DRY_RUN` `true`, run by hand. `Decide What To Tell` must name exactly the orders that Shopify's own order list shows as high risk and not cancelled. The order numbers stay private; the public record gets a yes or no. Then `LOOK_BACK_DAYS` 3 | Nothing was written |
+| C3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one email for the high-risk orders of the last three days if there are any, one row `high_risk` and one row `checkouts` with `off`. Run once more: no email | `DRY_RUN` `true` |
+| C4 | **Switch on for high-risk orders.** Activate. After the next 40 past: two new rows. The same day step HW3 of the [daily health check](daily_health_check.md#website-checks) | Deactivate the workflow, and undo HW3 |
+| C5 | **Owner: the second Shopify app.** As W2, but named `XB Website Reports` and with exactly one right: `read_reports`. A second app is needed because Shopify gives visitor counts only to an app with the highest level of access to customer data; so the app with that level cannot read orders, and the app that reads orders does not get that level. **The first app gets no new right.** Release the version and install the app on the store | Uninstall and delete the app |
+| C6 | **Owner: access to visitor counts.** As W3, for the new app: ask for **level 2** of protected customer data. That level is asked for by selecting name, email, phone and address; select them there and nothing more. The app still cannot read any of them: it has no right to orders or customers, and its two questions ask only for counts per day and country | Take the access back on the same page |
+| C7 | **Owner: the second key.** As W4, saved as `XB_SHOPIFY_WEBSITE_REPORTS_CLIENT_ID` and `XB_SHOPIFY_WEBSITE_REPORTS_CLIENT_SECRET`, with an n8n credential of its own of type **Custom Auth**, named `XB Website Reports (Shopify, visitor counts only)`. Never put the values in a chat, a file or an issue | Delete the credential and the two names |
+| C8 | **The 90-day trial for checkouts, read only.** On a copy of the workflow that is switched off, so that the live one keeps running: bind the new credential on `Get Token For Visitor Counts` only, `HIGH_RISK_ON` `false`, `CHECKOUTS_ON` `true`, `LOOK_BACK_DAYS` 89, `DRY_RUN` `true`, run by hand. `Decide What To Tell` must name exactly the days that the private plan lists, and no two days without an order. The figures stay private. Then archive the copy | Nothing was written |
+| C9 | **Switch on the checkouts.** In the live workflow: bind the new credential on `Get Token For Visitor Counts`, `CHECKOUTS_ON` `true`, `LOOK_BACK_DAYS` 3. After the next 40 past: the row `checkouts` says `ok` or `found`. Then a look at the rows every day for the first week | `CHECKOUTS_ON` `false` |
+
 ## What is proven, and what only the trial proves
 
-**Proven here, offline:** the whole workflow and the committed sender run in tests the way n8n 3.6.4 runs them, against a made-up shop: every row of the code table, repeats, reminders, missed runs, long lists, and the email at phone and computer width.
+**Proven here, offline:** both whole workflows and the committed sender run in tests the way n8n 3.6.4 runs them, against a made-up shop: every row of the code table, repeats, reminders, missed runs, long lists, and the email at phone and computer width.
 
 **Proven only by steps W7 and W8:**
 
@@ -146,13 +211,24 @@ The text of the credential in step W4:
 - (after the switch-on) that an item which goes back on sale after the first look is told: the trial only sees how the items stand on that day;
 - that n8n's own tables take the rows, and that the sign-in works with the credential's exact shape.
 
+**Proven only by steps C2, C3, C8 and C9:**
+
+- that `read_orders` is enough to read the fraud analysis, and which words Shopify uses for the orders we know of;
+- that `read_reports` with level 2 is enough for the visitor counts, that Shopify takes both questions without a warning, and that it lists every day, today too;
+- that Shopify's days are days in Singapore (they follow the time zone of the store's settings);
+- that the limits fire on the known days and on no other. By the hour they can fire more often than on a finished day, see the limits below.
+
 ## Limits
 
 - **A cancellation without the reason "not enough stock" is not seen.** Shopify only knows the reason that staff choose.
 - **Orders older than 60 days are not seen.** The app has no right to older ones, so an order placed more than 60 days before its cancellation is missed.
 - **Up to an hour late**, and later when n8n or the server PC is down. After more than three days down, set `LOOK_BACK_DAYS` higher for one run by hand.
 - **The email shows the stock at that moment.** Someone may already have changed it.
-- **An item that goes back on sale more than 14 days after the cancellation is not told.** The first email names the last day.
+- **An item that goes back on sale more than 14 days after the cancellation is not told**, except when the check was still looking at the order that day, because a reminder or an email was due. The first email names the last day.
+- **A mark that Shopify puts on an order more than three days after it was placed is not seen.**
+- **A country can be told before its first order of the day.** The check looks at the count so far: 20 visitors at noon and the first order at 15:00 give an email all the same.
+- **An order or a country is told again when the sender could not write its log.** The email left, but nothing says so. The daily health check does not see this.
+- **A bot that never reaches the checkout page is not seen**, nor one that Shopify does not count at all.
 
 ## Changing it
 

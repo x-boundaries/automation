@@ -67,6 +67,9 @@ TARGETS = {
         "Work Out Kit Tag Changes": ["brief"],
         "Check Write Results": ["brief"],
     },
+    "xb_website_checks_orders_checkouts.workflow.json": {
+        "Decide What To Tell": ["brief"],
+    },
     "xb_website_checks_same_day.workflow.json": {
         "Decide What To Do": ["brief"],
     },
