@@ -53,7 +53,7 @@ The server PC's own tasks (daily health check, Drive mirror) are not covered her
 
 ## Update one job (new pinned clone, then re-point)
 
-The five member tools read each other's files and move together, in one sitting and in a fixed order: [member core runbook](member_benefits_runbook.md), section 7, NET. The steps below are how each of them moves.
+The five member tools read each other's files and move together, in one sitting and in a fixed order: [member core runbook](member_benefits_runbook.md), section 7, NET. The steps below are how each of them moves. One exception is written down there: step LINKED moves the member core alone.
 
 Each update needs the owner's OK for that task and that commit. Run in Windows PowerShell 5.1 as administrator, from `C:\XB\vm-work`. Never use the AutoCount `sa` login.
 
