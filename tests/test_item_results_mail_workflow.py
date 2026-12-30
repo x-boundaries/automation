@@ -537,7 +537,7 @@ class WhenAStepBreaksOff(unittest.TestCase):
 
     def test_a_crash_that_names_no_step_and_an_unknown_workflow_are_told_too(self):
         crash, other = self.alert(self.broke("Item Import - Send Emails", None), {"trigger": {"error": {"message": "secret detail"}}, "workflow": {"id": "y", "name": "Renamed"}})
-        self.assertEqual((subjects(crash), subjects(other)), (["[ Item Import ] Email Not Sent"], ["[ Item Import ] Something Failed"]))
+        self.assertEqual((subjects(crash), subjects(other)), (["[ Item Import ] Email Not Sent"], ["[ Item Import ] A Run Broke Off"]))
         self.assertIn("n8n may have stopped", text_of(mails(crash)[0]))
 
     def test_the_same_step_is_told_once_an_hour(self):
