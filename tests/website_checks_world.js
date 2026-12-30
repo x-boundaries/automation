@@ -221,7 +221,11 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       else if (what === 'order') {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });
       } else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
-      else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
+      else if (what === 'sender cannot log') world.mail.logDown = given;
+      else if (what === 'log cleaned') { // rows sent before that time are gone; the table stays the same one
+        const kept = world.mail.rows.filter((row) => row.sent_at >= given);
+        world.mail.rows.splice(0, Infinity, ...kept);
+      } else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
       else if (what === 'set') Object.assign(world, given);
       else if (what === 'run') {
         const from = { sent: world.sent.length, requests: world.requests.length };

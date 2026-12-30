@@ -37,3 +37,5 @@ Only refused requests (`OPS_ALERT_*` and `NOTICE_*` reason codes) are not logged
 ## Housekeeping
 
 The table grows by one row per alert. A clean-up (for example, deleting rows older than 90 days) is not built. Add it only with an owner OK if the table ever gets large.
+
+A clean-up must keep at least the last **30 days** of every system. `XB Accounts Notice Email` looks back 30 days for a notice that was sent already, and `XB Website Checks - Orders And Checkouts` has no other memory of what it told: it needs the days it looks back (`LOOK_BACK_DAYS`, 3) plus one. With fewer rows an email is sent once again. It is never left out.

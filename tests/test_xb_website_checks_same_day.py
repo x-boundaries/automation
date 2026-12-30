@@ -1005,6 +1005,37 @@ class SecondDidNotRunTests(SecondCase):
                 self.assertEqual([subjects(shot) for shot in shots], [[], [subject(BOTH_FAILED)], [], [subject(HIGH), subject(CROWD)]])
                 self.assertEqual({row[1] for shot in shots[:3] for row in self.newest(shot).values()}, {"told_not_read"})
 
+    def test_an_unreadable_log_never_names_a_check_that_is_switched_off(self):
+        for settings, title, off in (({"CHECKOUTS_ON": False}, ORDERS_FAILED, "checkouts"), ({"HIGH_RISK_ON": False}, CHECKOUTS_FAILED, "high_risk"),
+                                     ({"CHECKOUTS_ON": False, "HIGH_RISK_ON": False}, None, "checkouts")):
+            with self.subTest(settings):
+                shot, = look([*self.BUSY, ["set", {"tablesDown": ["log"]}], *runs("28 09:40")], **settings)
+                self.assertEqual(subjects(shot), [subject(title)] if title else [])
+                self.assertEqual(self.newest(shot)[off], ("off", "", 0, 0))
+
+    def test_a_log_that_was_emptied_sends_once_again_and_is_never_silent(self):
+        shots = look([*self.BUSY, *runs("28 10:40", "28 11:40"), ["log cleaned", "2027-02-01"], *runs("28 12:40", "28 13:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(HIGH), subject(CROWD)], [], [subject(HIGH), subject(CROWD)], []])
+
+    def test_a_log_that_keeps_one_day_more_than_the_look_back_repeats_nothing(self):
+        """Cleaned before every run down to LOOK_BACK_DAYS plus one. A day less, and an email comes twice."""
+        story = [*QUIET, risky(9001, when="2026-12-28T15:30:00Z"), visits("28", ("Faraway", 30, 0)), visits("26", orders=0), visits("27", orders=0)]
+        hours = [(day, hour) for day in range(28, 32) for hour in ("00:40", "08:40", "23:40")] + [("Jan 0%d" % day, hour) for day in range(1, 5) for hour in ("00:40", "23:40")]
+        for kept, repeats in ((4, False), (2, True)):
+            events = []
+            for day, hour in hours:
+                date = datetime.date(2026, 12, day) if isinstance(day, int) else datetime.date(2027, 1, int(day[-1]))
+                cut = datetime.datetime.fromisoformat("%sT%s:00" % (date, hour)) - datetime.timedelta(days=kept, hours=8)
+                events += [["log cleaned", cut.isoformat() + ".000Z"], *runs("%s %s" % (day, hour))]
+            with self.subTest(days_kept=kept):
+                keys = [sent["request"]["key"] for shot in look([*story, *events]) for sent in shot["sent"]]
+                self.assertEqual(sorted({key.split(":")[0] for key in keys}), ["checkouts", "high_risk", "no_orders"])
+                self.assertEqual(len(keys) > len(set(keys)), repeats)
+
+    def test_a_sender_that_cannot_write_its_log_repeats_the_email_and_never_hides_it(self):
+        shots = look([*self.BUSY, ["sender cannot log", True], *runs("28 10:40", "28 11:40"), ["sender cannot log", False], *runs("28 12:40", "28 13:40")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(HIGH), subject(CROWD)]] * 3 + [[]])
+
     def test_one_email_a_day_for_each_check_that_did_not_run(self):
         broken = lambda *steps: ["set", {"fault": [{"step": step, "lost": True} for step in steps]}]
         shots = look([*QUIET, broken(COUNTS), *runs("28 10:40", "28 11:40"), broken(COUNTS, NEW_ORDERS), *runs("28 12:40", "28 13:40", "29 00:40")])

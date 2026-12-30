@@ -77,7 +77,15 @@ The n8n workflow is `XB Website Checks - Orders And Checkouts` ([`xb_website_che
 | **Checkouts, no order** | Two full days in a row on which visitors went to the checkout and nobody bought. Judged from 08:00 the next morning, when the day's counts are complete. One such day alone is normal | Once a day while it lasts |
 
 - **All visitors count, bots too.** Card testing is done by bots. A count of people only would show a normal day while it goes on, so no question to Shopify may ever leave a kind of visitor out. A test guards this.
-- **What was told already** is read from the log of `XB Ops Alert Email` (`xb_alert_email_log`), by the email's key. There is no second list. An email that did not leave is not in that log, so the next run sends it. The rows of the last week must stay in it.
+- **What was told already** is read from the log of `XB Ops Alert Email` (`xb_alert_email_log`), by the email's key. There is no second list. An email that did not leave is not in that log, so the next run sends it.
+- **How long that log is kept:** it is an n8n data table of its own, not n8n's list of executions, and nothing in this repository cleans it (step C1 looks at the live table). The check needs its rows for `LOOK_BACK_DAYS` plus one day; the rule for a later clean-up is 30 days ([housekeeping](ops_alert_email_log.md#housekeeping)). What happens when something is wrong with it:
+
+  | The log | What the check does |
+  | --- | --- |
+  | Cannot be read | `told_not_read`, one "did not run" email that day at 09:40, and WARN in the daily health check. Never `ok` |
+  | Is empty, or was cleaned too early | Sends once again what still stands, then remembers it |
+  | Cannot be written by the sender | Sends the same email every hour until it can. Too many is better than none |
+
 - **Each check stands alone:** its own switch, its own Shopify app, its own row and its own code. A fault in one never stops the other.
 - It only reads from Shopify and never asks for a buyer's name, phone, email or address, nor for the reasons that Shopify gives for a risk, because those can hold such details.
 
@@ -189,7 +197,7 @@ The text of the credential in steps W4 and C7:
 
 | # | Step | Undo |
 | --- | --- | --- |
-| C1 | **Import, switched off.** Needs W1 to W5. Bind the credential of W4 on `Get Token For Orders` only. Set `SHOP_DOMAIN`, the ID of `xb_alert_email_log` in `Read Told Emails`, the ID of `xb_website_check_runs` in `Save The Runs`, and the ID of `XB Ops Alert Email`. Read back: switched off, `DRY_RUN` `true`, `HIGH_RISK_ON` `true`, `CHECKOUTS_ON` `false`, no saved executions | Archive the workflow |
+| C1 | **Import, switched off.** Needs W1 to W5. Bind the credential of W4 on `Get Token For Orders` only. Set `SHOP_DOMAIN`, the ID of `xb_alert_email_log` in `Read Told Emails`, the ID of `xb_website_check_runs` in `Save The Runs`, and the ID of `XB Ops Alert Email`. Look at the oldest row of `xb_alert_email_log`: it must be older than a week, which shows that nothing cleans the live table. Read back: switched off, `DRY_RUN` `true`, `HIGH_RISK_ON` `true`, `CHECKOUTS_ON` `false`, no saved executions | Archive the workflow |
 | C2 | **The 60-day trial for orders, read only.** `LOOK_BACK_DAYS` 60, `DRY_RUN` `true`, run by hand. `Decide What To Tell` must name exactly the orders that Shopify's own order list shows as high risk and not cancelled. The order numbers stay private; the public record gets a yes or no. Then `LOOK_BACK_DAYS` 3 | Nothing was written |
 | C3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one email for the high-risk orders of the last three days if there are any, one row `high_risk` and one row `checkouts` with `off`. Run once more: no email | `DRY_RUN` `true` |
 | C4 | **Switch on for high-risk orders.** Activate. After the next 40 past: two new rows. The same day step HW3 of the [daily health check](daily_health_check.md#website-checks) | Deactivate the workflow, and undo HW3 |
@@ -227,7 +235,7 @@ The text of the credential in steps W4 and C7:
 - **An item that goes back on sale more than 14 days after the cancellation is not told**, except when the check was still looking at the order that day, because a reminder or an email was due. The first email names the last day.
 - **A mark that Shopify puts on an order more than three days after it was placed is not seen.**
 - **A country can be told before its first order of the day.** The check looks at the count so far: 20 visitors at noon and the first order at 15:00 give an email all the same.
-- **An order or a country is told again when the sender could not write its log.** The email left, but nothing says so. The daily health check does not see this.
+- **An order or a country is told again every hour while the sender cannot write its log.** The email leaves, but nothing says so. When n8n's tables are full, the rows of the runs fail as well, and the daily health check sees that.
 - **A bot that never reaches the checkout page is not seen**, nor one that Shopify does not count at all.
 
 ## Changing it

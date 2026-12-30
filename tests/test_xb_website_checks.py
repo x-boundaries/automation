@@ -175,6 +175,22 @@ class SecondExportTests(ExportRules, unittest.TestCase):
         self.assertEqual(len(re.findall(r"FROM sessions SHOW", dates)), 2)
         self.assertNotRegex(self.text, r"(?i)\bWHERE\s+\w+\s*(?:=|IN\b|IS\b|!=)|human_or_bot|session_is_human")
 
+    def test_the_log_of_sent_emails_is_read_whole_and_nothing_cleans_it(self):
+        """What was told is only written there, so its rows must outlive the days that a check looks back."""
+        read = self.nodes["Read Told Emails"]["parameters"]
+        self.assertEqual((read["operation"], read["returnAll"], "limit" in read), ("get", True, False))
+        self.assertEqual({one["keyName"]: one["keyValue"] for one in read["filters"]["conditions"]}, {"system": "WEBSITE", "outcome": "sent"})
+        uses = {(node["parameters"].get("operation"), path.name) for path in (ROOT / "n8n-workflows").glob("*.workflow.json") for node in load(path)["nodes"]
+                if node["type"] == "n8n-nodes-base.dataTable" and node["parameters"]["dataTableId"]["value"] == same_day.LOG_TABLE}
+        self.assertEqual({operation for operation, _ in uses}, {"get", "insert"})
+        self.assertIn(("insert", "ops_alert_email.workflow.json"), uses)
+        rule = (ROOT / "docs" / "ops_alert_email_log.md").read_text(encoding="utf-8")
+        days = re.search(r"must keep at least the last \*\*(\d+) days\*\*", rule)
+        self.assertGreater(int(days.group(1)), self.run_settings()["LOOK_BACK_DAYS"] + 1)
+
+    def run_settings(self):
+        return {one["name"]: one["value"] for one in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
+
     def test_the_two_apps_never_mix(self):
         for step, token in ((same_day.NEW_ORDERS, same_day.ORDERS_TOKEN), (same_day.COUNTS, same_day.COUNTS_TOKEN)):
             headers = json.dumps(self.nodes[step]["parameters"]["headerParameters"])
