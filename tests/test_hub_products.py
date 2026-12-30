@@ -2,6 +2,7 @@
 products, brands and an item's steps on a page in headless Chrome at a computer's and a phone's size, light and dark. The real modules
 run on made-up files only; no network. A missing Node or Chrome fails the tests."""
 
+import html
 import json
 import re
 import tempfile
@@ -78,6 +79,24 @@ class OneProduct(unittest.TestCase):
         back = rule(RULE[::-1])
         self.assertEqual({c: (x["key"], x["name"]) for c, x in back.items()}, {c: (x["key"], x["name"]) for c, x in self.of.items()})
 
+    def test_a_sign_that_makes_another_model_parts_two_products(self):
+        """A plus, and any sign between two digits: a point, a dash or a slash."""
+        for one, other in (("Stove 2", "Stove 2+"), ("Flask 1.5L", "Flask 15L"), ("Hut 1/2", "Hut 12"), ("Bag 3-4", "Bag 34"), ("Lamp 2.5", "Lamp 2-5")):
+            two = rule([("A", "AA", "GEAR", "T1", one, "U", "", ""), ("B", "AA", "GEAR", "T2", other, "U", "", "")])
+            self.assertNotEqual(two["A"]["key"], two["B"]["key"], one + " and " + other)
+        for one, other in (("Ski+ Sock", "SKI+SOCK"), ("Flask 1.5L", "FLASK 1.5 L"), ("Bag 3-4", "Bag 3 - 4"), ("T-Shirt (V.2)", "T Shirt V 2"), ("Hat, Wool", "Hat Wool")):
+            two = rule([("A", "AA", "GEAR", "T1", one, "U", "", ""), ("B", "AA", "GEAR", "T2", other, "U", "", "")])
+            self.assertEqual(two["A"]["key"], two["B"]["key"], "one name in two spellings: " + one)
+
+    def test_a_style_for_kids_is_a_product_of_its_own(self):
+        two = rule([("A", "AA", "TEES", "T1", "MENS 260 CREW", "M", "", ""), ("K", "AA", "TEES", "T2", "KIDS 260 CREW", "K", "", ""), ("S", "AA", "TEES", "T3", "KID'S 260 CREW", "K", "", "")])
+        self.assertEqual(len({x["key"] for c, x in two.items() if c in ("A", "K")}), 2)
+        self.assertNotEqual(two["A"]["key"], two["S"]["key"])
+
+    def test_a_style_number_in_small_letters_is_the_same_number(self):
+        two = rule([("A", "AA", "TEES", "T30", "Vest", "U", "", ""), ("B", "AA", "TEES", "T30", "Vest", "U", "", ""), ("C", "aa", "TEES", " t30", "Other Words", "U", "", "")])
+        self.assertEqual(two["A"]["key"], two["C"]["key"])
+
     def test_a_product_for_one_side_only_keeps_that_word_in_its_name(self):
         self.assertEqual(rule([r for r in RULE if r[0] == "TEE-W1"])["TEE-W1"]["name"], "WOMENS 260 CREW")
 
@@ -99,6 +118,35 @@ class Shop(MadeUp):
 
     def run(self, *calls, net=None, all_=()):
         return item_run(self.days, self.feed, self.net if net is None else net, list(calls), all_, index=self.index)
+
+
+    def more(self, code, brand, number, name):
+        """One more item, in the sales file and in the list -> its place."""
+        self.days["items"].append([code, "Item " + code, "CAPS", brand, "FAKE"])
+        self.LIST = self.LIST + [(code, brand, "CAPS", number, name, "U", "", code)]
+        self.index = index(self.LIST)
+        return len(self.days["items"]) - 1
+
+    def in_store(self, item, units, net, cost, back=0, day=21):
+        """A line of the MG store: a sale, a gift (net 0) or a return (units and net below 0, back = units that came back)."""
+        self.days["rows"].append([(date(2026, 10, day) - date(2026, 8, 1)).days, 2, item, units, 0 if back else net, 0, net, cost, 0, 1 if not net else 0, back, -net if back else 0, None])
+
+    def online(self, code, price, cost):
+        """An order of one unit on Lazada, with GST. cost None = none in AutoCount."""
+        self.orders.append(("Lazada", "MORE-%d" % len(self.orders), "2026-10-12", [[code, 1, 0, 0, price, 0, 0, 0, 0, 0, 0, 0, 0, cost]]))
+        self.net = self.file(self.orders)
+
+
+def plain(h):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+
+def total_row(h, table):
+    """The total of a table, by column title, in cents."""
+    t = re.search(r'<table id="%s".*?</table>' % table, h, re.S).group(0)
+    heads = [re.sub(r" [\u2191\u2193]$", "", plain(x)) for x in re.findall(r"<th[ >].*?</th>", t.split("</thead>")[0])]
+    cells = [plain(x) for x in re.findall(r"<td.*?</td>", re.search(r'<tr class="total">.*?</tr>', t, re.S).group(0))]
+    return {k: round(float(v.replace(",", "")) * 100) if re.fullmatch(r"-?[\d,]+\.\d\d", v) else v for k, v in zip(heads, cells)}
 
 
 OCT = {"month": "2026-10", "channel": "all"}
@@ -190,6 +238,129 @@ class SameTotals(unittest.TestCase):
         self.assertEqual((sorted(jacket["style_numbers"].split(", ")), jacket["sizes_and_colours"]), (["J-10", "J-11"], 2))
         self.assertIsInstance(top["rows"], str)
         self.assertEqual(sorted(top["top_products"][0]["style_code"].split(", ")), ["J-10", "J-11"])
+
+
+class ACostThatIsMissing(unittest.TestCase):
+    """A size without a cost in AutoCount beside one that has it: the cost that is known stays in every total."""
+
+    def totals(self, fx):
+        """[cost, profit] of the same items by product, single item, brand and in Top sellers."""
+        products, items, view, top = fx.run(dict(OCT, fn="html", sel={"tab": "products"}), dict(OCT, fn="html", sel={"tab": "items"}), dict(OCT, fn="view"), dict(TOP, fn="top", groupBy="product"))
+        t, all_ = top["total"], view["together"]["total"]
+        return {"products": [total_row(products, "items")[k] for k in ("Cost", "Profit")], "items": [total_row(items, "items")[k] for k in ("Cost", "Profit")],
+                "brands": [all_["cost"], all_["profitAfterFees"]], "top": [t["cost"], t["sales"] - t["cost"] + t["fees"]]}
+
+    def test_every_total_has_the_cost_of_the_other_sizes(self):
+        before = self.totals(Shop())
+        self.assertEqual(list(before.values()), [before["top"]] * 4)
+        cases = {"another size given away": ("WARMER-2", 1, 0, 800, 0), "another size came back": ("WARMER-2", -1, -500, -200, 1), "the same size given away": ("WARMER", 1, 0, 300, 0)}
+        for name, (code, units, net, cost, back) in cases.items():
+            fx = Shop()
+            at = fx.more(code, "ZZ GAMMA", "W-1", "Made-up Warmer") if code == "WARMER-2" else 5
+            fx.in_store(at, units, net, cost, back)
+            want = [before["top"][0] + cost, before["top"][1] + net - cost]
+            row = next(r for r in fx.run(dict(OCT, fn="products"))[0] if r["brand"] == "ZZ GAMMA")
+            with self.subTest(name):
+                self.assertEqual((row["without"], row["margin"], row["profitAfterFees"]), (True, None, None), "the line itself still has no margin and no profit")
+                self.assertEqual(self.totals(fx), {k: want for k in before})
+
+    def test_the_steps_of_a_product_have_the_cost_of_every_channel(self):
+        fx = Shop()
+        at = fx.more("WARMER-2", "ZZ GAMMA", "W-1", "Made-up Warmer")
+        fx.online("WARMER-2", 0, 800)                    # given away on Lazada, where the other size has no cost
+        fx.in_store(at, 1, 20000, 7000)
+        h, rows = fx.run(dict(OCT, fn="html", sel={"open": "P|ZZ GAMMA|MADEUPWARMER"}), dict(OCT, fn="products"))
+        steps = {plain(r).rsplit(" ", 1)[0].split(" ")[0]: plain(r) for r in re.findall(r"<tr.*?</tr>", h.split('data-tkey="itemSteps"')[1].split("</table>")[0], re.S)}
+        self.assertEqual(steps["Cost"], "Cost No cost -70.00 -78.00")
+        self.assertEqual(next(r["cost"] for r in rows if r["brand"] == "ZZ GAMMA"), 7800)
+
+    def test_the_steps_of_an_item_without_a_cost_say_so_and_show_no_profit(self):
+        h = plain(Shop().run(dict(OCT, fn="html", sel={"open": "P|ZZ GAMMA|MADEUPWARMER"}))[0].split('data-xbc="itemSteps"')[1].split("data-tkey=")[0])
+        self.assertIn("No cost in AutoCount", h)
+        self.assertRegex(h, r"Profit .*Not known without a cost")
+        self.assertNotIn("9.08", h, "the net sale less the fee is no profit")
+
+    def test_a_loss_at_the_end_of_the_steps_is_called_a_loss(self):
+        loss, gain = (plain(h.split('data-xbc="itemSteps"')[1].split("data-tkey=")[0]) for h in Shop().run(*(dict(OCT, fn="html", sel={"open": k}) for k in ("P|ZZ EPSILON|MADEUPGLOVES", "P|ZZ ALPHA|MADEUPJACKET"))))
+        self.assertRegex(loss, r"Profit -120\.00 Loss")
+        self.assertNotIn("Loss", gain)
+
+    def test_a_cost_that_is_missing_is_last_when_the_list_is_sorted_by_cost(self):
+        fx = Shop()
+        fx.in_store(fx.more("WARMER-2", "ZZ GAMMA", "W-1", "Made-up Warmer"), 1, 0, 800)
+        for d in (1, -1):
+            self.assertEqual(fx.run(dict(OCT, fn="products", sel={"sort": "cost", "dir": d}))[0][-1]["brand"], "ZZ GAMMA")
+
+    def test_the_bars_of_a_brand_add_up_to_it_and_the_last_has_the_cost_of_all_the_others(self):
+        fx = Shop()
+        for n in range(5):
+            fx.in_store(fx.more("MANY-%d" % n, "ZZ MANY", "M-%d" % n, "Many %s" % "ABCDE"[n]), 1, 50000 + n * 10000, 20000)
+        fx.in_store(fx.more("MANY-5", "ZZ MANY", "M-5", "Many F"), 1, 20000, 5000)
+        fx.more("MANY-6", "ZZ MANY", "M-6", "Many G")
+        fx.in_store(fx.more("MANY-7", "ZZ MANY", "M-6", "Many G"), 1, 0, 800)
+        fx.online("MANY-6", 1090, None)
+        h, v = fx.run(dict(OCT, fn="html", sel={"tab": "brands", "brandOpen": "|ZZ MANY"}), dict(OCT, fn="view"))
+        card = plain(h.split('data-xbc="brandBest"')[1].split("<table")[0])
+        amounts = [round(float(x.replace(",", "")) * 100) for x in re.findall(r"S\$(-?[\d,]+\.\d\d)", card)]
+        self.assertEqual(sum(set(amounts)), next(b["net"] for b in v["together"]["brands"] if b["brand"] == "ZZ MANY"))
+        self.assertRegex(card, r"2 other products S\$210\.00 3 units, 72\.4% margin", "210.00 less 50.00 and 8.00")
+
+
+class TheListOfProducts(unittest.TestCase):
+    def test_a_column_title_sorts_the_products_both_ways(self):
+        fx = Shop()
+        for key in ("units", "net", "cost", "code"):
+            for d in (1, -1):
+                h, rows = fx.run(dict(OCT, fn="html", sel={"sort": key, "dir": d}), dict(OCT, fn="products", sel={"sort": key, "dir": d}))
+                self.assertEqual([html.unescape(k) for k in re.findall(r'data-openi="([^"]+)"', h)], [r["key"] for r in rows], (key, d))
+                known = [r[key] for r in rows if not (key == "cost" and r["without"])]
+                self.assertEqual(known, sorted(known, key=(lambda x: x.lower()) if key == "code" else None, reverse=d < 0), (key, d))
+                self.assertGreater(len(set(known)), 5)
+
+    def test_the_search_finds_a_product_by_its_style_name(self):
+        fx = Shop()
+        fx.more("ZZ-9", "ZZ GAMMA", "N-9", "Northern Light")
+        fx.in_store(len(fx.days["items"]) - 1, 1, 5000, 2000)
+        self.assertNotIn("northern", json.dumps(fx.days["items"]).lower(), "only the item list has the name")
+        for tab in ("products", "items"):
+            h = fx.run(dict(OCT, fn="html", sel={"tab": tab, "query": " northern l"}))[0]
+            self.assertEqual(len(re.findall(r"data-openi=", h)), 1, tab)
+
+    def test_the_best_selling_style_is_the_first_under_a_product(self):
+        for item, first in ((0, "Men"), (1, "Women")):
+            fx = Shop()
+            fx.in_store(item, 500, 900000, 300000)
+            key = "P|ZZ ALPHA|MADEUPJACKET"
+            page, top = fx.run(dict(OCT, fn="html", sel={"open": key}), dict(TOP, fn="topHtml", groupBy="product", sel={"groupBy": "product", "open": {}, "openP": {"g|" + key + "|" + key: True}}))
+            for h in (page.split('data-tkey="itemSizes"')[1].split("</table>")[0], top):
+                self.assertEqual(re.findall("\u00b7 (Men|Women) \u00b7", plain(h))[0], first)
+
+
+class BrandsWithoutADot(unittest.TestCase):
+    def says(self, fx, channel="all"):
+        return [plain(x) for x in re.findall(r'<p class="facts">.*?</p>', fx.run(dict(OCT, fn="html", channel=channel, sel={"tab": "brands"}))[0]) if "In the table only" in x]
+
+    def test_a_brand_that_was_given_away_is_not_said_to_have_come_back(self):
+        fx = Shop()
+        fx.in_store(fx.more("GIFT-1", "ZZ GIFTS", "F-1", "Gift"), 3, 0, 90)
+        both = fx.more("BOTH-1", "ZZ BOTH", "F-2", "Both")
+        fx.in_store(both, 2, 0, 50)
+        fx.in_store(both, -1, -700, -300, 1)
+        even = fx.more("EVEN-1", "ZZ EVEN", "F-3", "Even")
+        fx.in_store(even, 1, 900, 300)
+        fx.in_store(even, -1, -900, -300, 1, day=22)
+        for channel in ("all", "mg"):
+            self.assertEqual(self.says(fx, channel), ["In the table only, because no sales are left after returns: ZZ EVEN, ZZ BOTH, ZZ DELTA.", "In the table only, because all of it was given away: ZZ GIFTS."], channel)
+
+    def test_nothing_is_said_of_a_reason_that_no_brand_has(self):
+        self.assertEqual(self.says(Shop()), ["In the table only, because no sales are left after returns: ZZ DELTA."])
+
+    def test_the_scale_of_the_margins_starts_at_nothing(self):
+        fx = Shop()
+        fx.days["rows"] = [r for r in fx.days["rows"] if r[2] != 6]           # without the brand at a loss every margin is far over 0%
+        h, v = fx.run(dict(OCT, fn="html", sel={"tab": "brands"}), dict(OCT, fn="view"))
+        self.assertGreater(min(b["margin"] for b in v["together"]["brands"] if b["net"] > 0 and not b["without"]), .3)
+        self.assertEqual(re.findall(r'xbc-level[^>]*style="bottom:(.*?)"[^>]*><span>(\d+%)', h)[0], ("0px", "0%"))
 
 
 # The two pages as the Hub draws them: again on every press, with the charts' own listener.
@@ -331,7 +502,7 @@ class OnAPage(unittest.TestCase):
         small = re.search(r"(\d+) smaller brands sold S\$([\d,.]+\d) together", says)
         self.assertEqual((len(drawn), int(small.group(1))), (12, 4))
         self.assertEqual(sum(self.money(rows[n][2]) for n in drawn) + self.money(small.group(2)) + self.money(rows["ZZ DELTA"][2]), total)
-        self.assertIn("more came back than was sold: ZZ DELTA.", says)
+        self.assertIn("no sales are left after returns: ZZ DELTA.", says)
         self.assertNotIn("ZZ DELTA", drawn)
 
     def test_a_brand_at_a_loss_is_red_and_says_so(self):

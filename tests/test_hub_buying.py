@@ -197,6 +197,14 @@ class BuyingViews(unittest.TestCase):
             self.assertEqual((r[-1]["key"], r[-1]["speed"]), ("NO-STOCK-1", None))
             self.assertEqual([x["speed"] for x in r[:-1]], sorted((x["speed"] for x in r[:-1]), reverse=d < 0))
 
+    def test_what_missed_no_sales_has_no_figure_there_and_stays_last(self):
+        for d in (1, -1):
+            rows = self.run_(dict(fn="result", s={"level": "item", "col": "lostUnits", "dir": d}))[0]["rows"]
+            missed = [r["lostUnits"] for r in rows if r["lostDemand"]]
+            self.assertTrue(0 < len(missed) < len(rows))
+            self.assertEqual([r["lostDemand"] for r in rows], [True] * len(missed) + [False] * (len(rows) - len(missed)))
+            self.assertEqual(missed, sorted(missed, reverse=d < 0))
+
     def test_missed_sales_only_and_nothing_missed_say_so(self):
         some, none = self.run_(dict(fn="speed", s={"level": "item", "sort": "missed"}))[0], self.run_(dict(fn="speed", s={"level": "item", "sort": "missed"}), raw=self.many())[0]
         rows = self.listed(some)[0]

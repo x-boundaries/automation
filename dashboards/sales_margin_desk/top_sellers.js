@@ -213,11 +213,13 @@
    * Items of one brand with the same style number are one product. So are its style numbers with the same name: AutoCount gives the
    * men's and the women's of a style a number each. A number is known by the name that most of its items have, so one item with
    * another spelling joins nothing else. An item without a number goes by its own name.
-   * nameKey: how names are compared. Capitals, spaces, signs and the words for men's and women's do not count. */
+   * nameKey: how names are compared. Capitals, spaces, signs and the words for men's and women's do not count, but for the signs that
+   * make another model: a plus (Stove 2 and Stove 2+), a point between two digits, and any other sign between two digits (1/2 is not 12). */
   var FOR_WHOM = /\b(?:WO)?MEN'?S?\b|\b[MW]'S\b/g, SPELLINGS = { CREWE: "CREW" };
   function plainName(name) { return str(name).toUpperCase().replace(/[\u2018\u2019]/g, "'"); }
   function nameKey(name) {
-    return plainName(name).replace(FOR_WHOM, " ").replace(/[A-Z]+/g, function (w) { return Object.prototype.hasOwnProperty.call(SPELLINGS, w) ? SPELLINGS[w] : w; }).replace(/[^A-Z0-9]+/g, "");
+    return plainName(name).replace(FOR_WHOM, " ").replace(/[A-Z]+/g, function (w) { return Object.prototype.hasOwnProperty.call(SPELLINGS, w) ? SPELLINGS[w] : w; })
+      .replace(/[^A-Z0-9+]+/g, function (sign, at, all) { return /\d/.test(all.charAt(at - 1)) && /\d/.test(all.charAt(at + sign.length)) ? (sign === "." ? "." : "-") : ""; });
   }
   // The key with the highest count; of equal ones the first by name, so the answer never depends on the order of the list.
   function most(counts) { return Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a] || (a < b ? -1 : 1); })[0] || ""; }

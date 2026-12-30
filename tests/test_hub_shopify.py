@@ -214,7 +214,7 @@ class ShopifysOwnFigure(Nights):
         self.night()
         view, page, basis = self.hub({"fn": "view", "month": "2026-11"}, {"fn": "html", "month": "2026-11"}, {"fn": "basis", "month": "2026-11"}, index=index)
         new = next(i for i in view["items"] if i["code"] == "ZZ-NEW")
-        self.assertEqual((new["description"], new["brand"], new["net"], new["cost"], new["margin"], new["without"]), ("Made-up new coat", "ZZ ALPHA", 12000, None, None, True))
+        self.assertEqual((new["description"], new["brand"], new["net"], new["cost"], new["margin"], new["without"]), ("Made-up new coat", "ZZ ALPHA", 12000, 0, None, True), "no cost is known, so no margin")
         self.assertIn("No cost", page)
         unknown = next(i for i in self.hub({"fn": "view", "month": "2026-11"}, index={"byCode": {}})[0]["items"] if i["code"] == "ZZ-NEW")
         self.assertEqual(unknown["description"], "Not in the item list")

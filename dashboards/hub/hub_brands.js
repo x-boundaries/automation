@@ -86,16 +86,16 @@
     return Object.keys(by).map(function (k) { return by[k]; });
   }
   /* finish(sums, one): the two margins. A sale without a cost in AutoCount (noCost holds its net sale) has no margin and no
-   * profit. one = the shared rows are in use: a channel without fees then has the same margin before and after them, as in
+   * profit. Its cost is still the cost that is known, for the sums made of it; costOf() is what is shown. one = the shared rows are in use: a channel without fees then has the same margin before and after them, as in
    * Top sellers; without them it has none after fees. */
   function finish(t, one) {
     t.without = t.noCost > 0 && t.noCost >= t.net;
-    if (t.without) t.cost = null;
     t.margin = t.without ? null : ratio(t.net - t.cost, t.net);
     t.profitAfterFees = t.without || (t.fees === null && !one) ? null : t.net - t.cost + (t.fees || 0);
     t.marginAfterFees = t.profitAfterFees === null ? null : ratio(t.profitAfterFees, t.net);
     return t;
   }
+  function costOf(t) { return t.without ? null : t.cost; }
 
   /* rows(days, model): days = the per-item sales file as read or as shared() gives it, model = HM.parseItemDays(days)
    * -> { shared, shopify: the list whose lines are in it (hub_figures.js), list: [record + { day, channel, part, key, code, name, order, and
@@ -293,7 +293,7 @@
     return ordered(v.items.filter(function (i) { return (!sel.brand || i.brand === sel.brand) && (!q || (i.code + " " + i.description + " " + i.of.name).toLowerCase().indexOf(q) >= 0); }), sel);
   }
   function ordered(list, sel) {
-    var key = sel.sort || "net", dir = sel.dir || -1, val = function (i) { return i[key]; };
+    var key = sel.sort || "net", dir = sel.dir || -1, val = function (i) { return key === "cost" ? costOf(i) : i[key]; };
     return list.slice().sort(function (a, b) {
       var x = val(a), y = val(b), n;
       if (typeof x === "string" || typeof y === "string") n = String(x || "").localeCompare(String(y || ""));
@@ -466,16 +466,21 @@
     return Object.assign({}, tot, { without: false, noCost: t.noCost, margin: t.margin, marginAfterFees: t.marginAfterFees, leftOut: out.map(function (b) { return b.brand; }) });
   }
   function some(names) { return names.slice(0, 3).join(", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : ""); }
+  // A brand without net sales: money went back for returns (Shopify's own count too), or nothing was ever paid for it.
+  function cameBack(b) { return b.net < 0 || (b.returns || 0) + (b[DIFFERENCE] || 0) < 0; }
   /* brandChart: a dot for each of the DOTS brands that sold most, sales across and margin before fees up. A press shows the brand's
    * best products under it. sel.brandOpen = o.part + "|" + the brand. */
   function brandChart(v, list, tot, o, sel, ui) {
-    var XC = ui.charts, sold = list.filter(function (b) { return b.net > 0; }).sort(function (a, b) { return b.net - a.net; }), top = sold.slice(0, DOTS), rest = sold.slice(DOTS), back = list.filter(function (b) { return b.net <= 0 && (b.net || b.units); }), out = tot.leftOut || [], says = [], open = "";
+    var XC = ui.charts, sold = list.filter(function (b) { return b.net > 0; }).sort(function (a, b) { return b.net - a.net; }), top = sold.slice(0, DOTS), rest = sold.slice(DOTS), none = list.filter(function (b) { return b.net <= 0 && (b.net || b.units || b.returns); }), out = tot.leftOut || [], says = [], open = "";
     if (!top.length) return "";
     var all = out.length ? "All brands with a cost" : "All brands", line = tot.margin === null ? null : { y: tot.margin, text: all + " " + pct(tot.margin) };
     says.push("Right is more sales, up is a better margin." + (line ? " The dashed line is " + all.toLowerCase() + " together: " + pct(tot.margin) + "." : ""));
     if (out.length) says.push("No cost in AutoCount for " + some(out) + ": " + (top.some(function (b) { return b.without; }) ? "a dashed ring, and " : "") + "left out of the margin of all brands.");
     if (rest.length) says.push(many(rest.length, "smaller brand", "smaller brands") + " sold " + s(rest.reduce(function (n, b) { return n + b.net; }, 0)) + (rest.length === 1 ? " and is" : " together and are") + " in the table only.");
-    if (back.length) says.push("In the table only, because more came back than was sold: " + some(back.map(function (b) { return b.brand; })) + ".");
+    [[true, "no sales are left after returns"], [false, "all of it was given away"]].forEach(function (why) {
+      var these = none.filter(function (b) { return cameBack(b) === why[0]; });
+      if (these.length) says.push("In the table only, because " + why[1] + ": " + some(these.map(function (b) { return b.brand; })) + ".");
+    });
     var items = top.map(function (b) {
       var key = o.part + "|" + b.brand, on = sel.brandOpen === key;
       if (on) open = brandBest(v, b, o.part, ui);

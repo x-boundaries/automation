@@ -76,6 +76,7 @@
     state.month = to.month;
     if (to.page === "buying") {
       restart(state, ["bChan", "bBrand", "bGender", "bCategory", "bStyle", "bSize", "bColour", "bDates", "bShow"]);
+      state.bSort = "speed"; state.bCol = "";                    // "Missed sales only" leaves rows out too
       if (to.only) state.bShow = to.only;
       state.bLevel = "style";                                    // Home counts styles
     } else if (to.sub === "items") {
@@ -86,6 +87,9 @@
       if (to.only) top.groupBy = "top20";
     }
   }
+
+  // "See all its products" under a brand of Items and brands: all of them, whatever was searched for before.
+  function brandItems(state, brand) { state.itemTab = "products"; state.itemBrand = brand; state.itemQuery = ""; state.itemOpen = ""; }
 
   function same(a, b) { return String(a || "").toUpperCase() === String(b || "").toUpperCase(); }
   // Brand, gender, category and style narrow each other in this order. A brand that is gone takes the picks under it along.
@@ -101,5 +105,5 @@
     if (channels.indexOf(picks.bChan) < 0) picks.bChan = all("bChan");
     return picks;
   }
-  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, OPENS: OPENS, fromHome: fromHome, settleBuying: settleBuying };
+  return { IDS: IDS, all: all, where: where, option: option, options: options, start: start, clear: clear, OPENS: OPENS, fromHome: fromHome, brandItems: brandItems, settleBuying: settleBuying };
 });

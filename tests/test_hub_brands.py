@@ -480,7 +480,7 @@ class OneFigure(unittest.TestCase):
                     self.assertEqual(now == 0, v == 0 or abs(v) < 1, (o["number"], k))
                 self.assertEqual(line["price"] + line["discounts"] + line["returns"], line["net"], o["number"])
                 self.assertEqual(sum(line[k] for k in FEES), line["fees"], o["number"])
-                self.assertEqual(line["net"] - (line["cost"] or 0) + line["fees"], line["profitAfterFees"] if line["cost"] is not None else line["net"] + line["fees"], o["number"])
+                self.assertEqual(line["profitAfterFees"], None if line["without"] else line["net"] - line["cost"] + line["fees"], o["number"])
 
     def test_a_new_order_counts_once_before_and_after_sitegiant_has_it(self):
         self.fx.run({"fn": "state"})

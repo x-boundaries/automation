@@ -110,6 +110,9 @@ class TheMarketplaceLine(unittest.TestCase):
     def test_the_top_items_of_a_week_are_those_of_its_orders(self):
         top = week(self.got, "2026-11-02")["top_items"]
         self.assertEqual([(i["item_code"], i["units"], i["sales"]) for i in top], [("SOCK-S", 1, 11)])
+        many = [[i["sales"] for i in w["views"]["marketplace"]["top_items"]] for w in self.got["stores"]["weeks"]]
+        self.assertGreater(max(len(set(x)) for x in many), 2)
+        self.assertEqual(many, [sorted(x, reverse=True) for x in many], "the highest sales first")
 
     def test_the_other_stores_and_the_files_stay_as_they_are(self):
         self.assertTrue(self.got["untouched"])

@@ -277,6 +277,12 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual([r["rank"] for r in ranked], list(range(1, len(ranked) + 1)))
         self.assertEqual((slow["totals"], sorted(by_key(slow["rows"]))), (fast["totals"], sorted(by_key(fast["rows"]))), "the same rows in another order")
 
+    def test_of_two_that_sell_as_slowly_the_one_with_more_stock_comes_first(self):
+        raw = small_raw(self.raw, [("2026-08-05", c, 1) for c in ("ZZ-1", "ZZ-2", "ZZ-3")], [["2026-07-31", c, "ES1", n, "GR"] for c, n in (("ZZ-1", 5), ("ZZ-2", 90), ("ZZ-3", 40))])
+        rows = self.speed({"level": "item", "sort": "slowest"}, raw=raw)["rows"]
+        self.assertEqual(len({r["speed"] for r in rows}), 1)
+        self.assertEqual([(r["key"], r["qtyNow"]) for r in rows], [("ZZ-2", 89), ("ZZ-3", 39), ("ZZ-1", 4)])
+
     def test_missed_sales_only_has_every_row_with_lost_demand_and_no_other(self):
         rows, missed = self.speed({"level": "item"})["rows"], self.speed({"level": "item", "sort": "missed"})
         self.assertEqual(sorted(by_key(missed["rows"])), sorted(r["key"] for r in rows if r["lostDemand"]))
