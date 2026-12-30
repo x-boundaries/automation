@@ -144,6 +144,14 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(ScriptedPortal.opened, 0)
         self.assertEqual(self.store().alert_outcome(int(latch["id"])), "sent")
 
+    def test_a_check_that_meets_a_changed_page_says_which_step_drifted(self) -> None:
+        drift = {"key": "download did not start", "selectors": {"row_month": {"matched": 3, "visible": 3}}}
+        error = CourierError("LL_LAYOUT_DRIFT", "download did not start")
+        error.drift = drift
+        with mock.patch.object(ScriptedPortal, "download", side_effect=error):
+            result = self.console()
+        self.assertEqual((result["code"], result["check"]["drift"]), ("LL_LAYOUT_DRIFT", drift), result)
+
     def test_wrong_account_line(self) -> None:
         result = self.console(Script(session_error=("LL_WRONG_ACCOUNT", "")))
         self.assertEqual(result["code"], "LL_WRONG_ACCOUNT")

@@ -411,7 +411,7 @@ class CatchUpTests(unittest.TestCase):
         file_month(self.store, "2026-10")
         result = self.run_on(date(2027, 1, 3), Script(months=("2026-12", "2026-11"),
                                                       files={"summary": fake_pdf(), "breakdown": fake_html()}))
-        self.assertEqual(result["code"], "LL_FILE_INVALID")
+        self.assertEqual((result["code"], result["detail"]), ("LL_FILE_INVALID", "not a valid breakdown file"))
         self.assertEqual((self.store.filed("2026-11"), self.store.filed("2026-12")), ({}, {}))
 
     def test_download_by_hand_takes_one_month_only(self) -> None:

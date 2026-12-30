@@ -85,6 +85,13 @@ class Scenario:
     file_store: dict[str, str] = field(default_factory=dict)  # kind -> file URL on another host (FakeFileStore)
     file_store_popup: bool = False              # open the file-store URL in a popup, not the same tab
     files: dict[str, bytes] = field(default_factory=dict)
+    freeze_ms: int = 0                          # the page freezes this long as the bot's mouse first reaches a download button
+    ask_late_ms: int = 0                        # after a click the page waits this long before it asks for the file
+    ask_in_click: bool = False                  # the click itself loads the file, not the page a moment later
+    answer_late_ms: dict[str, int] = field(default_factory=dict)  # file ("summary-2026-11") -> the server's wait
+
+    def wait_before_answer(self, name: str) -> None:
+        time.sleep(self.answer_late_ms.get(name, 0) / 1000)
 
     def file_for(self, name: str) -> bytes:
         if name in self.files:
@@ -217,6 +224,7 @@ class SyntheticPortal:
                     if not months:
                         return self._send(404, b"not found")
                     month = months[0]
+                    scenario.wait_before_answer(f"{kind}-{month}")
                     data = scenario.file_for(f"{kind}-{month}")
                     return self._send(200, data, "application/octet-stream",
                                       {"Content-Disposition": f'attachment; filename="{kind}-{month}.{ext}"'})
@@ -228,6 +236,7 @@ class SyntheticPortal:
                         return self._send(404, b"not found")
                     kind = _FILE_KINDS[match.group(1)][0]
                     months = [m for m in scenario.months if m == match.group(2)]
+                    scenario.wait_before_answer(f"{kind}-{months[0]}")
                     return self._send(200, scenario.file_for(f"{kind}-{months[0]}"), "application/octet-stream")
                 if path == "/sw.js":
                     return self._send(200, b"self.addEventListener('fetch', () => {});", "text/javascript")
@@ -404,7 +413,7 @@ class SyntheticPortal:
         renewals = {"": 0, "twice": 2}.get(scenario.refresh, 1)
         refused_post = ("fetch('/api/unknown-write', {method: 'POST', body: '{}'}).catch(() => {});"
                         if scenario.refused_post_on_download else "")
-        delay = "100" if scenario.refused_post_on_download else "0"
+        delay = str(max(scenario.ask_late_ms, 100 if scenario.refused_post_on_download else 0))
         signed_out = scenario.expiry == "signed_out"
         return f"""<!doctype html><html><body>
 {header}{title}
@@ -432,6 +441,7 @@ async function fetchFile(b) {{
     await fetch('/api/statements/export', {{method: 'POST', body: JSON.stringify({{f: b.dataset.f}})}}).catch(() => {{}});
   }}
   if (BLOB) {{
+    if ({delay}) await new Promise(go => setTimeout(go, {delay}));
     const r = await fetch('/api/statement-data/' + b.dataset.f);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(await r.blob());
@@ -444,13 +454,21 @@ async function fetchFile(b) {{
     setTimeout(() => {{ {"window.open(stored, '_blank')" if scenario.file_store_popup else "location.href = stored"}; }}, {delay});
     return;
   }}
-  setTimeout(() => {{ location.href = '/statements/files/' + b.dataset.f; }}, {delay});
+  const ask = () => {{ location.href = '/statements/files/' + b.dataset.f; }};
+  if ({"true" if scenario.ask_in_click else "false"}) ask(); else setTimeout(ask, {delay});
 }}
 document.addEventListener('click', e => {{
   const file = e.target.closest('button[data-f]');
   if (file) return fetchFile(file);
   if (e.target.closest('#place-order, .row-order'))
     fetch('/api/orders', {{method: 'POST', body: '{{}}'}}).catch(() => {{}});
+}});
+let freeze = {scenario.freeze_ms};
+document.addEventListener('mouseover', e => {{
+  if (!freeze || !e.target.closest('button[data-f]')) return;
+  const end = Date.now() + freeze;
+  freeze = 0;
+  while (Date.now() < end);
 }});
 function showYear(y) {{
   document.getElementById('rows').innerHTML = document.getElementById('rows-' + y).innerHTML;
@@ -584,7 +602,11 @@ class FakeFileStore:
 
 def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
     """A valid session-mode config for the loopback portal; overrides replace whole
-    sections, or update the guard, session, selectors or alert sections."""
+    sections, or update the guard, session, selectors or alert sections.
+
+    It sets no time limits, so a run that should pass has the bot's own: tighter ones
+    would fail it whenever the test PC pauses for a few seconds. A case that ends in a
+    stop passes short ``timeouts``, so that it does not wait them out."""
 
     import hashlib
 
@@ -622,7 +644,6 @@ def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
         },
         "files": {"label": "Courier"},
         "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging")},
-        "timeouts": {"step_ms": 5000, "download_ms": 5000},
     }
     for section in ("guard", "session", "selectors", "alert", "portal"):
         update = overrides.pop(section, None)
