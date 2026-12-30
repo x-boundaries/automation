@@ -41,6 +41,10 @@ TARGETS = {
     "ap_approvals_refresh_lists.workflow.json": {
         "Build Lists Update": ["sheet", "hash", "supplier"],
     },
+    # The item sheet reader (docs/item_sheet_reader.md) signs its rows file with the same SHA-256.
+    "item_sheet_reader.workflow.json": {
+        "Build Rows File": ["hash"],
+    },
     # The sender checks each daily notice by rebuilding it with the same "notice" block (email tables E4).
     "accounts_notice_email.workflow.json": {
         "Validate Notice Request": ["notice"],

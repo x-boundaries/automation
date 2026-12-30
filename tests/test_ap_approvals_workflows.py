@@ -3482,7 +3482,8 @@ class CalledFieldsTests(unittest.TestCase):
     # The invoice reader's request is not here: no workflow sends it yet. bill_request() is its shape.
     # The two stock bill calls also run in the stock bill tests, which CI runs when their workflows change.
     CALLS = {(CONSIGN, "Add Approval Row", ADD), (ADD, "Save Pending File", SAVE), (SYNC, "Save Queue File", SAVE),
-             (STOCK_DRAFTS, "Save Reading", SAVE), (STOCK_CHECK, "Save Queue File", SAVE)}
+             (STOCK_DRAFTS, "Save Reading", SAVE), (STOCK_CHECK, "Save Queue File", SAVE),
+             (WF / "item_sheet_reader.workflow.json", "Save Rows File", SAVE)}
 
     @staticmethod
     def sent(caller: Path, step: str) -> dict:

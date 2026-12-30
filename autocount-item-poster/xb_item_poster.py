@@ -356,7 +356,7 @@ class Memory:
 
     def __init__(self, path: Path):
         self.path = path
-        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "told": {}, "events": []}
+        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "held": {}, "told": {}, "events": []}
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(value, dict) and value.get("schema") == STATE_SCHEMA and set(value) == set(self.value):
@@ -391,11 +391,34 @@ class Memory:
             told.pop(key, None)
         elif told.get(key) != what:
             told[key] = what
-            self.value["last_no"] += 1
-            self.value["events"].append({"no": self.value["last_no"], **(event or {})})
+            self._event(event or {})
+
+    def _event(self, event: Mapping[str, Any]) -> None:
+        self.value["last_no"] += 1
+        self.value["events"].append({"no": self.value["last_no"], **event})
+
+    def hold(self, key: str, now: datetime, reasons: Iterable[str], event: Mapping[str, Any]) -> None:
+        """A held line gives an event only for a reason that it was not told for yet. What was told counts until the line goes on
+        (`went_on`), also while it waits for its second reading or is missing from a reading."""
+
+        old = self.value["held"].get(key, {"reasons": []})["reasons"]
+        new = [r for r in reasons if r not in old]
+        self.value["held"][key] = {"reasons": old + new, "seen": now.isoformat()}
+        if new:
+            self._event(event)
+
+    def still_waits(self, key: str, now: datetime) -> None:
+        if key in self.value["held"]:
+            self.value["held"][key]["seen"] = now.isoformat()
+
+    def went_on(self, key: str) -> None:
+        self.value["held"].pop(key, None)
 
     def forget_events(self, before: datetime) -> None:
         self.value["events"] = [e for e in self.value["events"] if datetime.fromisoformat(e["at"]) >= before]
+
+    def forget_gone_lines(self, before: datetime) -> None:
+        self.value["held"] = {key: line for key, line in self.value["held"].items() if datetime.fromisoformat(line["seen"]) >= before}
 
 
 # --------------------------------------------------------------------------
@@ -669,14 +692,17 @@ class Poster:
         told: set[str] = set()
         copies: Counter[str] = Counter()
         for v in sorted(shown, key=lambda v: v.row.row):
-            line = self._line(v)
-            out.append({**line, "status": v.status})
             code_key = ip._key(v.row.code)
             copies[code_key] += 1
-            key = f"item:{code_key}:{copies[code_key]}"
-            if v.status == HELD:
-                told.add(key)
-                memory.tell(key, json.dumps([v.reasons, self.settings.dry_run]), {**at, "event": "held", **line})
+            line = self._line(v, copies[code_key])
+            out.append({**line, "status": v.status})
+            key = f"{code_key}:{copies[code_key]}"
+            if v.status == HELD:  # what a dry run told is told once more when the runs are real
+                memory.hold(key, now, [("dry run: " if self.settings.dry_run else "") + r for r in v.reasons], {**at, "event": "held", **line})
+            elif v.status == WAITING:
+                memory.still_waits(key, now)
+            else:
+                memory.went_on(key)
         # Every item that went in is told from the audit, so that a stop right after a save, or a row the reader leaves out, hides none.
         for key, made in self.audit.made.items():
             if made.saved_at and now - datetime.fromisoformat(made.saved_at) <= KEEP_EVENTS:
@@ -684,9 +710,10 @@ class Poster:
                 told.add(key)
                 verdict = Verdict(rows.SheetRow(made.row, made.fields, made.kind), CREATED, made.reasons, fields=side_by_side(made.fields, made.holds))
                 memory.tell(key, made.saved_at, {**at, "event": "check" if made.status == "check" else "created", **self._line(verdict)})
-        # Without a reading nothing is known about the held rows: what was told about them stays told.
-        for key in [k for k in memory.value["told"] if k not in told and (k.startswith("made:") or k.startswith("item:") and self.verdicts)]:
+        for key in [k for k in memory.value["told"] if k not in told and k.startswith("made:")]:
             memory.tell(key, None)
+        if self.read_at:  # without a reading every line is missing
+            memory.forget_gone_lines(now - KEEP_EVENTS)
         problems = [{"code": c, "message": PROBLEMS.get(c, f"The run stopped with the code {c}.")} for c in self.problems]
         memory.tell("problems", json.dumps(sorted(self.problems)) if problems else None,
                     {**at, "event": "problem", "reasons": self.problems, "message": " ".join(p["message"] for p in problems)})
@@ -701,8 +728,8 @@ class Poster:
             self.problem("results_not_written")  # the next run writes the same events again
 
     @staticmethod
-    def _line(v: Verdict) -> dict[str, Any]:
-        return {"row": v.row.row, "kind": v.row.kind, "item_code": v.row.code, "description": v.row.values["Description"], "reasons": v.reasons,
+    def _line(v: Verdict, copy: int = 1) -> dict[str, Any]:
+        return {"row": v.row.row, "kind": v.row.kind, "item_code": v.row.code, "copy": copy, "description": v.row.values["Description"], "reasons": v.reasons,
                 "message": " ".join(rows.message(r) for r in v.reasons), "fields": v.fields}
 
     # commands beside the run ---------------------------------------------

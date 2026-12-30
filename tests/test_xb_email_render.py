@@ -1099,12 +1099,12 @@ LINES_ONLY = {"INTAKE_TRIAL", "CONSIGN_MATCH", "CONSIGN_REVIEW"}
 # The sender builds the report of these two again from their facts, so the test does too.
 FROM_FACTS = {"AP_APPROVE", "AP_POSTED"}
 NOTICE_SHORT = {kind: short for kind, short, _ in want.NOTICES if kind not in LINES_ONLY | FROM_FACTS}
-# The workflows that build a report themselves, and the systems they send it for.
+# The workflows that build a report themselves, and the alert systems they send it for (none: a notice).
 REPORT_BUILDERS = {
     "ac2_arap_alert": ["AC2-ARAP"], "ac2_sales_alert": ["AC2-SALES"], "ac2_stock_alert": ["AC2-STOCK"],
     "courier_statement_alert": ["COURIER"], "energygrid_local_failure_monitor": ["ENERGYGRID"],
     "marketplace_net_sales_alert": ["NET-SALES"], "member_pos_exceptions_alert": ["MEMBER-POS"],
-    "member_sync_error_alert": ["MEMBER-SYNC"], "xb_daily_health": ["HEALTH"], "xb_kit_retagger": ["KIT-RETAG"],
+    "member_sync_error_alert": ["MEMBER-SYNC"], "xb_daily_health": ["HEALTH"], "item_results_mail": [], "xb_kit_retagger": ["KIT-RETAG"],
     "xb_website_checks_orders_checkouts": ["WEBSITE"], "xb_website_checks_same_day": ["WEBSITE"],
     "xt_till_status_alert": ["XT-TILL"], "xt_trip_discount_codes": ["XT-CODES"]}
 REPORT_SYSTEMS = {system for systems in REPORT_BUILDERS.values() for system in systems}

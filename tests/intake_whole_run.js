@@ -11,6 +11,7 @@
 'use strict';
 const crypto = require('crypto');
 const fs = require('fs');
+const zlib = require('zlib');
 
 const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const runCodeStep = new Function('require', plan.runner + '; return runCodeStep;')(require);
@@ -96,9 +97,19 @@ function walker(workflow, world, settings) {
       const paging = (((p.options || {}).pagination || {}).pagination || {});
       if (paging.paginationMode === 'updateAParameterInEachRequest') return pages(node, item, request, paging);
       const answer = world.http(node.name, request);
-      if (answer.statusCode >= 400 && !reply.neverError) throw new Error('Request failed with status code ' + answer.statusCode);
+      if (answer.statusCode >= 400 && !reply.neverError) {
+        const message = 'Request failed with status code ' + answer.statusCode;
+        throw new RequestFails({ name: 'NodeApiError', httpCode: String(answer.statusCode), message, messages: [message] });
+      }
       if (reply.responseFormat === 'file') {
-        return { json: {}, binary: { [reply.outputPropertyName]: { data: answer.file.toString('base64'), mimeType: 'application/pdf', fileName: 'x.pdf' } } };
+        const file = answer.file || Buffer.from(JSON.stringify(answer.body || {}));
+        return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {} } : {},
+          binary: { [reply.outputPropertyName]: { data: file.toString('base64'), mimeType: 'application/pdf', fileName: 'x.pdf' } } };
+      }
+      if (reply.responseFormat === 'text') {
+        if (!reply.fullResponse) throw new Error('text answer not handled');
+        return { json: { statusCode: answer.statusCode, headers: answer.headers || {},
+          [reply.outputPropertyName]: answer.file ? answer.file.toString('utf8') : JSON.stringify(answer.body) } };
       }
       return { json: reply.fullResponse ? { statusCode: answer.statusCode, headers: answer.headers || {}, body: answer.body } : answer.body };
     }
@@ -137,6 +148,7 @@ function walker(workflow, world, settings) {
       const kind = node.type.split('.').pop();
       if (kind === 'noOp' || kind === 'executeWorkflowTrigger') return [items];
       if (kind === 'stopAndError') throw new Error(p.errorMessage);
+      if (kind === 'scheduleTrigger' || kind === 'manualTrigger') return [items];
       if (kind === 'set') {
         return [items.map((item) => ({ json: Object.assign({}, p.includeOtherFields ? item.json : {}, Object.fromEntries(
           p.assignments.assignments.map((one) => [one.name, one.name in settings ? settings[one.name] : work(one.value, item, node.name)]))) }))];
@@ -184,6 +196,13 @@ function walker(workflow, world, settings) {
         return [items.map((item) => ({ json: { ...item.json, [p.dataPropertyName]: crypto.createHash('sha256')
           .update(Buffer.from(item.binary[p.binaryPropertyName].data, 'base64')).digest('hex') } }))];
       }
+      if (kind === 'compression') { // it goes by the file's ending; every unpacked file is an item's own (Compression.node.ts)
+        return [items.map((item) => {
+          const packed = item.binary[p.binaryPropertyName];
+          if (p.operation !== 'decompress' || packed.fileExtension !== 'gz') throw new Error('compression not handled');
+          return { json: item.json, binary: { [p.outputPrefix + '0']: { data: zlib.gunzipSync(Buffer.from(packed.data, 'base64')).toString('base64') } } };
+        })];
+      }
       if (kind === 'extractFromFile') {
         // A made-up .xlsx file is a zip's first four bytes and then its rows as JSON; a made-up PDF is its own text.
         return [items.flatMap((item) => {
@@ -200,7 +219,8 @@ function walker(workflow, world, settings) {
           else if (kind === 'gmail') answers.push(...gmail(node, item).map((json) => ({ json })));
           else if (kind === 'httpRequest') answers.push(...[].concat(await http(node, item)));
           else if (kind === 'dataTable') answers.push(...world.dataTable(p.operation, work(p.operation === 'get' ? p.filters : p.columns.value, item, node.name), p.limit,
-            { table: p.dataTableId.value, filters: work(p.filters, item, node.name) }, item).map((json) => ({ json })));
+            { table: p.dataTableId.value, filters: work(p.filters, item, node.name) }, item)
+            .map((json) => (world.errorBeside ? { json: {}, error: { message: 'data table not reachable' } } : { json }))); // the third form of an error
           else throw new Error('step type not handled: ' + node.type);
         } catch (error) {
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
@@ -209,6 +229,19 @@ function walker(workflow, world, settings) {
         }
       }
       return [answers, failed];
+    }
+
+    // "Retry On Fail" as n8n does (workflow-execute.ts): the whole step again after an error, never after an answer that `neverError` lets pass.
+    async function tried(node, items, previous) {
+      const tries = node.retryOnFail ? Math.min(5, Math.max(2, node.maxTries || 3)) : 1;
+      const calls = world.calls ? world.calls[node.name] : 0;
+      for (let n = 1; ; n += 1) {
+        try { return await execute(node, items, previous); } catch (error) {
+          if (n >= tries || error instanceof RunnerFails) throw error;
+          clock.ahead += Math.min(5000, node.waitBetweenTries || 1000);
+          if (world.calls) world.calls[node.name] = calls; // a fault at the nth call of a step stays through its tries
+        }
+      }
     }
 
     const stack = [{ name: start, items: firstItems, previous: null }];
@@ -220,7 +253,7 @@ function walker(workflow, world, settings) {
       steps.push(name);
       let result;
       try {
-        result = await execute(node, node.executeOnce ? items.slice(0, 1) : items, previous);
+        result = await tried(node, node.executeOnce ? items.slice(0, 1) : items, previous);
       } catch (error) {
         const failed = [errorItem(error)];
         if (error instanceof RunnerFails && ['continueErrorOutput', 'continueRegularOutput'].includes(node.onError)) result = [items];
@@ -470,7 +503,7 @@ async function play(story) {
 
 (async () => {
   const results = [];
-  const parts = { walker, copy, clock, SenderWorld };
+  const parts = { walker, copy, clock, SenderWorld, noAnswer: (name) => new RequestFails(GMAIL_FAULTS[name].given) };
   for (const story of plan.stories) {
     results.push(await (story.world ? require(story.world)(parts).play(story) : story.sender ? callSender(story) : play(story)));
   }

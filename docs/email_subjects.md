@@ -21,7 +21,7 @@ Live since 24 Dec 2026 ([live steps](#live-steps)). Older emails keep the older 
 One block of code, `subject`, in `n8n-workflows/shared/xb_email_render.js`. It holds the only name list and all the wording. `python n8n-workflows/scripts/generate_email_render.py` copies it into the two workflows that send email:
 
 - `XB Ops Alert Email`: alerts, the daily member summary, the daily health check, the heartbeat.
-- `XB Accounts Notice Email`: accounts, AP approval, consignment, sales and stock notices.
+- `XB Accounts Notice Email`: accounts, AP approval, consignment, sales, stock and item import notices.
 
 The workflows that call them send the same titles and codes as before. Folding repeats, the flood limit, duplicate checks and the email logs use the system and key, never the subject.
 
@@ -61,6 +61,7 @@ Some runbooks still quote the older style. No email has it any more, except the 
 | (new) the marketplace job: a changed figure, files it could not use, or a stop | `[ Marketplace Net Sales ] ...` |
 | (new) the website checks: a web order cancelled without stock, a high-risk order, unusual checkouts, days without an order, or a check that did not run | `[ Website Checks ] ...` |
 | (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
+| (new) new stock items from the stock master sheet, and the alerts of that import (not live: [item_sheet_reader.md](item_sheet_reader.md#live-steps)) | `[ Item Import ] 2 New Items, 1 Held`, `[ Item Import ] ...` |
 
 ## What the subject says for a code
 
@@ -73,6 +74,12 @@ An alert without a `report` has only a code. These words are in the repository a
 | `waiting_label_stayed` | `[ SIMBA Bills ] Emails Handled, but a Waiting Label Was Not Removed` | `Something Failed` or `Run Failed` |
 | `stock_bills:compare:...` | `[ Stock Bills ] Hourly Check Has Problems` | `[ Consignment Check ] Something Failed` |
 | `stock_bills:find_new_invoices:...` | `[ Stock Bills ] Finding New Bills Has Problems` | `[ Consignment Check ] Something Failed` |
+| `item_import:read:ii_headings` | `[ Item Import ] Sheet Not Read: A Heading Is Missing or There Twice` | not sent yet |
+| any other `item_import:read:...` | `[ Item Import ] Reading the Sheet Stopped` | not sent yet |
+| `item_import:mail:results_old` | `[ Item Import ] No New Result for 45 Minutes` | not sent yet |
+| `item_import:mail:results_missing`, `item_import:mail:results_damaged` | `[ Item Import ] Result File Missing or Not Readable` | not sent yet |
+| `item_import:mail:poster_...` | `[ Item Import ] The Import Has Problems` | not sent yet |
+| any other `item_import:mail:...` | `[ Item Import ] Email Not Sent` | not sent yet |
 | any alert, when n8n could not run the steps that decide its subject | `[ Automation Alerts ] Alert Sent Without Its Layout, Needs a Look` | no email |
 
 ## Emails with another subject
