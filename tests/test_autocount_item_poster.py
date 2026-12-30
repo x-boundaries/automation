@@ -115,6 +115,12 @@ class RowRules(PosterCase):
         self.assertEqual([self.status(1), self.status(2)], [("HELD", ["barcode_clash"])] * 2)
         self.assertEqual(self.bridge.saved, [])
 
+    def test_a_blank_inside_a_code_makes_no_new_code(self):
+        self.book.add(row(1))
+        self.run_twice({**row(1), "ItemCode": code(1)[:7] + " " + code(1)[7:]}, {**row(2), "ItemCode": "AB 1"}, {**row(3), "ItemCode": "AB1"})
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", ["barcode_clash"])] + [("HELD", ["duplicate_in_sheet"])] * 2)
+        self.assertEqual(self.bridge.saved, [])
+
     def test_a_zero_price_or_cost_is_held_also_without_stock_control(self):
         self.assert_held(row(1, Price="0", Cost="0.00", StockControl="F"), "zero:Price", "zero:Cost")
 
