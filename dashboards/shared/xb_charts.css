@@ -135,7 +135,7 @@ button.xbc-m { cursor: pointer; }
 .xbc-parts .xbc-mark { position: absolute; min-width: 0; } .xbc-split b { font-weight: 600; }
 .xbc-panel > .xbc-folds { padding: 0 14px 6px; } .xbc-folds { display: flex; flex-wrap: wrap; gap: 0 22px; } .xbc-folds > .xbc-link { padding: 0; } .xbc-fold > .xbc-link { padding: 0; } .xbc-more { display: grid; gap: 10px; }
 .xbc-big { flex: none; text-align: right; } .xbc-big b { display: block; font-size: 1.15rem; } .xbc-big span { font-size: .85rem; color: var(--muted); } .xbc-big .bad { color: var(--crit); } .xbc-fold > .xbc-link::before { content: "+ "; } .xbc-fold > .xbc-link[aria-expanded="true"]::before { content: "\2212  "; }
-.xbc-sizes { overflow-x: auto; } .xbc-sizes table { width: 100%; border-collapse: collapse; font-size: .88rem; } 
+.xbc-sizes { overflow-x: auto; } .xbc-sizes table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 .xbc-sizes :is(th, td) { min-width: 46px; padding: 4px 6px; text-align: center; vertical-align: middle; line-height: 1.25; } .xbc-sizes tbody > tr > * { border-bottom: 1px solid var(--line); } .xbc-sizes :is(b, small) { display: block; } .xbc-sizes small { font-size: .8rem; color: var(--muted); white-space: nowrap; }
 .xbc-sizes thead th { vertical-align: bottom; } .xbc-sizes thead th:first-child { font-size: 1rem; font-weight: 700; color: var(--accent); }
 .xbc-sizes tr > :first-child { min-width: 6.4rem; text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--ink); font-weight: 600; } .xbc-sizes td.out { background: var(--crit-soft); } .xbc-sizes td.out small { color: var(--crit); font-weight: 600; }

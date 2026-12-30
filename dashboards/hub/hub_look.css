@@ -101,7 +101,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 .rstate { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: .88rem; }
 .report-state { gap: 6px; }
 .vers { font-size: .88rem; } .vers summary { cursor: pointer; color: var(--accent); font-weight: 600; min-height: 32px; display: inline-flex; align-items: center; }
-.vers > summary::before { content: "\25B8"; margin-right: 6px; } .vers[open] > summary::before { content: "\25BE"; }
+.vers > summary::before { content: "+"; margin-right: 6px; } .vers[open] > summary::before { content: "\2212"; }
 .vers ol { list-style: none; margin: 4px 0 0; padding: 0; max-width: 76ch; } .vers ol > li { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 4px; }
 .vers p { margin: 0; } .vers ul { margin: 0; padding-left: 20px; } .vers ul li { overflow-wrap: anywhere; }
 .vhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
