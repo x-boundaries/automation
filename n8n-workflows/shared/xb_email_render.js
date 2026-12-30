@@ -297,6 +297,7 @@ const XB_NAMES = {
   'TC-NOTICE': 'Town Council Notices',
   'CONSIGN-INV': 'Consignment Check',
   'STOCK-BILLS': 'Stock Bills', // sent under CONSIGN-INV, see XB_KEY_WORDS
+  WEBSITE: 'Website Checks',
   HEALTH: 'Daily Health',
   heartbeat: 'XB Heartbeat', // apps-script/xb_heartbeat_watch/Code.js looks for this exact subject
   AR_OVERDUE_WEEKLY: 'Accounts',

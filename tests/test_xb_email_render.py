@@ -1105,6 +1105,7 @@ REPORT_BUILDERS = {
     "courier_statement_alert": ["COURIER"], "energygrid_local_failure_monitor": ["ENERGYGRID"],
     "marketplace_net_sales_alert": ["NET-SALES"], "member_pos_exceptions_alert": ["MEMBER-POS"],
     "member_sync_error_alert": ["MEMBER-SYNC"], "xb_daily_health": ["HEALTH"], "xb_kit_retagger": ["KIT-RETAG"],
+    "xb_website_checks_same_day": ["WEBSITE"],
     "xt_till_status_alert": ["XT-TILL"], "xt_trip_discount_codes": ["XT-CODES"]}
 REPORT_SYSTEMS = {system for systems in REPORT_BUILDERS.values() for system in systems}
 

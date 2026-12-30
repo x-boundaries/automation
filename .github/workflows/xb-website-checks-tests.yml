@@ -1,0 +1,68 @@
+name: xb-website-checks-tests
+
+on:
+  pull_request:
+    paths:
+      # The website checks (#325 row 49): the inactive export, its shared code and generator (which reuses the stock bill
+      # generator's block handling), both tests, the whole-workflow walker with its made-up shop, the Code step model, the
+      # alert sender and the email helper the tests run, the runbook, the n8n README, the offline validator and its policy
+      # file. Exact entries only.
+      - "n8n-workflows/xb_website_checks_same_day.workflow.json"
+      - "n8n-workflows/shared/xb_website_checks.js"
+      - "n8n-workflows/shared/xb_email_render.js"
+      - "n8n-workflows/scripts/generate_website_checks_code.py"
+      - "n8n-workflows/scripts/generate_stock_bills_code.py"
+      - "n8n-workflows/scripts/generate_email_render.py"
+      - "tests/test_xb_website_checks.py"
+      - "tests/test_xb_website_checks_same_day.py"
+      - "tests/website_checks_world.js"
+      - "tests/intake_whole_run.js"
+      - "tests/n8n_code_runtime.py"
+      - "tests/email_subjects.py"
+      - "n8n-workflows/ops_alert_email.workflow.json"
+      - "docs/website_checks.md"
+      - "n8n-workflows/README.md"
+      - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
+      - "n8n-workflow-policy.json"
+      - ".github/workflows/xb-website-checks-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Validate repository n8n exports offline
+        shell: bash
+        run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
+      - name: Check the shared code in every Code step is current
+        shell: bash
+        run: |
+          python n8n-workflows/scripts/generate_website_checks_code.py --check
+          python n8n-workflows/scripts/generate_email_render.py --check
+      - name: Run the website checks offline (Node walks the committed workflow and sender)
+        shell: bash
+        run: python -m unittest tests.test_xb_website_checks tests.test_xb_website_checks_same_day -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

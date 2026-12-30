@@ -108,13 +108,14 @@ JOBS = (
     "n8n_backup",
     "n8n_workflows",
     "simba_intake",
+    "website_checks",
     "server_tasks",
     "checker",
     "drive_folder",
 )
 # Judged inside n8n (the checker cannot see them): the event marks them "N8N". Member tags left this list in #325
 # row 3: it was "judged" by the member-sync daily summary, which the owner switched off on 6 Dec 2026.
-N8N_JOBS = ("n8n_workflows", "simba_intake")
+N8N_JOBS = ("n8n_workflows", "simba_intake", "website_checks")
 EXPECTED_VALUES = ("on", "off", "not_installed")
 PAUSE_REASONS = ("sitting", "maintenance", "vm_work", "owner_request")
 PAUSE_MAX_DAYS = 7

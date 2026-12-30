@@ -85,10 +85,10 @@ EXPECTED_EDGES = {
 }
 HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
 SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL",
-           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER", "NET-SALES")
+           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER", "NET-SALES", "WEBSITE")
 # The house style (docs/email_subjects.md): the system's plain name, then words; never a code, an underscore or a raw date.
 SUBJECT_RE = re.compile(r"^\[ (Stock Export|AR/AP Export|EnergyGrid|Member Sync|Kit Tags|Member Discounts|XT Trip Codes|"
-                        r"Sales Extract|XT Till Status|Town Council Notices|Consignment Check|SIMBA Bills|Courier Statements|Marketplace Net Sales) \] "
+                        r"Sales Extract|XT Till Status|Town Council Notices|Consignment Check|SIMBA Bills|Courier Statements|Marketplace Net Sales|Website Checks) \] "
                         r"[A-Z][A-Za-z0-9 ,-]{1,118}$")
 FLOOD_WORDS = "Too Many Alerts, the Rest Are Held Back"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -404,10 +404,12 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`SIMBA-INV`", readme)
         self.assertIn("COURIER", notes)
         self.assertIn("`COURIER`", readme)
+        self.assertIn("WEBSITE", notes)
+        self.assertIn("`WEBSITE`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
                                      "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL", "TC-NOTICE",
-                                     "CONSIGN-INV", "SIMBA-INV", "COURIER"]:
+                                     "CONSIGN-INV", "SIMBA-INV", "COURIER", "WEBSITE"]:
             self.assertIn(column, doc)
 
 
@@ -855,11 +857,11 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
     # ---- KIT-RETAG (#269): the kit re-tagger, an ordinary system ---- #
-    def test_validator_allows_exactly_the_ten_systems(self):
+    def test_validator_allows_exactly_the_known_systems(self):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
                       "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', "
-                      "'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES'];", code)
+                      "'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES', 'WEBSITE'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)

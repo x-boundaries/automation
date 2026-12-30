@@ -33,6 +33,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `town-council-notice-intake-tests.yml` | Pull request (paths), manual | Town council notice intake n8n Code-node contracts and export validation |
 | `windows-full-suite.yml` | Pull request (both member workflows' paths, any workflow file), main push (member-gateway paths), weekly, manual | The repository's whole offline suite on Windows in thirteen legs |
 | `xb-kit-retagger-tests.yml` | Pull request (paths), manual | Kit re-tagger n8n Code-node contracts and export validation |
+| `xb-website-checks-tests.yml` | Pull request (paths), manual | Website checks: the hourly n8n workflow walked offline, shared code check and export validation |
 | `xt-trip-discount-codes-tests.yml` | Pull request (paths), manual | XT trip discount codes and XT till status email contracts, intake sheet script tests, export validation |
 
 Job-time budgets are in `.github/ci-checkup.json`: 12 minutes per job (hosted

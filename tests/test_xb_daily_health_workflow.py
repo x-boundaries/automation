@@ -63,7 +63,8 @@ EXPECTED_EDGES = {
     ("Read Monitor Error Log", 0, "Read Kit Re-tagger Errors"),
     ("Read Kit Re-tagger Errors", 0, "Read XT Code Errors"),
     ("Read XT Code Errors", 0, "Read Text-Only Emails"),
-    ("Read Text-Only Emails", 0, "Read Health Runs"),
+    ("Read Text-Only Emails", 0, "Read Website Checks"),
+    ("Read Website Checks", 0, "Read Health Runs"),
     ("Read Health Runs", 0, JUDGE),
     (JUDGE, 0, "Email Plan"),
     (JUDGE, 1, BROKEN),
@@ -80,8 +81,8 @@ EXPECTED_EDGES = {
     ("Collect Send Outcome", 0, "Log Health Run"),
 }
 READ_NODES = ("List Workflows", "List Error Runs", "Read Failed Alert Emails", "Read Monitor Error Log",
-              "Read Kit Re-tagger Errors", "Read XT Code Errors", "Read Text-Only Emails", "Read Health Runs",
-              "Read Today Runs")
+              "Read Kit Re-tagger Errors", "Read XT Code Errors", "Read Text-Only Emails", "Read Website Checks",
+              "Read Health Runs", "Read Today Runs")
 SEND_FAILURES = ["send_failed", "rejected", "error", "call_failed", "unknown"]
 RUN_COLUMNS = ["date", "kind", "verdict", "watched", "problems", "fail_jobs", "warn_jobs", "email", "code", "logged_at"]
 
@@ -173,7 +174,7 @@ WORKFLOWS_ALL = WORKFLOWS_OK + [{"id": "wfEgMonitor001", "name": "fake", "active
 
 
 def judge_reads(workflows=None, error_runs=None, runs=None, failed_alerts=None, error_log=None,
-                kit_errors=None, xt_errors=None, text_only=None):
+                kit_errors=None, xt_errors=None, text_only=None, website=None):
     return {
         "List Workflows": WORKFLOWS_ALL if workflows is None else workflows,
         "List Error Runs": [{}] if error_runs is None else error_runs,
@@ -182,6 +183,7 @@ def judge_reads(workflows=None, error_runs=None, runs=None, failed_alerts=None, 
         "Read Kit Re-tagger Errors": [{}] if kit_errors is None else kit_errors,
         "Read XT Code Errors": [{}] if xt_errors is None else xt_errors,
         "Read Text-Only Emails": [{}] if text_only is None else text_only,
+        "Read Website Checks": [{}] if website is None else website,
         "Read Health Runs": [{}] if runs is None else runs,
     }
 
@@ -212,6 +214,7 @@ CONFIGURED = {
     "REPLACE_WITH_DAILY_HEALTH_WORKFLOW_ID": "",
     "REPLACE_WITH_SIMBA_INTAKE_WORKFLOW_ID": "wfSimbaIntake1",
     "REPLACE_WITH_SIMBA_ERROR_ALERT_WORKFLOW_ID": "",
+    "REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID": "wfWebsiteChk01",
 }
 
 
@@ -407,7 +410,13 @@ class ShapeTests(unittest.TestCase):
         tables = {n["parameters"]["dataTableId"]["value"] for n in self.workflow["nodes"]
                   if n["type"] == "n8n-nodes-base.dataTable"}
         self.assertEqual(tables, {"REPLACE_WITH_ALERT_LOG_TABLE_ID", "REPLACE_WITH_HEALTH_RUNS_TABLE_ID",
-                                  "REPLACE_WITH_MONITOR_ERROR_LOG_TABLE_ID"})
+                                  "REPLACE_WITH_MONITOR_ERROR_LOG_TABLE_ID",
+                                  "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID"})
+        # #325 row 49: the newest run of the hourly check for web orders cancelled without stock, read only.
+        website = self.nodes["Read Website Checks"]["parameters"]
+        self.assertEqual(website, dict(failed, limit=1, dataTableId={
+            "__rl": True, "value": "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID", "mode": "id"}, filters={"conditions": [
+                {"keyName": "check_name", "condition": "eq", "keyValue": "no_stock"}]}))
         # #288 option (c): the run monitor's failure rows, newest first, read only; the judge filters by workflow.
         error_log = self.nodes["Read Monitor Error Log"]["parameters"]
         self.assertEqual(error_log, {"resource": "row", "operation": "get", "dataTableId": {
@@ -921,21 +930,21 @@ class JudgeTests(unittest.TestCase):
         # then become counts, and the rule is always whole.
         plan = judge_plan(golden_inputs())
         self.assertEqual(plan["mail"]["report"]["notes"], [GOLDEN_NOTE])
-        self.assertIn(NOT_LIVE_LINE, plan["mail"]["lines"])
+        self.assertEqual([line for line in plan["mail"]["lines"] if line.startswith("Not watched")], NOT_LIVE_LINES)
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
         # Ten jobs not live yet (#325 added four VM jobs and the n8n backup): the paused name stays, the others are counted.
-        self.assertEqual(note, "Paused: Drive mirror. Not watched: 16 jobs. " + RULE)
+        self.assertEqual(note, "Paused: Drive mirror. Not watched: 17 jobs. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
         self.assertEqual(note, "Paused: AR/AP export, AC2 nightly sales export, EnergyGrid retention, Drive mirror. "
-                               "Not watched: 16 jobs. " + RULE)
+                               "Not watched: 17 jobs. " + RULE)
         more = many + [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                        for job in ("ac2_stock_export", "stock_alert_route", "arap_alert_route")]
         (counted,) = judge_plan(checker_event(pauses=more))["mail"]["report"]["notes"]
-        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 16 jobs. " + RULE)
+        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 17 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -976,8 +985,7 @@ class JudgeTests(unittest.TestCase):
                                                                      ["Checks this week", "INFO", "-"]])
         self.assertEqual(job_lines(plan, "Checks this week"),
                          ["- Checks this week | INFO | - | 7 of 7 daily checks ran; 1 send failure(s)"])
-        self.assertIn(NOT_LIVE_LINE,
-                      plan["mail"]["lines"])
+        self.assertEqual([line for line in plan["mail"]["lines"] if line.startswith("Not watched")], NOT_LIVE_LINES)
         self.assertEqual(plan["mail"]["lines"][-1], RULE)
         checked, decided = through_sender(plan)
         self.assertEqual(decided["mail"]["subject"], "[ Daily Health ] All 12 Jobs OK, Mon 23 Nov")
@@ -1313,6 +1321,47 @@ class JudgeTests(unittest.TestCase):
         line = job_lines(plan, "n8n workflows")[0]
         self.assertTrue(line.startswith("- n8n workflows | WARN | 19 Nov | The alert email log could not be read"), line)
 
+    def test_the_website_checks_say_when_their_last_run_is_old_or_did_not_check(self):
+        """#325 row 49. NOW is 19 Nov 07:30 Singapore time; the check runs every hour."""
+        expected = dict(settings()["expected"], website_checks="on")
+        live = WORKFLOWS_ALL + [{"id": "wfWebsiteChk01", "name": "fake", "active": True}]
+
+        def run(ran_at, result="ok", code=""):
+            return [{"id": 9, "check_name": "no_stock", "ran_at": ran_at, "day": "2026-11-19", "result": result,
+                     "found": 0, "looked_at": 3, "code": code, "emailed": False}]
+
+        fresh = "2026-11-18T23:20:00.000Z"
+        echoed = [{"system": "FAKE", "code": "render_failed", "sent_at": fresh}]  # a failed read hands its input on
+        for name, website, workflows, wrong in [
+                ("ok", run(fresh), live, None),
+                ("found something", run(fresh, "found"), live, None),
+                ("three hours old", run("2026-11-18T20:30:00.000Z"), live, None),
+                ("older", run("2026-11-18T19:20:00.000Z"), live, "WARN | 19 Nov | No new run for 4 h (last 03:20)"),
+                ("never", [{}], live, "WARN | 19 Nov | It has never run"),
+                ("did not run", run(fresh, "did_not_run", "shop_busy"), live,
+                 "WARN | 19 Nov | Its last run could not check the web orders (shop_busy)"),
+                ("strange words", run(fresh, "fine", "A b"), live,
+                 "WARN | 19 Nov | Its last run could not check the web orders (unknown)"),
+                ("unreadable", {"raw": [{"json": {"error": "Data table not found"}}]}, live,
+                 "WARN | 19 Nov | The list of its runs in n8n could not be read"),
+                ("input handed on", echoed, live, "WARN | 19 Nov | The list of its runs in n8n could not be read"),
+                ("no time", run("soon"), live, "WARN | 19 Nov | The list of its runs in n8n could not be read"),
+                ("switched off", run(fresh), WORKFLOWS_ALL + [dict(live[-1], active=False)],
+                 "FAIL | 19 Nov | Inactive: website checks"),
+        ]:
+            with self.subTest(name):
+                event = checker_event(expected=expected)
+                self.assertEqual(next(e for e in event["jobs"] if e["job"] == "website_checks")["verdict"], "N8N")
+                plan = judge_plan(event, judge_reads(workflows=workflows, website=website))
+                self.assertEqual(job_lines(plan, "Website checks"), [] if wrong is None else ["- Website checks | " + wrong])
+                self.assertEqual(plan["row"]["verdict"], "OK" if wrong is None else wrong[:4])
+                if wrong:
+                    self.assertIs(through_sender(plan)[0]["valid"], True)
+        # Not switched on yet: an unreadable or empty table changes nothing.
+        for website in ([{}], {"raw": [{"json": {"error": "x"}}]}):
+            plan = judge_plan(checker_event(), judge_reads(website=website))
+            self.assertEqual((plan["row"]["verdict"], job_lines(plan, "Website checks")), ("OK", []))
+
     def test_since_for_n8n_jobs_comes_from_the_run_log(self):
         runs = [{"date": d, "kind": "check", "verdict": "FAIL", "fail_jobs": "n8n_workflows,checker",
                  "warn_jobs": "", "email": "sent"} for d in ("2026-11-17", "2026-11-18")]
@@ -1358,7 +1407,8 @@ class JudgeTests(unittest.TestCase):
                                              error_log={"raw": [{"json": {"error": "x"}}]},
                                              kit_errors={"raw": [{"json": {"error": "x"}}]},
                                              xt_errors={"raw": [{"json": {"error": "x"}}]},
-                                             text_only={"raw": [{"json": {"error": "x"}}]}, runs=runs))
+                                             text_only={"raw": [{"json": {"error": "x"}}]},
+                                             website={"raw": [{"json": {"error": "x"}}]}, runs=runs))
         self.assertEqual(job_lines(plan, "Yesterday's email"),
                          ["- Yesterday's email | INFO | - | Could not be sent (send_failed at 07:30, call_failed at 08:15)"])
         self.assertLessEqual(len(plan["mail"]["lines"]), 30)
@@ -1410,7 +1460,8 @@ class JudgeTests(unittest.TestCase):
                 self.assertRegex(code, r"\n  %s: " % reason, reason)
         for reason in ("workflow_inactive", "workflow_missing", "error_runs", "n8n_api_failed", "not_configured", "alert_email_failed",
                        "alert_log_read_failed", "error_log_read_failed", "error_log_unlinked", "kit_retag_errors",
-                       "xt_code_errors", "email_text_only"):
+                       "xt_code_errors", "email_text_only", "website_runs_read_failed", "website_check_old",
+                       "website_check_not_run"):
             self.assertRegex(code, r"\n  %s: " % reason, reason)
         for job in health.JOBS:
             self.assertIn(" %s: '" % job, code, job)
@@ -1972,7 +2023,7 @@ REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolve
 REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
                     "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
                     "Server task list, Health checker, Drive folder")
-REMOVALS_NOTE = "Not watched: 15 jobs. " + RULE
+REMOVALS_NOTE = "Not watched: 16 jobs. " + RULE
 
 
 def monday_obs():
@@ -2005,7 +2056,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
             finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
             open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
             pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
-        self.assertEqual(len(events[0]["jobs"]), 28)
+        self.assertEqual(len(events[0]["jobs"]), 29)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2167,7 +2218,7 @@ COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("
 COURIER_FAIL_SENTENCE = ("The last run stopped without filing (ll_layout_drift); last month's statement is still not "
                          "filed after the 12th")
 COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again (the bot stopped visiting)"
-COURIER_NOTE = "Not watched: 15 jobs. " + RULE
+COURIER_NOTE = "Not watched: 16 jobs. " + RULE
 
 
 def marketplace_event(records=None, **changes):
@@ -2315,7 +2366,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
             finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download", exit=30,
             last_filed_month=None, missed_months=120),
             pauses=[{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 28)
+        self.assertEqual(len(events[0]["jobs"]), 29)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2429,7 +2480,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
 POSTER_FAIL_RECORDS = {d: record(d, {"ap_poster": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
 POSTER_NIGHT_SENTENCE = ("AutoCount refused the login at the night retry (2 night(s)): licence full, or AutoCount left "
                          "open overnight")
-POSTER_NOTE = "Not watched: 15 jobs. " + RULE
+POSTER_NOTE = "Not watched: 16 jobs. " + RULE
 # The fixed sentence of each AP poster reason (G0 plan 4.4; #117 AUTOPOST S3), as the owner reads it.
 POSTER_SENTENCES = {
     "status_missing": "Its status file is missing or unreadable",
@@ -2467,7 +2518,7 @@ class ApPosterEmailTests(unittest.TestCase):
             attention__undo_failed=1, attention__bridge_timeout=1,
             login_hold={"since": "2026-10-01", "night_failures": 10 ** 6}),
             pauses=[{"job": "ap_poster", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 28)
+        self.assertEqual(len(events[0]["jobs"]), 29)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2824,12 +2875,15 @@ class OwnerNextTests(unittest.TestCase):
 
 # #325 rows 3 and 4: ten jobs are not live in the example settings, so the note counts them and the text
 # fallback names them all, in watch order (with their "(not live yet)" detail the line would pass 300 characters).
-NOT_LIVE_LINE = ("Not watched: Member sync, Member core, Member tags, Member removals, XT till status, Sales alert "
-                 "route, Marketplace orders (SiteGiant), AP poster, Weekly sales report, Monthly stock issue report, "
-                 "Restock list, Marketplace net sales, Sales checks, Courier statements, n8n backup, SIMBA intake.")
+# Too many names for one line of the fallback text: two lines, so that no name is cut off.
+NOT_LIVE_LINES = [
+    "Not watched: Member sync, Member core, Member tags, Member removals, XT till status, Sales alert route, "
+    "Marketplace orders (SiteGiant), AP poster, Weekly sales report.",
+    "Not watched: Monthly stock issue report, Restock list, Marketplace net sales, Sales checks, Courier statements, "
+    "n8n backup, SIMBA intake, Website checks."]
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = "Not watched: 16 jobs. " + RULE
+GOLDEN_NOTE = "Not watched: 17 jobs. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",
@@ -2876,7 +2930,7 @@ GOLDEN_TEXT = "\n".join([
     "",
     "Next: Forward this email to Claude.",
     "",
-    NOT_LIVE_LINE,
+    *NOT_LIVE_LINES,
     RULE,
     "",
     "--",

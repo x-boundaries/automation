@@ -54,6 +54,7 @@
     "n8n_backup": "not_installed",
     "n8n_workflows": "on",
     "simba_intake": "not_installed",
+    "website_checks": "not_installed",
     "server_tasks": "on",
     "checker": "on",
     "drive_folder": "on"
