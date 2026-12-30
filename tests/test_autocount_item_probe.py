@@ -28,7 +28,7 @@ from _item_probe_support import ROOT, USER, Book, ap, ip  # noqa: E402
 SGT = timezone(timedelta(hours=8))
 NOW = datetime(2027, 1, 10, 10, 0, 5, tzinfo=SGT)
 CODE = "XBPROBE-20270110100005"
-BRIDGE_SOURCE = (ROOT / "autocount-item-probe" / "ac2_item_probe_bridge.ps1").read_text(encoding="utf-8")
+BRIDGE_SOURCE = "".join((ROOT / "autocount-item-probe" / name).read_text(encoding="utf-8") for name in ("ac2_item_common.ps1", "ac2_item_probe_bridge.ps1"))
 DUPLICATE = {"code": "ac2_refused_duplicate", "exception_type": "AutoCount.Data.DuplicateRecordException", "call": "ItemDataAccess.SaveData", "hints": "duplicate"}
 IN_USE = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.Delete", "hints": "none"}
 MISSING = {"code": "ac2_refused_other", "exception_type": "AutoCount.AppException", "call": "ItemDataAccess.SaveData", "hints": "required,item_group"}

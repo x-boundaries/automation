@@ -1,0 +1,269 @@
+# AutoCount item poster: new stock items from the product sheet
+
+Tool: `autocount-item-poster/xb_item_poster.py`, its rules `xb_item_rows.py` and its AutoCount bridge `ac2_item_poster_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login and file checks, and on the item calls the [item probe](item_create_runbook.md) proved on the test book.
+
+**Status: built and tested offline (30 Dec 2026). Not installed, never run against AutoCount.** Nothing on this page is switched on by a merge.
+
+## What it does
+
+Every 15 minutes, on the AutoCount server:
+
+1. The **sheet reader** (built separately, not there yet) reads the product sheet and leaves one file, `rows\item_rows.json`, in a shared folder.
+2. This tool reads the file and AutoCount, and decides for each row: create it, wait, or hold it with a reason.
+3. It creates the items through AutoCount's own API, one at a time, and reads each one back.
+4. It writes `results\item_results.json`. The sheet reader's side sends the emails from that file.
+
+- **Who starts it:** Task Scheduler, `\XB\XB-ItemPoster`, at :12, :27, :42 and :57.
+- **What it writes:** new items, the results file, and its own private state folder.
+- **What it never does:** change or delete an item, write by SQL, write to the sheet, send an email, or make a purchase order. A code AutoCount already has is skipped and listed as `EXISTS`.
+- **Barcodes:** the item code is the barcode here. AutoCount's separate barcode field stays empty, as on today's items.
+- **SiteGiant auto-sync stays a separate step.** The tool writes `UDF_UOM_AutoSync` as the sheet says. That field does **not** switch on SiteGiant's auto-sync for the item: somebody still has to do that in SiteGiant, as today.
+
+## When a row becomes an item
+
+All of these must be true:
+
+- **Complete:** all 18 AutoCount columns are filled. `may_be_empty` in the settings can name exceptions.
+- **Settled:** two readings of the sheet, at least 10 minutes apart, show the same values. Any change starts the wait again. Moving the row does not.
+- **Correct:** no rule below holds it.
+- **New:** AutoCount has no item with that code, and the row is not on the list of older rows.
+
+The rows that have waited longest go first, at most **20 a run**. The rest follow in the next runs.
+
+| Reason | Then | What it says |
+| --- | --- | --- |
+| `seen_once` | waits | New or just changed: waits until two readings of the sheet show the same row. |
+| `empty` + `:<heading>` | waits | The value is empty. |
+| `sheet_error` + `:<heading>` | waits | The value shows an error in the sheet. |
+| `code_has_blanks` | held | The item code has a blank before or after it. |
+| `code_is_a_rounded_number` | held | The sheet turned the item code into a rounded number. Type it again as text. |
+| `code_characters` | held | The item code is longer than 30 characters or has a character AutoCount codes do not use. |
+| `example_code` | held | This is a made-up test code. It never goes into the real book. |
+| `hidden_character` + `:<heading>` | held | The value has a hidden character or a line break in it. |
+| `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. |
+| `barcode_clash` | held | Another item in AutoCount has this code as its barcode, or has nearly the same code. |
+| `not_a_number` + `:<heading>` | held | The value is not a plain number. |
+| `zero` + `:<heading>` | held | The value is 0. |
+| `rate_not_1` | held | Rate is not 1. |
+| `not_t_or_f` + `:<heading>` | held | The value is neither T nor F. |
+| `unknown` + `:<heading>` | held | AutoCount does not know this value. Add it in AutoCount or correct the sheet. |
+| `too_long` + `:<heading>` | held | The value is longer than AutoCount allows. It is never cut. |
+| `save_not_confirmed` | waits | AutoCount gave no answer to the save. The next run looks whether the item is there. |
+| `save_failed` | waits | The item could not be saved this time. The next run tries again, three times in all. |
+| `refused_by_autocount` | held | AutoCount refused this item. Correct the row; a changed row is tried again. |
+| `not_taken` + `:<heading>` | held | AutoCount did not take the value, so nothing was saved. |
+| `could_not_save` | held | The item could not be saved in three tries. |
+| `made_before_and_gone` | held | This tool made the item before and somebody deleted it in AutoCount. It is not made again. |
+| `reads_back_different` + `:<heading>` | stops everything | The item was created, but AutoCount holds another value than the sheet. |
+
+- A row that misses something waits quietly for 24 hours, then it is held, so a half-typed row bothers nobody.
+- A held row is checked again on every run. Correct the sheet or AutoCount, and it goes on by itself.
+- `barcode_clash` also catches the same number with zeros in front.
+- **Capitals:** `ab-1` and `AB-1` are one code to AutoCount. For group, type, brand, category, class and unit the tool sends AutoCount's own spelling.
+- **A new style number** (`ItemClass`) is held as `unknown:ItemClass` while `new_item_class` is `hold`. What AutoCount does with an unknown one is not known yet; step 5 finds out.
+
+### Statuses
+
+| Status | Meaning | Emailed |
+| --- | --- | --- |
+| `WAITING` | Not settled, not complete, or a save to try again | No |
+| `HELD` | A person must correct something | Once |
+| `WOULD_CREATE` | Dry run only: a real run would create it | No |
+| `READY` | Passed every rule; its turn comes in a later run | No |
+| `CREATED` | This tool made it, and it reads back the same | Once |
+| `CHECK` | This tool made it, and AutoCount holds something else than the sheet | Once |
+| `EXISTS` | AutoCount had it already; not touched | No |
+| `OLDER_ROW` | From before the start; never created | No |
+
+### What stops a run
+
+| Problem | What it says |
+| --- | --- |
+| `rows_file_missing` | The sheet reader has not written its file. |
+| `rows_file_too_old` | The sheet reader's file is old: the sheet is not being read. |
+| `rows_file_went_back` | The sheet reader's file is older than the one before. |
+| `older_rows_not_listed` | The rows from before the start are not listed yet, so nothing is created. |
+| `ac2_rights_differ` | The tool's AutoCount user has other rights than expected, so nothing is created. |
+| `ac2_login_refused` | AutoCount refused the login. The next runs try again, after three refusals once a night. |
+| `three_failures_in_a_row` | Three items in a row could not be saved, so the run stopped there. |
+| `check_first` | An item reads back different from the sheet. Nothing more is created until a person has looked at it. |
+
+A code that is not in this table is a failure code of a file, the settings, SQL or the bridge, and is shown as it is. After three failures in a row, the run budget (150 seconds) or the cap, a run starts no further item.
+
+## The files between the sheet reader and this tool
+
+Both are in the queue folder, which both computers see. Write each file **in place**, never by renaming another file over it: Drive for desktop keeps a copy of every file a rename replaces.
+
+### `rows\item_rows.json`, written by the sheet reader
+
+One file, always the newest reading of the sheet:
+
+```json
+{
+  "schema": "xb.item_rows.v1",
+  "payload": {
+    "read_at": "2027-01-11T10:10:00+08:00",
+    "scope": "new",
+    "headings": [
+      "ItemCode", "Description", "Desc2", "ItemGroup", "ItemType", "ItemBrand", "ItemCategory", "ItemClass",
+      "LeadTime", "StockControl", "UOM", "Rate", "Price", "Cost", "UDF_StockColour", "UDF_StockSize",
+      "UDF_StockGender", "UDF_UOM_AutoSync"
+    ],
+    "rows": [
+      {"row": 24951, "values": [
+        "2000000000001", "EX_1234_Example Jacket_M_L_Blue", "Example Jacket", "GRP-EX", "TYPE-EX", "BRAND-EX",
+        "CAT-EX", "CLASS-EX", "GRP-EX", "T", "UNIT", "1", "129.9", "61.25", "Blue", "L", "M", "T"
+      ]}
+    ]
+  },
+  "payload_sha256": "c6eee86fec5fbc3529c0f6217ac5fbb00ac77b719a6e18d0bb84135693b9d4a0"
+}
+```
+
+| Part | Rule |
+| --- | --- |
+| `read_at` | When the sheet was read, with the time zone. Every new reading has a later one. A file older than 60 minutes, more than 5 minutes in the future, or older than the one before is refused |
+| `scope` | `new`: every row with a code that AutoCount's item list does not have. `all`: every row with a code, for `compare` only |
+| `headings` | The 18 headings, spelled exactly like the sheet's. **Find each column by its heading, never by its letter.** The sheet has `UOM` and `Rate` twice: take the ones from `ItemCode` onwards. Any order is fine here |
+| `rows[].row` | The sheet's row number |
+| `rows[].values` | One text for each heading, in that order. An empty cell is `""` |
+| `payload_sha256` | SHA-256, in small hex letters, of `payload` as JSON in UTF-8 with every object's keys sorted, no blanks between parts, and non-English letters left as they are |
+
+- **Values are the cells' values, not how they look.** A number has a point and at most 8 decimals, no thousands comma and no exponent: `1299.5`, not `1,299.50`. A code stays exactly as it is, blanks included. An error cell is its error text, such as `#REF!`.
+- **Send every copy** of a code that is on two rows, so that both are held.
+- Leave out rows without a code. At most 5,000 rows (`all`: 100,000). One wrong row refuses the whole file.
+- A reading that failed writes nothing. The tool then says `rows_file_too_old` after an hour.
+
+### `results\item_results.json`, written by this tool
+
+Rewritten on every run, also when the run ends early or `STOP` is there. Only bad settings, a damaged `audit.jsonl` or a crash leave the old file, so its age counts (see the end of this section):
+
+| Part | Meaning |
+| --- | --- |
+| `schema` | `xb.item_results.v1` |
+| `written_at`, `read_at` | When this run ended, and which reading of the sheet it used (`null`: none) |
+| `book`, `dry_run` | Which AutoCount book, and whether anything could be created |
+| `result` | `ok`, `attention` or `stopped` |
+| `problems` | `code` and `message` of everything that stopped the run |
+| `counts` | How many rows have each status |
+| `rows` | Every row now: `row`, `item_code`, `description`, `status`, `reasons`, `message` |
+| `series`, `events` | What a person should be told. See below |
+
+**To email each thing once:** an event has a number, `no`, that only goes up.
+
+1. Remember `series` and the highest `no` that was emailed.
+2. Email every event with a higher `no`, then remember the new number.
+3. When `series` is another one, start again from 0.
+
+An event also has `at`, `kind` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three kinds also have `row`, `item_code` and `description`. A row that stays held gives no second event, one with another reason does. Events stay in the file for 14 days.
+
+**The sheet reader's side should also warn when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
+
+## Settings
+
+Copy `autocount-item-poster\settings.example.json` to a private folder outside every clone.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `book`, `live_ok` | test book, `false` | The live book needs `live_ok` `true`; no other book is taken |
+| `dry_run` | `true` | `true`: nothing is created, no password is read, AutoCount is not opened |
+| `queue_root` | | The shared folder with `rows` and `results` in it |
+| `state_root` | | A private folder on this computer, **one for each book**, never in Drive. Back it up: `audit.jsonl` is what stops a second item |
+| `max_new_items_per_run` | 20 | 1 to 100 |
+| `settle_minutes`, `wait_hours` | 10, 24 | The two waits above |
+| `rows_max_age_minutes`, `run_budget_seconds` | 60, 150 | |
+| `new_item_class` | `hold` | `send`: a style number AutoCount does not know is sent all the same |
+| `may_be_empty` | none | Any of `Desc2`, `ItemType`, `ItemBrand`, `ItemCategory`, `ItemClass`, `LeadTime`, `UDF_StockColour`, `UDF_StockSize`, `UDF_StockGender` |
+| `ac2.assembly_pins` | | The four file hashes from the item probe's `members` command |
+| `ac2.expected_rights` | `STK_ITEM_NEW` | The AutoCount rights the user must have, exactly these |
+
+## Switch-on, in order
+
+Each step marked **OK** changes something and needs the owner's OK. Run on the AutoCount server, from a [pinned clone](vm_pinned_clones_runbook.md) of the merged commit, never as `sa`. In the commands, `$p` is `autocount-item-poster\xb_item_poster.py` and `$s` the full path of the settings.
+
+### On the test book `AED_TESTINGAPI`
+
+1. **User (OK).** A test-book user that is not in `ADMINS`, with the rights to add, edit and delete stock items (edit and delete are for the clean-up). [Check the book](item_create_runbook.md#check-the-book-before-every-save-by-hand) before every save by hand. The person who knows the password stores it in Windows Credential Manager under the name in `ac2.credential_target`.
+   - **Read back:** `python $p check-rights --user <user> --settings $s` lists what the user has. Copy `granted` into `expected_rights` once it is right; then the command says `"ok": true`.
+   - **Undo:** make the user inactive and remove the credential.
+2. **Folders and settings.** A test queue folder with `rows` and `results` in it, a private state folder, and the settings with `dry_run` `true`. Take the four hashes from the probe's [`members`](item_create_runbook.md#vm-steps).
+   - **Read back:** `check-config` and `check-schema` both say `"ok": true`.
+   - **Undo:** delete the two folders.
+3. **Dry run** with 29 made-up rows, read twice. On this book `example-rows` also starts the list of older rows, empty:
+
+   ```powershell
+   python $p example-rows --settings $s
+   python $p run --settings $s
+   # at least 10 minutes later
+   python $p example-rows --again --settings $s
+   python $p run --settings $s
+   ```
+
+   - **Read back:** the second run says 21 `WOULD_CREATE`, 7 `HELD` and 1 `WAITING`, and the test book has no `XBPROBE-` item.
+4. **Create (OK).** Set `dry_run` to `false`. Run `example-rows --again` and `run`, until every good row is there.
+   - **Read back:** the first run makes 20 at most and leaves the rest `READY`; in the end 21 `CREATED`, none `CHECK`. Compare one item with the sheet row by eye in AutoCount.
+   - **Write down:** the seconds per item (does the budget of 150 seconds fit 20?), and what AutoCount puts in the columns the sheet does not have (`IsCalcBonusPoint`, `AutoUOMConversion`, costing method, flags).
+   - **Undo:** the probe's `cleanup --write` deletes every `XBPROBE-` item.
+5. **A new style number (OK).** Set `new_item_class` to `send` and run again: one held row has the class `NEW-CLASS`.
+   - **Read back:** `CREATED` means AutoCount took it: look whether `NEW-CLASS` is now in the list of item classes. `refused_by_autocount` means that staff must add a style number in AutoCount first: set it back to `hold`.
+   - **Undo:** the probe's `cleanup --write`, and delete the class by hand.
+6. **Stopped halfway (OK).** Make new example rows, let them settle, and end the Python and PowerShell processes of the run while it saves. Wait 5 minutes and run again.
+   - **Read back:** every code is in the book once, and the results file agrees.
+   - **Undo:** as in step 4. Then remove the edit and delete rights and the test credential.
+
+### On the live book
+
+7. **Compare, reads only (OK, it opens the live book for reading).** New settings for the live book: `dry_run` `true`, its own state folder and the real queue folder. The sheet reader writes one file with `scope` `all`:
+
+   ```powershell
+   python $p compare --rows C:\example\all_rows.json --since 2026-08-01 --settings $s
+   ```
+
+   - It takes every item made since that date and compares, field by field, what the tool would have written with what AutoCount holds. This replaces two days of dry runs.
+   - **Read back:** the screen shows counts only. The items are in `compare_<time>.json` in the state folder: keep that file private.
+   - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
+   - **Undo:** nothing to undo; delete the file when done.
+8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created.
+   - **Read back:** the next dry run shows them as `OLDER_ROW`.
+   - **Undo:** put the codes to free in a text file, one a line: `older-rows --release <file> --write`.
+9. **Dry run by the task (OK).** Register the task. Without `-Register` it only shows what it would do:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_autocount_item_poster_task.ps1 -UserId "EXAMPLE-PC\example-user" -SettingsPath "C:\example\item_poster.live.json" -PythonExe "C:\example\python.exe"
+   ```
+
+   - **Read back:** the results file is new every 15 minutes, with `result` `ok`. Read every `WOULD_CREATE` and `HELD` row next to the sheet.
+   - **Undo:** `Disable-ScheduledTask -TaskPath \XB\ -TaskName XB-ItemPoster`.
+10. **Live user (OK).** Its own user on the live book with **only** the right to add stock items, and its credential.
+    - **Read back:** `check-rights` says `"ok": true`.
+    - **Undo:** make the user inactive and remove the credential.
+11. **Create on the live book (the owner's OK, on the dry run's list).** Set `dry_run` to `false`.
+    - **Read back:** after the first run every new item is `CREATED`, none `CHECK`; open two of them in AutoCount.
+    - **Undo:** set `dry_run` to `true`, or create `STOP`. An item that should not be there is deleted by hand in AutoCount while nothing uses it; after that, make it inactive. The tool does not make it again (`made_before_and_gone`).
+
+## When something is wrong
+
+- **Stop it:** create an empty file named `STOP` in the state folder. The run ends before its next item. Delete the file to go on.
+- **`CHECK`:** open the item in AutoCount, compare it with the sheet and correct it by hand. Then `python $p resolve --item-code <code> --settings $s`. Until then no further item is made.
+- **`could_not_save`, `refused_by_autocount`, `not_taken`:** the reason is in `audit.jsonl` in the state folder (codes and field names, never AutoCount's own message). A changed row is tried again by itself; the same row after `resolve`.
+- **`ac2_login_refused`:** no free licence, or a wrong password. Every run tries once; after three refusals in a row only the 00:12 run does.
+- **`autocount_build_not_qualified`:** AutoCount was updated. Run the probe on the test book again, then put the new hashes in.
+- **`audit_line_invalid` or `state_of_another_book`:** nothing runs. Do not edit `audit.jsonl`: report it.
+- **A lost state folder:** put it back from the backup. Without it the tool still never makes a code AutoCount has, but it no longer knows the older rows, so it creates nothing until step 8 is done again.
+- **An item under another code:** if AutoCount gave an item a code of its own, the tool would not find it. [How to look for one](item_create_runbook.md#find-an-item-saved-under-another-code).
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Fine; held rows are fine too |
+| 1 | Bad settings or options |
+| 2 | Needs a look: see `problems` |
+| 3 | Stopped by `STOP` |
+| 4 | Another run is going |
+
+## Tests
+
+```
+python -m unittest tests.test_autocount_item_poster tests.test_autocount_item_poster_bridge_ps tests.test_autocount_item_poster_installer_ps
+```
+
+The last two need Windows PowerShell 5.1. The bridge runs against the item probe's stand-in AutoCount; only the test book proves the real one. In CI they run in `windows-full-suite.yml`, which does not start by itself for a change to this tool's own files alone.
