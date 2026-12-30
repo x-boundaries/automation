@@ -28,7 +28,7 @@ Never:
 ## 2. The rule for `member-qualified`
 
 - **On** only for one clean link to an AutoCount `MEMBER` with `IsActive` `T` and an `ExpiryDate` that is readable and on or after **today in Singapore** (valid through the expiry day; off from the next day).
-- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core or undone in the sign-up sync (`link-pair --undo`).
+- **Off** only on a positive fact: the member is in the `GUEST` or `Default` scan, `IsActive` is `F`, the expiry is before today, or the customer's only link was voided in the member core, or undone or called NOT SAME in the sign-up sync. One of the two ledgers is enough, also when the other still holds a link of that pair; it counts again only through a link that a person makes after that.
 - Everything else is left alone with an alert.
 
 An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as unreadable, never as expired.

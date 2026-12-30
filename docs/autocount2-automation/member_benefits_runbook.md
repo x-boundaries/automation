@@ -38,7 +38,7 @@ A shopper with neither stays `not_signed_up`. This tool never makes an AutoCount
 
 **The sign-up's email (section 11, built, switched off).** When a member is linked to an online sign-up and the AutoCount record has no email, an `apply` run can write the sign-up's email there, and take it back when the link is undone. It runs before the S$300 upgrades of the same run. Without its settings file `email_fill.json` nothing of it runs.
 
-**Claim links (the owner's "auto linking").** An AC2 `MEMBER` or `GUEST` with no #155 link, **exactly one** Shopify customer whose phone gives that MemberNo under the #155 phone rule, and the #155 two-word name rule matches -> linked in this tool's ledger (`claim_links`). Anything else -> no link and one `claim_needs_review` alert per customer: two MemberNo forms of one phone in AC2, more than one customer on the phone (or more candidates than the search returns in one page), a name mismatch, or a link conflict. A customer never maps to two MemberNos across both ledgers (and the reverse); a conflict holds that member (`link_conflict`) and blocks any write for it. The #155 ledger is opened read-only (`mode=ro`, `query_only`) and never copied or written; its links are read through the sync's own reader, so when the member import's link void sidecar `link_voids.sqlite3` exists (also `mode=ro`), a voided import link is left out and the member's new link is used.
+**Claim links (the owner's "auto linking").** An AC2 `MEMBER` or `GUEST` with no #155 link, **exactly one** Shopify customer whose phone gives that MemberNo under the #155 phone rule, and the #155 two-word name rule matches -> linked in this tool's ledger (`claim_links`). Anything else -> no link and one `claim_needs_review` alert per customer: two MemberNo forms of one phone in AC2, more than one customer on the phone (or more candidates than the search returns in one page), a name mismatch, or a link conflict. A customer never maps to two MemberNos across both ledgers (and the reverse); a conflict holds that member (`link_conflict`) and blocks any write for it. The #155 ledger is opened read-only (`mode=ro`, `query_only`) and never copied or written; its links are read through the sync's own reader, so when the member import's link void sidecar `link_voids.sqlite3` exists (also `mode=ro`), a voided import link is left out and the member's new link is used. Which links count is one rule for every member tool (`links_that_count` in `xb_member_sync.py`): this tool and its email step, the tags, the birthday month, the XT till status and its moves, member removals and the sync's coverage count.
 
 **Claim outcomes settle the receipt.** A claim review (`claim_name_mismatch`, `claim_phone_not_unique`, `claim_link_conflict`, `claim_memberno_conflict`, `claim_pair_unlinked`), a member out of scope (`claim_member_not_in_scope`, for example still `Default`) or a customer with no phone (`claim_no_phone`, alert `qualified_member_no_phone`) puts the receipt in `held` with that code. It is not re-checked; it re-opens (back to `ready`) only when a #155 link or a claim link for that customer appears (for example after the B3 index), and only in a run whose orders read was complete (slice B2: a read that ended at the page cap counts `claim_reopen_deferred` and re-opens on the next complete read). An order 60 days old or older can never be read again (Shopify's `read_orders` window), so from that age a held claim receipt settles to `order_past_read_window` and a `waiting_member` receipt is held with that code, with one `receipt_past_read_window` alert each (slice B2; exactly 60 days settles). A genuine `waiting_member` receipt (no AC2 member yet) is re-checked at most once per `waiting_member_recheck_hours` (default 6), or at once when a link for the customer appears. Linked `ready` receipts are decided first, then other `ready` ones, then `waiting_member`. Reaching `max_member_reads_per_run` raises the alert `member_reads_capped`.
 
@@ -46,7 +46,7 @@ A shopper with neither stays `not_signed_up`. This tool never makes an AutoCount
 
 **A held claim receipt is looked at again whenever its order is read again.** If the order stops qualifying while the receipt is held (a unit refund below S$300, a cancellation, any other reason), the receipt is settled for good with code `order_no_longer_qualifies` and never re-opens: silently, because nothing was granted. A refund by money settles it as `refund_unattributed` with that alert, once. A receipt re-opens only when the order as last read still qualifies. An order that is moved to another customer (or loses its customer) while its receipt is held settles the hold the same way, silently; the new customer is handled by hand.
 
-**Claim links are voided, never edited.** Links written in observe (B1, B2) and by the index (B3) are append-only rows. A wrong one is voided with `unlink` (section 4, "Void one claim link"): the link row stays as history and the void is a new row. A voided pair (that customer and that member) is never linked again by the tool: an order of that customer is held with `claim_pair_unlinked` and one `claim_needs_review` alert, and the index counts `index_pair_unlinked`. **A pair taken apart in the sign-up sync counts the same**: its link was undone there (`link-pair --undo`), or the owner called the pair NOT SAME. **One is enough:** a link of that pair that is left in the other ledger no longer counts. Only a person links it again, with the sync's `link-pair`; the held order then goes on. `link-pair` refuses a pair that was voided **here** (`link_pair_unlinked_by_staff`), so that order stays held and staff upgrade by hand if it is due. While the sync's `match_rule_enabled` is off, that works for an undone pair, but not for a same-number pair called NOT SAME: `link-pair` refuses it (`link_pair_dismissed`), so the order stays held and staff upgrade by hand if it is due (section 8). With the setting on, both take a new decision record (`--owner-word`). The sync's answers are read read-only from `link_undos.sqlite3` and `missed_matches.sqlite3`; a file that cannot be read stops the run (exit 2). The customer may be claimed to another member, and the member to another customer, by the normal rule. Links of the #155 sync are never written, voided or masked by this tool: a wrong #155 link is fixed in the #155 process.
+**Claim links are voided, never edited.** Links written in observe (B1, B2) and by the index (B3) are append-only rows. A wrong one is voided with `unlink` (section 4, "Void one claim link"): the link row stays as history and the void is a new row. A voided pair (that customer and that member) is never linked again by the tool: an order of that customer is held with `claim_pair_unlinked` and one `claim_needs_review` alert, and the index counts `index_pair_unlinked`. **A pair taken apart in the sign-up sync counts the same**: its link was undone there (`link-pair --undo`), or the owner called the pair NOT SAME. **One is enough:** a link of that pair that is left in the other ledger no longer counts. Only a person links it again, with the sync's `link-pair`; the held order is then looked at again. With the sync's `match_rule_enabled` on, that takes a new decision record (`--owner-word`), and for a pair that was voided **here** also a `--reason`, which is kept ("Link a pair again", section 4). With the setting off it works for an undone pair only: a pair voided here (`link_pair_unlinked_by_staff`) or a same-number pair called NOT SAME (`link_pair_dismissed`) is refused, so the order stays held and staff upgrade by hand if it is due (section 8). The sync's answers are read read-only from `link_undos.sqlite3` and `missed_matches.sqlite3`; a file that cannot be read stops the run (exit 2). The customer may be claimed to another member, and the member to another customer, by the normal rule. Links of the #155 sync are never written, voided or masked by this tool: a wrong #155 link is fixed in the #155 process.
 
 ## 2. What it never does
 
@@ -159,7 +159,25 @@ Use it for a claim link this tool made (by an order or by the index) that is wro
 4. Owner OK **"BENEFITS UNLINK <ref>"** (the `o-` or `c-` ref given to the dry run), then the same command with `--apply`.
 5. `status` shows `claim_links` one fewer and `claim_links_voided` one more. Re-enable the task.
 
-The void row and its `runs` row are the record. Undoing a mistaken unlink is not offered: staff upgrade by hand if due (a `relink` comes only if the shadow week shows a need).
+The void row and its `runs` row are the record. A mistaken unlink is put right with the next command.
+
+### Link a pair again that was taken apart by mistake (the sync's `link-pair --reason`)
+
+For a pair that `unlink` took apart here, when it was one person after all (#268 row 155). Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
+
+1. Find the two refs: `match-look --last3 <last 3>` of the sync, or `links --last3 <last 3>` when the sync still has a link of the pair. Both read only.
+2. Dry run, right after a sync run ended. It must say `would_link`, `answered_before` `unlinked_by_staff`, the same reason and the same two masked numbers:
+
+   ```powershell
+   python directlocal\xb_member_sync.py link-pair --config <sync config> --customer-ref <c-ref> --member-ref <m-ref> --owner-word INT-AUT268-... --reason taken_apart_by_mistake
+   ```
+
+   The other reasons are `confirmed_same_person` and `other`; the decision record holds the words.
+3. The same with `--apply`. It must say `linked`. The reason is kept beside the decision record in `missed_matches.sqlite3` (table `relink_reasons`, never changed or deleted).
+4. The next run of this tool looks at the held order again (`claim_pair_unlinked` goes back to `ready`) and decides it like any other; the time of the new link decides whether the order counts ("Whose order counts", section 1).
+
+- **`link_pair_undo_first`:** the sync still has its own old link of this pair, which does not count any more. Undo it first (`link-pair --undo`), then link the pair again.
+- **To take it back:** `link-pair --undo` with the same two refs. A customer is linked again at most once this way after an undo in the sync.
 
 ### The XT traveller type (XT till status slice S3)
 
@@ -234,6 +252,22 @@ Before the online discounts start. Owner OK word: "BENEFITS LINKED MEMBERS".
 `STOP` stays in place: the first real upgrades are step B4, with its own owner OK. From then on a linked member's order is saved like a sign-up's, within the same cap.
 
 **Undo:** put `STOP` in place if it is not, switch the task off, run the line of step 3, switch it on. Before B4 nothing was written to AutoCount. The older version reads the same ledger; it still decides the orders that are already `ready`, and settles later orders of customers without the sign-up mark as `not_signed_up` again.
+
+### ONE LINK ANSWER. Move the member tools to the version where all of them read the links the same way (#268 rows 150, 151, 154, 155)
+
+Before the online discounts start and before the email step (section 11) is switched on. Nothing here runs on merge. `STOP` stays in place throughout.
+
+- **No new start.** No ledger version, amount rule or settings key changes. Two small tables are made in the sync's `missed_matches.sqlite3` when they are first needed.
+- **All five tools,** so that no tool reads a pair that is linked again in another way than the others. Until all five are moved nobody uses `link-pair --reason`.
+
+| Step | What | Read back | Undo |
+|---|---|---|---|
+| 1 | n8n, server PC, **first**: dated backup of the live `Member Sync - Error Alert`, then import the updated `member_sync_error_alert.workflow.json` over it. An older one refuses the new notice | The live Code node lists `linked_member_deleted`; path, sub-workflow ID and active state as before | Re-import the backup, only before step 2 or while no `linked_member_deleted` line is open |
+| 2 | One new pinned clone at the chosen commit, then each of the five tasks re-pointed and switched on again, one at a time ([pinned clones](vm_pinned_clones_runbook.md)); the sync's error alert runs from the same clone. Write down today's clones first | Each task's next run ends with no new refusal. The member core: `rule_fingerprint` as before, `stop_file_present` true, `writes` the same. The tags: an `observe` first; read every `would_untag` before its next `apply` | Re-point the tasks back with the lines the re-point printed |
+| 3 | The next morning: read the sync's first run after 05:00 | `match_everybody_done`. A member that is linked and was deleted is counted as `linked_member_deleted` and named in one email; more than 20 is the alert `match_everybody_too_many_members_gone` and none is named | None needed: it writes nothing in AutoCount or Shopify and changes no link |
+| 4 | Only when a pair was taken apart by mistake: "Link a pair again", section 4 | As there | `link-pair --undo` |
+
+**Going back after step 4:** a version from before this one holds the order of such a pair again (`claim_pair_unlinked`) and upgrades nobody for it. Nothing in the files has to be put back.
 
 ### NET. New start of the member core, with the move of all five member tools (INT-AUT268-009; before B4)
 
@@ -312,7 +346,7 @@ python directlocal\xb_member_benefits.py status --config "<config>"
 - Upgrade a `GUEST` to `MEMBER` in store after a S$300 receipt (and set the `ExpiryDate`). A `MEMBER` made by staff is never undone by the tool.
 - The in-store rule, one line for the staff briefing: "S$300 means what the customer keeps and pays for with money. Selling a gift card counts. The part of a bill paid **with** a gift card does not count. If an exchange within 7 days takes the bill below S$300, change the member back to GUEST."
 - Check the alerts from the digest:
-  - `claim_needs_review`: the customer and the AC2 member could not be linked safely (name mismatch, more than one customer on the phone, both MemberNo forms, a link conflict, or a pair somebody took apart, by `unlink` here or in the sync by an undo or NOT SAME: `claim_pair_unlinked`). The receipt is held and is **not** re-checked.
+  - `claim_needs_review`: the customer and the AC2 member could not be linked safely (name mismatch, more than one customer on the phone, both MemberNo forms, a link conflict, or a pair somebody took apart, by `unlink` here or in the sync by an undo or NOT SAME: `claim_pair_unlinked`). The receipt is held and is **not** re-checked. When a pair was taken apart by mistake, tell the Controller: it can be linked again (section 4).
   - `unlinked_with_applied`: a claim link was voided after its receipt was upgraded; check that member in AutoCount by hand.
   - A receipt held with `held_write_released`: its `HELD` write was released as not intended; upgrade that member by hand if still due.
   - **No alert:** an order of S$300 or more whose customer was linked only after the 48 hours, or that settled before the version of "LINKED" (section 7) ran, stays `not_signed_up`. If such a customer asks, staff upgrade by hand.
@@ -392,7 +426,7 @@ Open check for the shadow week, not a Shopify docs question: does the #155 sign-
 | Q5 | `test_q05_cancelled_test_and_unpaid_orders_are_not_receipts_that_count` |
 | Q6 | `test_q06_signed_up_customer_without_an_ac2_member_waits_then_applies` |
 | Q7 | `test_q07_a_customer_who_never_signed_up_gets_nothing`, `test_q07_sign_up_seen_on_a_later_run_moves_the_receipt_on`, `LinkedMemberTests.test_a_sign_up_the_next_morning_counts`, `LinkedMemberTests.test_a_sign_up_counts_until_exactly_48_hours_after_the_order` |
-| INT-AUT268-056 and -058 (every linked member counts; a sign-up in the 48 hours after the order counts) | `LinkedMemberTests.*`, on a real sync ledger: imported, matched, signed up and claim-linked accounts; a guest with a record and somebody new who sign up the next morning; a valid and an expired member; a voided, undone or conflicting link; a pair taken apart in one ledger and linked again by hand; a sign-up and a link inside and outside the 48 hours; an old order read again; a refund before and after |
+| INT-AUT268-056 and -058 (every linked member counts; a sign-up in the 48 hours after the order counts) | `LinkedMemberTests.*`, on a real sync ledger: imported, matched, signed up and claim-linked accounts; a guest with a record and somebody new who sign up the next morning; a valid and an expired member; a voided, undone or conflicting link; a pair taken apart in one ledger and linked again by hand, also one that `unlink` took apart here by mistake; a sign-up and a link inside and outside the 48 hours; an old order read again; a refund before and after |
 | Q8 (INT-AUT268-011: a valid membership is not extended) | `test_q08_a_member_still_valid_on_the_order_day_is_never_extended`, `test_q08b_a_leap_day_order_after_a_28_february_end_date_is_held_for_a_person`, `test_q08c_the_placeholder_floor_is_the_removals_and_tags_one`; PS: `test_extend_moves_only_the_expiry_later`, `test_boundary_refuses_every_move_but_upgrade_or_extend_before_any_session` |
 | Q9 (record, no change) | `test_q09_refund_leaving_the_basis_at_300_is_recorded_only` |
 | Q12 (record and alert, no change) | `test_q10_q12_refund_taking_the_basis_below_300_alerts_once_and_changes_nothing` |
@@ -481,7 +515,7 @@ Owner decision INT-AUT268-028 (23 Dec 2026): when a member is linked to an onlin
 
 All of these are true in the same run, while the run holds the shared write lock:
 
-1. The link is in use and nothing contradicts it.
+1. The link is in use and nothing contradicts it: the same answer as for the S$300 upgrades. A pair that was taken apart in only one of the two ledgers is not linked.
 2. The AutoCount record exists, is active and is `MEMBER` or `GUEST`.
 3. Its email is blank (nothing, or only spaces). If an email is there, the pair is closed and never looked at again. One exception: an email this tool wrote for another customer (a wrong link since put right) is not a reason to close. The pair waits (`email_waits_for_take_back`) until that email is taken back.
 4. The online customer has a usable email: not a placeholder such as `na@...`, and not one of the shop's own domains.
@@ -560,7 +594,7 @@ Before E7 the controller has an answer to: does AutoCount or a till email receip
 | Step | What | Good | Undo |
 |---|---|---|---|
 | E1 | Rehearse on the test book with fake people: a fill, a take-back, a save stopped half way, and staff with the record open | Only the email changed each time; the stopped save settles by itself; the open-record answer is written down | Test book only |
-| E2 | Move the member core to a commit with this step, with `STOP` in place (done by section 7, NET, when that ran at such a commit) | One clean run; `status` shows `stop_upgrades_file_present` | "Going back to older code" above |
+| E2 | Move the member core to a commit with this step **and with section 7, ONE LINK ANSWER**, with `STOP` in place | One clean run; `status` shows `stop_upgrades_file_present` | "Going back to older code" above |
 | E3 | Add `email_fill.json`, mode `attended`, with the shop's own domains | `check-config` shows it | Delete the file |
 | E4 | `email-fill` dry run | Counts per check and no error. This also proves the Shopify app may read emails. Send the counts to the controller | Nothing to undo |
 | E5 | Create `STOP_UPGRADES`, see it in `status`, **then** remove `STOP`. The task must be in `apply` mode with `benefits_write_enabled` true for the step to run; `STOP_UPGRADES` keeps the S$300 upgrades off | The next run makes no S$300 save | Put `STOP` back |
@@ -572,4 +606,4 @@ The take-back after `link-pair --undo` runs by itself only in mode `on`: check i
 
 ### Tests
 
-`tests/test_member_email_fill.py`: `JourneyTests` (the five main journeys, one with the real member removals tool), `CheckTests` (each check and each kind of link), `TakeBackTests`, `UnknownResultTests`, `ClosureTests` (every state against every event), `SwitchTests`, `CommandTests`. `tests/test_member_email_fill_ps.py`: the AutoCount child and the book guard.
+`tests/test_member_email_fill.py`: `JourneyTests` (the five main journeys, one with the real member removals tool), `SameAnswerTests` (the step and the member core give one answer about a pair, also when only one ledger took it apart), `CheckTests` (each check and each kind of link), `TakeBackTests`, `UnknownResultTests`, `ClosureTests` (every state against every event), `SwitchTests`, `CommandTests`. `tests/test_member_email_fill_ps.py`: the AutoCount child and the book guard.

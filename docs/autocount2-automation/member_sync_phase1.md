@@ -1130,9 +1130,10 @@ An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
 only (no case: there is no customer to pair with).
 
 The file, `missed-matches`, `dismiss-missed-match`, `link-pair`, the alert
-wrapper and the email also take the questions of the matching rule and its
-sign-ups without a member ("The matching rule" below). A run writes these only
-with `match_rule_enabled` on.
+wrapper and the email also take the questions of the matching rule, its
+sign-ups without a member and the linked members that are gone from AutoCount
+("The matching rule" below). A run writes these only with `match_rule_enabled`
+on.
 
 **Where it is kept.** The sync keeps one same-number case per sign-up, and one
 almost-the-same case per sign-up and member, in
@@ -1191,6 +1192,8 @@ does not fit is left out with the same alert, and the others are still sent.
   keyed a member under that very number after the NOT SAME, maybe this
   person's own. Ask the owner; if it is theirs, `link-pair` with a new decision
   record, not DONE.
+- `linked_member_deleted`: link the customer to the record that was kept, or
+  DONE when none was: "A linked member that is gone from AutoCount" below.
 - `memberno_conflict`: staff remove or renumber the wrong member in
   AutoCount first. `link-pair` takes only the two other codes, so a
   conflict pair is linked after that fix only with the Controller's OK for
@@ -1313,12 +1316,49 @@ records of one person, or a record that was corrected later.
   (`match_everybody_not_complete`; the count
   `match_everybody_stopped_by_<why>` says which). Every next run tries again.
   A look that was stopped from outside rests for an hour first.
+- **A linked member that is gone from AutoCount** is named once, below.
 - **Alerts** of the look are said again by every run until midnight, so an
   email that could not be sent goes out with a later run. Each code is emailed
   once a day.
 - **Time:** about 110 to 240 seconds for some 5,000 customers, nearly all of
   it Shopify's rate limit (an estimate from Shopify's published query costs,
   not measured live). Step M3a measures it.
+
+##### A linked member that is gone from AutoCount
+
+A member that is linked to an online customer and is deleted in AutoCount (or
+gets another number) leaves the customer linked to nobody: no tag, no
+discount, no upgrade (#268 row 151). The look names it, as
+`linked_member_deleted`.
+
+- **Which:** every link in use of either ledger whose customer is still online
+  and whose member is not in the full AutoCount list. An inactive record is
+  there, so it is not named. A pair that somebody took apart is not named.
+- **Once:** one email, with the last 3 digits of the member number and of the
+  online customer. It goes out with the first run that can send it and is not on the
+  Monday list. `missed-matches` lists it until it closes.
+- **It writes nothing by itself:** not in AutoCount, not in Shopify, and no
+  link is changed.
+- **It closes** when the customer has another link, the link is undone or the
+  member is back, at the next look; or when the owner replies DONE. A pair is
+  never named a second time.
+- **More than 20 at once** may be a member list that is short: none is named,
+  and the alert `match_everybody_too_many_members_gone` goes out. Look at the
+  list of `match-everybody` (dry run), under `linked_members_gone`, before
+  anything else.
+- Kept in the tables `gone_member_cases` and `gone_member_closures` of
+  `missed_matches.sqlite3`, made with the first one.
+
+What to do (Claude, on the AutoCount server, from the forwarded email):
+
+1. `links --last3 <member's last 3>` gives the refs of the old link. Ask staff
+   which record was kept for this person.
+2. Undo the old link (`link-pair --undo`, dry run first). When it is a claim
+   link of the member core, `unlink` it there instead.
+3. `match-look --last3 <kept record's last 3>` gives its ref. Link the customer
+   to it: `link-pair --owner-word INT-AUT268-...`, dry run first.
+4. No record was kept: `dismiss-missed-match --customer-ref c-...` with the
+   code of the email (dry run, then `--apply`).
 
 **By hand:** `match-everybody` does the same look and prints counts and the
 seconds it took. Dry run by default: it writes one private list,
@@ -1390,6 +1430,12 @@ the owner's yes must be on record for this very pair:
   mobile number, and the right partner of a side whose wrong link was undone.
 - **A pair that was undone or called NOT SAME** needs a word, and a new one
   each time.
+- **A pair that staff unlinked in the member core** needs a new word and
+  `--reason` (#268 row 155): `taken_apart_by_mistake`, `confirmed_same_person`
+  or `other`. The reason is kept with the word (table `relink_reasons` of
+  `missed_matches.sqlite3`). The member core then looks at the held order
+  again; the steps are in [its runbook](member_benefits_runbook.md), section 4,
+  "Link a pair again". `--reason` may go with an undone or NOT SAME pair too.
 - A pair that has this link already is no change (`already_linked`).
 
 `match-look --last3 123` gives the refs of a pair no run has seen: every
@@ -1405,7 +1451,10 @@ that is linked, the member core and an open write:
 | `link_pair_needs_new_owner_word` | the pair was undone or called NOT SAME: name the new decision |
 | `link_pair_owner_word_used` | this word is from before the undo or the NOT SAME |
 | `link_pair_owner_word_invalid` | not the number of a decision record |
-| `link_pair_owner_word_needs_match_rule` | `--owner-word` with the setting off |
+| `link_pair_owner_word_needs_match_rule` | `--owner-word` or `--reason` with the setting off |
+| `link_pair_reason_needed` | staff unlinked this pair in the member core: say why it is linked again |
+| `link_pair_reason_not_needed` | `--reason` for a pair that nobody took apart |
+| `link_pair_undo_first` | the sync still has its old link of a pair that staff unlinked in the member core; it does not count. `link-pair --undo` first |
 | `link_pair_not_the_same_person` | on their data now the rule keeps the two apart |
 | `link_pair_record_not_active` | the shop record is inactive or of a type that is not linked: staff correct it first |
 | `link_pair_member_unknown` | AutoCount has no member with this ref |
@@ -1418,7 +1467,7 @@ needed for the matching rule.
 
 | Step | What | Check | Rollback |
 |---|---|---|---|
-| M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code and `sign_up_without_member`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` line is open |
+| M1 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists every `match_...` code, `sign_up_without_member` and `linked_member_deleted`; path and sub-workflow ID as before | Re-import the backup, only while no `match_...` question and no `sign_up_without_member` or `linked_member_deleted` line is open |
 | M2 | **Done 26 Dec 2026** (`aa6c4ed`). Move all five member tools in one sitting, with the member core's new start: [member core runbook](member_benefits_runbook.md), section 7, NET. Owner OK word there: "BENEFITS NET RULE" | As there: each task shows its new clone and ends its next run with no new refusal; the member core's `status` says `stop_file_present` true; the sync's `check-config` prints no `match_rule_enabled` | "Undo of the sitting" there, only before O4 |
 | M3 | If `older_member_link_enabled` is on: wait until `missed-matches` and the runs show no more `older_member_rechecked`. The rule stops that one-off look | A run without that count | None needed |
 | M3a | **After O4:** dry run of the first look on the live book, right after a run ended: `match-everybody` (it writes only its private list; `match_rule_enabled` may be off). Without the undo mark it refuses `match_rule_not_ready_undo_not_ready`, without `member_core_state_root` `match_rule_not_ready_member_core_unreadable` | `would_do` or `too_many_links`, `first_look` true, no alerts, `seconds` under 300: note the number, the import needs it. Read the private list: every pair under `links` is one person. The owner agrees to the number of links | Delete the private list |
@@ -1529,7 +1578,7 @@ Refusals, each with its own code (exit 2):
 | `link_pair_dismissed` | the owner said NOT SAME for this sign-up's same-number case; only with `match_rule_enabled` on can a new decision record link it |
 | `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
 | `link_pair_claim_linked` | either side has an active claim link in the member core |
-| `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
+| `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before; only with `match_rule_enabled` on can a new decision record and a reason link it again |
 | `link_pair_open_write` | a write for either side may still land, or the sync made this member for a link that was not undone |
 | `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
 | `link_pair_read_back_failed` | the link was not read back as written |
@@ -1591,7 +1640,8 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   the tags tool takes both member tags off the customer, and the online
   discounts follow the tags. The output says so (`tags_and_discount`:
   `come_off_at_next_tags_run`), or `kept_by_member_core_claim` when the member
-  core still holds a claim for the customer: unlink that there first.
+  core holds a claim for the customer on another member: unlink that there
+  first. A claim that is left on this same pair keeps nothing.
 - **Undo the birthday month first.** If the birthday fill tool wrote the month
   on the Shopify customer, undo that month before the link
   ([its runbook](member_birthday_fill_runbook.md), section 5). After the link is
@@ -1899,7 +1949,7 @@ an account):
 | B3 | A question about this member is open, or the rule would ask one (same mobile and another email, same email and another mobile, almost the same number, and so on) | person | `bf2_match_question` |
 | B4 | The customer who fits is linked to another member (either ledger), or is the account this call just made for another member | person | `bf2_customer_linked_elsewhere` |
 | D1 | Nobody online may be this member, nothing typed as an email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
-| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, a second address in the box (`name@example.com ;`), or an `@` without a clean email (`name@example,com`), with or without a mobile. Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
+| D7 | An email is typed, but not cleanly: any sign or line break beside it, also one nobody sees, a second address in the box (`name@example.com ;`), or an `@` without a clean email (`name@example,com`), with or without a mobile. Also a character after the `@` that no domain can hold, such as an underscore: Shopify refuses such an email, and that would stop the import. Plain spaces at the ends alone do not matter | person; staff correct the email | `bf2_email_stray_sign` |
 | D2 | As D1, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | As D1, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
 | D8 | The search right before the create finds the mobile or the email with somebody (an account made after the list was read, or somebody online with the same email and another name) | person; asked again in the next pass, not the next call. In the second case the member stays held until staff enter another email | `bf2_contact_online` |
@@ -3773,7 +3823,7 @@ python directlocal\xb_member_sync.py missed-matches --config <config>
 python directlocal\xb_member_sync.py links --config <config> [--last3 123]
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
-python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --owner-word INT-AUT268-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --owner-word INT-AUT268-... [--reason taken_apart_by_mistake|confirmed_same_person|other] [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
 python directlocal\xb_member_sync.py match-look --config <config> --last3 123
 python directlocal\xb_member_sync.py match-everybody --config <config> [--max-links 20] [--apply]
