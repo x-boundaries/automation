@@ -502,9 +502,11 @@ the dry run ends.
 1. In the `Approvals` tab, look at every row whose `row_id` does not start with `consign-`. None may be `APPROVED`, `HELD` or
    `DRY_RUN`, and none may be `WAITING` with **Approve** ticked.
 2. In the folder `approved/`, look at every file whose name does not start with `consign-` or `sb-` (`sb-` is a stock bill, with
-   [its own rules](stock_bills.md#a-tick-that-is-used-up)). There may be none, except for a row that is `POSTED` or `CANCELLED`. The
-   file counts, not the Sheet: the poster acts on it also when its row is gone.
-3. For each bill you find, a person looks at it again, with its PDF and its codes:
+   [its own rules](stock_bills.md#a-tick-that-is-used-up)). There may be none, except for a row that is `POSTED`,
+   `UNDO_REQUESTED` or `CANCELLED`: leave those alone, with their files. The file counts, not the Sheet: the poster acts on it also
+   when its row is gone.
+3. For each bill you find, a person looks at it again, with its PDF and the codes in its approved file. The poster posts with those;
+   the row may show others by now. A wrong code there means: drop the row.
    - **It may be posted:** leave it. The poster posts it by itself once its checks pass.
    - **It may not, or nobody is sure:** when its row is still `WAITING`, clear **Approve** and look at the folder again after the next
      sync. Otherwise [drop the row for good](../autocount-ap-poster/README.md#failure-and-recovery) ("Drop a row for good": its approved
@@ -516,7 +518,7 @@ Never key such a bill into AutoCount by hand while its approved file is there: d
 
 One live step for two workflows. **The update is done, the proof for Sync (5 below) is not.** Refresh Lists was imported on 23 Dec 2026,
 equalled the merged export on 26 Dec 2026 and has run every hour since 27 Dec 2026. Sync equalled it on 26 Dec 2026 and is off; newer
-changes come with step 4.1 of the live steps. Sync must have it **before the poster's step for bills** (step 2 above). What it brings:
+changes come with step 4.1 of the live steps. Sync must have it **before the poster's step for bills** (step 2 of [v2](#v2-supplier-bills)). What it brings:
 
 - **Sync** copies the poster's answers to an approved bill into its row. The older copy knows only approved v1, so each
   answer to a bill gives `AP_RESULT_KEY_MISMATCH`, the row stays `APPROVED` without its AutoCount number, and Undo does
@@ -539,15 +541,15 @@ changes come with step 4.1 of the live steps. Sync must have it **before the pos
    nothing on. If one is already on, also `POST /workflows/<id>/activate`, or it keeps running the old version.
 4. **Read back** each workflow: active or not as before (when on, `activeVersionId` equals the new `versionId`), every step in
    the table equals the merged export, and nothing else differs from the backup.
-5. **Prove it.** Refresh Lists: its first run by hand (step 4.1 above) writes the three lists. Sync: with the poster that
+5. **Prove it.** Refresh Lists: its first run by hand (step 4.1 of [v2](#v2-supplier-bills)) writes the three lists. Sync: with the poster that
    reads bills in **dry run**, one made-up bill ticked Approve turns `DRY_RUN` after the poster's run and the next sync, with
    no alert. The poster alone is not enough. The bill also needs:
    - Refresh Lists on, so that the `Lists` tab holds the codes ([v2](#v2-supplier-bills) step 4.1, done);
    - the Add Row that takes bills ([v2](#v2-supplier-bills) step 4.3, done), called with the made-up bill as in [its own
      step](#a-step-n8n-cannot-run-update-the-live-add-row);
    - a row for it in the `Suppliers` tab, made before the bill is sent: `source` `ap_inbox`, `match_value` its made-up registration
-     number, `handling` `post`, and codes that are active in the `Lists` tab. Without that row the bill stays `NO_SUPPLIER` and
-     cannot be approved.
+     number, `supplier_label` a made-up name, `handling` `post`, and codes that are active in the `Lists` tab. Without that row the
+     bill stays `NO_SUPPLIER` and cannot be approved. Without the label Add Row stops with `AP_SUPPLIERS_INVALID`.
 
    The owner's test (tick a made-up bill and see the answer in its row) needs the same. Then clean up as in step 5 of [When the queue
    folders move](#when-the-queue-folders-move-into-a-shared-drive), and delete the made-up row in the `Suppliers` tab too.
@@ -612,7 +614,7 @@ sheet step every row would stop with `AP_SHEET_READ_FAILED`. Replace only the st
 6. **Clean up.** Delete the made-up row, move its file to the bin (that file only, by its id), and archive the throwaway
    workflow. Read back that the Sheet and `pending/` are empty of made-up data.
 
-The other AP workflows need no step here. Sync is off and has had these fixes since its update of 26 Dec 2026; compare it with the
+The other AP workflows need no step here. Sync is off and has had these fixes since 24 Dec 2026; compare it with the
 merged export again before it is switched on (step 4.1 of the live steps). Refresh Lists, imported on 23 Dec 2026, equalled the merged
 export on 26 Dec 2026 and is on since 27 Dec 2026. Daily Notices makes no Drive call.
 
