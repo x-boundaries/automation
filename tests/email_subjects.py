@@ -212,6 +212,9 @@ ALERT_TITLES = {
         "High-risk order check did not run": "[ Website Checks ] High-risk Order Check Did Not Run",
         "Checkout check did not run": "[ Website Checks ] Checkout Check Did Not Run",
         "Order and checkout checks did not run": "[ Website Checks ] Order and Checkout Checks Did Not Run",
+        "Lowered prices that clash with the member discount":
+            "[ Website Checks ] Lowered Prices That Clash with the Member Discount",
+        "Small markdown check did not run": "[ Website Checks ] Small Markdown Check Did Not Run",
     },
 }
 

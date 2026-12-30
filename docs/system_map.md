@@ -150,7 +150,7 @@ Most jobs -> an error event or a status file -> **`XB Ops Alert Email`** in n8n 
 | The health check itself stops | No `[ Daily Health ]` email on Monday by 09:00 | The owner; n8n also checks at 08:15 that the 07:30 result arrived |
 | A task never starts | Nothing is sent by the task itself | The health check, for the jobs it watches: all of them except the member core, which is paused |
 
-Built and off: the [website checks](website_checks.md) (n8n, hourly) will email when a web order is cancelled because there was no stock, when an order is high risk, and when the checkouts look wrong. The daily health check will see when they stop.
+Built and off: the [website checks](website_checks.md) (n8n, hourly) will email when a web order is cancelled because there was no stock, when an order is high risk, and when the checkouts look wrong. The daily health check will see when they stop. A fourth check, once a day, will name lowered prices that clash with the online member discounts; the health check does not watch that one yet.
 
 Runbooks: [daily health check](daily_health_check.md), [heartbeat watch](../apps-script/xb_heartbeat_watch/README.md), [alert log table](ops_alert_email_log.md), [accounts notice email](accounts_notice_email.md).
 

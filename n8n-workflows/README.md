@@ -402,6 +402,14 @@ Committing either file performs no import, activation, execution, Drive read or 
 - Shared code, runbook and offline tests: as for `xb_website_checks_same_day.workflow.json` above.
 - Import, activation and any live use require separate approval. Committing this file performs no import, activation, execution or email send.
 
+### xb_website_checks_product_prices.workflow.json
+
+- Purpose: the small-markdown check of the website checks (live name `XB Website Checks - Product Prices`, #268). It emails our own mailbox each morning while an active product is lowered by less than 20%, or lowered on some sizes only: such a price clashes with the online member discounts.
+- Architecture: `Every Morning` (07:10) or `Manual Run` -> settings -> a fresh Shopify access token -> the price and old price of every size of every active product (paged), with Shopify's own counts -> `Find Small Markdowns` -> one email at most through `XB Ops Alert Email` (system `WEBSITE`) -> one row in `xb_website_check_runs`. Products that cannot be read, a missing size or an email that did not leave give one "did not run" email.
+- The Code step marks its result; a step that n8n could not run gives `did_not_run`. Read only in Shopify, with the app of the no-stock check. `DRY_RUN` is on in this file. No executions are saved, because the access token is in the item data.
+- Shared code, runbook and offline tests: as for `xb_website_checks_same_day.workflow.json` above.
+- Import, activation and any live use require separate approval. Committing this file performs no import, activation, execution or email send.
+
 ### xb_kit_retagger.workflow.json
 
 - Purpose: the daily Shopify kit re-tagger (#269 Part A, live name `XB Kit Re-tagger`). It keeps the XT "Pack for this trip" gear-kit tags (`kit-<kit>`, `ks-<slot>`) on every ACTIVE product in step with the XT kit rules v1, so new products join the 8 kit smart collections. Hands-off (owner, 21 Nov 2026): no routine email; the owner hears from it only on errors.
