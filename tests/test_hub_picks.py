@@ -25,7 +25,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.opens = P.IDS.map((id) => { const w = P.where(id); return [id, code(() => P.start(w.in, { [w.key]: 'ZZ' }))]; });
   out.rest = P.start('state', { page: 'home', bGrowth: 0 });
   out.lists = P.IDS.filter((id) => !Array.isArray(P.all(id))).map((id) => { const o = P.option(id); return [id, P.options(id, [{ value: 'x', label: 'X' }])[0], P.options(id, [{ value: o.value, label: 'Montbell first', a: 1 }, { value: 'x', label: 'X' }])]; });
-  out.brand = Object.assign(P.start('state'), { itemTab: 'brands', itemQuery: 'strap', itemOpen: 'P|OLD', brandOpen: '|A', iChan: 'mg', month: '2026-10' }); P.brandItems(out.brand, 'A');
+  out.brand = Object.assign(P.start('state'), { itemTab: 'brands', itemQuery: 'strap', itemOpen: 'P|OLD', itemSides: { brands: { line: 'A' } }, iChan: 'mg', month: '2026-10' }); P.brandItems(out.brand, 'A');
   out.cleared = P.clear({ bBrand: 'A', bSize: 'M', bGrowth: 5 }, ['bBrand', 'bSize']);
   const a = P.start('state'); a.channels.push('mg'); out.fresh = P.start('state').channels;
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
@@ -114,7 +114,7 @@ class HubPicks(unittest.TestCase):
     def test_all_products_of_a_brand_are_shown_whatever_was_searched_for(self):
         got = self.run_()["brand"]
         self.assertEqual({k: got[k] for k in ("itemTab", "itemBrand", "itemQuery", "itemOpen")}, {"itemTab": "products", "itemBrand": "A", "itemQuery": "", "itemOpen": ""})
-        self.assertEqual((got["iChan"], got["month"], got["brandOpen"]), ("mg", "2026-10", "|A"), "the channel and month of the chart stay")
+        self.assertEqual((got["iChan"], got["month"], got["itemSides"]), ("mg", "2026-10", {"brands": {"line": "A"}}), "the channel and month of the chart stay")
 
     def test_a_viewers_own_pick_is_kept(self):
         for own in ({"bBrand": "MONTBELL", "bGender": "WOMEN", "bCategory": "SOCKS", "bStyle": "MB2", "bSize": "M", "bColour": "RED", "bChan": "mg", "bDates": "d|2026-10-01|2026-10-31"},

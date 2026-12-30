@@ -20,6 +20,19 @@
  *                                           dashed line over the whole width.
  *   An item: { key, name, tip, open, x, y, c, loss: true (red, and value says so), value: its figure, written after its name }, or none: "No cost" instead of y: a dashed
  *     ring under the scale. A name stands where it is free, in a narrow, a middle and a wide drawing; one without room stands under the chart.
+ * beside({ id, label, items, side, stack, panel(key) })   the ten best on the left, in view while the page scrolls, and what is picked on the right;
+ *                                           on a phone it opens right under its line. The first line is open from the start. stack: long names, the bar under them.
+ *   An item: { key, name, note: a small line under the name, v, value, sub }. No tip: every figure stands there.
+ *   panel(key) -> { title, about: [lines], html }, or with { best: { label, items, word: "products", detail(key) } }: the first FIRST of them as bars, the rest
+ *     one press away; a press opens detail(key) in its place. An item of it can have extra: { value, sub, bad }: a second figure. foot: HTML under all of it.
+ *   side = what the reader opened, one object for each list, kept by the page: {} to start with. A line that is no longer in the list gives way to the first.
+ *   openLine(items, side)                   the key of the line that is open, "" when a phone shut it.
+ *   sides(root, id, side(list), draw)       takes the presses of a beside() part, and of its Chart / Table buttons. An id can have the name of its list after a colon ("lines:brands"): side(list) gets it.
+ *   bring(root, id)                         scrolls to the open line of it and gives it the focus.
+ *   fold(id, side, key, text, html())       a part of the panel that a press opens and shuts.
+ * split({ items: [{ name, v, c, text }], over })   one amount and where it goes: a bar in parts, each named with its text under it. A part without c is not
+ *                                           known: a dashed box. A loss (loss: true) is no part: only its words. over: { at, text }: the amount itself, marked when the parts are more.
+ * sizes({ caption, cols, rows: [{ name, cells: [{ v, left } or null] }] })   a grid: v large, left small under it, red with its words when none is left.
  * legend([{ text, c, look }])               look: "part", "none", "line" or "pace"; without it a full box.
  * viewSwitch(id), view(id)                  the Chart / Table buttons, and which one is on. The choice stays on this device.
  * away(id)                                  the class for the .scroll box of the exact table, "" while the table shows. Behind the chart the
@@ -29,7 +42,7 @@
  *                                           page draws again; a mark is found again by its data-xbc-key ("id|key").
  * ticks(low, high), money(cents)            round steps for a scale; "S$12.3k" for an axis.
  * The tip is the same for the mouse, a tap and the keyboard; it stays whole on the screen and off the Chart / Table buttons. A chart is one tab stop; the arrow keys go from mark to mark.
- * Tests: tests/test_xb_charts.py.
+ * Tests: tests/test_xb_charts.py, tests/test_hub_beside.py.
  */
 (function (root, factory) {
   "use strict";
@@ -38,9 +51,9 @@
   else root.XBCharts = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old", "one"];     // the names in xb_charts.css
+  var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old", "one", "soft"];     // the names in xb_charts.css
   var KEEP = "xb-charts-view-v1", APART = 0.16, EVERY = [1, 2, 4, 12], STEPS = [1, 2, 2.5, 5, 10];
-  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", views = null, tip = null, held = null;
+  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", FIRST = 5, NONE_LEFT = "none left", views = null, tip = null, held = null;
 
   var SAFE = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return SAFE[c]; }); }
@@ -61,12 +74,13 @@
 
   // What is drawn above and under zero, of an item's parts.
   function ends(item) { var e = { up: 0, down: 0 }, to; if (item.from !== undefined && !item.none) { to = number(item.from) + number(item.segs[0].v); return { up: Math.max(item.from, to, 0), down: Math.min(item.from, to, 0) }; } if (!item.none) item.segs.forEach(function (s) { if (number(s.v) > 0) e.up += s.v; else e.down += s.v; }); return e; }
-  // A mark: a button when a press opens something, else a picture with a name. What the tip says stands in it, hidden.
+  // A mark: a button when a press opens something, else a picture with a name. What the tip says stands in it, hidden. Without a tip
+  // all of it stands on the page, and the name of the mark has it.
   function mark(chart, item, first, cls, inner, style) {
-    var press = item.open !== undefined, tag = press ? "button" : "div", how = item.state ? item.state.text : item.none;
-    var said = [item.name].concat(how && item.tip.indexOf(how) < 0 ? how : [], item.tip).join(". ");
+    var press = item.open !== undefined, tag = press ? "button" : "div", how = item.state ? item.state.text : item.none, extra = item.extra ? item.extra.value + " " + item.extra.sub : "", tip = item.tip || [item.note, item.value, item.sub, extra].filter(Boolean);
+    var said = [item.name].concat(how && tip.indexOf(how) < 0 ? how : [], tip).join(". ");
     return "<" + tag + (press ? ' type="button" aria-expanded="' + !!item.open + '"' : ' role="img"') + ' class="xbc-m ' + cls + '" data-xbc-key="' + esc(chart.id + "|" + item.key) + '" tabindex="' + (first ? 0 : -1) + '"' + (style ? ' style="' + style + '"' : "") + ' aria-label="' + esc(said) + '">' +
-      inner + '<span class="xbc-said" hidden>' + item.tip.map(function (t, i) { return i ? "<span>" + esc(t) + "</span>" : "<b>" + esc(t) + "</b>"; }).join("") + "</span></" + tag + ">";
+      inner + (item.tip ? '<span class="xbc-said" hidden>' + item.tip.map(function (t, i) { return i ? "<span>" + esc(t) + "</span>" : "<b>" + esc(t) + "</b>"; }).join("") + "</span>" : "") + "</" + tag + ">";
   }
   function group(chart, cls, html) { return '<div class="' + cls + '" role="group" aria-label="' + esc(chart.label) + '" data-xbc="' + esc(chart.id) + '">' + html + "</div>"; }
 
@@ -173,6 +187,71 @@
       }).join("") + "</div>";
   }
 
+  // ---- Side by side. The open part stands in the page right after its line, once: beside it by the stylesheet, under it on a phone.
+  function press(side, what, key, open) {
+    if (what === "line") { side.line = open ? "" : key; side.inner = ""; side.all = false; side.more = {}; }
+    else if (what === "inner") { side.inner = open ? "" : key; }
+    else if (what === "all") side.all = !side.all;
+    else { side.more = side.more || {}; side.more[what] = !side.more[what]; }
+  }
+  function innerId(id) { return id.replace(/:|$/, "Best$&"); }
+  function doing(id, what, text, more) { return '<button type="button" class="xbc-link" data-xbc-do="' + esc(id + "|" + what) + '"' + (more || "") + ">" + esc(text) + "</button>"; }
+  // One line: its name, its bar and its figures. most: the amount of the longest bar. A line without an amount over zero has no bar.
+  function line(it, most, c) {
+    var two = function (cls, big, small) { return '<span class="' + cls + '">' + esc(big) + (small ? "<small>" + esc(small) + "</small>" : "") + "</span>"; };
+    return '<span class="xbc-name"><span>' + esc(it.name) + "</span>" + (it.note ? "<small>" + esc(it.note) + "</small>" : "") + "</span>" + (it.extra ? two("xbc-val xbc-extra" + (it.extra.bad ? " bad" : ""), it.extra.value, it.extra.sub) : "") +
+      '<span class="xbc-track">' + (number(it.v) > 0 ? '<i class="xbc-bar" style="width:' + pct(it.v / most) + ";" + colour(c) + '"></i>' : "") + "</span>" + two("xbc-val", it.value, it.sub);
+  }
+  function openLine(items, side) { return side.line === "" || items.some(function (it) { return it.key === side.line; }) ? side.line : items[0].key; }
+  function beside(chart) {
+    var open = openLine(chart.items, chart.side), most = Math.max.apply(null, chart.items.map(function (it) { return it.v; }));
+    return '<div class="xbc xbc-beside' + (chart.stack ? " stack" : "") + (open ? "" : " shut") + '" style="--of:' + chart.items.length + '">' + group(chart, "xbc-rows", chart.items.map(function (it, i) {
+      var on = it.key === open;
+      return mark(chart, Object.assign({}, it, { open: on }), on || (!open && !i), "xbc-row", line(it, most, "one"), "--n:" + i) + (on ? sideOf(chart, chart.panel(it.key)) : "");
+    }).join("")) + "</div>";
+  }
+  function sideOf(chart, p) {
+    var best = p.best, many = best && best.items.length > FIRST, all = many && !!chart.side.all;
+    return '<div class="xbc-panel" role="region" aria-label="' + esc(p.title) + '"><div class="xbc-panel-head"><div><h3>' + esc(p.title) + "</h3>" + p.about.filter(Boolean).map(function (t) { return "<p>" + esc(t) + "</p>"; }).join("") + "</div>" +
+      (many ? doing(chart.id, "all", all ? "First " + FIRST + " only" : "Show all " + best.items.length, ' aria-expanded="' + all + '"') : "") + "</div>" + (best ? bestOf(chart, best, all) : detailOf(p.html)) +
+      (many && !all ? doing(chart.id, "all", "Show all " + best.items.length + " " + best.word) : "") + (p.foot || "") + "</div>";
+  }
+  function detailOf(html) { return '<div class="xbc-detail">' + html + "</div>"; }
+  function bestOf(chart, best, all) {
+    var list = all ? best.items : best.items.slice(0, FIRST), most = Math.max.apply(null, best.items.map(function (it) { return it.v; })), open = chart.side.inner, some = list.some(function (it) { return it.key === open; });
+    return group({ id: innerId(chart.id), label: best.label }, "xbc-best", list.map(function (it, i) {
+      var on = it.key === open;
+      return mark({ id: innerId(chart.id) }, Object.assign({}, it, { open: on }), on || (!some && !i), "xbc-row", '<i class="xbc-turn"></i>' + line(it, most, "soft")) + (on ? detailOf(best.detail(it.key)) : "");
+    }).join(""));
+  }
+  function fold(id, side, key, text, html) {
+    var on = !!(side.more && side.more[key]);
+    return '<div class="xbc-fold">' + doing(id, key, text, ' aria-expanded="' + on + '"') + (on ? html() : "") + "</div>";
+  }
+  function split(p) {
+    var sum = p.items.reduce(function (n, it) { return n + Math.max(0, number(it.v)); }, 0), most = Math.max(sum, p.over ? number(p.over.at) : 0);
+    return '<div class="xbc-split">' + (sum ? '<div class="xbc-parts" aria-hidden="true">' + p.items.filter(function (it) { return it.v > 0; }).map(function (it) { return '<i class="' + (it.c ? "xbc-bar" : "xbc-none") + '" style="width:' + pct(it.v / most) + (it.c ? ";" + colour(it.c) : "") + '"></i>'; }).join("") +
+      (p.over ? '<i class="xbc-mark" style="left:' + pct(p.over.at / most) + '"></i>' : "") + "</div>" : "") + '<div class="xbc-legend">' + p.items.map(function (it) { return it.loss ? '<span class="bad">' + esc(it.name) + " <b>" + esc(it.text) + "</b></span>" : '<span><i class="xbc-key ' + (it.c ? "" : "none") + '"' + (it.c ? ' style="' + colour(it.c) + '"' : "") + "></i>" + esc(it.name) + " <b>" + esc(it.text) + "</b></span>"; }).join("") +
+      (p.over ? '<span><i class="xbc-key line"></i>' + esc(p.over.text) + "</span>" : "") + "</div></div>";
+  }
+  function sizes(t) {
+    return '<div class="xbc-sizes"><table data-dressed data-noexport><caption>' + esc(t.caption) + "</caption><thead><tr><th data-nosort>Colour</th>" + t.cols.map(function (c) { return "<th data-nosort>" + esc(c) + "</th>"; }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
+      return '<tr><th scope="row">' + esc(r.name) + "</th>" + r.cells.map(function (c) { return !c ? "<td></td>" : '<td class="' + (c.left !== null && c.left <= 0 ? "out" : "") + '"><b>' + esc(c.v) + "</b><small>" + (c.left === null ? "no stock figure" : c.left <= 0 ? NONE_LEFT : esc(c.left) + " left") + "</small></td>"; }).join("") + "</tr>";
+    }).join("") + "</tbody></table></div>";
+  }
+  function sides(root, id, side, draw) {
+    var take = function (what) { return function (key, list, open) { press(side(list), what, key, open); draw(); }; };
+    listen(root, id, { pick: take("line"), view: draw, act: function (what, list) { press(side(list), what); draw(); } });
+    listen(root, innerId(id), { pick: take("inner") });
+  }
+  // The open line under what stands at the top of the window (its scroll-margin): with its part beside it the whole list, else the line itself.
+  function toTop(m) { (sideBy(m) ? m.closest(".xbc-beside") : m).scrollIntoView({ block: "start", behavior: "instant" }); }
+  function sideBy(m) { var p = m.nextElementSibling; return !!p && p.matches(".xbc-panel") && p.getBoundingClientRect().left >= m.getBoundingClientRect().right - 1; }
+  function bring(root, id) {
+    var m = Array.prototype.filter.call(root.querySelectorAll(CHART), function (c) { return c.getAttribute("data-xbc") === id; }).map(function (c) { return c.querySelector(":scope > [aria-expanded=true]"); })[0];
+    if (m) { m.focus({ preventScroll: true }); toTop(m); }
+  }
+
   function legend(items) {
     return '<div class="xbc-legend">' + items.map(function (k) { return '<span><i class="xbc-key ' + (k.look ? esc(k.look) : "") + '"' + (k.c ? ' style="' + colour(k.c) + '"' : "") + "></i>" + esc(k.text) + "</span>"; }).join("") + "</div>";
   }
@@ -223,29 +302,40 @@
     charts = {}; charts[id] = on; roots.set(root, charts);
     var win = root.ownerDocument.defaultView, by = "mouse";
     var markOf = function (e) { var m = e.target.closest ? e.target.closest(MARK) : null; return m && root.contains(m) ? m : null; };
-    var marksOf = function (m) { return Array.prototype.slice.call(m.closest(CHART).querySelectorAll(MARK)); };
+    var has = function (m) { return !!m.querySelector(".xbc-said"); };                                     // a tip
+    // Not the marks of a chart that stands inside this one.
+    var marksOf = function (m) { var c = m.closest(CHART); return Array.prototype.filter.call(c.querySelectorAll(MARK), function (x) { return x.closest(CHART) === c; }); };
+    var on = function (name) { return charts[name.split(":")[0]]; }, listOf = function (name) { return name.split(":").slice(1).join(":"); };
     // The same mark after the page has drawn again.
     var again = function (key) { return Array.prototype.filter.call(root.querySelectorAll(MARK), function (m) { return m.getAttribute("data-xbc-key") === key; })[0]; };
-    root.addEventListener("pointermove", function (e) { var m = markOf(e); if (m && e.pointerType === "mouse") { held = null; show(m, e.clientX, e.clientY); } });
+    root.addEventListener("pointermove", function (e) { var m = markOf(e); if (m && has(m) && e.pointerType === "mouse") { held = null; show(m, e.clientX, e.clientY); } });
     root.addEventListener("pointerout", function (e) { var m = markOf(e); if (m && e.pointerType === "mouse" && !m.contains(e.relatedTarget)) hide(); });
     win.addEventListener("pointerdown", function (e) { by = e.pointerType; if (!markOf(e)) hide(); }, true);
     root.addEventListener("click", function (e) {
-      var sw = e.target.closest("[data-xbc-view]"), m = markOf(e);
-      if (sw) {
+      var sw = e.target.closest("[data-xbc-view]"), go = e.target.closest("[data-xbc-do]"), m = markOf(e);
+      if (go) {
+        var said = go.getAttribute("data-xbc-do"), end = said.lastIndexOf("|"), of = said.slice(0, end), same = function () { return root.querySelectorAll('[data-xbc-do="' + CSS.escape(said) + '"]'); }, at0 = Array.prototype.indexOf.call(same(), go);
+        on(of).act(said.slice(end + 1), listOf(of));
+        // "Show all" under the list is gone once all are there: the first of the new ones is next.
+        if (!same()[at0]) { var fresh = same()[0] && same()[0].closest(".xbc-panel").querySelectorAll(".xbc-best > .xbc-m")[FIRST]; if (fresh) fresh.focus({ preventScroll: true }); }
+      } else if (sw) {
         var at = sw.getAttribute("data-xbc-view").lastIndexOf("|"), chart = sw.getAttribute("data-xbc-view").slice(0, at), v = sw.getAttribute("data-xbc-view").slice(at + 1);
-        hide(); setView(chart, v); charts[chart].view(v);
+        hide(); setView(chart, v); on(chart).view(v);
       } else if (m) {
-        var name = m.closest(CHART).getAttribute("data-xbc"), key = m.getAttribute("data-xbc-key"), keys = m.matches(":focus-visible");
-        if (m.tagName === "BUTTON") charts[name].pick(key.slice(name.length + 1));
+        var name = m.closest(CHART).getAttribute("data-xbc"), key = m.getAttribute("data-xbc-key"), keys = m.matches(":focus-visible"), open = m.getAttribute("aria-expanded") === "true";
+        if (open && sideBy(m)) return;                           // it stands beside its line: there is always one open
+        if (m.tagName === "BUTTON") on(name).pick(key.slice(name.length + 1), listOf(name), open);
         m = again(key);
-        if (!m) hide(); else if (by !== "mouse" || keys) hold(m);
+        if (!m) hide(); else if (has(m) && (by !== "mouse" || keys)) hold(m);
+        // Pressed from far down a long part: the new one is read from its start. The lines stay where they are on the screen.
+        if (m && sideBy(m) && m.closest(".xbc-beside").getBoundingClientRect().top < m.parentNode.firstElementChild.getBoundingClientRect().top - 1) toTop(m);
       }
     });
     root.addEventListener("focusin", function (e) {
       var m = markOf(e);
       if (!m) return;
       marksOf(m).forEach(function (x) { x.setAttribute("tabindex", x === m ? "0" : "-1"); });
-      if (m.matches(":focus-visible")) hold(m);
+      if (has(m) && m.matches(":focus-visible")) hold(m);
     });
     root.addEventListener("focusout", function (e) { if (markOf(e) && held) hide(); });
     root.addEventListener("keydown", function (e) {
@@ -260,5 +350,5 @@
     win.addEventListener("scroll", function () { if (held && held.isConnected) hold(held); else hide(); }, { passive: true, capture: true });
   }
 
-  return { COLOURS: COLOURS, rows: rows, columns: columns, dots: dots, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
+  return { COLOURS: COLOURS, rows: rows, columns: columns, dots: dots, beside: beside, openLine: openLine, sides: sides, bring: bring, fold: fold, split: split, sizes: sizes, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
 });

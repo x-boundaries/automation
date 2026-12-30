@@ -144,6 +144,8 @@
         picks: all("[data-pick]", function (n) { return [n.getAttribute("data-pick"), n.checked]; }) } : null,
       hrefs: all("a[href]", function (a) { return a.getAttribute("href"); }), xss: window.__xss || null,
       markup: document.querySelectorAll(".shell img, .shell b, .shell script").length,
+      bandless: Array.from(document.querySelectorAll('#view .card > *:has(h2)')).filter((e) => e.nextElementSibling && e.nextElementSibling.querySelector('table') && e.nextElementSibling.tagName !== 'DETAILS' && getComputedStyle(e, '::before').borderLeftWidth !== '4px').map((e) => e.textContent),
+      bands: document.querySelectorAll('#view .tbar + .scroll > table').length,
       innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth,
       small: all("button:not(.link), select, input:not([type=checkbox]), summary", function (n) { return n.getBoundingClientRect().height < 43.5 ? (n.id || n.textContent) : null; }).filter(Boolean)
     };

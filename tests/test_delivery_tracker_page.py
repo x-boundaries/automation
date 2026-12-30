@@ -304,8 +304,8 @@ def js_string(text):
 
 def built_page():
     page, report = dashboard_embed.embed(PAGE.read_text(encoding="utf-8"))
-    if len(report) != 4:
-        raise AssertionError("the page must embed four modules, got %r" % (report,))
+    if len(report) != 5:
+        raise AssertionError("the page must embed the shared headings and four modules, got %r" % (report,))
     return page
 
 
@@ -673,6 +673,12 @@ class PageInChrome(unittest.TestCase):
                 for snap in [r, *r["shots"].values()]:
                     self.assertLessEqual(snap["scrollWidth"], snap["innerWidth"])
                     self.assertEqual(snap["small"], [], "controls under 44px")
+
+    def test_the_heading_of_every_table_stands_on_the_band_of_its_columns(self):
+        for width in (1400, 375):
+            r = self.one("demo", width)
+            self.assertEqual((r["shots"]["vendor"]["bands"], r["bands"]), (2, 1), "a table for each vendor, and the History")
+            self.assertEqual([snap["bandless"] for snap in [r, *r["shots"].values()] if snap["bandless"]], [])
 
     def test_values_are_shown_as_text(self):
         r = self.one("escape")

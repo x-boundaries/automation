@@ -2,7 +2,7 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Abel&family=Open+Sans:wght@400;600&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap">
 <style>
 /* Delivery tracker page (#292 row 20, runbook docs/delivery_tracker.md). Shows what is still to arrive on open purchase
    orders and lets several people enter expected dates. It reads the hourly order file from the AC2 stock folder
@@ -12,7 +12,6 @@
    scripts/dashboard_embed.py. */
 /* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
 :root {
-  --xb-font-display: "Abel", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
   --xb-font-body: "Open Sans", -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --xb-font-num: "Open Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
   --xb-page: #f6f4ee;
@@ -27,6 +26,7 @@
   --xb-on-navy: #ffffff;
   --xb-on-navy-muted: #c9d2e3;
   --xb-accent-text: #0f1e3d;
+  --xb-accent-soft: #eef1f7;
   --xb-action: #393939;
   --xb-on-action: #ffffff;
   --xb-good: #1f513f;  --xb-good-soft: #e4efe9;
@@ -35,13 +35,15 @@
   --xb-focus: #0f1e3d;
   --xb-radius-control: 0;
   --xb-radius-card: 10px;
+  /* The names xb_headings.css uses */
+  --accent: var(--xb-accent-text);  --accent-soft: var(--xb-accent-soft);  --ink: var(--xb-ink);  --sunk: var(--xb-surface-dim);  --line: var(--xb-line);  --font-body: var(--xb-font-body);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
     --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
     --xb-line: #34312e;  --xb-line-strong: #6e6862;
-    --xb-accent-text: #9fb4dd;
+    --xb-accent-text: #9fb4dd;  --xb-accent-soft: #1a2640;
     --xb-action: #e8e8e1;  --xb-on-action: #141312;
     --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
     --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
@@ -54,7 +56,7 @@
   --xb-page: #141312;  --xb-surface: #1e1c1b;  --xb-surface-dim: #262422;
   --xb-ink: #e8e8e1;  --xb-charcoal: #e8e8e1;  --xb-muted: #a8a29a;
   --xb-line: #34312e;  --xb-line-strong: #6e6862;
-  --xb-accent-text: #9fb4dd;
+  --xb-accent-text: #9fb4dd;  --xb-accent-soft: #1a2640;
   --xb-action: #e8e8e1;  --xb-on-action: #141312;
   --xb-good: #7fc4a3;  --xb-good-soft: #1b2f26;
   --xb-warn: #e6b35c;  --xb-warn-soft: #33260f;
@@ -69,9 +71,7 @@ body { margin: 0; background: var(--xb-page); color: var(--xb-ink); font: 15px/1
 .shell { max-width: 1400px; margin: 0 auto;
   padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px)); }
 a { color: var(--xb-accent-text); }
-h1, h2, h3 { font-family: var(--xb-font-display); font-weight: 400; letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
-h2 { font-size: 20px; line-height: 1.3; }
-h3 { font-size: 17px; line-height: 1.3; }
+h1, h2, h3 { margin: 0; text-wrap: balance; }   /* their look: xb_headings.css */
 p { margin: 0; }
 :focus-visible { outline: 2px solid var(--xb-focus); outline-offset: 2px; }
 
@@ -135,6 +135,7 @@ th { text-align: left; font-weight: 600; font-size: 13px; color: var(--xb-muted)
 th button { background: none; border: 0; color: inherit; padding: 8px 0; font-size: 13px; text-align: inherit; width: 100%; }
 td { padding: 10px 10px 10px 0; border-bottom: 1px solid var(--xb-line); vertical-align: top; overflow-wrap: anywhere; }
 tr:last-child td { border-bottom: 0; }
+@media (min-width: 641px) { td:first-child { padding-left: 12px; } }
 th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; padding-right: 28px; }
 td .chip { margin-top: 4px; }
 td .line { display: block; }
@@ -192,6 +193,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
 }
 @media (prefers-reduced-motion: no-preference) { button { transition: border-color 0.15s, opacity 0.15s; } }
 </style>
+<!-- EMBED dashboards/shared/xb_headings.css -->
 
 <div class="shell">
   <header class="band">
@@ -503,6 +505,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         [el('div', null, Array.isArray(shown) ? shown : [shown])]);
     }))))]);
   }
+  // A heading and its table, which stand on one band (xb_headings.css).
+  const headed = (head, node) => [el('div', { class: 'card-head tbar' }, head), el('div', { class: 'scroll' }, [node])];
   function sorted(columns, rows, sort) {
     if (!sort) return rows;
     const c = columns[sort.col], cells = rows.map((r) => T.cellValue(c.value(r), c.key ? c.key(r) : null));
@@ -663,9 +667,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const cards = groups.map((g) => {
         const rows = g.rows.filter((r) => shown.has(r));
         return rows.length ? el('section', { class: 'card' }, [
-          el('div', { class: 'card-head' }, [el('h2', { text: g.name }),
-            el('span', { class: 'sub', text: sum(g.rows, 'open') + ' still to arrive · ' + sum(g.rows, 'dated') + ' with a date · ' + sum(g.rows, 'undated') + ' no date yet' + (g.rows.some((r) => r.notComing) ? ' · ' + sum(g.rows, 'notComing') + ' not coming' : '') })]),
-          tableNode(columns, rows, this.sort.vendor, this.sortBy('vendor'))]) : null;
+          ...headed([el('h2', { text: g.name }),
+            el('span', { class: 'sub', text: sum(g.rows, 'open') + ' still to arrive · ' + sum(g.rows, 'dated') + ' with a date · ' + sum(g.rows, 'undated') + ' no date yet' + (g.rows.some((r) => r.notComing) ? ' · ' + sum(g.rows, 'notComing') + ' not coming' : '') })],
+          tableNode(columns, rows, this.sort.vendor, this.sortBy('vendor')))]) : null;
       }).filter(Boolean);
       if (!cards.length) cards.push(el('p', { class: 'card empty', text: 'Nothing still to arrive matches.' }));
       return cards.concat(pager || [], this.noOrderCard(f) || []);
@@ -674,9 +678,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     noOrderCard(f) {
       const rows = this.view.noOrder.filter((n) => (!f.vendor || n.vendor === f.vendor) && (!f.text || n.item.toLowerCase().includes(f.text)));
       if (!rows.length || f.brand || f.show) return null;
-      return el('section', { class: 'card', id: 'noOrder' }, [el('h2', { text: 'Received with no order' }),
-        el('p', { class: 'sub', text: 'Goods receipts AutoCount did not make from an order, and that no open order of the same item and vendor can take. They change no count here.' }),
-        tableNode([{ label: 'Received', value: (n) => day(n.day) }, { label: 'Vendor', value: (n) => n.vendor }, { label: 'Item', value: (n) => n.item }, { label: 'Units', num: true, value: (n) => units(n.units) }], rows)]);
+      return el('section', { class: 'card', id: 'noOrder' }, headed([el('div', null, [el('h2', { text: 'Received with no order' }),
+        el('p', { class: 'sub', text: 'Goods receipts AutoCount did not make from an order, and that no open order of the same item and vendor can take. They change no count here.' })])],
+        tableNode([{ label: 'Received', value: (n) => day(n.day) }, { label: 'Vendor', value: (n) => n.vendor }, { label: 'Item', value: (n) => n.item }, { label: 'Units', num: true, value: (n) => units(n.units) }], rows)));
     }
 
     orderView() {
@@ -779,9 +783,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         && (!f.text || [orderNo(h), h.before && h.before.note, h.after && h.after.note].some((x) => String(x || '').toLowerCase().includes(f.text)))), this.sort.history);
       const pager = this.pager(rows.length, ROWS_PER_PAGE, 'Changes');
       this.exportRows = rows.length ? { name: 'History', columns: columns.map((c) => ({ label: c.label, value: c.value })), rows } : null;
-      return [el('section', { class: 'card' }, [el('h2', { text: 'History' }), el('p', { class: 'sub', text: 'Every saved change, newest first. Nothing is ever deleted.' }),
+      return [el('section', { class: 'card' }, headed([el('div', null, [el('h2', { text: 'History' }), el('p', { class: 'sub', text: 'Every saved change, newest first. Nothing is ever deleted.' })])],
         rows.length ? tableNode(columns, rows.slice(this.page * ROWS_PER_PAGE, (this.page + 1) * ROWS_PER_PAGE), this.sort.history, this.sortBy('history'))
-          : el('p', { class: 'empty', text: 'No change matches.' })])].concat(pager || []);
+          : el('p', { class: 'empty', text: 'No change matches.' })))].concat(pager || []);
     }
 
     async export() {
