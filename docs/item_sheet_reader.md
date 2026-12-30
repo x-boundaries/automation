@@ -34,7 +34,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 - items that were created but need a look in AutoCount;
 - the held lines, with their row in the sheet and what to correct. Newly held lines are all there (up to 300); of the older ones at most 25, as far as the last part has room. The rest is counted.
 
-**A run that made nothing sends no email**, except once for each newly held line, so that nobody waits for an item that will not come. (`HELD_ALONE` in **Plan Emails**; with `false` a run without an import sends nothing.)
+**A held line is emailed also when nothing was imported** (owner decision INT-AUT546-9, 30 Dec 2026), so that nobody waits for an item that will not come. A run with nothing new to say sends no email.
 
 **A held line is told once for each reason.** Another edit of the row, a reading that shows the sheet empty or half, or fewer reasons than before tells nothing again. A new reason does, and so does a line that went on and is held again later. The poster keeps count of that ([how](autocount2-automation/item_poster_runbook.md#resultsitem_resultsjson-written-by-this-tool)).
 
