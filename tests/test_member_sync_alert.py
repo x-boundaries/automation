@@ -678,6 +678,31 @@ class MissedMatchTests(WrapperTestCase):
         (body,) = self.missed_posts(poster)
         self.assertEqual((body["kind"], len(body["cases"])), ("monday", 2))
 
+    def test_a_deleted_member_is_emailed_once_and_never_on_a_monday_again(self):  # row 151
+        gone, pair = dict(case(1, code="linked_member_deleted", member_created_day=None, names_match=False), signed_up_day=None), case(2)
+        runner = FakeRunner(missed_answer=missed(gone))
+        _c, _s, _o, _e, poster = self.go(runner, poster=FakePoster(500), now=TUE)
+        self.assertEqual(len(self.missed_posts(poster)), 1)
+        sent = []
+        for now, cases in ((TUE, (gone,)), (TUE, (gone, pair)), (MON_LATER, (gone, pair)), (MON_LATER, (gone, pair))):
+            runner.missed_answer = missed(*cases)
+            _c, status, _o, _e, poster = self.go(runner, now=now)
+            self.assertEqual(status["codes"], [])
+            sent += [(body["kind"], body["open_count"], [c["case_ref"] for c in body["cases"]]) for body in self.missed_posts(poster)]
+        self.assertEqual(sent, [("new", 1, [gone["case_ref"]]), ("new", 1, [pair["case_ref"]]), ("monday", 1, [pair["case_ref"]])])
+
+    def test_a_member_deleted_on_a_monday_goes_with_the_reminder_or_alone(self):  # row 151
+        gone, pair = case(1, code="linked_member_deleted"), case(2)
+        for cases, kind in (((gone,), "new"), ((pair, gone), "monday")):
+            with self.subTest(kind):
+                (self.out_dir / alert.MISSED_STATE_NAME).unlink(missing_ok=True)
+                runner = FakeRunner(missed_answer=missed(*cases))
+                _c, _s, _o, _e, poster = self.go(runner, now=MON_LATER)
+                (body,) = self.missed_posts(poster)
+                self.assertEqual((body["kind"], body["open_count"], [c["case_ref"] for c in body["cases"]]), (kind, len(cases), [c["case_ref"] for c in cases]))
+                _c, _s, _o, _e, poster = self.go(runner, now=MON_LATER)
+                self.assertEqual(self.missed_posts(poster), [])
+
     def test_the_questions_of_the_matching_rule_are_taken_and_masked(self):  # row 82
         for code in member_match.QUESTION_CODES:
             with self.subTest(code=code):

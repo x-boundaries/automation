@@ -41,6 +41,7 @@ import autocount_stock_balance_hourly as stock  # noqa: E402  (the exporters' Dr
 import xb_member_benefits as mb  # noqa: E402
 import xb_member_removals as mr  # noqa: E402
 import xb_member_removals_status as ws  # noqa: E402
+import xb_member_sync as sync  # noqa: E402
 import test_member_removals as tmr  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fixture"
@@ -513,7 +514,7 @@ class RealEngineTests(tmr.Base):
 
     def runner(self, argv, timeout):
         self.assertEqual(argv[:2], [sys.executable, str(ws.ENGINE_SCRIPT)])
-        links = mb.SyncLinks({}, {})
+        links = sync.SyncLinks()
         factory = lambda cfg, led: mr.RemovalsEngine(cfg, led, ac2=self.book, sync_links=lambda: links,  # noqa: E731
                                                      writer_probe=lambda pid, created: "exited")
         out = io.StringIO()

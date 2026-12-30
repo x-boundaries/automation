@@ -27,7 +27,7 @@ All of these must be true:
 | Field empty, good date | `would_fill` | write, read back: `filled` | removed only if the value is still ours: `undone` |
 | Field has any value | `month_present` | not touched | not touched: `undo_value_changed` |
 | No date, or a placeholder | `dob_missing`, `dob_placeholder`, `dob_unreadable` | not touched | nothing to undo |
-| Link conflict, voided or undone | `link_conflict_customer`, `link_conflict_member`, `link_voided_or_undone` | not touched | not touched: `undo_link_not_clean` |
+| Link conflict, or a link that was voided or undone in one of the two ledgers | `link_conflict_customer`, `link_conflict_member`, `link_voided_or_undone` | not touched | not touched: `undo_link_not_clean` |
 | Not an active, in-date `MEMBER` | `member_not_member`, `member_inactive`, `member_expired` and similar | not touched | removed only if still ours |
 | Customer gone | `customer_not_found` | not touched | not touched |
 | Answer unknown (timeout) | `write_unresolved` | never sent again; settled by reading | refused until settled: `undo_refused_unsettled` |

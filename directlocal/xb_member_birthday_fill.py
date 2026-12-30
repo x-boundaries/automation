@@ -179,10 +179,9 @@ def read_links(config: FillConfig) -> tuple[mt.LinkSet, set[str]]:
     voided or undone (in the sync or the member core)."""
 
     base = config.base
-    effective = mt.read_sync_links(base)
+    links = mt.build_links(*mt.read_inputs(base))
     raw = mt._read_input(Path(base.member_sync_state_root) / mt.SYNC_LEDGER_FILE, "sync_ledger", mt.SYNC_LEDGER_VERSIONS, base, None,
                          lambda conn: {row["customer_gid"] for row in conn.execute(sync.LINKS_SQL)})
-    links = mt.build_links(effective, *mt.read_member_core(base))
     return links, (raw | links.voided) - set(links.basis) - set(links.conflicts)
 
 
