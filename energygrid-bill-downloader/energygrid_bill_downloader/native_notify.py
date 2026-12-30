@@ -12,6 +12,8 @@ per event to one private recipient:
   a new one).
 - FAILURE (owner notice, P-7): an operator's audited `hold-release NO_DISPATCH`, once per
   release (derived from the v5 audit row, so it survives a crash after the release).
+- FAILURE (the folder of a bill's year is not ready in Google Drive): once per bill and cause. It says
+  which year and what a person does there.
 
 Gmail's own failures never create notifications (no recursion), never block Drive work
 or the other stream, and are never resent. A notification is PENDING until the daily run
@@ -52,6 +54,24 @@ MARKER_HOLD_DISPATCH_ID = DISPATCH_PREFIX + "0" * 32
 _STATUS_TEXT_RE = re.compile(r"[A-Z][A-Z0-9_]{2,63}", re.ASCII)
 _SUPPORT_REF_RE = re.compile(r"EG_[A-Z0-9_]{2,72}", re.ASCII)
 _DRIVE_FILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{10,200}", re.ASCII)
+# A bill that waits for the folder of its year: DRIVE_YEAR_<cause of Drive Verify>_<year>. The Owner Email workflow
+# renders the same words; its render check refuses the email if one of the two changes alone.
+_YEAR_STATUS_RE = re.compile(r"DRIVE_YEAR_([A-Z_]+)_(20[0-9]{2})", re.ASCII)
+YEAR_FOLDER_WORDS = {  # cause: (what is wrong, what a person does in Google Drive)
+    "PARENT_NOT_OPEN": (
+        "the automation cannot open the Google Drive folder that holds the folder of each year.",
+        "Check that this folder is still in Google Drive, and shared with the Google account of the automation as Editor."),
+    "FOLDER_MISSING": (
+        "its folder for {year} is not in Google Drive.",
+        "Make the folder for {year} in Google Drive, in the folder that holds the years. If the other years have folders "
+        "inside, make the same ones in it."),
+    "FOLDER_TWICE": (
+        "Google Drive has more than one folder for {year} with the same name.",
+        "Keep one folder for {year} in Google Drive: rename the one without the bills."),
+    "FOLDER_READ_ONLY": (
+        "the automation may not add files to the folder for {year}.",
+        "Share the folder for {year} in Google Drive with the Google account of the automation as Editor."),
+}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS notification (
@@ -285,6 +305,15 @@ def message_for(cfg: NativeConfig, row: dict) -> tuple[str, str]:
                 f"Reference: {row['support_ref']}\n"
                 "The next scheduled run tries it again; it is never uploaded twice. "
                 "Check the EnergyGrid status report.\n")
+    elif (waits := _YEAR_STATUS_RE.fullmatch(row["status_text"])) and waits[1] in YEAR_FOLDER_WORDS:
+        problem, what_to_do = (words.format(year=waits[2]) for words in YEAR_FOLDER_WORDS[waits[1]])
+        subject = f"{prefix}: {label} needs attention - {row['support_ref']}"
+        body = (f"The {label} for {waits[2]} waits: {problem}\n"
+                f"Next: {what_to_do}\n"
+                "Nothing is lost. The daily run looks again every day. Once this is put right, it files the bill by "
+                "itself. It is never uploaded twice.\n"
+                f"Status: {row['status_text']}\n"
+                f"Reference: {row['support_ref']}\n")
     else:
         subject = f"{prefix}: {label} needs attention - {row['support_ref']}"
         body = (f"EnergyGrid could not complete the {label} stream.\n"
@@ -393,6 +422,30 @@ def ceiling_incidents(store: NotificationStore, streams: list[str], period_key: 
             created += store._insert(
                 conn, f"CEILING|DRIVE_UPLOAD|{stream}|{period_key}", now_iso, kind=KIND_FAILURE, stream=stream,
                 status_text="DRIVE_CEILING_REACHED", support_ref="EG_NATIVE_EFFECT_CEILING_REACHED",
+            )
+    return created
+
+
+def _year_folder_status(cause: str, year: str) -> dict[str, str]:
+    return {"status_text": f"DRIVE_YEAR_{cause}_{year}", "support_ref": f"EG_DRIVE_YEAR_{cause}"}
+
+
+def waiting_emails(cfg: NativeConfig) -> dict[str, str]:
+    """The email of every cause for one sample bill, as Owner Email's PROBE names them (`waiting_emails`): the same
+    text that the render check compares. The daily cutover check alone asks for them."""
+    return {cause: "\n".join(message_for(cfg, {"kind": KIND_FAILURE, "stream": "EB_BILL", **_year_folder_status(cause, "2027")}))
+            for cause in YEAR_FOLDER_WORDS}
+
+
+def year_folder_incidents(store: NotificationStore, bills: list[tuple[dict, dict]], cause: str, year: str,
+                          now_iso: str) -> int:
+    """One FAILURE notification per waiting (invoice, Drive intent) and cause: the folder for `year` is not ready."""
+    created = 0
+    with store.write() as conn:
+        for invoice, intent in bills:
+            created += store._insert(
+                conn, f"YEAR_FOLDER|{intent['intent_id']}|{cause}|{year}", now_iso, kind=KIND_FAILURE,
+                stream=invoice["stream"], display_filename=invoice["display_filename"], **_year_folder_status(cause, year),
             )
     return created
 

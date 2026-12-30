@@ -93,9 +93,10 @@ class RunnerTemplateStatic(unittest.TestCase):
         self.assertIn("if ($args.Count -ne 0)", text)
         self.assertIn("-m energygrid_bill_downloader.native_cli daily --config $Config", text)
         self.assertIn("-E -s -X utf8", text)
-        # Its own config file: the native.json of the old route is never the daily one.
-        self.assertIn(r"$Config = Join-Path $EgHome 'runtime\config\native.daily.json'", text)
-        self.assertNotIn(r"'runtime\config\native.json'", text)
+        # Its own settings file. The one of the copies before the year folders stays beside it, unread, for the undo.
+        self.assertIn(r"$Config = Join-Path $EgHome 'runtime\config\native.daily.year-folders.json'", text)
+        for earlier in (r"'runtime\config\native.daily.json'", r"'runtime\config\native.json'"):
+            self.assertNotIn(earlier, text)
         self.assertEqual({"{{EG_HOME}}", "{{PINNED_COMMIT}}"},
                          {token for token in ("{{EG_HOME}}", "{{PINNED_COMMIT}}", "{{LAUNCHER}}") if token in text})
         lowered = "\n".join(line for line in text.lower().splitlines() if not line.lstrip().startswith("#"))
@@ -150,7 +151,7 @@ class RunnerTemplateBehaviour(unittest.TestCase):
         completed = self.run_script("SUBMIT")
         self.assertEqual(0, completed.returncode, completed.stderr)
         self.assertEqual([str(self.home / "data" / "runs" / "20261020-113000")], self.monitor_calls())
-        self.assertEqual(["daily", "--config", str(self.home / "runtime" / "config" / "native.daily.json")],
+        self.assertEqual(["daily", "--config", str(self.home / "runtime" / "config" / "native.daily.year-folders.json")],
                          json.loads((self.home / "cli_args.json").read_text(encoding="utf-8")))
         log = (self.home / "data" / "egdaily.log").read_text(encoding="utf-8-sig")
         self.assertIn("exit=0 monitor_report=SUBMIT submitted=True", log)

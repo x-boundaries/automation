@@ -2,7 +2,7 @@
 
 Node executes the committed Code-node JavaScript and the Respond nodes' body expressions. The Python
 Core builds each SEND request (native_notify.email_request); the workflow's own render of that request
-must hash to the Core's render_sha256 byte for byte, for all three templates. Graph checks prove PROBE,
+must hash to the Core's render_sha256 byte for byte, for every template. Graph checks prove PROBE,
 refusals, render mismatches and duplicate claims can never reach the single send. Nothing imports,
 activates or executes an n8n workflow, and nothing contacts Google or Gmail.
 
@@ -327,7 +327,9 @@ class CodeNodeTests(unittest.TestCase):
         return [output[0]["json"] for output in run_nodes(cases)]
 
     def test_the_workflow_renders_exactly_what_the_core_expects_for_every_template(self) -> None:
-        sources = (SUCCESS, FAILURE, RELEASED)
+        # Also a status that is almost that of a waiting bill: both sides must then use the general words.
+        near = [row("FAILURE", status_text="DRIVE_YEAR_" + form, support_ref="EG_SOMETHING_NEW") for form in NOT_A_WAIT]
+        sources = (SUCCESS, FAILURE, RELEASED, *WAITING.values(), *near)
         requests = [notify.email_request(CFG, source) for source in sources]
         for source, request, out in zip(sources, requests, self.validate(requests)):
             with self.subTest(status=source["status_text"]):
@@ -354,7 +356,11 @@ class CodeNodeTests(unittest.TestCase):
 
     def test_probe_is_validated_and_carries_no_send_fields(self) -> None:
         out = self.validate([{"schema": notify.EMAIL_REQUEST_SCHEMA, "mode": "PROBE", "nonce": NONCE}])[0]
-        self.assertEqual({"route": "PROBE", "nonce": NONCE, "recipient_lower": RECIPIENT}, out)
+        self.assertEqual({"route": "PROBE", "nonce": NONCE, "recipient_lower": RECIPIENT,
+                          "waiting_emails": notify.waiting_emails(CFG)}, out)
+        # They are the emails that a SEND renders, byte for byte.
+        sends = self.validate([notify.email_request(CFG, {**source, "stream": "EB_BILL"}) for source in WAITING.values()])
+        self.assertEqual(out["waiting_emails"], {cause: sent["canonical"] for cause, sent in zip(WAITING, sends)})
 
     def test_proxy_marked_requests_are_not_found(self) -> None:
         request = notify.email_request(CFG, SUCCESS)
@@ -390,7 +396,7 @@ class CodeNodeTests(unittest.TestCase):
                                  (out["route"], out["response_code"], out["response"]["outcome"], out["response"]["reason"]))
 
     def test_probe_answer_binds_sender_and_recipient_hash(self) -> None:
-        refs = {"Validate Email Request": {"json": {"nonce": NONCE}},
+        refs = {"Validate Email Request": {"json": {"nonce": NONCE, "waiting_emails": {"SOME_CAUSE": "words"}}},
                 "Hash Recipient": {"json": {"recipient_sha256": hashlib.sha256(RECIPIENT.encode()).hexdigest()}}}
         inputs = [{"statusCode": 200, "body": {"email": "sender@example.com", "email_verified": True}},
                   {"statusCode": 401, "body": {}}, {"statusCode": 200, "body": {"email": "x@example.com"}}]
@@ -399,6 +405,7 @@ class CodeNodeTests(unittest.TestCase):
         self.assertEqual((200, True, "sender@example.com", hashlib.sha256(RECIPIENT.encode()).hexdigest()),
                          (good["response_code"], good["response"]["ready"], good["response"]["sender_account"],
                           good["response"]["recipient_sha256"]))
+        self.assertEqual({"SOME_CAUSE": "words"}, good["response"]["waiting_emails"])
         for out in bad:
             self.assertEqual((502, False), (out["response_code"], out["response"]["ready"]))
 
@@ -646,6 +653,7 @@ TENANT = row("SUCCESS", stream="TENANT_BILL", drive_file_id="CLOUDFILE0000000002
 YEAR_CAUSES = ("PARENT_NOT_OPEN", "FOLDER_MISSING", "FOLDER_TWICE", "FOLDER_READ_ONLY")
 WAITING = {cause: row("FAILURE", stream="TENANT_BILL", status_text=f"DRIVE_YEAR_{cause}_2027",
                       support_ref=f"EG_DRIVE_YEAR_{cause}") for cause in YEAR_CAUSES}
+NOT_A_WAIT = ("FOLDER_MISSING", "FOLDER_MISSING_27", "FOLDER_GONE_2027", "FOLDER_MISSING_2027_X", "FOLDER_MISSING_1999")
 KINDS = {"filed": SUCCESS, "tenant filed": TENANT, "attention": FAILURE, "held": HELD, "uncertain": UNCERTAIN,
          "ceiling": CEILING, "new status": NEW_STATUS, "released": RELEASED, **WAITING}
 
@@ -720,6 +728,7 @@ class DesignTests(unittest.TestCase):
 
     def test_a_bill_that_waits_for_its_year_folder_says_which_year_and_what_to_do(self) -> None:
         self.assertEqual(set(YEAR_CAUSES), self.causes_of_drive_verify())
+        self.assertEqual(set(YEAR_CAUSES), set(notify.YEAR_FOLDER_WORDS))
         says = {
             "PARENT_NOT_OPEN": ("cannot open the Google Drive folder that holds the folder of each year",
                                 "Next: Check that this folder is still in Google Drive"),
@@ -736,6 +745,11 @@ class DesignTests(unittest.TestCase):
             for text in ("uncertain", "not certain", "never sent again", "Forward this email"):
                 with self.subTest(cause=cause, never=text):
                     self.assertNotIn(text, shown)
+            plain = self.mails[cause]["text"]
+            for text in (*words, "The Tenant Bill for 2027 waits: ", "Nothing is lost.", "It is never uploaded twice."):
+                with self.subTest(cause=cause, plain=text):
+                    self.assertIn(text, plain)
+            self.assertNotIn("Uncertain", plain)
 
     def test_the_year_comes_from_the_status_and_an_unknown_cause_stays_the_general_email(self) -> None:
         def drawn(status: str) -> str:
@@ -743,10 +757,9 @@ class DesignTests(unittest.TestCase):
             return words_of(mail["html"])
 
         self.assertIn("The EB Bill for 2031 waits: its folder for 2031", drawn("DRIVE_YEAR_FOLDER_MISSING_2031"))
-        for status in ("DRIVE_YEAR_FOLDER_MISSING", "DRIVE_YEAR_FOLDER_MISSING_27", "DRIVE_YEAR_FOLDER_GONE_2027",
-                       "DRIVE_YEAR_FOLDER_MISSING_2027_X"):
-            with self.subTest(status=status):
-                self.assertIn("EnergyGrid could not finish the EB Bill.", drawn(status))
+        for form in NOT_A_WAIT:
+            with self.subTest(form=form):
+                self.assertIn("EnergyGrid could not finish the EB Bill.", drawn("DRIVE_YEAR_" + form))
 
     def causes_of_drive_verify(self) -> set[str]:
         verify = REPO_ROOT / "n8n-workflows" / "energygrid_drive_verify.workflow.json"
