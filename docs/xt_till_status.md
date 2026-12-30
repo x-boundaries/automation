@@ -148,7 +148,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | A live code, the traveller has no AutoCount record (matched by phone) | A new record by the member sign-up sync's create rules (name, `MobilePhone` = the phone member number, email, `RegisterDate` today, no expiry, active), type `TREKKERS`, only if neither phone form exists; needs `create_enabled` | Period opened, origin `created` |
 | After a staff change or an `undo` | Never moved on again for that trip | |
 
-**A member that staff took this customer apart from (#268 row 162)** is not found again by the mobile number, neither the Shopify one nor the one on the code. It counts as taken apart when the pair was unlinked in the member core, undone in the sync or called NOT SAME, and nobody linked it again (`links_that_count`, the one rule of all member tools).
+**A member that staff took this customer apart from** is not found again by the mobile number, neither the Shopify one nor the one on the code. It counts as taken apart when the pair was unlinked in the member core, undone in the sync or called NOT SAME, and nobody linked it again (`links_that_count`, the one rule of all member tools).
 
 - The run shows `till_status:pair_taken_apart` with a ref naming the code; no email. No receipt of that member counts, and the member's type is not changed. No new record is made, because the number is taken.
 - An open trip period ends at the next AutoCount run, as when the last code ends: the record goes back to `GUEST` and the tag comes off.

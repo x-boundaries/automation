@@ -261,7 +261,7 @@ Before the online discounts start. Owner OK word: "BENEFITS LINKED MEMBERS".
 
 Before the online discounts start and before the email step (section 11) is switched on. Nothing here runs on merge. `STOP` stays in place throughout.
 
-- **The version to move to:** the merge commit of the pull request for #268 rows 157, 161 and 162, or a later one. Not the one before it (`6d98a112`), which reads the links the same way but still lacks three things:
+- **The version to move to:** the merge commit of the pull request "Member links: a pair staff took apart stays apart", or a later one. Not the one before it (`6d98a112`), which reads the links the same way but still lacks three things:
   - XT till status finds no member by the mobile number that staff took this customer apart from: no receipt of that member counts, its type is not changed and no second record is made (`till_status:pair_taken_apart`, a count and a ref, no email).
   - The morning look decides nothing on a member list that turns out to be short.
   - A lost file with staff's answers stops all the tools (`missed_matches_missing`, `link_undos_missing`).

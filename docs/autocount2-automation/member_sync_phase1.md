@@ -1148,7 +1148,7 @@ changed or deleted; how an almost-the-same case ended is a row of its own. A cas
 cannot keep is the run alert `missed_match_unrecorded` (an error email:
 the skip itself is still recorded).
 
-**A lost file stops every member tool (#268 row 157).** The ledger notes that
+**A lost file stops every member tool.** The ledger notes that
 `missed_matches.sqlite3` and `link_undos.sqlite3` were made (one `watermarks`
 row each, `missed_matches_file_made` and `link_undos_file_made`; a file from
 before this rule is noted at the sync's next run). Never made means no answers,
@@ -1335,7 +1335,7 @@ records of one person, or a record that was corrected later.
   (`match_everybody_not_complete`; the count
   `match_everybody_stopped_by_<why>` says which). Every next run tries again.
   A member list that left out somebody who is there is not in full either
-  (`match_everybody_list_short`, #268 row 161; how it shows: next section).
+  (`match_everybody_list_short`; how it shows: next section).
   A look that was stopped from outside rests for an hour first.
 - **A linked member that is gone from AutoCount** is named once, below.
 - **Alerts** of the look are said again by every run until midnight, so an
