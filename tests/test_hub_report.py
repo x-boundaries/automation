@@ -39,7 +39,7 @@ const O = require(process.argv[3]);
 const V = require(process.argv[4]);
 const day = (iso) => iso.slice(0, 10);
 const screen = V.make({ esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
-  howBox: (l) => (l.length ? '<details class="how">' + l.length + '</details>' : ''), dayOf: day, timeOf: (iso) => iso.slice(0, 16).replace('T', ' '), refCode: (c) => 'REF-' + c });
+  howBox: (l) => (l.length ? '<details class="how">' + l.length + '</details>' : ''), dayOf: day, timeOf: (iso) => iso.slice(0, 16).replace('T', ' '), refCode: (c) => 'REF-' + c, split: require(require('path').join(process.argv[3], '../../shared/xb_charts.js')).split });
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', () => {
@@ -62,7 +62,7 @@ process.stdin.on('end', () => {
         case 'read': return V.readVersions(c.docs);
         case 'versions': return V.versions(c.list, c.now);
         case 'keep': return V.toKeep(c.list, c.now, c.meta);
-        case 'screen': return screen.html(c.r);
+        case 'screen': return screen.html(c.r).join('\n');
         case 'file': return screen.fileName(c.r, c.ext);
         case 'workbooks': return H.financeWorkbooks(c.manifest, c.feed, c.feed ? H.parseMarginFeed(c.feed) : null, c.month);
         case 'delta': return { money: c.cents.map(H.moneyDeltaText), cost: c.cents.map(H.costDeltaText) };
@@ -503,9 +503,9 @@ class DiffTests(ReportCase):
         ])
         self.assertFalse(d["diff"]["same"])
         # In plain words: the whole month first, the rest as smaller changes; every changed cell is said once.
-        self.assertEqual(d["said"]["main"], ["Total expenses (net) changed from -240.00 to -241.00.", "Expenses as % of sales changed from 16.00% to 16.07%.",
+        self.assertEqual(d["said"]["main"], ["Platform fees together changed from -240.00 to -241.00.", "Platform fees, % of sales changed from 16.00% to 16.07%.",
                                              "Profit after fees changed from 340.00 to 339.00.", "Margin after fees changed from 22.67% to 22.60%."])
-        self.assertIn("Expenses by fee line, Commission fee, Lazada changed from -50.00 to -51.00.", d["said"]["more"])
+        self.assertIn("Platform fees, Commission fee, Lazada changed from -50.00 to -51.00.", d["said"]["more"])
         self.assertEqual(len(d["said"]["main"]) + len(d["said"]["more"]), 12)
 
     def restated_item_days(self):
@@ -715,9 +715,9 @@ class EmailTests(ReportCase):
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; Co", html)
         # Nothing was supplied for marketing or pace, so a file or an email leaves those two tables out and says why.
-        self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "expenses", "brands", "items"])
+        self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "hundred", "before", "expenses", "brands", "items"])
         self.assertIn("Marketing spend outside AutoCount is not included.", plain)
-        self.assertEqual(html.count("<thead>"), 4)
+        self.assertEqual(html.count("<thead>"), 6)
         # Every figure, in order, in both the HTML and the plain copy.
         pos_h = pos_p = 0
         for s in cells_of(laid):
@@ -725,7 +725,7 @@ class EmailTests(ReportCase):
             at_p = plain.find(s, pos_p)
             self.assertGreaterEqual(min(at_h, at_p), 0, "missing %r" % s)
             pos_h, pos_p = at_h, at_p
-        self.assertIn("Commission fee\t-80.00\t-50.00\t-130.00", plain)
+        self.assertIn("Commission fee\t80.00\t50.00\t130.00", plain)
         self.assertIn("AutoCount sales as of 11 Dec 2026", plain)
         self.assertNotRegex(html, r"<style|class=|<script|https?:", "mail apps drop these on paste")
 
@@ -739,8 +739,8 @@ class EmailTests(ReportCase):
 
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
-        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Marketing spend", "Top 3 brands by profit after fees",
-                                                                    "Top 3 items by profit after fees", "Sales targets"], "the page keeps every table")
+        self.assertEqual([t["title"] for t in laid["tables"]], ["Profit before fees", "Platform fees", "Marketing", "Top 3 brands by profit after fees",
+                                                                    "Top 3 items by profit after fees", "Sales targets"], "the lines behind the boxes, then the lists")
 
     def test_copy_uses_brand_colours_only(self):
         html = self.call(fn="email", view=self.view(), opts={"heading": "x"})["html"]
@@ -754,19 +754,22 @@ class ExcelTests(ReportCase):
     def test_one_sheet_for_each_table_with_real_numbers_equal_to_the_report(self):
         v = self.view()
         book = self.call(fn="book", view=v, opts={"heading": "x"})
-        self.assertEqual([s["name"] for s in book["sheets"]], ["Sales and margin", "Expenses", "Top brands", "Top items", "How it is worked out"])
+        self.assertEqual([s["name"] for s in book["sheets"]], ["Profit", "S$100 of sales", "Sales and cost", "Platform fees", "Top brands", "Top items", "How it is worked out"])
         laid = self.call(fn="layout", view=v, forFile=True)
         for t, s in zip([t for t in laid["tables"] if t["rows"]], book["sheets"]):
             for row, cells in zip(t["rows"], s["rows"]):
                 self.assertEqual(len(cells), len(s["columns"]))
                 for text, c in zip(row["cells"][::-1], cells[::-1]):
+                    if text == "not in yet":
+                        self.assertEqual((c["t"], c["v"]), ("s", text), "words stay words, never 0")
+                        continue
                     self.assertEqual(c["t"], "n", text)
                     want = float(text.replace(",", "").rstrip("%")) / (100 if text.endswith("%") else 1)
                     self.assertAlmostEqual(c["v"], want, places=9)
             self.assertEqual(s["totals"], [r["total"] for r in t["rows"]], "a total row looks like one")
         self.assertEqual(book["sheets"][0]["totals"].count(True), 2)
-        self.assertEqual(book["sheets"][1]["totals"], [False] * 4 + [True])
-        self.assertEqual([c["v"] for c in book["sheets"][3]["rows"][0][:2]], ["ZZA001", "ZZ Alpha Test Jacket"], "code and name stand apart")
+        self.assertEqual(book["sheets"][3]["totals"], [False] * 4 + [True])
+        self.assertEqual([c["v"] for c in book["sheets"][5]["rows"][0][:2]], ["ZZA001", "ZZ Alpha Test Jacket"], "code and name stand apart")
         self.assertEqual(len(book["sheets"][-1]["rows"]), sum(len(t["how"]) for t in laid["tables"]) + len(laid["notes"]))
 
 

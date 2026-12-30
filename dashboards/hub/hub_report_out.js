@@ -1,16 +1,16 @@
 /* XB Performance Hub: the Marketplace report's one layout for screen, email, PDF and Excel, and what changed between
  * two versions in plain words (#292 row 85).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js. tests/test_hub_report.py runs it
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_report_sum.js. tests/test_hub_report.py runs it
  * with Node on made-up data. Pure: no DOM, no network, no clock. Every figure comes in as a display string from
- * XBHubMetrics.reportTables(); nothing here works one out, so all four outputs show the same strings.
+ * XBHubMetrics.reportTables() and hub_report_sum.js; nothing here works one out, so all four outputs show the same strings.
  */
 (function (root, factory) {
   "use strict";
-  var api = factory(typeof module === "object" && module.exports ? require("./hub_metrics.js") : root.XBHubMetrics);
+  var node = typeof module === "object" && module.exports, api = node ? factory(require("./hub_metrics.js"), require("./hub_report_sum.js")) : factory(root.XBHubMetrics, root.XBReportSum);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBReportOut = api;
-})(typeof self !== "undefined" ? self : this, function (HM) {
+})(typeof self !== "undefined" ? self : this, function (HM, RS) {
   "use strict";
   // Colours and fonts from the private XB brand guide (Drive). Change them there first.
   var C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", sand: "#f6f4ee", line: "#e3dfd2", strong: "#8c867d", navy: "#0f1e3d", onNavy: "#ffffff", onNavyMuted: "#c9d2e3",
@@ -26,8 +26,40 @@
     if (t.key === "marketing") return !t.rows.length;
     return t.key === "pace" && t.rows.every(function (r) { return r.cells.every(function (c) { return HM.noTarget(c); }); });
   }
-  /* layout(view, forFile): the tables in reading order, the answer first, without their old numbers. */
-  function layout(view, forFile) {
+  /* layout(view, forFile): the report in reading order, the answer first: sum (hub_report_sum.js) and the tables of the lines behind it,
+   * where a cost is a plain figure and money back a minus. forFile: the sum as tables too, for the outputs that draw no boxes.
+   * days: "1 to 29 Dec" of a month that still runs, for the title.
+   * A kept version without the tables of the sum keeps the tables it has. */
+  function layout(view, forFile, days) {
+    var sum = RS.of(view), laid = plain(sum ? Object.assign({}, view, { tables: view.tables.map(function (t) { return t.key === "expenses" || t.key === "marketing" ? lines(t) : t; }) }) : view, forFile);
+    if (!sum) return laid;
+    var all = sum.names, cols = function (first) { return [first].concat(all.slice(0, -1), ["Total"]); }, row = function (id, label, cells, total) { return { id: id, label: label, cells: cells, total: !!total }; };
+    var basis = String(rowTable(view, "summary").note || "").replace(/^S\$ ex-GST\. Margins and expenses are % of sales\. ?/, "").replace(/^Before ads/, RS.AFTER.split(",")[0] + ", as in the top lists, is before ads");
+    var before = { key: "before", title: "Profit before fees", columns: cols("Figure"), how: [], rows: [row("sales", "Sales", sum.sales), row("cost", "Cost of the goods", sum.cost), row("total", "Profit before fees", sum.before.cells, true)] };
+    var tables = laid.tables.filter(function (t) { return t.key !== "summary"; });
+    if (forFile) {
+      var two = function (id, label, l, total) { return [row(id, label, l.cells, total), row(id + "_pct", label + ", % of sales", l.pct, total)]; }, end = two("end", RS.END, sum.end, sum.done), after = two("after", RS.AFTER, sum.after, !sum.done);
+      var rest = two("before", "Profit before fees", sum.before).concat(two("fees", "less platform fees", sum.fees), two("spend", "less marketing", sum.spend));
+      var parts = RS.hundred(sum);
+      tables.unshift({ key: "summary", title: sum.main.name, note: "S$ without GST.", columns: cols("Figure"), rows: sum.done ? end.concat(rest, after) : after.concat(rest, end), how: rowTable(view, "summary").how });
+      if (parts.every(function (p) { return p.v !== null; })) tables.splice(1, 0, { key: "hundred", title: "Where S$100 of sales goes", columns: [""].concat(parts.map(function (p) { return p.name; })), rows: [row("hundred", "Of S$100", parts.map(function (p) { return p.v.toFixed(1); }))], how: [] });
+    }
+    tables.splice(tables.findIndex(function (t) { return t.key === "expenses"; }), 0, before);
+    return Object.assign({}, laid, { sum: sum, how: [].concat.apply([], ["summary", "expenses", "marketing"].map(function (k) { return (rowTable(view, k) || {}).how || []; })), title: HM.monthLabel(view.month) + (days ? " (" + days + ")" : "") + ": " + low(sum.main.name), answer: RS.money(last(sum.main.line.cells)) + ", " + last(sum.main.line.pct) + " of S$" + last(sum.sales) + " sales",
+      unit: "S$ without GST", tables: tables, notes: laid.notes.concat(basis ? [basis] : [], ["In the sums, expenses are the platform fees, a cost is a minus and money back a plus."]) });
+  }
+  function low(s) { return s.charAt(0).toLowerCase() + s.slice(1); }
+  function last(a) { return a[a.length - 1]; }
+  function rowTable(view, key) { return view.tables.filter(function (t) { return t.key === key; })[0]; }
+  // The lines of the fees and of the marketing costs, as they are taken off. What follows from them stands in the sum.
+  function lines(t) {
+    if (!t.rows.length) return Object.assign({}, t, { title: "Marketing" });
+    var fees = t.key === "expenses", total = fees ? "total" : "spend", rows = t.rows.filter(function (r) { return !/^(profit|margin)_after_/.test(r.id); });
+    return Object.assign({}, t, { title: fees ? "Platform fees" : "Marketing", columns: [t.columns[0]].concat(t.columns.slice(1, -1), ["Total"]),
+      note: ((fees ? "" : t.note.replace(" A minus is a cost.", "")) + (rows.some(function (r) { return r.says && r.cells.some(function (c) { return RS.cents(c) > 0; }); }) ? " A minus is money back." : "")).trim(),
+      rows: rows.map(function (r) { return Object.assign({}, r, { cells: r.cells.map(RS.turn), total: r.id === total }, r.id === total ? { label: (fees ? "Platform fees" : "Marketing") + " together" } : { back: RS.cents(last(r.cells)) > 0 }); }) });
+  }
+  function plain(view, forFile) {
     var known = view.tables.filter(function (t) { return ORDER.indexOf(t.key) >= 0; }).sort(function (a, b) { return ORDER.indexOf(a.key) - ORDER.indexOf(b.key); });
     var rest = view.tables.filter(function (t) { return ORDER.indexOf(t.key) < 0; }), notes = view.notes.slice();
     var tables = known.concat(rest).filter(function (t) { return !forFile || !idle(t); }).map(function (t) {
@@ -39,6 +71,8 @@
     if (forFile) known.forEach(function (t) { if (t.key === "marketing" && idle(t)) notes.push(t.text); });
     return Object.assign({}, view, { tables: tables, notes: notes });
   }
+  // What two lines are called on the page now.
+  var NOW = { "Total expenses (net)": "Platform fees together", "Expenses as % of sales": "Platform fees, % of sales" };
   function rowsOf(view, key) { var t = view.tables.filter(function (x) { return x.key === key; })[0]; return t ? t.rows : []; }
   // The same code or name written another way: only capitals, spaces and signs differ.
   function sameName(a, b) { var plain = function (s) { return s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); }; return plain(a) !== "" && plain(a) === plain(b); }
@@ -57,9 +91,10 @@
     rowsOf(now, "summary").forEach(function (r) { last[r.id] = d.cells.some(function (c) { return c.table === "summary" && c.id === r.id && c.column === "Whole month"; }); });
     d.cells.forEach(function (c) {
       var said = " changed from " + (c.sent || "blank") + " to " + (c.now || "blank") + ".";
-      if (c.table !== "summary") more.push(titleOf({ key: "", title: c.title, rows: [] }) + ", " + c.label + ", " + c.column + said);
-      else if (c.column === "Whole month") main.push(c.label + said);
-      else (last[c.id] ? more : main).push(c.label + ", " + c.column + "," + said);
+      var name = NOW[c.label] || c.label;
+      if (c.table !== "summary") more.push((c.table === "expenses" ? "Platform fees" : titleOf({ key: "", title: c.title, rows: [] })) + ", " + name + ", " + c.column + said);
+      else if (c.column === "Whole month") main.push(name + said);
+      else (last[c.id] ? more : main).push(name + ", " + c.column + "," + said);
     });
     function list(x) { return x === "items" ? "the top items" : x === "brands" ? "the top brands" : "the list"; }
     came.forEach(function (r) { more.push(r.label + " came into " + list(r.table) + "."); });
@@ -88,9 +123,10 @@
     var h = [], p = [], T = '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;width:100%;">';
     h.push('<div style="' + F + "max-width:640px;font-size:13px;line-height:1.45;color:" + C.ink + ';">' + T + '<tr><td bgcolor="' + C.navy + '" style="background-color:' + C.navy + ';padding:14px 16px;">' +
       '<div style="' + F + "font-size:11px;letter-spacing:1px;color:" + C.onNavyMuted + ';">X-BOUNDARIES &middot; MARKETPLACES</div>' +
-      '<div style="' + F + "font-size:20px;line-height:1.3;font-weight:bold;color:" + C.onNavy + ';">' + esc(view.title) + "</div>" +
+      '<div style="' + F + "font-size:20px;line-height:1.3;font-weight:bold;color:" + C.onNavy + ';">' + esc(view.title) + "</div>" + (view.answer ? '<div style="' + F + "font-size:20px;line-height:1.4;font-weight:bold;color:" + C.onNavy + ';">' + esc(view.answer) + "</div>" : "") +
       '<div style="' + F + "font-size:12px;color:" + C.onNavyMuted + ';">' + esc([view.unit, opts.heading].filter(Boolean).join(" \u00b7 ")) + "</div></td></tr></table>");
-    p.push(view.title, [view.unit, opts.heading].filter(Boolean).join(" \u00b7 "));
+    p.push(view.title); if (view.answer) p.push(view.answer);
+    p.push([view.unit, opts.heading].filter(Boolean).join(" \u00b7 "));
     h.push('<div style="padding:10px 0 2px;">' + statusLines(view).map(function (s) { return '<div style="' + F + 'font-size:12px;margin:0 0 4px;">' + badge(s.final) + " " + esc(s.text) + "</div>"; }).join("") + "</div>");
     view.status.forEach(function (s) { p.push(s.platform + ": " + s.text); });
     p.push("");
@@ -126,7 +162,7 @@
     var pct = /%$/.test(text), raw = text.replace(/[,%]/g, ""), dec = (raw.split(".")[1] || "").length;
     return pct ? { t: "n", v: +(+raw / 100).toFixed(dec + 2), fmt: ["0%", "0.0%", "0.00%"][Math.min(dec, 2)] } : { t: "n", v: +raw, fmt: ["#,##0", "#,##0.0", "#,##0.00"][Math.min(dec, 2)] };
   }
-  var SHEET = { summary: "Sales and margin", expenses: "Expenses", brands: "Top brands", items: "Top items", marketing: "Marketing", pace: "Sales targets" };
+  var SHEET = { summary: "Profit", hundred: "S$100 of sales", before: "Sales and cost", expenses: "Platform fees", brands: "Top brands", items: "Top items", marketing: "Marketing", pace: "Sales targets" };
   /* book(view, { heading }): view from layout(view, true) -> what the workbook writer takes. */
   function book(view, opts) {
     var sub = [[view.unit, opts.heading].filter(Boolean).join(" \u00b7 "), statusLines(view).map(function (s) { return (s.final ? "Final: " : "Provisional: ") + s.text; }).join("; ")];

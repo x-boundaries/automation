@@ -118,11 +118,12 @@
       y -= gap || 0;
     }
     newPage();
-    var subs = wrap([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, cw - 32), band = 52 + subs.length * 13;
+    var subs = wrap([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, cw - 32), top = view.answer ? 20 : 0, band = 52 + top + subs.length * 13;
     fill(PAGE.left, y - band, cw, band, NAVY);
     ink(PAGE.left + 16, y - 20, "X-BOUNDARIES · MARKETPLACES", false, 8, ONNAVY);
     ink(PAGE.left + 16, y - 41, view.title, true, 18, WHITE);
-    subs.forEach(function (ln, i) { ink(PAGE.left + 16, y - 57 - i * 13, ln, false, 9, ONNAVY); });
+    if (top) ink(PAGE.left + 16, y - 60, view.answer, true, 13, WHITE);
+    subs.forEach(function (ln, i) { ink(PAGE.left + 16, y - 57 - top - i * 13, ln, false, 9, ONNAVY); });
     y -= band + 8;
     var badge = Math.max.apply(null, view.status.map(function (s) { return widthOf(s.state === "final" ? "FINAL" : "PROVISIONAL", true, 7.5); }).concat([0])) + 18;
     view.status.forEach(function (s) {
