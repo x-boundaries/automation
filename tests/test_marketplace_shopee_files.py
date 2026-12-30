@@ -50,10 +50,10 @@ class OwnFilesCase(sales_tests.ConfirmedCase):
         self.lines_out = []  # of the balance report: (day, type, description, order, cents)
 
     # --- Shopee's own files. Cents with GST.
-    def released(self, order, payout, paid=None, day="2026-11-20", **amounts):
+    def released(self, order, payout, paid=None, day="2026-11-20", created="2026-11-10", **amounts):
         """The payout of an order, in both files. `paid` is what the buyer paid."""
         amounts = amounts or {"price": payout}
-        row = self.shopee_order(order, created="2026-11-10", paid=day, **amounts)
+        row = self.shopee_order(order, created=created, paid=day, **amounts)
         row.append(base.money(payout if paid is None else paid))
         self.lines_out.append((day, "Order Income", f"Income from Order #{order}", order, payout))
 

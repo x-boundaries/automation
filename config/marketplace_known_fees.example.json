@@ -1,0 +1,25 @@
+{
+  "notes": [
+    "EXAMPLE with made-up names and rates. Copy it to a private folder and fill in the real ones: this repository is public.",
+    "A name or a rate goes on the list only after a person has found out what it is. See docs/marketplace_checks.md.",
+    "names: every name beside the order income in Shopee's balance list, and every programme in the sheet Service Fee Details. Month names, dates and numbers in a name do not count, but a rate (5%) and a cap ($30) do. What marketplace_statements.py knows by itself needs no line here.",
+    "rates: percent of the price less our own vouchers, GST included. Every rate that is right at the same time stands in one step. `from` is the day of the order; null is from the beginning."
+  ],
+  "schema": "xb.marketplace_known_fees.v1",
+  "names": {
+    "Shopee balance list": ["Withdrawal", "Automated Withdrawal", "Top up to Buyer Wallet", "(MP) Example Reward for Jan 26'"],
+    "Shopee programme fee": ["Example Programme 5% cap $10"]
+  },
+  "rates": {
+    "Shopee": {
+      "commission": [{"from": null, "percent": ["10.00"]}, {"from": "2026-12-15", "percent": ["12.00"]}],
+      "payment": [{"from": null, "percent": ["3.00"]}],
+      "programme": [{"from": null, "percent": ["5.00", "6.00"]}]
+    },
+    "Lazada": {
+      "commission": [{"from": null, "percent": ["10.00"]}],
+      "payment": [{"from": null, "percent": ["3.00"]}],
+      "programme": [{"from": null, "percent": ["4.00", "5.00"]}]
+    }
+  }
+}

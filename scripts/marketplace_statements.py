@@ -18,6 +18,7 @@ Files it reads:
 Each statement also says which days its files cover (`Statement.missing_days`), so that a file that was
 left out can stop a run. Files may overlap: the same row in two files counts once. A fee name, amount column, adjustment or
 Shopee sheet this module does not know stops the read, because an unknown charge must be classified by a person, not guessed.
+`Statement.changed` names a heading that is new or gone and touches no amount: the read goes on.
 
 Run on its own, it compares a raw Lazada export with finance's joined file, line by line:
 
@@ -91,8 +92,18 @@ SHOPEE_COLUMNS = {
 SHOPEE_TOTAL = "Total Released Amount (S$)"
 SHOPEE_AFTER_AMOUNTS = "Username (Buyer)"
 SHOPEE_BUYER_PAID = "Amount Paid By Buyer"
+# The headings of the Income sheet with no amount that this module counts.
+SHOPEE_OTHER_COLUMNS = (
+    "Sequence No.", "View By", "Order ID", "refund id", "Product ID", "Product Name", "Order Creation Date", "Payout Completed Date",
+    "Release Channel", "Order Type", SHOPEE_TOTAL, SHOPEE_AFTER_AMOUNTS, SHOPEE_BUYER_PAID, "Transaction Fee Rate (%)", "Buyer Payment Method",
+    "Buyer Payment Method Details_1(if applicable)", "Payment Details / Installment Plan", "Shipping Fee Promotion by Seller", "Shipping Provider",
+    "Courier Name", "Voucher Code From Seller", "Lost Compensation", "Cash refund to buyer amount", "Pro-rated coin offset for return refund Items",
+    "Pro-rated Shopee voucher offset for returned items", "Pro-rated Bank Payment Channel Promotion for return refund Items",
+    "Pro-rated Shopee Payment Channel Promotion  for return refund Items",
+)
+SHOPEE_PROGRAMMES = "Service Fee Details"  # splits the service fee of each order by the name of the programme
 # Every sheet of the workbook. The first two only repeat or split money that is on `Income`.
-SHOPEE_SHEETS = ("Summary", "Service Fee Details", "Income", "Adjustment")
+SHOPEE_SHEETS = ("Summary", SHOPEE_PROGRAMMES, "Income", "Adjustment")
 ADJUSTMENT_COLUMNS = (
     "Sequence No.", "Adjustment Complete Date", "Adjustment Type | Description", "Adjustment Reason", "Adjustment Amount",
     "Linked Order No.",
@@ -194,6 +205,11 @@ LAZADA_COLUMNS = (
     "Statement Number", "Transaction Date", "Fee Name", "Order Creation Date", "Order Number", "Order Line ID",
     "Seller SKU",
 )
+# The other headings of a report as downloaded. The accountant's joined file has fewer.
+LAZADA_OTHER_COLUMNS = (
+    "Statement Period", "VAT Amount", "Release Status", LAZADA_RELEASED, "Comment", "Lazada SKU", "WHT Amount", "WHT included in Amount",
+    "Order Status", "Product Name", "Short Code",
+)
 # My Balance. ASSUMED: no export has been seen. Another heading or kind stops the read, and then the real one goes here.
 LAZADA_BALANCE_COLUMNS = ("Transaction Date", "Transaction Type", "Transaction Number", "Amount")
 LAZADA_BALANCE_NOT_NEEDED = ()  # headings a person has looked at, and that change nothing for the checks and the list
@@ -211,7 +227,25 @@ class StatementError(Exception):
 
 
 class DoesNotAddUp(StatementError):
-    """The file can be read, but its own amounts contradict each other."""
+    """The file can be read, but its own amounts contradict each other. `cents` is by how much, None when that is not known."""
+
+    def __init__(self, text, cents=None):
+        super().__init__(text)
+        self.cents = cents
+
+
+class ChangedFile(StatementError):
+    """The platform changed the file: a sheet or a column is new or gone."""
+
+
+@dataclass(frozen=True, order=True)
+class FeeLine:
+    """A charge by the platform's own name for it."""
+
+    day: date
+    name: str
+    cents: int  # GST included, signed as on the statement
+    number: str  # the order, "" when it belongs to none
 
 
 @dataclass(frozen=True, order=True)
@@ -276,6 +310,8 @@ class Statement:
     covered: tuple = ()  # (first day, last day) of every stretch the files cover
     quiet_days: int = 0  # so many days in a row may be missing without a statement being left out
     daily: tuple = ()  # Lazada only: a DailyStatement for each day
+    programmes: tuple = ()  # Shopee only: the parts of the service fee, a FeeLine each with the day of the order
+    changed: tuple = ()  # what is new or gone and touches no amount, in words
 
     def missing_days(self, first, last):
         """The stretches of days from first to last that no file covers."""
@@ -482,6 +518,7 @@ def read_shopee(paths, unknown=None):
     """
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
     adjustments, covered, buyer_paid = Counter(), [], {}
+    parts, changed = Counter(), []
     for path in paths:
         name = Path(path).name
         header = None
@@ -490,6 +527,7 @@ def read_shopee(paths, unknown=None):
                 continue
             if header is None:
                 header = _shopee_header(cells, name)
+                changed += _changed_headings(name, header, (*SHOPEE_OTHER_COLUMNS, *SHOPEE_COLUMNS))
                 continue
             get = lambda column: cells.get(header[column], "").strip()  # noqa: B023, E731
             if get("View By") != "Order":
@@ -512,6 +550,7 @@ def read_shopee(paths, unknown=None):
         found, period = _shopee_adjustments(path, unknown)
         adjustments |= found
         covered.append(period)
+        parts |= _shopee_programmes(path)
     orders = {}
     for (number, _, paid), (created, amounts) in sorted(payouts.items()):
         order = orders.setdefault(number, Order("Shopee", number, created))
@@ -526,17 +565,45 @@ def read_shopee(paths, unknown=None):
         orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
     for number, amounts in buyer_paid.items():
         orders[number].buyer_paid = next(iter(amounts)) if len(amounts) == 1 else None
-    return _statement("Shopee", orders, covered)
+    statement = _statement("Shopee", orders, covered)
+    statement.programmes = tuple(sorted(FeeLine(orders[number].created, programme, cents, number)
+                                        for (number, programme, cents), count in parts.items() if number in orders for _ in range(count)))
+    if strangers := {number for number, *_ in parts} - orders.keys():
+        changed.append(f"{SHOPEE_PROGRAMMES} has {len(strangers)} order(s) that no Income sheet has")
+    statement.changed = tuple(changed)
+    return statement
+
+
+def _shopee_programmes(path):
+    """{(order number, programme, cents): how often} from the sheet that splits the service fee. Empty when it lists no order."""
+    name, header, found = Path(path).name, None, Counter()
+    for n, cells in enumerate(_workbook_rows(path, _shopee_sheet(SHOPEE_PROGRAMMES)), 1):
+        if header is None:
+            columns = {i: text.strip() for i, text in cells.items() if text.strip()}
+            header = columns if "Order ID" in columns.values() else None
+            continue
+        row = {header[i]: text.strip() for i, text in cells.items() if i in header}
+        if row.get("Order ID"):
+            for programme in row.keys() - {"Sequence No.", "Order ID"}:
+                if cents := to_cents(row[programme] or "0", f"{name}, {SHOPEE_PROGRAMMES} row {n}"):
+                    found[(_identifier(row["Order ID"]), programme, cents)] += 1
+    return found
+
+
+def _changed_headings(name, header, known):
+    """What is new and what is gone, in words."""
+    return [f"{name}: the column {text!r} is {how}" for how, texts in (("new", [c for c in header if c not in known]), ("gone", [c for c in known if c not in header]))
+            for text in texts if text]
 
 
 def _shopee_sheet(wanted):
     """Pick one sheet, and stop when the workbook lacks it or has one that could hold money nobody reads."""
     def pick(book):
         if wanted not in book.sheets:
-            raise StatementError(f"no {wanted} sheet; this is not a complete Shopee income workbook")
+            raise ChangedFile(f"no {wanted} sheet; this is not a complete Shopee income workbook")
         unknown = [s for s in book.sheets if s not in SHOPEE_SHEETS]
         if unknown:
-            raise StatementError(f"unknown Shopee sheets {unknown}; find out what they hold before the next run")
+            raise ChangedFile(f"unknown Shopee sheets {unknown}; find out what they hold before the next run")
         return wanted
     return pick
 
@@ -603,7 +670,7 @@ def read_shopee_balance(path, stop_at_hole=True):
     def pick(book):
         unknown = [sheet for sheet in book.sheets if sheet != BALANCE_SHEET]
         if unknown:
-            raise StatementError(f"{name}: unknown sheets {unknown}; find out what they hold before the next run")
+            raise ChangedFile(f"{name}: unknown sheets {unknown}; find out what they hold before the next run")
         return BALANCE_SHEET
 
     facts, rows, in_details = {}, [], False
@@ -616,7 +683,7 @@ def read_shopee_balance(path, stop_at_hole=True):
                 rows.append((f"{name} row {n}", row + [""] * (len(BALANCE_COLUMNS) - len(row))))
         elif row[:1] == [BALANCE_COLUMNS[0]]:
             if tuple(row) != BALANCE_COLUMNS:
-                raise StatementError(f"{name}: these are not the columns of a balance report; find out what is new before the next run")
+                raise ChangedFile(f"{name}: these are not the columns of a balance report; find out what is new before the next run")
             in_details = True
         elif row and len(row) > 1:
             facts[row[0]] = row[1:]
@@ -654,10 +721,10 @@ def _check_balance(name, rows, total):
     for (cents, after), (_, before), newer, older in zip(amounts, amounts[1:], days, days[1:]):
         if before + cents != after:
             raise DoesNotAddUp(f"{name}: the balance after each line does not add up, so a line is missing or was changed "
-                               f"from {older} to {newer}; download it again")
-    if sum(cents for cents, _ in amounts) != total:
+                               f"from {older} to {newer}; download it again", abs(before + cents - after))
+    if (listed := sum(cents for cents, _ in amounts)) != total:
         ends = f", so a line until {days[-1]} or from {days[0]} is missing" if days else ""
-        raise DoesNotAddUp(f"{name}: the lines do not add up to the report's own totals{ends}; download it again")
+        raise DoesNotAddUp(f"{name}: the lines do not add up to the report's own totals{ends}; download it again", abs(listed - total))
 
 
 def _balance_kind(kind, text, number):
@@ -718,11 +785,11 @@ def _shopee_header(cells, name):
               SHOPEE_PRICE, SHOPEE_REFUND, SHOPEE_AFTER_AMOUNTS)
     missing = [c for c in needed if c not in header]
     if missing:
-        raise StatementError(f"{name}: missing columns {missing}")
+        raise ChangedFile(f"{name}: missing columns {missing}")
     unknown = [c for c, i in header.items()
                if header[SHOPEE_TOTAL] < i < header[SHOPEE_AFTER_AMOUNTS] and c not in SHOPEE_COLUMNS]
     if unknown:
-        raise StatementError(f"{name}: unknown amount columns {unknown}; classify them before the next run")
+        raise ChangedFile(f"{name}: unknown amount columns {unknown}; classify them before the next run")
     return header
 
 
@@ -730,10 +797,16 @@ def _shopee_header(cells, name):
 # Lazada
 
 
-def read_lazada(paths):
-    """Read one or more Lazada income reports into a Statement."""
-    released = {}
-    seen = _lazada_lines(paths, released)
+def read_lazada(paths, unknown=None):
+    """Read one or more Lazada income reports into a Statement.
+
+    A fee name that nobody has classified stops the reading. With a list as `unknown` each of its lines goes there as a
+    FeeLine instead, and its order gets it with the kind UNKNOWN.
+    """
+    released, changed = {}, []
+    seen = _lazada_lines(paths, released, changed, unknown is not None)
+    if unknown is not None:
+        unknown += sorted(FeeLine(day, fee, cents, number) for (_, day, fee, cents, number, *_), count in seen.items() if fee not in LAZADA_FEES for _ in range(count))
     orders, without_order, daily = {}, 0, Counter()
     for (statement, day, _, cents, *_), count in seen.items():
         daily[statement, day] += cents * count
@@ -743,17 +816,19 @@ def read_lazada(paths):
             continue
         order = orders.setdefault(number, Order("Lazada", number, created))
         order.created = min(order.created, created)
-        order.lines.extend([Amount(day, fee, LAZADA_FEES[fee], cents, line_id, sku)] * count)
+        order.lines.extend([Amount(day, fee, LAZADA_FEES.get(fee, UNKNOWN), cents, line_id, sku)] * count)
     statement = _statement("Lazada", orders, {(key[1], key[1]) for key in seen}, LAZADA_QUIET_DAYS, without_order)
     statement.daily = tuple(DailyStatement(number, day, next(iter(released[number])) if len(released[number]) == 1 else None, cents)
                             for (number, day), cents in sorted(daily.items(), key=lambda item: item[0][1]))
+    statement.changed = tuple(changed)
     return statement
 
 
-def _lazada_lines(paths, released=None):
+def _lazada_lines(paths, released=None, changed=None, any_fee=False):
     """Count each line of the reports; the fields of a line are LAZADA_LINE_FIELDS.
 
     With a dict as `released`, the days on which each statement was paid into the balance go there; None is a line without one.
+    With a list as `changed`, the headings that are new or gone in a report as downloaded go there.
     """
     seen = Counter()
     for path in paths:
@@ -763,10 +838,12 @@ def _lazada_lines(paths, released=None):
         for n, cells in enumerate(_lazada_rows(path), 1):
             if header is None:
                 header = _lazada_header(cells, name)
+                if changed is not None and LAZADA_AMOUNT[0] in header:
+                    changed += _changed_headings(name, header.keys() - {"amount"}, (*LAZADA_COLUMNS, LAZADA_AMOUNT[0], *LAZADA_OTHER_COLUMNS))
                 continue
             if not any(text.strip() for text in cells.values()):
                 continue
-            key = _lazada_key(cells, header, f"{name} row {n}")
+            key = _lazada_key(cells, header, f"{name} row {n}", any_fee)
             in_file[key] += 1
             if released is not None:
                 day = cells.get(header.get(LAZADA_RELEASED, -1), "").strip()
@@ -805,15 +882,15 @@ def _lazada_header(cells, name):
     amount = [c for c in LAZADA_AMOUNT if c in header]
     missing = [c for c in LAZADA_COLUMNS if c not in header]
     if missing or len(amount) != 1:
-        raise StatementError(f"{name}: missing columns {missing or list(LAZADA_AMOUNT[:1])}")
+        raise ChangedFile(f"{name}: missing columns {missing or list(LAZADA_AMOUNT[:1])}")
     header["amount"] = header[amount[0]]
     return header
 
 
-def _lazada_key(cells, header, where):
+def _lazada_key(cells, header, where, any_fee):
     get = lambda column: cells.get(header[column], "").strip()  # noqa: E731
     fee = get("Fee Name")
-    if fee not in LAZADA_FEES:
+    if fee not in LAZADA_FEES and not (any_fee and fee):
         raise StatementError(f"{where}: unknown fee name {fee!r}; classify it before the next run")
     number = _identifier(get("Order Number"))
     return (
@@ -834,12 +911,12 @@ def read_lazada_balance(path):
             if headings is None and len(texts) >= len(LAZADA_BALANCE_COLUMNS):
                 headings = [text for text in texts if not re.search(r"\d", text)]  # a row of data can have the number of a bank account
             if header and (strange := _strange_headings(cells)):
-                raise StatementError(f"{name}: nobody has seen these headings yet: {', '.join(strange)}")
+                raise ChangedFile(f"{name}: nobody has seen these headings yet: {', '.join(strange)}")
             continue
         if not texts:
             continue
         if not {i for i, text in cells.items() if text.strip()} <= set(header.values()):
-            raise StatementError(f"{name} row {n}: a column without a heading")
+            raise ChangedFile(f"{name} row {n}: a column without a heading")
         day, kind, number, amount = (cells.get(header[column], "").strip() for column in LAZADA_BALANCE_COLUMNS)
         where = f"{name} row {n}"
         what, cents = LAZADA_BALANCE_KINDS.get(kind, UNKNOWN), to_cents(amount, where)
@@ -847,7 +924,7 @@ def read_lazada_balance(path):
             raise StatementError(f"{where}: a withdrawal without a minus, which nobody has seen yet")
         entries.append(BalanceLine(to_day(day, where), day[10:].strip() if ":" in day else "", what, kind, cents, None, _identifier(number)))
     if header is None:
-        raise StatementError(f"{name}: nobody has seen these headings yet: {', '.join(headings or ['none'])}")
+        raise ChangedFile(f"{name}: nobody has seen these headings yet: {', '.join(headings or ['none'])}")
     if not entries:
         raise StatementError(f"{name}: the file is empty")
     entries.sort(key=lambda line: line.day)
