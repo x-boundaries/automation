@@ -167,20 +167,26 @@ The void row and its `runs` row are the record. A mistaken unlink is put right w
 
 ### Link a pair again that was taken apart by mistake (the sync's `link-pair --reason`)
 
-For a pair that `unlink` took apart here, when it was one person after all. Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
+For a pair that a person took apart (with `unlink` here, with `link-pair --undo` in the sync, or by calling it NOT SAME), when it was one person after all. The steps are the same for all three. Without this act the pair stays apart. It is the sync's command, so the link is the sync's and nothing in this tool's ledger changes. It needs the sync's `match_rule_enabled` on and a new decision record that names the pair.
 
 1. Find the two refs: `match-look --last3 <last 3>` of the sync, or `links --last3 <last 3>` when the sync still has a link of the pair. Both read only.
-2. Dry run, right after a sync run ended. It must say `would_link`, `answered_before` `unlinked_by_staff`, the same reason and the same two masked numbers:
+2. Dry run, right after a sync run ended. It must say `would_link`, the same reason, the same two masked numbers, and in `answered_before` how the pair was taken apart (the table below; when it was done in more than one way, the last one):
 
    ```powershell
    python directlocal\xb_member_sync.py link-pair --config <sync config> --customer-ref <c-ref> --member-ref <m-ref> --owner-word INT-AUT268-... --reason taken_apart_by_mistake
    ```
 
-   The other reasons are `confirmed_same_person` and `other`; the decision record holds the words.
+   | The pair was taken apart by | `answered_before` |
+   |---|---|
+   | `unlink` in the member core | `unlinked_by_staff` |
+   | `link-pair --undo` in the sync | `undone` |
+   | NOT SAME (`dismiss-missed-match` in the sync) | `not_same` |
+
+   Another word than you expect, or none (`null`): stop, it may be another pair. The other reasons are `confirmed_same_person` and `other`; the decision record holds the words.
 3. The same with `--apply`. It must say `linked`. The reason is kept beside the decision record in `missed_matches.sqlite3` (table `relink_reasons`, never changed or deleted).
 4. The next run of this tool looks at the held order again (`claim_pair_unlinked` goes back to `ready`) and decides it like any other. An order held this way is of a customer with the sign-up mark, so the time of the **sign-up** decides whether it counts, not the time of the new link: linked again days later, it is still upgraded ("Whose order counts", section 1).
 
-- **`link_pair_undo_first`:** the sync still has its own old link of this pair, which does not count any more. Undo it first (`link-pair --undo`), then link the pair again.
+- **`link_pair_undo_first`:** the sync still has its own old link of this pair, which does not count any more. Undo it first (`link-pair --undo`), then link the pair again; the dry run then says `undone`, as that was the last.
 - **To take it back:** `link-pair --undo` with the same two refs. A customer is linked again at most once this way after an undo in the sync.
 
 ### The XT traveller type (XT till status slice S3)
@@ -295,7 +301,13 @@ Before the online discounts start and before the email step (section 11) is swit
 
 4. Run the two commands of point 2 again, from the new clone. The counts are the same, but for what that run itself did (a new sign-up, link or question). `undos`, `pair_relinks` and `dismissed` are never lower. Otherwise re-point the sync back, move no other tool and tell the Controller.
 
-**Before the S$300 online upgrade is switched on:** look at `voids` and `relinks` under `link_voids` in `status`. If either is above 0, row 164 of the member task is closed first: a lost `link_voids.sqlite3` is not noticed yet, and a customer who should be upgraded could be left out without an alert.
+**Before the S$300 online upgrade is switched on:** look at `voids` and `relinks` under `link_voids` in the sync's `status`. A lost `link_voids.sqlite3` is not noticed yet, and a customer who should be upgraded could then be left out without an alert. So:
+
+| `status` prints | Means | Do |
+|---|---|---|
+| `link_voids`, both 0 | The file is there and holds nothing that could be lost | Go on |
+| `link_voids`, one or both above 0 | It holds links that were taken away or made again | Row 164 of the member task is closed first |
+| No `link_voids` | The file is not there: never made, or lost | Go on only if it was never made, which means that `link-void-readers-ready --apply` was never run on the live sync. The records of the live steps show that, no command does. It was run, or nobody can tell: stop and tell the Controller |
 
 **Going back after step 4:** a version from before this one holds the order of such a pair again (`claim_pair_unlinked`) and upgrades nobody for it. Nothing in the files has to be put back. An older version does not look at the note about the answer files, so it would again read a lost file as "no answers".
 
