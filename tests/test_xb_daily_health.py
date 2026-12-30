@@ -252,7 +252,7 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("member_sync_summary", health.JOBS)
         self.assertNotIn("member_sync_summary", health.N8N_JOBS)
         self.assertNotIn("member_sync_summary", health.REASONS)
-        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake"))
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "website_checks"))
         legacy = raw_settings("C:\\fake-root")
         legacy["expected"]["member_sync_summary"] = "on"
         with self.assertRaises(health.SettingsError) as caught:
@@ -277,13 +277,13 @@ class RuleTests(unittest.TestCase):
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
         # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
-        # marketplace job (#520 row 90) and the sales checks (#520 row 98): 28 jobs.
+        # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49): 29 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
             "sitegiant_orders", "ap_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
             "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
-            "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
+            "n8n_workflows", "simba_intake", "website_checks", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
@@ -291,7 +291,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
+                                "simba_intake", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -489,7 +489,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 28)
+        self.assertEqual(len(jobs), 29)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -2901,7 +2901,7 @@ class VmJobRunTests(unittest.TestCase):
         for job in VM_JOBS:
             self.assertIn(job, health.JOBS)
             self.assertNotIn(job, health.N8N_JOBS)
-        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake"))
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake", "website_checks"))
         example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         for job in VM_JOBS:
             self.assertEqual(example["expected"][job], "not_installed")
