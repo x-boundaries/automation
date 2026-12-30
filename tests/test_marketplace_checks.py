@@ -85,6 +85,16 @@ class ChecksCase(month_tests.MonthCase):
         if listed:
             self.shopee_row(order, price_paid, day, commission=commission, service=service, transaction=payment, rebate=rebate, voucher=voucher)
 
+    def waiting(self, order, day, status="Shipped", total=10000):
+        """An order as SiteGiant shows it before its payout: it has its total from the first day, and no payout, fee or refund."""
+        row = self.shopee_row(order, 0, day, status=status)
+        row["Total Order Amount (SGD)"], row["Customer Paid Shipping (SGD)"] = base.money(total), "1.99"
+        return row
+
+    def nobody_knows(self, order, cents=-900, day="2026-12-20", kind="Example Penalty", reason=""):
+        """A line of the Adjustment sheet of a kind that no reader knows. The balance list lacks it."""
+        self.adjust(order, cents, kind, reason, day=day)
+
     def item(self, order, price=10000, line="1", day=12, created="10 Dec 2026", listed=False, **fees):
         """One item of a Lazada order in its income report, paid into the balance the day after. More fees by their Lazada name."""
         amounts = {"Item Price Credit": price, "Commission": -price // 10, "Payment Fee": -price * 3 // 100, "SPA program Fee": -price * 4 // 100, **fees}
@@ -242,6 +252,35 @@ class NewFeeTest(ChecksCase):
         self.look()
         self.assertEqual(self.row(NEW_FEE)[0], NOT_CHECKED)
         self.assertIn("does not name the whole programme fee of 1 order", self.row(NEW_FEE)[1])
+
+    def test_a_programme_of_an_order_from_before_the_run(self):
+        """Its month is one that nobody looks at, so it counts in the month in which Shopee paid it."""
+        for number, paid in (("2609FAKEP00001", "2026-12-05"), ("2609FAKEP00002", "2026-11-27")):
+            self.sold(number, day="2026-09-20", paid=paid, programme="Another Scheme", listed=False)
+            self.adjusted(number, -447, month_tests.own_tests.HANDLING, day="2026-12-20")  # a line after the payout does not move it
+        self.look()
+        for month, number in (("2026-11", "2609FAKEP00002"), ("2026-12", "2609FAKEP00001")):
+            finding = self.one(NEW_FEE, month=month)
+            self.assertEqual((finding["title"], finding["cents"], finding["orders"], finding["first"]), ("New fee on Shopee: Another Scheme", 500, [number], "2026-09-20"))
+        self.assertIn("since 20 September 2026. In December 2026: -S$5.00 on 1 order", self.one(NEW_FEE)["saw"][0])
+        self.assertEqual(self.found(NEW_FEE, month="2026-10"), [])
+
+    def test_an_order_from_before_the_run_with_two_payouts(self):
+        """It counts once, in the last month of the run that has a payout. A file can go on after the run."""
+        for paid in ("2026-11-27", "2026-12-05"):
+            self.sold("2608FAKEP00001", day="2026-08-20", paid=paid, programme="Another Scheme", listed=False)
+        for run in ("2026-11", "2026-12"):
+            with self.subTest(run):
+                self.look(run)
+                self.assertEqual([(f["month"], f["cents"]) for f in self.result["findings"] if f["check"] == NEW_FEE], [(run, 1000)])
+
+    def test_a_programme_of_an_order_that_was_paid_before_the_run(self):
+        """The income file begins in November. The run of February looks at December and later, and an earlier run had this order."""
+        self.sold("2611FAKEP00001", day="2026-11-10", paid="2026-11-27", programme="Another Scheme", listed=False)
+        self.look("2027-02")
+        self.assertEqual([f for f in self.result["findings"] if f["check"] == NEW_FEE], [])
+        self.look("2027-01")
+        self.assertEqual(self.one(NEW_FEE, month="2026-11")["orders"], ["2611FAKEP00001"])
 
     def test_an_order_in_two_income_files_counts_once(self):
         self.sold("2612FAKEP00001", programme="Example Programme 5% cap $20")
@@ -493,6 +532,42 @@ class RateTest(ChecksCase):
         self.look()
         self.assertEqual(self.row(RATE), (NOT_CHECKED, "1 order compared: 1 from Shopee's file; not checked: no rate is known for the payment fee of 1 order"))
 
+    def test_orders_from_before_the_run_that_were_paid_in_it(self):
+        """Orders of September that Shopee paid in December, with a programme fee that was charged twice."""
+        for n in range(6):
+            self.sold(f"2609FAKEP{n:05d}", day="2026-09-20", paid="2026-12-05", listed=False, service=1000)
+        self.sold("2612FAKEV00001")
+        self.look()
+        finding = self.one(RATE)
+        self.assertEqual((finding["cents"], len(finding["orders"]), finding["first"]), (2400, 6, "2026-09-20"))
+        self.assertEqual(self.row(RATE)[1], "7 orders compared: 7 from Shopee's file")
+        self.known["rates"]["Shopee"]["programme"][-1]["from"] = "2026-10-01"
+        self.look()
+        self.assertEqual(self.row(RATE), (NOT_CHECKED, "7 orders compared: 7 from Shopee's file; not checked: no rate is known for the programme fee of 6 orders"))
+
+    def test_a_late_line_of_an_order_from_before_the_run_is_no_order_to_compare(self):
+        """An earlier run had the sale. Here is only a handling fee, or what Lazada gave back."""
+        self.every_lazada_day()
+        self.sold("2612FAKEV00001")
+        self.item("880001", listed=True)
+        self.adjusted("260920FAKE0001", -447, month_tests.own_tests.HANDLING, day="2026-12-20")
+        for fee, cents in (("Reversal Item Price", -10000), ("Reversal Commission", 1000), ("Sponsored Affiliates Refund", 100)):
+            self.lazada_line("880002", fee, cents, day="20 Dec 2026", created="20 Sep 2026")
+        self.look()
+        self.assertEqual(self.row(RATE), (OK, "1 order compared: 1 from Shopee's file"))
+        self.assertEqual(self.row(RATE, "Lazada"), (OK, "1 order compared: 1 from Lazada's file"))
+
+    def test_lazada_orders_from_before_the_run(self):
+        self.every_lazada_day()
+        for n in range(5):
+            self.item(f"88001{n}", created="20 Sep 2026", Commission=-1300)
+        self.look()
+        self.assertEqual((self.one(RATE, "Lazada")["cents"], len(self.one(RATE, "Lazada")["orders"])), (1500, 5))
+        self.lazada = [row for row in self.lazada if row[3] != "Item Price Credit"]  # a fee that was charged again, and its price is in an earlier file
+        self.look()
+        self.assertEqual((self.row(RATE, "Lazada")[0], self.found(RATE, "Lazada")), (NOT_CHECKED, []))
+        self.assertIn("no file has the price of 5 orders", self.row(RATE, "Lazada")[1])
+
     def test_lazada_item_by_item(self):
         """What Lazada adds to the price is no part of it, our own vouchers are taken off, and an item that came back is left out."""
         self.every_lazada_day()
@@ -537,7 +612,7 @@ class RateTest(ChecksCase):
     def test_orders_that_have_no_fees_yet(self):
         self.many(1)
         for n in range(50):
-            self.shopee_row(f"2612FAKEW{n:05d}", 0, "2026-12-11", status="Shipped")
+            self.waiting(f"2612FAKEW{n:05d}", "2026-12-11")
         self.look()
         self.assertEqual(self.row(RATE), (NOT_CHECKED, "1 order compared: 1 from Shopee's file; not checked: 50 orders have no fees yet"))
 
@@ -603,7 +678,7 @@ class RateTest(ChecksCase):
         self.look()
         fine = "2 orders compared: 1 from Shopee's file, 1 from SiteGiant; 3 under S$20.00 not compared; 1 with a refund not compared; 2 cancelled or lost"
         self.assertEqual(self.row(RATE), (OK, fine))
-        self.shopee_row("2612FAKEW00001", 0, "2026-12-11", status="Shipped")
+        self.waiting("2612FAKEW00001", "2026-12-11")
         self.adjusted("261211FAKE0001", -447, month_tests.own_tests.HANDLING, day="2026-12-20")
         self.look()
         self.assertEqual(self.row(RATE), (NOT_CHECKED, f"{fine}; not checked: 1 order has no fees yet; no file has the price of 1 order"))
@@ -1233,7 +1308,7 @@ class TwoSourcesTest(ChecksCase):
         self.sold("2612FAKEV00001")
         for n in range(5):
             self.sold(f"2611FAKEV{n:05d}", day="2026-11-26", paid="2026-12-03", listed=False)
-            self.shopee_row(f"2611FAKEV{n:05d}", 0, "2026-11-26", status="Shipped")
+            self.waiting(f"2611FAKEV{n:05d}", "2026-11-26")
         self.save_all()
         parts = [[row for row in self.payments["Shopee"] if row["Order Date"][:7] == month] for month in ("2026-11", "2026-12")]
         self.look(save=False, sitegiant=[self.export("nov", self.headers["Shopee"], parts[0], made="2026-12-01"), self.export("dec", self.headers["Shopee"], parts[1])])
@@ -1268,12 +1343,23 @@ class TwoSourcesTest(ChecksCase):
     def test_orders_without_a_payout_are_counted(self):
         self.only_mine()
         self.sold("2612FAKEV00001")
-        self.shopee_row("2612FAKEV00002", 0, "2026-12-10", status="Cancelled")
+        self.waiting("2612FAKEV00002", "2026-12-10", status="Cancelled")
+        self.waiting("2612FAKEV00003", "2026-12-10", status="Lost Or Damaged")
+        self.shopee_row("2612FAKEV00004", 10000, "2026-12-10", refund=-10000)
+        self.look()
+        self.assertEqual(self.row(SOURCES), (OK, "1 order the same in both; 3 cancelled or returned without a payout"))
+        for number, status in ((5, "Completed"), (6, "Shipped")):  # placed 72 days before the report
+            self.waiting(f"2612FAKEV{number:05d}", "2026-12-10", status=status)
+        self.look()
+        self.assertEqual(self.row(SOURCES), (NOT_CHECKED, "1 order the same in both; 3 cancelled or returned without a payout; not checked: 2 orders have no payout yet"))
+
+    def test_an_order_with_a_charge_and_no_payout_does_not_wait(self):
+        """The fee took all of the sale, so there is nothing to pay out."""
+        self.only_mine()
+        self.sold("2612FAKEV00001")
+        self.shopee_row("2612FAKEV00002", 500, "2026-12-10", commission=500)
         self.look()
         self.assertEqual(self.row(SOURCES), (OK, "1 order the same in both; 1 cancelled or returned without a payout"))
-        self.shopee_row("2612FAKEV00003", 0, "2026-12-10", status="Completed")
-        self.look()
-        self.assertEqual(self.row(SOURCES), (NOT_CHECKED, "1 order the same in both; 1 cancelled or returned without a payout; not checked: 1 order has no amounts yet"))
 
 
 class ShareTest(ChecksCase):
@@ -1348,10 +1434,11 @@ class ShareTest(ChecksCase):
     def test_a_week_of_orders_without_amounts(self):
         self.weeks(("2026-12-07", 400))
         for n in range(25):
-            self.shopee_row(f"FAKEZ{n:04d}", 0, "2026-12-15", status="Shipped")
+            self.waiting(f"FAKEZ{n:04d}", "2026-12-15")
+        self.shopee_row("FAKEY0001", 10000, "2026-12-09")  # paid without a fee, so it does not wait
         self.look()
-        self.assertEqual(self.row(SHARE), (NOT_CHECKED, "2 whole weeks compared; 1 with too few orders not compared; not checked: 25 orders of these weeks have no amounts yet"))
-        for row in self.payments["Shopee"][-25:]:
+        self.assertEqual(self.row(SHARE), (NOT_CHECKED, "2 whole weeks compared; 1 with too few orders not compared; not checked: 25 orders of these weeks have no payout yet"))
+        for row in self.payments["Shopee"][-26:-1]:
             row["SiteGiant Order Status"] = "Cancelled"
         self.look()
         self.assertEqual(self.row(SHARE), (OK, "2 whole weeks compared; 2 with too few orders not compared"))
@@ -1368,6 +1455,57 @@ class ShareTest(ChecksCase):
         self.assertIn("1 week that SiteGiant's reports do not have in full", self.row(SHARE, month="2026-11")[1])
         self.assertIn("SiteGiant's report was made on 25 November 2026, before the month was over", self.row(SHARE, month="2026-11")[1])
         self.assertEqual(self.row(SHARE)[0], NOT_CHECKED)
+
+
+class UnknownLineTest(ChecksCase):
+    """A line of the sheet Adjustment that no reader knows, and that the balance list lacks."""
+
+    LOOKING = NEW_FEE, RATE, ADDS_UP, SOURCES
+
+    def setUp(self):
+        super().setUp()
+        self.only_mine()
+        self.sold("2612FAKEV00001")
+        self.sold("2611FAKEV00001", day="2026-11-26", paid="2026-12-03")
+
+    def test_no_check_is_ok_with_a_line_that_nobody_knows(self):
+        self.look()
+        self.assertEqual([self.row(check)[0] for check in self.LOOKING], [OK] * 4)
+        for order, reason in (("2612FAKEV00001", "for order 2612FAKEV00001"), ("", "")):
+            with self.subTest(order=order):
+                self.adjustments = []
+                self.nobody_knows(order, reason=reason)
+                self.look(expect=2)
+                for check in self.LOOKING:
+                    self.assertEqual(self.row(check)[0], NOT_CHECKED, check)
+                    self.assertIn("the sheet Adjustment has 1 line that nobody knows: Example Penalty", self.row(check)[1])
+                    self.assertEqual(self.row(check)[1].count("nobody knows"), 1)
+                self.assertNotIn("FAKE", self.said)
+
+    def test_a_payment_to_us_that_was_taken_instead(self):
+        self.nobody_knows("2612FAKEV00001", kind="Logistics Related Compensation")
+        self.look()
+        self.assertIn("nobody knows: Logistics Related Compensation", self.row(ADDS_UP)[1])
+        self.nobody_knows("", kind="2612")
+        self.look()
+        self.assertIn("2 lines that nobody knows: Logistics Related Compensation, without a name", self.row(ADDS_UP)[1])
+
+    def test_the_month_of_the_line_and_the_month_of_its_order(self):
+        """The line is of December and its order of November: what that order paid and was charged is not sure either."""
+        self.nobody_knows("2611FAKEV00001")
+        self.look()
+        says = {(check, month): "nobody knows" in self.row(check, month=month)[1] for check in self.LOOKING for month in ("2026-10", "2026-11", "2026-12")}
+        self.assertEqual({where for where, said in says.items() if not said}, {*((check, "2026-10") for check in self.LOOKING), (ADDS_UP, "2026-11")})
+
+    def test_a_line_in_two_income_files_counts_once_and_two_the_same_in_one_count_twice(self):
+        self.nobody_knows("2612FAKEV00001")
+        self.save_all()
+        self.income_file("Marketplace/Shopee/Income.released.sg.20261120_20261231.xlsx", period=("2026-11-20", "2026-12-31"))
+        self.look(save=False)
+        self.assertIn("has 1 line that", self.row(ADDS_UP)[1])
+        self.nobody_knows("2612FAKEV00001")
+        self.look()
+        self.assertIn("has 2 lines that nobody knows: Example Penalty", self.row(ADDS_UP)[1])
 
 
 class WholeRunTest(ChecksCase):

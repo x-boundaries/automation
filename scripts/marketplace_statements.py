@@ -314,6 +314,7 @@ class Statement:
     daily: tuple = ()  # Lazada only: a DailyStatement for each day
     shop_lines: tuple = ()  # Lazada only: a FeeLine for each charge that belongs to no order
     programmes: tuple = ()  # Shopee only: the parts of the service fee, a FeeLine each with the day of the order
+    unknown: tuple = ()  # Shopee only: a FeeLine for each line of the Adjustment sheet that nobody has classified, also without an order
     changed: tuple = ()  # what is new or gone and touches no amount, in words
 
     def missing_days(self, first, last):
@@ -521,7 +522,7 @@ def read_shopee(paths, unknown=None):
     """
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
     adjustments, covered, buyer_paid = Counter(), [], {}
-    parts, changed = Counter(), []
+    parts, unclassified, changed = Counter(), Counter(), []
     for path in paths:
         name = Path(path).name
         header, gone = None, []
@@ -550,8 +551,9 @@ def read_shopee(paths, unknown=None):
                 buyer_paid.setdefault(order, set()).add(to_cents(get(SHOPEE_BUYER_PAID), f"{where}, {SHOPEE_BUYER_PAID}"))
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
-        found, period, headings = _shopee_adjustments(path, unknown)
+        found, not_known, period, headings = _shopee_adjustments(path, unknown)
         adjustments |= found
+        unclassified |= not_known
         covered.append(period)
         changed += [*headings, *(f"{name}: the sheet {sheet!r} is gone" for sheet in gone)]
         if SHOPEE_PROGRAMMES not in gone:
@@ -577,7 +579,7 @@ def read_shopee(paths, unknown=None):
                                         for (number, programme, cents), count in parts.items() if number in orders for _ in range(count)))
     if strangers := {number for number, *_ in parts} - orders.keys():
         changed.append(f"{SHOPEE_PROGRAMMES} has {len(strangers)} order(s) that no Income sheet has")
-    statement.changed = tuple(changed)
+    statement.changed, statement.unknown = tuple(changed), tuple(sorted(unclassified.elements()))
     return statement
 
 
@@ -634,9 +636,9 @@ def _shopee_sheet(wanted, gone=None):
 
 
 def _shopee_adjustments(path, unknown):
-    """Read the Adjustment sheet: ({(day, name, kind, cents, order number): how often}, (From day, To day), what changed in words)."""
+    """Read the Adjustment sheet: ({(day, name, kind, cents, order number): how often}, {FeeLine of an unknown one: how often}, (From day, To day), what changed in words)."""
     name = Path(path).name
-    header, total, found, period = None, None, Counter(), None
+    header, total, found, unclassified, period = None, None, Counter(), Counter(), None
     for n, cells in enumerate(_workbook_rows(path, _shopee_sheet("Adjustment")), 1):
         if header is None:
             if cells.get(0, "").strip() == "From" and cells.get(2, "").strip() == "to":
@@ -654,9 +656,8 @@ def _shopee_adjustments(path, unknown):
         elif any(text.strip() for text in cells.values()):
             what = SHOPEE_ADJUSTMENTS.get((kind, reason.split(" for order ")[0] if kind == ADJUSTMENT_WITH_REASON else ""))
             cents = to_cents(amount, where)
-            problem = ""
+            problem, shown = "", reason.replace(order, "..") if order else reason
             if what is None or not order:
-                shown = reason.replace(order, "..") if order else reason
                 problem = f"unknown adjustment {kind!r}, {shown!r}; classify it before the next run"
             elif _is_no_payment(what, cents):
                 problem = f"{what[0]!r} is not a plus amount; it may be a refund, so find out what Shopee did"
@@ -665,6 +666,7 @@ def _shopee_adjustments(path, unknown):
             if problem:
                 unknown.append(f"{name}: {problem}")
                 what = UNKNOWN, UNKNOWN
+                unclassified[FeeLine(to_day(day, where), f"{kind} {shown}".strip(), cents, _identifier(order))] += 1
             found[(to_day(day, where), *what, cents, _identifier(order))] += 1
     if header is None:
         raise ChangedFile(f"{name}: the sheet Adjustment has no row with its columns")
@@ -672,7 +674,7 @@ def _shopee_adjustments(path, unknown):
         raise DoesNotAddUp(f"{name}: the Adjustment sheet does not add up to its own total")
     if period is None or period[0] > period[1]:
         raise StatementError(f"{name}: the Adjustment sheet does not state its From and To dates")
-    return found, period, _changed_headings(name, header, (*ADJUSTMENT_COLUMNS, *ADJUSTMENT_OTHER_COLUMNS), " of the sheet Adjustment")
+    return found, unclassified, period, _changed_headings(name, header, (*ADJUSTMENT_COLUMNS, *ADJUSTMENT_OTHER_COLUMNS), " of the sheet Adjustment")
 
 
 def _is_no_payment(what, cents):
