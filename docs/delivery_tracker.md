@@ -19,7 +19,7 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 
 | File | Purpose |
 | --- | --- |
-| `dashboards/delivery_tracker/delivery_tracker.html` | The page. Holds no Sheet id, order or vendor. Fill its `EMBED` lines before publishing (step P1). |
+| `dashboards/delivery_tracker/delivery_tracker.html` | The page. Holds no Sheet id, order or vendor. Fill its `EMBED` lines before publishing (step P1). Its titles and headings look as on the Hub (`dashboards/shared/xb_headings.css`). |
 | `dashboards/shared/xb_deliveries.js` | The rules: units open, what a receipt comes off, the check before a save, two changes at once. Pure functions. |
 | `dashboards/shared/xb_sheet.js` | Reading a Google Sheet and adding rows to it, through the viewer's own connectors. Shared with the Hub's [Sales targets](autocount2-automation/sales_margin_runbook.md#sales-targets-on-the-hub). |
 | `scripts/autocount_purchase_orders.py` | The order file: three fixed SELECTs and the builder. Run by the hourly stock export, see [Hourly purchase order file](autocount2-automation/stock_balance_hourly_runbook.md#hourly-purchase-order-file). |

@@ -86,7 +86,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
   table.pay table.in { width: 100%; min-width: 0; } table.pay table.in td.how, .pay-two table.in > tbody > tr.ord > td:first-child { white-space: normal; }
   .seg button[data-nettab] { flex: 1 1 100%; text-align: left; } }
 /* The page's own rules for wide tables paint what stays in view white; inside an opened row it has the panel's colour, and titles do not stay. */
-#view .inrow .scroll > table > thead > tr > th { position: static; background: transparent; box-shadow: none; }
+#view :is(.inrow, .xbc-panel) .scroll > table > thead > tr > th { position: static; }
 #view .inrow .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { background: var(--bg); }
 .under-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 6px; }
 @media (max-width: 640px) {
@@ -127,11 +127,13 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 @media (min-width: 1081px) {
   #view .scroll:not(.wide) { overflow: visible; }
   #view .scroll.wide { overflow: auto; max-height: calc(100dvh - var(--bar-h, 0px) - 24px); }
-  #view .scroll > table > thead > tr > th { position: sticky; top: var(--bar-h, 0px); background: var(--surface); z-index: 2; box-shadow: 0 1px 0 var(--line-strong); }
+  #view .scroll > table > thead > tr > th { position: sticky; top: var(--bar-h, 0px); z-index: 2; }
   #view .scroll.wide > table > thead > tr > th { top: 0; }
 }
 @media (max-width: 1080px) {
   #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
+  #view .scroll.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent), var(--head-line); }
+  #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--sunk); }
 }
 @media (max-width: 640px) {
   /* The name column takes the room the last whole column leaves over (--name, set by XBHubFit), so no figure is cut at the edge. */
@@ -140,7 +142,10 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
   #view .scroll.wide { scroll-snap-type: x proximity; scroll-padding-left: var(--name, 104px); }
   #view .scroll.wide > table > thead > tr > th { scroll-snap-align: start; }
   #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding-bottom: 4px; }
+  #view .tbar:has(:is(h2, h3, h4)) + .scroll.wide::before { width: auto; background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); padding: 0 10px 2px 12px; }
 }
+/* The names under the band's edge keep clear of it, and the rows line up with them, also in the narrow tables of a phone. */
+#view .scroll > table:not(.pin2) > thead > tr > :first-child, #view .scroll > table:not(.pin2, .in) > tbody > tr:not(.opened, .prod, .sku, .pstep, .sub) > :first-child { padding-left: 10px; }
 
 /* Where the round button has no room beside the page's column (a phone, a tablet, a small laptop), Ask Claude is a narrow tab
  * at the screen's edge, beside the figures and never over them. */

@@ -15,7 +15,7 @@ from tests.test_sales_margin_desk_top_sellers import ITEM_FIELDS, make_index, ru
 from tests.test_xb_dash_top import run_chrome
 
 DASH = Path(__file__).resolve().parents[1] / "dashboards"
-MODULES = ["shared/xb_charts.js", "hub/hub_metrics.js", "sales_margin_desk/top_sellers.js", "hub/hub_shopify.js", "hub/hub_fees.js", "hub/hub_brands.js", "hub/hub_marketplace.js", "hub/hub_orders.js", "hub/hub_notes.js", "hub/hub_words.js"]
+MODULES = ["shared/xb_charts.js", "hub/hub_metrics.js", "hub/hub_fit.js", "sales_margin_desk/top_sellers.js", "hub/hub_shopify.js", "hub/hub_fees.js", "hub/hub_brands.js", "hub/hub_marketplace.js", "hub/hub_orders.js", "hub/hub_notes.js", "hub/hub_words.js"]
 STYLES = ["shared/xb_look.css", "hub/hub_look.css", "shared/xb_charts.css"]
 
 
@@ -87,6 +87,18 @@ class OneProduct(unittest.TestCase):
         for one, other in (("Ski+ Sock", "SKI+SOCK"), ("Flask 1.5L", "FLASK 1.5 L"), ("Bag 3-4", "Bag 3 - 4"), ("T-Shirt (V.2)", "T Shirt V 2"), ("Hat, Wool", "Hat Wool")):
             two = rule([("A", "AA", "GEAR", "T1", one, "U", "", ""), ("B", "AA", "GEAR", "T2", other, "U", "", "")])
             self.assertEqual(two["A"]["key"], two["B"]["key"], "one name in two spellings: " + one)
+
+    def test_a_name_written_with_and_without_an_s_is_one_product(self):
+        for one, other in (("260 Tech Top LS Crewe", "260 Tech Tops LS Crew"), ("Trail Glove", "TRAIL GLOVES"), ("Kids Cap", "Kid's Caps")):
+            two = rule([("A", "AA", "GEAR", "T1", one, "U", "", ""), ("B", "AA", "GEAR", "T2", other, "U", "", "")])
+            self.assertEqual(two["A"]["key"], two["B"]["key"], one + " and " + other)
+
+    def test_an_s_that_makes_another_name_or_model_parts_two_products(self):
+        for one, other in (("Lamp 25GT", "Lamp 25GTS"), ("Lamp XT5", "Lamp XTS5"), ("Gas Can", "Ga Can"), ("Pas Cup", "Pa Cup"), ("Cross Bag", "Cros Bag"), ("Tech Top", "Tech Stop"), ("Glove", "Glover")):
+            two = rule([("A", "AA", "GEAR", "T1", one, "U", "", ""), ("B", "AA", "GEAR", "T2", other, "U", "", "")])
+            self.assertNotEqual(two["A"]["key"], two["B"]["key"], one + " and " + other)
+        two = rule([("A", "AA", "GEAR", "T1", "Trail Glove", "U", "", ""), ("B", "BB", "GEAR", "T2", "Trail Gloves", "U", "", "")])
+        self.assertNotEqual(two["A"]["key"], two["B"]["key"], "two brands")
 
     def test_a_style_for_kids_is_a_product_of_its_own(self):
         two = rule([("A", "AA", "TEES", "T1", "MENS 260 CREW", "M", "", ""), ("K", "AA", "TEES", "T2", "KIDS 260 CREW", "K", "", ""), ("S", "AA", "TEES", "T3", "KID'S 260 CREW", "K", "", "")])
@@ -281,7 +293,7 @@ class ACostThatIsMissing(unittest.TestCase):
         self.assertNotIn("9.08", h, "the net sale less the fee is no profit")
 
     def test_a_loss_at_the_end_of_the_steps_is_called_a_loss(self):
-        loss, gain = (plain(h.split('data-xbc="itemSteps"')[1].split("data-tkey=")[0]) for h in Shop().run(*(dict(OCT, fn="html", sel={"open": k}) for k in ("P|ZZ EPSILON|MADEUPGLOVES", "P|ZZ ALPHA|MADEUPJACKET"))))
+        loss, gain = (plain(h.split('data-xbc="itemSteps"')[1].split("data-tkey=")[0]) for h in Shop().run(*(dict(OCT, fn="html", sel={"open": k}) for k in ("P|ZZ EPSILON|MADEUPGLOVE", "P|ZZ ALPHA|MADEUPJACKET"))))
         self.assertRegex(loss, r"Profit -120\.00 Loss")
         self.assertNotIn("Loss", gain)
 
@@ -291,7 +303,7 @@ class ACostThatIsMissing(unittest.TestCase):
         for d in (1, -1):
             self.assertEqual(fx.run(dict(OCT, fn="products", sel={"sort": "cost", "dir": d}))[0][-1]["brand"], "ZZ GAMMA")
 
-    def test_the_bars_of_a_brand_add_up_to_it_and_the_last_has_the_cost_of_all_the_others(self):
+    def test_the_bars_of_a_brand_add_up_to_it(self):
         fx = Shop()
         for n in range(5):
             fx.in_store(fx.more("MANY-%d" % n, "ZZ MANY", "M-%d" % n, "Many %s" % "ABCDE"[n]), 1, 50000 + n * 10000, 20000)
@@ -299,11 +311,13 @@ class ACostThatIsMissing(unittest.TestCase):
         fx.more("MANY-6", "ZZ MANY", "M-6", "Many G")
         fx.in_store(fx.more("MANY-7", "ZZ MANY", "M-6", "Many G"), 1, 0, 800)
         fx.online("MANY-6", 1090, None)
-        h, v = fx.run(dict(OCT, fn="html", sel={"tab": "brands", "brandOpen": "|ZZ MANY"}), dict(OCT, fn="view"))
-        card = plain(h.split('data-xbc="brandBest"')[1].split("<table")[0])
-        amounts = [round(float(x.replace(",", "")) * 100) for x in re.findall(r"S\$(-?[\d,]+\.\d\d)", card)]
-        self.assertEqual(sum(set(amounts)), next(b["net"] for b in v["together"]["brands"] if b["brand"] == "ZZ MANY"))
-        self.assertRegex(card, r"2 other products S\$210\.00 3 units, 72\.4% margin", "210.00 less 50.00 and 8.00")
+        pick = {"brands": {"line": "ZZ MANY"}}
+        few, all_, v = fx.run(dict(OCT, fn="html", sel={"tab": "brands", "sides": pick}), dict(OCT, fn="html", sel={"tab": "brands", "sides": {"brands": dict(pick["brands"], all=True)}}), dict(OCT, fn="view"))
+        best = lambda h: [plain(x) for x in re.findall(r'<button[^>]*data-xbc-key="itemLinesBest:brands\|P\|ZZ MANY[^>]*>.*?</button>', h, re.S)]  # noqa: E731
+        self.assertEqual((len(best(few)), len(best(all_))), (5, 7), "the first five, the rest one press away")
+        self.assertIn("Show all 7 products", plain(few))
+        self.assertEqual(sum(round(float(re.search(r"S\$(-?[\d,]+\.\d\d)", x).group(1).replace(",", "")) * 100) for x in best(all_)), next(b["net"] for b in v["together"]["brands"] if b["brand"] == "ZZ MANY"))
+        self.assertIn("no cost", best(all_)[-1])
 
 
 class TheListOfProducts(unittest.TestCase):
@@ -363,7 +377,7 @@ class BrandsWithoutADot(unittest.TestCase):
         self.assertEqual(re.findall(r'xbc-level[^>]*style="bottom:(.*?)"[^>]*><span>(\d+%)', h)[0], ("0px", "0%"))
 
 
-# The two pages as the Hub draws them: again on every press, with the charts' own listener.
+# The two pages as the Hub draws them: again on every press, with the charts' own listener. __WORK__ is what is done and noted there.
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>__CSS__
 * { box-sizing: border-box; } :root { --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --crit: #b3261e; --navy: #0f1e3d; --on-navy: #fff; --on-navy-muted: #c3d8f6; }
 :root[data-theme="dark"] { --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862; --accent: #c3d8f6; --accent-soft: #2a2f3a; --crit: #f28b82; }
@@ -376,18 +390,20 @@ body { margin: 0; padding: 0 16px; background: var(--surface); color: var(--ink)
   const HM = XBHubMetrics, HB = XBHubBrands, TS = XBTopSellers, XC = XBCharts, M = XBHubMarketplace, N = XBHubNotes, W = XBHubWords;
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const sh = M.shared(job.days, job.feed, M.items(job.net, M.parse(job.net))), model = HM.parseItemDays(sh.days), ts = TS.parseItemDays(sh.days), ix = TS.parseStockIndex(job.index, null), rows = HB.rows(sh.days, model), cat = HB.catalogue(ts.items, ix, TS.products(ix));
-  const ui = { esc, charts: XC, styles: TS.styles, words: TS.WORDS, tbar: (t, r) => '<div class="tbar">' + (t ? "<h3>" + t + "</h3>" : "<span></span>") + '<div class="tbar-r">' + (r || "") + "</div></div>", moreBtn: () => "", moreCls: () => "", shortCls: () => "", allBtn: () => "", isAll: () => true, cls: (v) => (v < 0 ? " neg" : ""), arrow: (c) => (c == null ? "" : (c * 100).toFixed(1) + "%"),
+  const ui = { esc, charts: XC, styles: TS.styles, grids: TS.grids, words: TS.WORDS, tbar: (t, r) => '<div class="tbar">' + (t ? "<h3>" + t + "</h3>" : "<span></span>") + '<div class="tbar-r">' + (r || "") + "</div></div>", moreBtn: () => "", moreCls: () => "", shortCls: () => "", allBtn: () => "", isAll: () => true, cls: (v) => (v < 0 ? " neg" : ""), arrow: (c) => (c == null ? "" : (c * 100).toFixed(1) + "%"),
     seg: (a, list, on, name) => '<div class="seg" role="group" aria-label="' + name + '">' + list.map((x) => '<button type="button" ' + a + '="' + x[0] + '" aria-pressed="' + (x[0] === on) + '">' + x[1] + "</button>").join("") + "</div>", guide: () => "", time: (t) => t };
-  const from = TS.dayNum("2026-10-01"), to = TS.dayNum("2026-10-31"), tv = TS.buildView(ts, ix, { from, to, channels: [], groupBy: "product", query: "" }), iv = HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: "2026-10", channel: "all", compare: true });
-  const span = { from, to, picked: false, keep: () => true }, sel = { groupBy: "product", sort: "units", dir: -1, open: {}, openP: {}, channels: "All channels" }, isel = { tab: "brands", open: "", brandOpen: "" };
+  const from = TS.dayNum("2026-10-01"), to = TS.dayNum("2026-10-31"), topOf = (o) => TS.buildView(ts, ix, Object.assign({ from, to, channels: [], groupBy: "product", query: "" }, o)), itemsOf = (channel) => HB.view({ model, rows, shared: sh, catalogue: cat, raw: job.feed, month: "2026-10", channel, compare: true });
+  let tv = topOf({}), iv = itemsOf("all");
+  const span = { from, to, picked: false, keep: () => true }, sel = { groupBy: "product", sort: "units", dir: -1, open: {}, openP: {}, side: {}, channels: "All channels" }, isel = { tab: "brands", open: "", sides: {} };
   let on = "top";
+  const fit = XBHubFit.watch({ view });
   const draw = () => {
     const key = document.activeElement && document.activeElement.getAttribute("data-xbc-key");
     view.innerHTML = on === "top" ? TS.html(tv, sel, Object.assign({}, ui, { under: () => "", panel: (p) => HB.panel(rows, sh, Object.assign({ codes: p.skus.map((x) => x.code), id: "top|" + p.key, order: "", channels: HB.channels(model, job.feed.platforms) }, span), ui) })) : HB.html(iv, isel, ui);
-    const again = key && [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === key); if (again) again.focus({ preventScroll: true });
+    const again = key && [...view.querySelectorAll("[data-xbc-key]")].find((e) => e.getAttribute("data-xbc-key") === key); if (again) again.focus({ preventScroll: true }); fit();
   };
-  XC.listen(view, TS.CHART, { pick: (k) => { TS.pick(sel, k); draw(); }, view: draw });
-  XC.listen(view, HB.CHARTS.brands, { pick: (k) => { isel.brandOpen = isel.brandOpen === k ? "" : k; draw(); }, view: draw });
+  XC.sides(view, TS.CHART, () => sel.side, draw); XC.sides(view, HB.CHARTS.lines, (list) => HB.sideIn(isel.sides, list), draw);
+  XC.listen(view, HB.CHARTS.brands, { pick: (k) => { const id = HB.pickBrand(isel.sides, k); draw(); XC.bring(view, id); }, view: draw });
   XC.listen(view, HB.CHARTS.steps, { pick: () => {}, view: draw });
   const box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, text: e.textContent }; }, all = (q) => [...view.querySelectorAll(q)], seen = (q) => all(q).filter((e) => e.getClientRects().length).map(box);
   const wide = () => [document.documentElement.scrollWidth - innerWidth, ...all(".xbc").map((e) => e.scrollWidth - e.clientWidth)], words = (e) => e.innerText.replace(/\\s+/g, " ");
@@ -395,31 +411,34 @@ body { margin: 0; padding: 0 16px; background: var(--surface); color: var(--ink)
   const press = (v) => all("[data-xbc-view]").find((b) => b.getAttribute("data-xbc-view").endsWith("|" + v)).click(), bar = (q) => all(q).map((e) => ({ words: words(e), bars: [...e.querySelectorAll(".xbc-bar")].map(box), high: e.getBoundingClientRect().height }));
   const cells = (row) => [...row.cells].map((c) => c.innerText.replace(/\\s+/g, " ").trim()), look = (e) => getComputedStyle(e);
   try {
-    draw();
-    const alpha = () => all('[data-xbc="topLines"] [data-xbc-key]').find((e) => e.getAttribute("data-xbc-key").includes("ALPHA"));
-    out.top = { bars: bar('[data-xbc="topLines"] .xbc-row'), says: words(all(".xbc-view .facts")[0]), wide: wide(), hidden: look(all("table.top")[0].closest(".scroll")).visibility, fill: look(all(".xbc-bar")[0]).backgroundColor, sheet: all("table.top:not([data-noexport])").length };
-    alpha().click();
-    out.opened = { open: all("table.top").map((t) => t.querySelectorAll('tr.prod[aria-expanded="true"]').length), prods: all("table.top").map((t) => t.querySelectorAll("tr.prod").length), words: words(all("table.top")[0]), wide: wide(), steps: bar('[data-xbc="itemSteps"] .xbc-row') };
-    all("[data-xbc-view]").find((b) => b.getAttribute("data-xbc-view") === "itemSteps|table").click(); out.stepTable = [...all("table.top")[0].querySelectorAll('table.in tbody tr')].map(cells);
+__WORK__  } catch (e) { out.error = String(e.stack || e); }
+  out.errors = errors; window.__xbt_done = true;
+})();
+</script>"""
+
+WORK = """    draw();
+    const alpha = () => all('[data-xbc="topLines"] > [data-xbc-key]').find((e) => e.getAttribute("data-xbc-key").includes("ALPHA"));
+    out.top = { bars: bar('[data-xbc="topLines"] > .xbc-row'), says: words(all(".xbc-view .facts")[0]), wide: wide(), hidden: look(all("table.top")[0].closest(".scroll")).visibility, fill: look(all(".xbc-bar")[0]).backgroundColor, sheet: all("table.top:not([data-noexport])").length };
+    if (alpha().getAttribute("aria-expanded") !== "true") alpha().click();
+    const fold = (text) => all(".xbc-panel .xbc-link").find((b) => b.textContent.startsWith(text)).click(); fold("Every figure"); fold("Each step");
+    out.opened = { open: all(".xbc-panel").length, lines: all('tr.prod[aria-expanded="true"]').length, words: words(all(".xbc-panel")[0]), wide: wide(), steps: bar('[data-xbc="itemSteps"] .xbc-row') };
+    all("[data-xbc-view]").find((b) => b.getAttribute("data-xbc-view") === "itemSteps|table").click(); out.stepTable = [...all(".xbc-panel table.in:not(.top *)")].flatMap((t) => [...t.tBodies[0].rows].map(cells));
     all("[data-xbc-view]").find((b) => b.getAttribute("data-xbc-view") === "itemSteps|chart").click();
-    alpha().click(); out.closed = [all("tr.prod[aria-expanded=true]").length, all("table.top").length];
+    alpha().click(); out.closed = [all(".xbc-panel").length, all('[data-xbc="topLines"] > [aria-expanded=true]').length];
     press("table"); out.topTable = { bars: all('[data-xbc="topLines"]').length, shown: look(all("table.top")[0].closest(".scroll")).visibility, rows: all("table.top tr.prod").map(cells), total: cells(all("table.top tr.total")[0]) }; press("chart");
     show.brands();
     out.brands = { says: all(".facts").map(words), wide: wide(), dots: all(".xbc-dot").map((e) => { const p = e.querySelector(".xbc-point"); return { name: e.getAttribute("data-xbc-key").split("|").pop(), said: e.getAttribute("aria-label"), point: box(p), hit: box(e), fill: look(p).backgroundColor, edge: look(p).borderTopStyle }; }),
       tags: seen(".xbc-tag"), lineName: seen(".xbc-linename"), levels: all(".xbc-level").map((e) => [e.textContent, box(e).bottom]), line: [box(all(".xbc-line")[0]).bottom, look(all(".xbc-line")[0]).borderBottomStyle], noroom: seen(".xbc-noroom").map((x) => x.text), stops: all(".xbc-dot").filter((e) => e.tabIndex === 0).length, high: box(all("[data-xbc-view]")[0]).height };
     all(".xbc-dot")[0].focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })); out.next = document.activeElement.getAttribute("data-xbc-key");
-    all(".xbc-dot")[0].click(); out.best = { rows: bar('[data-xbc="brandBest"] .xbc-row').map((x) => x.words), open: all(".xbc-dot[aria-expanded=true]").length, wide: wide(), see: all("[data-ibrand]").map((e) => e.getAttribute("data-ibrand")) };
+    all(".xbc-dot")[0].click(); out.best = { rows: bar('[data-xbc^="itemLinesBest"] > .xbc-row').map((x) => x.words), head: words(all(".xbc-panel h3")[0]), open: all(".xbc-dot[aria-expanded=true]").length, wide: wide(), see: all("[data-ibrand]").map((e) => e.getAttribute("data-ibrand")) };
     press("table"); out.brandTable = { dots: all(".xbc-dot").length, rows: all("#brandsAll tbody tr").map(cells) }; press("chart");
-  } catch (e) { out.error = String(e.stack || e); }
-  out.errors = errors; window.__xbt_done = true;
-})();
-</script>"""
+"""
 
 
-def page(fx):
+def page(fx, work=WORK):
     js = "\n".join((DASH / m).read_text(encoding="utf-8") for m in MODULES)
     job = json.dumps({"days": fx.days, "feed": fx.feed, "net": fx.net, "index": fx.index}).replace("</", "<\\/")
-    return PAGE.replace("__CSS__", "\n".join((DASH / s).read_text(encoding="utf-8") for s in STYLES)).replace("__JS__", js).replace("__JOB__", job)
+    return PAGE.replace("__CSS__", "\n".join((DASH / s).read_text(encoding="utf-8") for s in STYLES)).replace("__JS__", js).replace("__JOB__", job).replace("__WORK__", work)
 
 
 class OnAPage(unittest.TestCase):
@@ -440,7 +459,7 @@ class OnAPage(unittest.TestCase):
             bars, rows, units = r["top"]["bars"], r["topTable"]["rows"], lambda x: int(re.search(r"(\d+) units?\b", x["words"]).group(1))
             self.assertEqual(len(bars), 10)
             self.assertEqual([units(b) for b in bars], [int(x[1]) for x in rows[:10]], where)
-            self.assertEqual([self.money(b["words"]) for b in bars], [self.money(x[2]) for x in rows[:10]])
+            self.assertIn("S$" + next(x[2] for x in rows if "MADE-UP JACKET" in x[0].upper()), r["opened"]["words"], "its sales stand beside it")
             wide = [b["bars"][0]["width"] for b in bars]
             self.assertAlmostEqual(wide[1] / wide[0], units(bars[1]) / units(bars[0]), delta=.02, msg="a bar is as long as its units")
             total = r["topTable"]["total"]
@@ -449,11 +468,11 @@ class OnAPage(unittest.TestCase):
             self.assertEqual((r["top"]["hidden"], r["topTable"]["shown"], r["topTable"]["bars"]), ("hidden", "visible", 0))
 
     def test_a_press_opens_the_styles_colours_and_sizes_once_and_a_second_press_shuts_them(self):
-        for r in self.r.values():
-            self.assertEqual((r["opened"]["open"], r["opened"]["prods"][0]), ([1, 0], 1), "under the chart, and not again in the table behind it")
+        for where, r in self.r.items():
+            self.assertEqual((r["opened"]["open"], r["opened"]["lines"]), (1, 0), "beside the chart, and not again in the table behind it")
             for said in ("MENS MADE-UP JACKET", "Women's Made-up Jacket", "Red \u00b7 M", "Blue \u00b7 L", "From price to margin"):
                 self.assertIn(said, r["opened"]["words"])
-            self.assertEqual(r["closed"], [0, 1])
+            self.assertEqual(r["closed"], [0, 0] if "phone" in where else [1, 1], "beside each other one is always open")
 
     def test_every_step_starts_where_the_one_before_ended_and_the_table_says_the_same(self):
         for where, r in self.r.items():
@@ -525,7 +544,7 @@ class OnAPage(unittest.TestCase):
 
     def test_a_press_on_a_brand_shows_its_best_products_and_the_way_to_all_of_them(self):
         for r in self.r.values():
-            self.assertEqual((r["best"]["open"], r["best"]["see"]), (1, ["ZZ ALPHA"]))
+            self.assertEqual((r["best"]["open"], r["best"]["see"], r["best"]["head"]), (1, ["ZZ ALPHA"], "ZZ ALPHA"))
             self.assertEqual([self.money(x) for x in r["best"]["rows"]], [self.money(next(x for x in r["brandTable"]["rows"] if x[0] == "ZZ ALPHA")[2])])
             self.assertTrue(r["next"].endswith("|ZZ BETA"), "the arrow keys go from brand to brand")
             self.assertEqual((r["brands"]["stops"], r["brandTable"]["dots"]), (1, 0))

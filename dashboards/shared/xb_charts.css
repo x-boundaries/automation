@@ -6,17 +6,17 @@
 /* A channel keeps its colour on every page. Each mode has its own step; both were run through the colour-blind check. */
 :root {
   --xbc-mg: #2c5aa0; --xbc-jbm: #4f93e6; --xbc-shopify: #0a8f7f; --xbc-shopee: #d9661f; --xbc-lazada: #94479b; --xbc-other: #8c867d;
-  --xbc-rest: #b9b3a8; --xbc-old: #1d2f57; --xbc-one: #2c5aa0;
+  --xbc-rest: #b9b3a8; --xbc-old: #1d2f57; --xbc-one: #2c5aa0; --xbc-soft: #7f9cc9;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --xbc-mg: #3965c4; --xbc-jbm: #689ff0; --xbc-shopify: #159c8c; --xbc-shopee: #db702c; --xbc-lazada: #b06ecc; --xbc-other: #857f77;
-    --xbc-rest: #57524d; --xbc-old: #c3d8f6; --xbc-one: #689ff0;
+    --xbc-rest: #57524d; --xbc-old: #c3d8f6; --xbc-one: #689ff0; --xbc-soft: #4d6fa3;
   }
 }
 :root[data-theme="dark"] {
   --xbc-mg: #3965c4; --xbc-jbm: #689ff0; --xbc-shopify: #159c8c; --xbc-shopee: #db702c; --xbc-lazada: #b06ecc; --xbc-other: #857f77;
-  --xbc-rest: #57524d; --xbc-old: #c3d8f6; --xbc-one: #689ff0;
+  --xbc-rest: #57524d; --xbc-old: #c3d8f6; --xbc-one: #689ff0; --xbc-soft: #4d6fa3;
 }
 
 .xbc { min-width: 0; font-variant-numeric: tabular-nums; }
@@ -100,8 +100,49 @@ button.xbc-m { cursor: pointer; }
 .xbc-key.none { background: transparent; border: 1.5px dashed var(--line-strong); }
 .xbc-key.line, .xbc-key.pace { width: 0; height: 16px; background: transparent; border-left: 2px solid var(--ink); } .xbc-key.pace { border-left-style: dotted; }
 
-/* The exact table behind the chart: laid out as on the screen, in a box of no height. */
+/* Side by side: the lines on the left stay in view while the page scrolls, the picked one's part stands on the right. The lines have one
+ * height (--row), so each can hold its own place under the others: --n is its place, --of how many there are, --xbc-top what stands
+ * at the top of the window. The part comes right after its line in the page, so a phone shows it there. */
+.xbc-beside { --row: 3.1rem; margin-top: 6px; } .xbc-beside + .tbar { margin-top: 10px; } .xbc-beside.stack { --row: 3.7rem; }
+.xbc-beside .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--of), var(--row)) 1fr; gap: 0 18px; }
+.xbc-beside .xbc-row { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); } .xbc-beside { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); }
+.xbc-beside .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--of) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
+.xbc-beside .xbc-rows > .xbc-row[aria-expanded="true"] { border-left-color: var(--accent); }
+.xbc-beside.stack .xbc-rows > .xbc-row { grid-template-columns: minmax(0, 1fr) max-content; align-content: center; }
+.xbc-beside .xbc-name > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .xbc-beside .xbc-row small { margin-top: 0; }
+.xbc-beside .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 1; }
+.xbc-beside .xbc-val { white-space: nowrap; }
+.xbc-beside .xbc-track { display: block; border-left: 1px solid var(--line-strong); } .xbc-beside .xbc-track .xbc-bar { display: block; height: 100%; min-width: 3px; border-radius: 0 4px 4px 0; }
+.xbc-beside.stack .xbc-rows > .xbc-row .xbc-track, .xbc-best .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 8px; }
+.xbc-panel { grid-column: 2; grid-row: 1 / -1; align-self: start; min-width: 0; border: 1px solid var(--accent); background: var(--sunk); }
+.xbc-panel p { margin: 0; } .xbc-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 4px 12px; padding: 10px 14px 8px; } .xbc-panel-head p { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+.xbc-link { border: 0; background: none; padding: 0 14px; min-height: 40px; color: var(--accent); font: inherit; font-weight: 600; text-align: left; cursor: pointer; } .xbc-link:hover { text-decoration: underline; text-underline-offset: 3px; } .xbc-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.xbc-panel-head .xbc-link { flex: none; padding: 0 4px; }
+.xbc-best .xbc-row { grid-template-columns: 16px minmax(0, 1fr) 4.6rem minmax(8.6rem, max-content); gap: 3px 10px; min-height: 52px; padding: 7px 14px; border-top: 1px solid var(--line); }
+.xbc-best .xbc-track { grid-column: 2 / -1; height: 7px; border-left: 0; }
+.xbc-turn { width: 9px; height: 9px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); } [aria-expanded="true"] > .xbc-turn { transform: rotate(45deg); border-color: var(--accent); }
+.xbc-extra.bad, .xbc-row .bad small, .xbc-legend .bad { color: var(--crit); }
+.xbc-detail { display: grid; gap: 10px; padding: 12px 14px 14px; background: var(--surface); border-top: 1px solid var(--line); } .xbc-detail > * { min-width: 0; }
+.xbc-split { display: grid; gap: 6px; } .xbc-parts { position: relative; display: flex; gap: 2px; height: 22px; } .xbc-parts i { flex: 0 1 auto; min-width: 3px; } .xbc-parts .xbc-none { position: static; }
+.xbc-parts .xbc-mark { position: absolute; min-width: 0; } .xbc-split b { font-weight: 600; }
+.xbc-panel > .xbc-fold { padding: 0 14px; } .xbc-fold { border-top: 1px solid var(--line); } .xbc-fold > .xbc-link { width: 100%; padding: 0; } .xbc-fold > .xbc-link::before { content: "+ "; } .xbc-fold > .xbc-link[aria-expanded="true"]::before { content: "\2212  "; }
+.xbc-sizes { overflow-x: auto; } .xbc-sizes table { width: 100%; border-collapse: collapse; font-size: .88rem; } .xbc-sizes caption { padding: 0 0 4px; text-align: left; font-weight: 600; }
+.xbc-sizes :is(th, td) { min-width: 46px; padding: 4px 6px; text-align: center; vertical-align: middle; line-height: 1.25; } .xbc-sizes td { border: 1px solid var(--line); } .xbc-sizes :is(b, small) { display: block; } .xbc-sizes small { font-size: .8rem; color: var(--muted); white-space: nowrap; }
+.xbc-sizes tr > :first-child { min-width: 5.5rem; text-align: left; white-space: normal; overflow-wrap: anywhere; color: var(--ink); font-weight: 600; } .xbc-sizes td.out { background: var(--crit-soft); } .xbc-sizes td.out small { color: var(--crit); font-weight: 600; }
+/* Beside each other only where both have room; the lines stay in view only where all of them fit in the window. */
+@media (min-width: 821px) and (min-height: 600px) { .xbc-beside .xbc-rows > .xbc-row { position: sticky; top: calc(var(--xbc-top, 0px) + 8px + var(--n) * var(--row)); } }
+@media (min-width: 821px) { .xbc-beside.shut .xbc-rows { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 820px) {
+  .xbc-beside .xbc-rows { display: block; } .xbc-beside .xbc-rows > .xbc-row { height: auto; min-height: 52px; margin: 0; grid-template-columns: minmax(0, 1fr) max-content; }
+  .xbc-beside .xbc-rows > .xbc-row .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 12px; } .xbc-panel { margin-bottom: 10px; }
+  .xbc-link { min-height: 44px; } .xbc-panel-head, .xbc-detail { padding-inline: 8px; } .xbc-panel > :is(.xbc-link, .xbc-fold) { padding: 0 8px; } .xbc-beside .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 2; }
+  .xbc-best .xbc-row { grid-template-columns: 14px minmax(0, 1fr) 3.9rem minmax(6.4rem, max-content); gap: 3px 8px; padding-inline: 8px; }
+}
+@media (pointer: coarse) { .xbc-link { min-height: 44px; } }
+
+/* The exact table behind the chart: laid out as on the screen, in a box of no height. The line about it goes with it. */
 .scroll.xbc-away { position: absolute; left: 0; right: 0; height: 0; overflow: hidden !important; visibility: hidden; }
+.say:has(+ .scroll.xbc-away), .say:has(+ .tbar + .scroll.xbc-away) { display: none; }
 
 .xbc-tip { position: fixed; z-index: 60; width: max-content; max-width: min(300px, calc(100vw - 12px)); padding: 8px 12px; pointer-events: none; background: var(--navy); color: var(--on-navy); box-shadow: 0 0 0 1px var(--on-navy-muted); font-size: .85rem; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .xbc-tip b { display: block; font-size: 1rem; } .xbc-tip span { display: block; color: var(--on-navy-muted); }

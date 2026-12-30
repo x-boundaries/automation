@@ -304,8 +304,8 @@ def js_string(text):
 
 def built_page():
     page, report = dashboard_embed.embed(PAGE.read_text(encoding="utf-8"))
-    if len(report) != 4:
-        raise AssertionError("the page must embed four modules, got %r" % (report,))
+    if len(report) != 5:
+        raise AssertionError("the page must embed the shared headings and four modules, got %r" % (report,))
     return page
 
 
