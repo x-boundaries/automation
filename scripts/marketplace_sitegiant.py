@@ -456,9 +456,9 @@ def _check_columns(header, needed, allowed, name):
     missing = [c for c in needed if c not in header]
     unknown = [c for c in header if c not in needed and c not in allowed]
     if unknown:
-        raise ms.StatementError(f"{name}: unknown columns {unknown}; find out what they hold before the next run")
+        raise ms.ChangedFile(f"{name}: unknown columns {unknown}; find out what they hold before the next run")
     if missing:
-        raise ms.StatementError(f"{name}: missing columns {missing}")
+        raise ms.ChangedFile(f"{name}: missing columns {missing}")
 
 
 def _units(returns, key):

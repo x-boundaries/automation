@@ -173,7 +173,8 @@ class Case(unittest.TestCase):
         names = {
             "price": "Product Price", "refund": "Refund Amount", "rsf": "Reverse Shipping Fee",
             "ship": "Shipping Fee Charged by Logistic Provider", "commission": "Commission fee (Incl. GST)",
-            "ams": "AMS Commission Fee", "voucher": "Voucher Sponsored by Seller",
+            "ams": "AMS Commission Fee", "voucher": "Voucher Sponsored by Seller", "rebate": "Rebate Provided by Shopee",
+            "service": "Service Fee (incl. GST)", "transaction": "Transaction Fee (Incl. Gst)",
         }
         cells = {names[k]: v for k, v in amounts.items()}
         cells["Total Released Amount (S$)"] = sum(cells.values())
@@ -187,13 +188,13 @@ class Case(unittest.TestCase):
         """One row of the Adjustment sheet, where Shopee puts what it takes back after the payout."""
         self.adjustments.append([str(len(self.adjustments) + 1), day, kind, reason.format(order), money(cents), order, "2026-09-05"])
 
-    def income_workbook(self, path, adjustments=None, total=None, sheets=(), income=None, period=None, total_row=True, first_cell="From"):
-        """Shopee's income workbook with the sheets and the summary rows it really has."""
+    def income_workbook(self, path, adjustments=None, total=None, sheets=(), income=None, period=None, total_row=True, first_cell="From", programmes=()):
+        """Shopee's income workbook with the sheets and the summary rows it really has. `programmes`: rows of the sheet that splits the service fee."""
         first, last = period or self.period
         rows = self.adjustments if adjustments is None else adjustments
         total = sum(ms.to_cents(r[4], "") for r in rows) if total is None else total
         book = {
-            "Summary": [["Income Report"]], "Service Fee Details": [["Sequence No."]],
+            "Summary": [["Income Report"]], "Service Fee Details": [*programmes] or [["Sequence No."]],
             "Adjustment": [
                 ["Note"], ["Username (Seller)", "fake"], [first_cell, first, "to", last], ["Summary of Order Adjustment"],
                 ["Total Adjustment Amount", None, None, None, money(total)], [""],
