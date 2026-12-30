@@ -4811,6 +4811,44 @@ class LinkedMemberTests(Base):
                     self.assertEqual(self.run_at("2026-11-18T04:30:00Z")["alerts"], [])
                     self.assertEqual((self.book.members[sg(1)]["type"], self.book.saves), ("GUEST", 0))
 
+    def test_a_person_links_a_pair_again_that_was_unlinked_by_mistake_and_the_held_order_is_followed(self):
+        """#268 row 155, end to end: the member core's own ``unlink``, the sync's own ``link-pair`` with a word and a
+        reason, and the core's next run. Without that act the order stays held."""
+
+        from tests import test_member_sync as sync_tests  # not at the top: its test classes would run here again
+
+        for linked_in_the_sync_too in (False, True):
+            for act in (False, True):
+                with self.subTest(linked_in_the_sync_too=linked_in_the_sync_too, act=act):
+                    self.restart()
+                    (self.linked_twice if linked_in_the_sync_too else self.claimed)(marked=True)
+                    self.take_apart("unlinked here")
+                    out = self.run_at("2026-11-18T04:15:00Z")
+                    self.assertEqual((self.state(), out["alerts"]), (("held", "claim_pair_unlinked"), ["claim_needs_review"]))
+                    self.sync_ledger.mark_undo_readers_ready()
+                    config = sync_tests.make_config(match_rule_enabled=True, member_core_state_root=str(self.root),
+                                                    shopify={**sync_tests.config_value()["shopify"], "store_gid": STORE_GID, "shop_domain": SHOP})
+                    shop, book = sync_tests.FakeShopify(), sync_tests.Bf2Ac2()
+                    shop.add(sync.ShopifyCustomer(customer_gid(1), "Fake", "Member 1", "+" + sg(1), None, self.now, self.now, ("member-mg",), None, None, None))
+                    book.add(sync.Ac2Member(sg(1), "FAKE MEMBER 1", None, member_type="GUEST", is_active="T"))
+                    refs = {"customer_ref": self.sync_ledger.ref("c", customer_gid(1)), "member_ref": self.sync_ledger.ref("m", sg(1))}
+
+                    def link_pair(**how) -> dict:
+                        return sync.link_pair(self.sync_ledger, config, shopify=shop, ac2=book, claims=sync.read_claim_links(self.root, config), **refs, **how)
+
+                    if act:
+                        yes = {"owner_word": "INT-AUT268-901", "reason": "taken_apart_by_mistake"}
+                        self.link_time = dl.parse_ts("2026-11-18T04:20:00Z")
+                        if linked_in_the_sync_too:  # its own link is still there, and does not count
+                            self.assertEqual(self.code(lambda: link_pair(apply=True, **yes)), "link_pair_undo_first")
+                            self.undo()
+                            self.link_time += timedelta(minutes=1)
+                        self.assertEqual(link_pair(apply=False, **yes)["result"], "would_link")
+                        self.assertEqual(link_pair(apply=True, **yes)["result"], "linked")
+                    out = self.run_at("2026-11-18T04:30:00Z")
+                    self.assertEqual((self.state(), self.receipt(1)["link_source"], out["saves"], out["alerts"]),
+                                     (("applied", "upgrade"), "sync155", 1, []) if act else (("held", "claim_pair_unlinked"), None, 0, []))
+
     def test_an_order_that_settles_at_once_after_its_link_went_names_no_member(self):
         self.unmarked()
         self.sync_link()

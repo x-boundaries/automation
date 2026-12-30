@@ -19,6 +19,7 @@ allows.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import hmac
@@ -286,6 +287,8 @@ class Base(unittest.TestCase):
     # The privacy base check of tests/test_member_benefits.py (G2 B7, slice B1
     # T2-T5), copied for this tool: every pattern ends with \Z.
     PRIVATE_REF_RE = re.compile(r"^[cm]-[0-9a-f]{20}\Z")
+    # #268 row 149: a whole text that is a keyed reference or a run id. It is random, so it can hold any digits.
+    RANDOM_TEXT_RE = re.compile(r'"(?:[cm]-[0-9a-f]{20}|run-[0-9a-f]{32})"')
     PRIVATE_MASK_RE = re.compile(r"^\*{3,}[^*]{1,3}\Z")
     PRIVATE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
     PRIVATE_WORD_RE = re.compile(r"^[a-z0-9_:]{1,64}\Z")
@@ -330,6 +333,13 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.assert_outputs_private()
 
+    def assert_no_tail(self, text: str, secret: str, kind: str = "") -> None:
+        """No member number or customer id in this JSON text, and no tail of one longer than 3."""
+
+        text = self.RANDOM_TEXT_RE.sub('"-"', text)
+        self.assertNotIn(secret, text, kind)
+        self.assertNotIn(secret[-7:], text, kind)
+
     def assert_outputs_private(self) -> None:
         """After every test: every CLI output and every stored run summary
         carries keyed refs and masked MemberNos only; no customer GID, no full
@@ -361,8 +371,7 @@ class Base(unittest.TestCase):
             rest = json.dumps({k: v for k, v in value.items() if k != "bday_month_now"} if isinstance(value, dict) else value)
             self.assertNotRegex(rest, self.MONTH_WORD_RE, kind)
             for secret in private:
-                self.assertNotIn(secret, text, kind)
-                self.assertNotIn(secret[-7:], text, kind)  # no tail longer than 3 either
+                self.assert_no_tail(text, secret, kind)
             self.assertIsInstance(value, dict, kind)
             entries = [e for key in ("refs", "alert_refs") for e in (value.get(key) or [])]
             for entry in entries:
@@ -1698,6 +1707,50 @@ class EngineBase(Base):
         self.assertEqual(self.counts_of("tag_writes"), 0, "no tag_writes row")
         self.assertEqual(len(self.shopify.calls), http_calls, self.shopify.calls)
         self.assertEqual(self.shopify.writes, [])
+
+
+class TailInAReference:
+    """#268 row 149: the privacy check after every test failed by chance, when a random reference held seven digits of a member number.
+    ``run_with_a_ref``: a real run of the tool that names customer 1 by its reference."""
+
+    KEY = hashlib.sha256(b"made-up key 18378742").hexdigest()  # with this key the reference of customer 1 holds the tail of member 1
+    TAIL = sg(1)[-7:]
+
+    def setUp(self):
+        super().setUp()
+        with mock.patch.object(self.TOOL.secrets, "token_hex", return_value=self.KEY):
+            self.engine()
+        self.output = self.run_with_a_ref()
+        self.assertIn(self.TAIL, self.ledger.ref("c", customer_gid(1)))
+        self.assertIn(self.ledger.ref("c", customer_gid(1)), [entry["ref"] for entry in self.output["refs"]])
+        self.assertIn(sg(1), self.private)
+
+    def test_a_reference_that_holds_a_tail_by_chance_is_no_leak(self):
+        self.printed().append(self.output)
+        self.assert_outputs_private()
+
+    def test_a_real_tail_outside_a_reference_is_still_refused(self):
+        tail, ref = self.TAIL, self.ledger.ref("c", customer_gid(1))
+        for label, leak in (("alone", {"note": tail}), ("a whole number", {"note": int(sg(1))}), ("a key", {tail: 1}), ("beside a reference", {"note": f"{ref} {tail}"}),
+                            ("on a reference", {"note": ref + tail}), ("a reference that is too short", {"note": "c-" + tail}),
+                            ("in capitals", {"note": "C-" + tail.rjust(20, "0")}), ("on a run id", {"note": "run-" + "0" * 32 + tail})):
+            with self.subTest(label):
+                self.printed().append({**self.output, **leak})
+                with self.assertRaises(AssertionError) as caught:
+                    self.assert_outputs_private()
+                self.assertIn(tail, str(caught.exception).split(" unexpectedly found in ")[0])
+                self.printed().pop()
+
+
+class TailInATagsReferenceTests(TailInAReference, EngineBase):
+    TOOL = mt
+
+    def printed(self) -> list:
+        return self.emitted
+
+    def run_with_a_ref(self) -> dict:
+        self.member(1)
+        return self.run_tool()
 
 
 class NF2OddMemberNoTests(EngineBase):

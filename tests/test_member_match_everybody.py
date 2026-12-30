@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import random
+import sqlite3
 import sys
 import time
 import unittest
@@ -286,6 +287,150 @@ class EveryMorningTests(EverybodyTestCase):
         self.undo_pair(1, sg(1))
         self.at(5)
         self.assertEqual({row[:2] for row in self.open()}, {(gid(2), sg(1))})
+
+
+class DeletedMemberTests(EverybodyTestCase):
+    """#268 row 151: a member that is linked to an online customer and is gone from AutoCount is named once."""
+
+    GONE = "linked_member_deleted"
+
+    def setUp(self):
+        super().setUp()
+        for n in (1, 2):
+            self.account(n)
+            self.member(sg(n), email_address=em(n))
+        self.at(5)
+        self.assertEqual(self.in_use(), {gid(n): sg(n) for n in (1, 2)})
+
+    def delete(self, number: str) -> None:
+        self.ac2.members = [m for m in self.ac2.members if m.member_no != number]
+
+    def gone(self) -> list[tuple[str, str]]:
+        report = self.report()
+        self.assert_no_pii(report)
+        return [(case["customer_masked"], case["member_no_masked"]) for case in report["open"] if case["code"] == self.GONE]
+
+    def named(self, *numbers: int) -> list[tuple[str, str]]:
+        return [(sync.customer_masked(gid(n)), sync.member_no_masked(sg(n))) for n in numbers]
+
+    def gone_ref(self, n: int) -> str:
+        return self.ledger.ref("c", f"gone:{gid(n)}:{sg(n)}")
+
+    def test_it_is_named_once_by_its_last_three_digits_and_nothing_is_written(self):
+        self.assertEqual(self.gone(), [])
+        self.delete(sg(1))
+        links, before = self.in_use(), self.at(5)
+        self.assertEqual((before["counts"].get(self.GONE), self.gone()), (1, self.named(1)))
+        self.assertTrue(self.gone()[0][1].endswith(sg(1)[-3:]))
+        self.assert_no_pii(before)
+        for _ in range(3):
+            again = self.at(5)
+            self.assertEqual((again["counts"].get(self.GONE), again["alerts"], self.gone()), (None, [], self.named(1)))
+        self.assertEqual(self.in_use(), links)
+        self.assert_nothing_made()
+
+    def test_an_inactive_record_and_one_on_two_records_are_still_there(self):
+        self.shop(sg(1), is_active="F")
+        self.member(sg(2) + " ")
+        self.at(5)
+        self.assertEqual(self.gone(), [])
+
+    def test_a_customer_that_is_gone_too_needs_nothing(self):
+        self.delete(sg(1))
+        del self.shopify.customers[gid(1)]
+        self.at(5)
+        self.assertEqual(self.gone(), [])
+
+    def test_a_member_only_the_member_core_links_is_named_too_but_not_one_that_was_taken_apart(self):
+        for voided in (False, True):
+            with self.subTest(voided=voided):
+                self.tearDown()
+                self.CLAIMS, self.VOIDED = ((), ((gid(3), sg(3)),)) if voided else (((gid(3), sg(3)),), ())
+                self.setUp()
+                self.account(3)
+                self.at(5)
+                self.assertEqual(self.gone(), [] if voided else self.named(3))
+
+    def test_part_of_a_list_names_nobody(self):
+        self.delete(sg(1))
+        for spoil in ("shopify", "autocount"):
+            with self.subTest(spoil):
+                self.shopify.full_read_error = direct.ShopifyDirectError("shopify_transport_failed") if spoil == "shopify" else None
+                self.ac2.scan_error = spoil == "autocount"
+                self.assertIn(NOT_COMPLETE, self.at(5)["alerts"])
+                self.assertEqual(self.gone(), [])
+        self.ac2.scan_error = False
+        self.at(5)
+        self.assertEqual(self.gone(), self.named(1))
+
+    def test_more_than_twenty_at_once_is_an_alert_and_names_nobody(self):
+        """A member list that is short although it was read to its end looks like this."""
+
+        for n in range(30, 51):
+            self.account(n)
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), sg(n), "matched", "test_link")
+        for _ in range(2):
+            self.assertEqual(self.at(5)["alerts"], ["match_everybody_too_many_members_gone"])
+            self.assertEqual(self.gone(), [])
+        self.member(sg(30), "SOMEBODY ELSE")
+        self.at(5)
+        self.assertEqual(len(self.gone()), 20)
+
+    def test_the_line_closes_when_the_customer_has_the_record_that_was_kept(self):
+        self.delete(sg(1))
+        self.member(NO_PHONE, email_address=em(1))
+        self.at(5)
+        self.assertEqual(self.gone(), self.named(1))
+        self.now += MIN
+        self.undo_pair(1, sg(1))
+        self.now += MIN
+        self.assertEqual(self.link_pair(1, NO_PHONE, word=rule.WORD, apply=True)["result"], "linked")
+        self.at(5)
+        self.assertEqual((self.gone(), self.in_use()[gid(1)]), ([], NO_PHONE))
+
+    def test_done_closes_one_line_for_good_and_holds_nothing(self):
+        self.delete(sg(1))
+        self.delete(sg(2))
+        self.at(5)
+        self.assertEqual(sorted(self.gone()), sorted(self.named(1, 2)))
+        self.assertEqual((self.open(), self.ledger.asked_pairs()), (set(), set()))  # it asks nothing about a pair
+        answers = self.ledger.answered_pairs()
+        self.assertEqual(self.ledger.dismiss_missed_match(self.gone_ref(1), apply=False)["mode"], "dry_run")
+        self.assertTrue(self.ledger.dismiss_missed_match(self.gone_ref(1), apply=True)["dismissed"])
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.gone_ref(1), apply=True)), "missed_match_already_dismissed")
+        self.at(5)
+        self.assertEqual((self.gone(), self.ledger.answered_pairs()), (self.named(2), answers))
+
+    def test_a_look_by_hand_says_how_many_and_keeps_a_line_only_with_apply(self):
+        self.delete(sg(1))
+        self.now += MIN
+        dry = self.by_hand()
+        self.assertEqual((dry["linked_members_gone"], self.gone()), (1, []))
+        self.assert_no_pii(dry)
+        listed = json.loads((self.temp / sync.IMPORT_REPORT_DIR / dry["list_file"]).read_text(encoding="utf-8"))["linked_members_gone"]
+        self.assertEqual(listed, [{"customer_id": gid(1).rsplit("/", 1)[-1], "member_no": sg(1), "customer_ref": self.ledger.ref("c", gid(1)),
+                                   "member_ref": self.ledger.ref("m", sg(1))}])
+        self.now += MIN
+        self.by_hand(apply=True)
+        self.assertEqual(self.gone(), self.named(1))
+
+    def test_a_line_that_cannot_be_kept_stops_the_look_and_is_tried_again(self):
+        self.delete(sg(1))
+        with base.mock.patch.object(sync.SyncLedger, "keep_gone_members", side_effect=dl.DirectLocalError("missed_matches_unreadable")):
+            self.assertIn(NOT_COMPLETE, self.at(5)["alerts"])
+        self.at(5, 15, days=0)
+        self.assertEqual(self.gone(), self.named(1))
+
+    def test_the_lines_are_never_changed_or_deleted(self):
+        self.delete(sg(1))
+        self.at(5)
+        self.ledger.dismiss_missed_match(self.gone_ref(1), apply=True)
+        with contextlib.closing(sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE)) as conn:
+            for statement in ("UPDATE gone_member_cases SET member_no = 'x'", "DELETE FROM gone_member_cases",
+                              "UPDATE gone_member_closures SET closed_at = 'x'", "DELETE FROM gone_member_closures"):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute(statement)
 
 
 class NoSecondMemberTests(EverybodyTestCase):

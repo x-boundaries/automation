@@ -203,7 +203,7 @@ class Base(tmt.Base):
             for word in ("gid://", "Alex", "example.com", PHONE, "secret text", *bf.MONTH_NAMES):
                 self.assertNotIn(word, text)
             for secret in self.private:
-                self.assertNotIn(secret[-7:], text)
+                self.assert_no_tail(text, secret)
             # Codes, masked numbers and keyed refs only: no other run of 4 digits.
             slim = json.dumps({k: v for k, v in value.items() if k not in ("run_id", "refs", "api_version")})
             self.assertNotRegex(slim, r"[0-9]{4}")
@@ -290,6 +290,17 @@ class Base(tmt.Base):
         self.assertEqual(self.states(), [("fill", "UNCERTAIN", "shopify_transport_failed")])
         self.shop.mutations.clear()
         return gid
+
+
+class TailInABirthdayReferenceTests(tmt.TailInAReference, Base):
+    TOOL = bf
+
+    def printed(self) -> list:
+        return self.outputs
+
+    def run_with_a_ref(self) -> dict:
+        self.member(1)
+        return self.run_tool(apply=True)
 
 
 # --------------------------------------------------------------------------
