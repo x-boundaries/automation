@@ -41,6 +41,8 @@ LIST_COLUMNS = ("Date", "Platform", "Reference", "Amount per platform", "Amount 
 LIST_NAME, RECORD_NAME = "{}_XB_Marketplace_Payouts_v{}.csv", "{}_marketplace_month_v{}.json"
 RECORD_SCHEMA = "xb.marketplace_month.v1"
 SHOPEE_DAYS, SETTLED_DAYS = "Shopee order income", "Lazada statements"
+SHOPEE_STATEMENT, SHOPEE_INCOME, SHOPEE_BALANCE, LAZADA_INCOME, LAZADA_BALANCE = KINDS = (
+    "Shopee's income statement", "Shopee's income file", "Shopee's balance list", "Lazada's income report", "Lazada's My Balance")
 SHOWN = 10  # days or changes on one screen
 _DAY = timedelta(days=1)
 
@@ -58,6 +60,7 @@ class MonthData:
     shopee_balances: object  # [ms.Balance]
     lazada_income: object  # ms.Statement
     lazada_balances: object  # [ms.Balance]
+    lazada_unknown: list = field(default_factory=list)  # the ms.FeeLines of the income report with a name nobody has classified
 
 
 class MonthFolder:
@@ -69,18 +72,36 @@ class MonthFolder:
     def __init__(self, folder, month):
         self._folder, self._month = Path(folder), month
         self.used, self.older = [], []  # paths
+        self._found = {}  # kind -> its paths
         if not self._folder.is_dir():
             raise ms.StatementError(f"the folder {self._folder} is not there")
 
     def read(self):
-        month = self._month
-        lazada = f"{month.first:%b%Y}"
+        unknown = []
         return MonthData(
-            self._try(lambda: self._monthly_statement(f"monthly_report_{month.first:%Y%m%d}.pdf")),
-            self._try(lambda: ms.read_shopee(self._periods("Income.released.sg"), [])),
-            self._try(lambda: [ms.read_shopee_balance(path, stop_at_hole=False) for path in self._periods("my_balance_transaction_report.shopee")]),
-            self._try(lambda: ms.read_lazada([self._one(LAZADA, f"Lazada_IncomeReport_{lazada}", "csv", "xlsx")])),
-            self._try(lambda: [ms.read_lazada_balance(self._one(LAZADA, f"Lazada_MyBalance_{lazada}", "xlsx", "csv"))]))
+            self._try(self._monthly_statement),
+            self._try(lambda: ms.read_shopee(self.paths(SHOPEE_INCOME), [])),
+            self._try(lambda: [ms.read_shopee_balance(path, stop_at_hole=False) for path in self.paths(SHOPEE_BALANCE)]),
+            self._try(lambda: ms.read_lazada(self.paths(LAZADA_INCOME), unknown)),
+            self._try(lambda: [ms.read_lazada_balance(path) for path in self.paths(LAZADA_BALANCE)]), unknown)
+
+    def paths(self, kind):
+        """The files of one of KINDS. A StatementError says which one is missing."""
+        if kind not in self._found:
+            self._found[kind] = self._find(kind)
+        return self._found[kind]
+
+    def _find(self, kind):
+        lazada = f"{self._month.first:%b%Y}"
+        if kind == SHOPEE_STATEMENT:
+            return [self._one(SHOPEE, f"monthly_report_{self._month.first:%Y%m%d}", "pdf")]
+        if kind == SHOPEE_INCOME:
+            return self._periods("Income.released.sg")
+        if kind == SHOPEE_BALANCE:
+            return self._periods("my_balance_transaction_report.shopee")
+        if kind == LAZADA_INCOME:
+            return [self._one(LAZADA, f"Lazada_IncomeReport_{lazada}", "csv", "xlsx")]
+        return [self._one(LAZADA, f"Lazada_MyBalance_{lazada}", "xlsx", "csv")]
 
     @staticmethod
     def _try(read):
@@ -89,10 +110,11 @@ class MonthFolder:
         except ms.StatementError as error:
             return error
 
-    def _monthly_statement(self, name):
-        statement = ms.read_shopee_statement(self._one(SHOPEE, name[:-4], "pdf"))
+    def _monthly_statement(self):
+        path, = self.paths(SHOPEE_STATEMENT)
+        statement = ms.read_shopee_statement(path)
         if (statement.first, statement.last) != (self._month.first, self._month.last):
-            raise ms.StatementError(f"{name} is the statement of {_text(statement.first)} to {_text(statement.last)}")
+            raise ms.StatementError(f"{path.name} is the statement of {_text(statement.first)} to {_text(statement.last)}")
         return statement
 
     def _one(self, platform, stem, *endings):
@@ -146,10 +168,27 @@ class Ledger:
                     self.lines.append(line)
         for before, line in zip(self.lines, self.lines[1:]):
             if None not in (before.after, line.after) and before.after + line.cents != line.after:
-                self.problem = self.problem or ms.DoesNotAddUp(f"the balance lists do not join up between {_text(before.day)} and {_text(line.day)}, so a line or a file is missing")
+                self.problem = self.problem or ms.DoesNotAddUp(f"the balance lists do not join up between {_text(before.day)} and {_text(line.day)}, so a line or a file is missing",
+                                                               abs(before.after + line.cents - line.after))
 
     def of(self, month):
         return [line for line in self.lines if month.first <= line.day <= month.last]
+
+    def balance_before(self, day):
+        """The balance as `day` begins. None when the list has no line or does not show the balance after one."""
+        earlier = [line for line in self.lines if line.day < day]
+        if earlier:
+            return earlier[-1].after
+        return self._start(self.lines[0]) if self.lines else None
+
+    def balance_from(self, day):
+        """The same, told by the first line from `day` on. It differs from the line before only when one between them is missing."""
+        later = [line for line in self.lines if line.day >= day]
+        return self._start(later[0]) if later else self.balance_before(day)
+
+    @staticmethod
+    def _start(line):
+        return None if line.after is None else line.after - line.cents
 
 
 @dataclass(frozen=True)
@@ -158,6 +197,7 @@ class Check:
     name: str
     status: str
     text: str
+    cents: int = None  # by how much it does not add up, when that is known
 
 
 @dataclass(frozen=True)
@@ -182,7 +222,7 @@ class MonthCheck:
 
     def __init__(self, month, data):
         self._month, self._data = month, data
-        self._shopee, self._lazada = (self._ledger(balances) for balances in (data.shopee_balances, data.lazada_balances))
+        self._shopee, self._lazada = (self.ledger(balances) for balances in (data.shopee_balances, data.lazada_balances))
         statement = self._check(SHOPEE, STATEMENT, self._shopee_statement)
         self._proven = statement.status == OK
         self.checks = [statement, self._check(SHOPEE, BY_DAY, self._shopee_days), self._check(SHOPEE, ORDERS, self._shopee_orders),
@@ -197,7 +237,7 @@ class MonthCheck:
         return 1 if DIFFERENT in found else 2 if NOT_CHECKED in found else 0
 
     @staticmethod
-    def _ledger(balances):
+    def ledger(balances):
         return balances if isinstance(balances, ms.StatementError) else Ledger(balances)
 
     @staticmethod
@@ -205,16 +245,18 @@ class MonthCheck:
         try:
             return Check(platform, name, OK, run())
         except ms.DoesNotAddUp as error:
-            return Check(platform, name, DIFFERENT, str(error))
+            return Check(platform, name, DIFFERENT, str(error), error.cents)
         except ms.StatementError as error:
             return Check(platform, name, NOT_CHECKED, str(error))
 
     @staticmethod
-    def _need(*parts):
+    def need(*parts):
         """Stop with everything that is missing, so that it can be fetched in one go."""
         if problems := [part for part in parts if isinstance(part, ms.StatementError)]:
-            different = any(isinstance(problem, ms.DoesNotAddUp) for problem in problems)
-            raise (ms.DoesNotAddUp if different else ms.StatementError)("; ".join(map(str, problems)))
+            text = "; ".join(map(str, problems))
+            if different := [problem for problem in problems if isinstance(problem, ms.DoesNotAddUp)]:
+                raise ms.DoesNotAddUp(text, different[0].cents)
+            raise ms.StatementError(text)
 
     def _need_days(self, ledger):
         if gaps := ms.missing_days(ledger.periods, self._month.first, self._month.last):
@@ -235,7 +277,7 @@ class MonthCheck:
         says nothing about a withdrawal or a deduction that came later on that day.
         """
         statement, ledger = self._data.shopee_statement, self._shopee
-        self._need(ledger, statement)
+        self.need(ledger, statement)
         self._need_days(ledger)
         listed = sum(self._income_by_day(ledger).values())
         total = statement.total
@@ -243,11 +285,11 @@ class MonthCheck:
             return f"{_money(listed)} order income in both"
         text = f"{_money(total)} on the statement, {_money(listed)} in the balance list, a difference of {_money(abs(total - listed))}. "
         if isinstance(self._data.shopee_income, ms.StatementError):
-            raise ms.DoesNotAddUp(f"{text}The day is not known without the income file")
+            raise ms.DoesNotAddUp(f"{text}The day is not known without the income file", abs(total - listed))
         differ, _ = self._compare_days(whole=True)
         if not differ:
-            raise ms.DoesNotAddUp(f"{text}The two lists agree on every day they share. Download the three files again")
-        raise ms.DoesNotAddUp(f"{text}Day{'s' if len(differ) > 1 else ''} with the difference: {_some([_text(day) for day in differ])}")
+            raise ms.DoesNotAddUp(f"{text}The two lists agree on every day they share. Download the three files again", abs(total - listed))
+        raise ms.DoesNotAddUp(f"{text}Day{'s' if len(differ) > 1 else ''} with the difference: {_some([_text(day) for day in differ])}", abs(total - listed))
 
     def _compare_days(self, whole):
         """({day: (income file, balance list)} where they differ, the days that both have in full).
@@ -266,10 +308,11 @@ class MonthCheck:
         return any(first <= day <= last and (day < last or whole and day == self._month.last) for first, last in periods)
 
     def _shopee_days(self):
-        self._need(self._data.shopee_income, self._shopee)
+        self.need(self._data.shopee_income, self._shopee)
         differ, days = self._compare_days(whole=self._proven)
         if differ:
-            raise ms.DoesNotAddUp(_some([f"{_text(day)}: {_money(income)} in the income file, {_money(balance)} in the balance list" for day, (income, balance) in differ.items()]))
+            raise ms.DoesNotAddUp(_some([f"{_text(day)}: {_money(income)} in the income file, {_money(balance)} in the balance list" for day, (income, balance) in differ.items()]),
+                                  sum(abs(income - balance) for income, balance in differ.values()))
         if len(days) == len(_days(self._month)):
             return f"equal on all {len(days)} days"
         equal = f"equal on {len(days)} day{'' if len(days) == 1 else 's'}"
@@ -280,7 +323,7 @@ class MonthCheck:
 
     def _shopee_orders(self):
         """The reader stops at an order whose amounts do not add up, so it has checked every one."""
-        self._need(self._data.shopee_income)
+        self.need(self._data.shopee_income)
         paid = sum(any(self._month.first <= line.day <= self._month.last for line in order.lines) for order in self._data.shopee_income.orders.values())
         if not paid:
             raise ms.StatementError("the income file has no order of this month")
@@ -290,8 +333,8 @@ class MonthCheck:
         return text
 
     def _shopee_balance(self):
-        self._need(self._shopee)
-        self._need(self._shopee.problem)
+        self.need(self._shopee)
+        self.need(self._shopee.problem)
         self._need_days(self._shopee)
         lines = self._shopee.of(self._month)
         if not lines:
@@ -320,7 +363,9 @@ class MonthCheck:
         All of those days are compared, not only the ones the statements name: a few days without a statement are
         normal, and only a payment without its statement shows that the income report was cut off.
         """
-        self._need(self._data.lazada_income, self._lazada)
+        self.need(self._data.lazada_income, self._lazada)
+        if unknown := sorted({line.name for line in self._data.lazada_unknown}):
+            raise ms.StatementError(f"unknown fee name {', '.join(map(repr, unknown))}; classify it before the next run")
         statements = self._statements()
         if gaps := self._data.lazada_income.missing_days(self._month.first, self._month.last):
             raise ms.StatementError(f"No statement for {_stretches(gaps)}")
@@ -339,7 +384,8 @@ class MonthCheck:
                 settled[line.day] += line.cents
         days = sorted(day for day in expected.keys() | settled.keys() if starts <= day <= ends)
         if differ := [day for day in days if expected[day] != settled[day]]:
-            raise ms.DoesNotAddUp(_some([f"{_text(day)}: {_money(expected[day])} on the statement, {_money(settled[day])} in My Balance" for day in differ]))
+            raise ms.DoesNotAddUp(_some([f"{_text(day)}: {_money(expected[day])} on the statement, {_money(settled[day])} in My Balance" for day in differ]),
+                                  sum(abs(expected[day] - settled[day]) for day in differ))
         cut = [f"My Balance starts on {_text(starts)}, after the month began"] if starts > self._month.first else []
         if ends < last:
             cut.append(f"My Balance ends on {_text(ends)}, and the end of the month is paid on {_text(last)}")
@@ -411,6 +457,22 @@ class Record:
         return found + _first(by_day)
 
 
+def kept_records(folder, month):
+    """{version: Record} of everything that was kept of a month in the private folder."""
+    name = re.compile(re.escape(RECORD_NAME.format(month, "#")).replace(r"\#", r"(\d+)"))
+    return {int(found[1]): _record(path, month) for path in Path(folder).iterdir() if (found := name.fullmatch(path.name))}
+
+
+def _record(path, month):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw["schema"] != RECORD_SCHEMA or raw["month"] != str(month):
+            raise ValueError
+        return Record(raw["checks"], raw["days"], raw["payouts"], int(raw["list_version"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ms.StatementError(f"{path.name} cannot be read; nothing was written. Put it back from the backup") from None
+
+
 class Kept:
     """The versions of the list and of the record of one month. Nothing is ever written over."""
 
@@ -420,22 +482,12 @@ class Kept:
             if not folder.is_dir():
                 raise ms.StatementError(f"the folder {folder} is not there")
         self._version = self._newest(self._records, RECORD_NAME)
-        self._before = self._load() if self._version else None
+        self._before = _record(self._records / RECORD_NAME.format(month, self._version), month) if self._version else None
 
     def _newest(self, folder, name):
         """The highest version, also of a list that somebody saved under another ending or with more words in its name."""
         start = re.compile(re.escape(name.format(self._month, "#").split("#")[0]) + r"(\d+)(?!\d)")
         return max((int(found[1]) for path in folder.iterdir() if (found := start.match(path.name))), default=0)
-
-    def _load(self):
-        path = self._records / RECORD_NAME.format(self._month, self._version)
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if raw["schema"] != RECORD_SCHEMA or raw["month"] != str(self._month):
-                raise ValueError
-            return Record(raw["checks"], raw["days"], raw["payouts"], int(raw["list_version"]))
-        except (OSError, ValueError, KeyError, TypeError):
-            raise ms.StatementError(f"{path.name} cannot be read; nothing was written. Put it back from the backup") from None
 
     def save(self, now, files):
         """Keep the record `now` when it is not as the last one. Returns what was done, in words."""
