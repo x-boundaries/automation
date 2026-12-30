@@ -164,6 +164,14 @@ class SameTotals(unittest.TestCase):
             r[4], r[6] = r[4] + 2000, r[6] + 2000       # every small brand now sells more than it, so it is not one of the twelve
         self.assertIn(many, fx.run(dict(OCT, fn="html", sel={"tab": "brands"}))[0])
 
+    def test_the_chart_says_no_share_over_the_whole_when_much_came_back(self):
+        fx, call = Shop(), dict(TOP, fn="topHtml", groupBy="product", sel={"groupBy": "product"})
+        self.assertRegex(fx.run(call)[0], r"The first 10 of \d+ products by units: \d\d?% of all units here\.")
+        back = next(r for r in fx.days["rows"] if r[2] == 7)
+        back[3] -= fx.run(dict(TOP, fn="top", groupBy="product"))[0]["total"]["units"] - 1        # one unit is left in all
+        self.assertRegex(fx.run(call)[0], r"The first 10 of \d+ products by units\.<")
+        self.assertNotIn("of all units here", fx.run(call)[0])
+
     def test_an_opened_product_shows_its_styles_sizes_and_orders(self):
         key = "P|ZZ ALPHA|MADEUPJACKET"
         h = self.fx.run(dict(OCT, fn="html", sel={"open": key}))[0]

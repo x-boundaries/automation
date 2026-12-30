@@ -703,7 +703,8 @@
       return x === y ? 0 : x === null || x === undefined ? 1 : y === null || y === undefined ? -1 : sel.dir * (x - y);
     });
   }
-  // The chart: by sales when the table is sorted by sales, else by units. -> { items, says }
+  // The chart: by sales when the table is sorted by sales, else by units. -> { items, says }. When so much came back that these
+  // lines sold more than the whole, it says no share.
   function chartOf(view, sel) {
     var bySales = sel.sort === "sales", k = bySales ? "sales" : "units", w = LINES[view.groupBy], flat = view.groupBy === "product";
     var lines = view.groups.filter(function (g) { return g[k] > 0; }).sort(function (a, b) { return b[k] - a[k] || b.sales - a.sales || a.label.localeCompare(b.label); }), top = lines.slice(0, TEN);
@@ -712,7 +713,7 @@
       var units = many(g.units, "unit", "units"), sales = "S$" + money(g.sales), margin = g.without ? "No cost in AutoCount" : pct(g.marginPct) + " margin before fees", on = flat ? !!sel.openP[productId(g, g.products[0])] : !!sel.open[lineId(g)];
       return { key: flat ? productId(g, g.products[0]) : lineId(g), name: g.label, open: on, segs: [{ v: g[k], c: "one" }], value: bySales ? sales : units, sub: (bySales ? units : sales) + ", " + (g.without ? "no cost" : pct(g.marginPct) + " margin"),
         tip: [bySales ? sales : units, bySales ? units : sales, margin].concat(flat ? g.products[0].brand : [], "Press for its " + (flat ? "steps and sizes" : "products")) };
-    }), says: top.length ? (top.length < lines.length ? "The first " + top.length + " of " + many(lines.length, w[1], w[2]) + " by " + what : many(top.length, w[1], w[2]) + " by " + what) + (all > 0 ? ": " + Math.round(got / all * 100) + "% of all " + what + " here." : ".") : "" };
+    }), says: top.length ? (top.length < lines.length ? "The first " + top.length + " of " + many(lines.length, w[1], w[2]) + " by " + what : many(top.length, w[1], w[2]) + " by " + what) + (got <= all ? ": " + Math.round(got / all * 100) + "% of all " + what + " here." : ".") : "" };
   }
   function html(view, sel, ui) {
     var esc = ui.esc, flat = view.groupBy === "product", word = LINES[view.groupBy], cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], un = view.unallocated, iss = view.issues;
