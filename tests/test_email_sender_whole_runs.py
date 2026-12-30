@@ -225,7 +225,9 @@ class AccountsNoticeFaultTests(SenderCase):
         kind, ref = NOTICE["request"]["kind"], NOTICE["request"]["ref"]
         old = [row(60 * 24 * n, "AP_DUE:day:%d" % n, system="ACCOUNTS-TEST") for n in range(2, 7)]
         cases = {(step, how, len(rows)): notice(rows, runner=fault) for rows in ([], old)
-                 for step in [*code_steps(ACCOUNTS), "every step"] for how, fault in faults(step).items()}
+                 for step in [*code_steps(ACCOUNTS), "every step"] for how, fault in faults(step).items()
+                 # Only a kind with a list runs this step, and its fault costs no email (tests/test_item_results_mail_workflow.py).
+                 if step != "Choose Recipients"}
         got = dict(zip(cases, play(list(cases.values()))))
         retried = dict(zip(got, play([notice(one["rows"]) for one in got.values()])))
         for case, one in got.items():

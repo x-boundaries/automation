@@ -8,10 +8,10 @@ Tool: `autocount-item-poster/xb_item_poster.py`, its rules `xb_item_rows.py` and
 
 Every 15 minutes, on the AutoCount server:
 
-1. The **sheet reader** (built separately, not there yet) reads the product sheet and leaves one file, `rows\item_rows.json`, in a shared folder.
+1. The **[sheet reader](../item_sheet_reader.md)** (n8n on the server PC, built, switched off) reads the product sheet and leaves one file, `rows\item_rows.json`, in a shared folder.
 2. This tool reads the file and AutoCount, and decides for each row: create it, wait, or hold it with a reason.
 3. It creates the items through AutoCount's own API, one at a time, and reads each one back.
-4. It writes `results\item_results.json`. The sheet reader's side sends the emails from that file.
+4. It writes `results\item_results.json`. A second n8n workflow sends [the emails](../item_sheet_reader.md#the-emails) from that file.
 
 - **Who starts it:** Task Scheduler, `\XB\XB-ItemPoster`, at :12, :27, :42 and :57.
 - **What it writes:** new items, the results file, and its own private state folder.
@@ -154,7 +154,7 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 | `result` | `ok`, `attention` or `stopped` |
 | `problems` | `code` and `message` of everything that stopped the run |
 | `counts` | How many rows have each status |
-| `rows` | Every row now: `row`, `kind`, `item_code`, `description`, `status`, `reasons`, `message` (the reasons as sentences) and `fields` |
+| `rows` | Every row now: `row`, `kind`, `item_code`, `copy` (1, or 2 and up for a code that is on more rows), `description`, `status`, `reasons`, `message` (the reasons as sentences) and `fields` |
 | `series`, `events` | What a person should be told. See below |
 
 **`fields`** has one entry for each field: `field` (the heading), `sheet` (the sheet's value), `autocount` (what AutoCount holds) and `before` (the value that was replaced; always `null` in this version, because a new item had none). For example `{"field": "Price", "sheet": "129.9", "autocount": "129.9", "before": null}`.
@@ -172,11 +172,11 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 2. Email every event with a higher `no`, then remember the new number.
 3. When `series` is another one, start again from 0.
 
-**Held rows go with an import, not with their event.** A sheet run that imports nothing sends no email. So take the held rows for an email from `rows` at the moment of the import: they are the ones that are held then. An email for each `held` event would write on days when nothing went in.
+**Held rows:** the email after an import lists the lines that are held at that moment, from `rows`. A newly held line is emailed also when nothing was imported, once for each reason (owner decision INT-AUT546-9, 30 Dec 2026): that is its `held` event. A run with nothing new to say sends no email. The line itself is read from `rows` then, too, so one that went on meanwhile is not told. One that is `WAITING` or missing there is told from its event.
 
-An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A row that stays held gives no second event, one with another reason does. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again.
+An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `copy`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A held row gives one event for each reason: another edit, fewer reasons, or a reading without the row gives no second one. That count ends when the row goes on (any status but `HELD` and `WAITING`) or was missing from the readings for 14 days. What a dry run told is told once more by the real runs. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again.
 
-**The sheet reader's side should also warn when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
+**The email workflow also warns when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
 
 ## Settings
 
@@ -239,7 +239,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
 ### On the live book
 
-7. **Compare, reads only (OK, it opens the live book for reading).** New settings for the live book: `dry_run` `true`, its own state folder and the real queue folder. The sheet reader writes one file with `scope` `all`:
+7. **Compare, reads only (OK, it opens the live book for reading).** New settings for the live book: `dry_run` `true`, its own state folder and the real queue folder. The sheet reader writes one file with `scope` `all`, `item_rows_all.json`, when it is [run by hand](../item_sheet_reader.md#the-sheet-reader):
 
    ```powershell
    python $p compare --rows C:\example\all_rows.json --since 2026-08-01 --settings $s
@@ -250,7 +250,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
    - **What it cannot say:** how many products a new style number would hold. `rules_would_hold` never shows `unknown`, because by now AutoCount's lists have everything that was added for those items. A missing line there is no good news: step 5 decides that.
    - **Undo:** nothing to undo; delete the file when done.
-8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created. **Do this once.** A second `--write` after the start also lists the new rows that are waiting at that moment, and then they are never made either.
+8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created. **Do this once.** A second `--write` after the start also lists the new rows that are waiting at that moment, and then they are never made either. The rows file must be younger than an hour: with the reader's timer still off, run the reader by hand right before this step.
    - **Read back:** the next dry run shows them as `OLDER_ROW`.
    - **Undo:** put the codes to free in a text file, one a line: `older-rows --release <file> --write`.
 9. **Dry run by the task (OK).** Register the task. Without `-Register` it only shows what it would do:

@@ -270,6 +270,17 @@ ALERT_CODES = [
      "[ Stock Bills ] Hourly Check Has Problems"),
     ("CONSIGN-INV", "ERROR", "stock_bills:find_new_invoices:unexpected_error", "stock_bills:unexpected_error",
      "[ Stock Bills ] Finding New Bills Has Problems"),
+    ("ITEM-IMPORT", "ERROR", "item_import:read:ii_headings", "item_import:sheet_reader",
+     "[ Item Import ] Sheet Not Read: A Heading Is Missing or There Twice"),
+    ("ITEM-IMPORT", "ERROR", "item_import:read:ii_sheet_read", "item_import:sheet_reader",
+     "[ Item Import ] Reading the Sheet Stopped"),
+    ("ITEM-IMPORT", "ERROR", "item_import:mail:results_old", "item_import:results",
+     "[ Item Import ] No New Result for 45 Minutes"),
+    ("ITEM-IMPORT", "ERROR", "item_import:mail:results_missing", "item_import:results",
+     "[ Item Import ] Result File Missing or Not Readable"),
+    ("ITEM-IMPORT", "WARN", "item_import:mail:poster_rows_file_too_old", "item_import:results",
+     "[ Item Import ] The Import Has Problems"),
+    ("ITEM-IMPORT", "ERROR", "item_import:mail:ii_email_send", "item_import:emails", "[ Item Import ] Email Not Sent"),
 ]
 
 # (key, severity, short, report title or None, subject) of the HEALTH and daily summary emails.
@@ -327,6 +338,7 @@ NOTICES = [
     ("RESTOCK_WEEKLY", "28 Dec 2026: 63 to order, 45 to move", "[ Weekly Restock ] 28 Dec 2026: 63 to Order, 45 to Move"),
     ("RESTOCK_WEEKLY", "28 Dec 2026: nothing new to order or move", "[ Weekly Restock ] 28 Dec 2026: Nothing New to Order or Move"),
     ("RESTOCK_WEEKLY", "28 Dec 2026: nothing is low", "[ Weekly Restock ] 28 Dec 2026: Nothing Is Low"),
+    ("ITEM_IMPORT", "2 new items, 1 to check, 3 held", "[ Item Import ] 2 New Items, 1 to Check, 3 Held"),
 ]
 
 # (short, subject) of an intake trial copy (kind INTAKE_TRIAL), which is always a test email.
