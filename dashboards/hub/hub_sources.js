@@ -45,13 +45,13 @@
   var SALES = ["Net sales", "Net sale", "Sales", "Price", "Discounts", "Returns", "Share", "Month before", "Change", "Sales vs prev", "Last 6 months", "Same month a year before"];
   var FIGURES = [
     { id: "shops", name: "Sales in the stores, wholesale and Metro", names: SALES.concat("MG and JBM stores now: net sales", "Number of sales", "Average basket"),
-      what: "What customers paid for the goods, after discounts and returns.", from: "AutoCount: receipts, invoices and credit notes. The number of sales counts AutoCount's receipts and invoices for every channel on the Stores page.", gst: NO_GST, age: "New every night. " + late("nightly"),
+      what: "What customers paid for the goods, after discounts and returns.", from: "AutoCount: receipts, invoices and credit notes. The number of sales counts AutoCount's receipts and invoices, for Shopify too.", gst: NO_GST, age: "New every night. " + late("nightly"),
       against: "AutoCount's own lines, every night: each month and channel must add up to them, to the cent. A final month is compared with AutoCount as it was when it was last read. It is not read again: the invoices and credit notes that change in it later are counted every night.",
       open: "What changed in a final month since it was last read is not in the figures, and a changed till receipt or a deleted document is not in the count. Nothing is compared with the card machines, the cash count or the bank, nor is the number of sales, so a sale keyed wrongly in AutoCount is wrong here too.",
       fails: LATE_LINE + " If the files do not fit each other when the Hub opens, it shows no figure at all and says so." },
-    { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("Gross sale", "Voucher share"),
+    { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("Gross sale", "Voucher share", "Number of sales", "Average basket"),
       what: "What buyers paid for the goods, and what the platform pays for its own vouchers, after our discounts and returns.",
-      from: "SiteGiant: its payment reports and its return list, order by order. AutoCount for the months before those, and for orders without a payout yet.", gst: "Without GST. SiteGiant's amounts have it, so it comes off here.",
+      from: "SiteGiant: its payment reports and its return list, order by order. AutoCount for the months before those, and for orders without a payout yet. The number of sales counts orders with goods sold.", gst: "Without GST. SiteGiant's amounts have it, so it comes off here.",
       age: "New once a week. " + late("weekly"),
       against: "AutoCount, order by order: an order with a difference stays open until its reason is known. An order is Confirmed once it is paid out, its return days are over, no return is open, and AutoCount agrees or the reason is known. Shopee also against Shopee's own income and balance files.",
       open: "Lazada is not compared with Lazada's own report. AutoCount's months and new orders are compared with nothing, and can read too high until their returns are in.",
@@ -156,7 +156,7 @@
     home: ALL_SALES.concat("fees", "cost", "margin", "stock", "orders"), report: ["market", "fees", "cost", "margin", "marketing", "targets"],
     "sales summary": ALL_SALES.concat("fees", "cost", "margin"), "sales targets": ["targets"].concat(ALL_SALES), "sales trend": ALL_SALES.concat("fees", "cost", "margin"),
     "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"), "sales net": ["market", "payout", "export", "orders", "cost", "margin"],
-    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ["shops", "shopify", "units", "cost", "margin"], "sales issues": ["market", "shopify", "cost"], "sales history": ["old", "shops"],
+    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ALL_SALES.concat("units", "cost", "margin"), "sales issues": ["market", "shopify", "cost"], "sales history": ["old", "shops"],
     "buying speed": ["days", "units", "stock", "po"], "buying seasons": ["units", "old"], "buying stock": ["stock", "days", "po"], "buying forecast": ["suggest", "days", "units", "stock", "po", "old"], consign: ["consign"]
   };
   var PAGES = { home: "Home", report: "Marketplace report", sales: "Sales & margin", buying: "Buying", consign: "Consignment" };

@@ -601,12 +601,13 @@
       var s = feed.stores;
       if (!s || !s.views || !s.views.length) snap.stores = "not in the data";
       else {
+        var whose = function (f, out) { return f.own ? Object.assign(out, { whose_figure: str(f.own) }) : out; };      // hub_figures.js: a figure that is AutoCount's says so
         var per = function (views, pickFn) { var o = {}; s.views.forEach(function (vw) { o[str(vw.label)] = views && views[vw.name] ? pickFn(views[vw.name]) : "not in the data"; }); return o; };
         snap.store_weeks = (s.weeks || []).map(function (w) {
-          return { week: str(w.week_start) + " to " + str(w.week_end), by_store: per(w.views, function (f) { return { sales_sgd: sgd(f.sales), sales_count: f.documents, average_basket_sgd: sgd(f.average_basket) }; }) };
+          return { week: str(w.week_start) + " to " + str(w.week_end), by_store: per(w.views, function (f) { return whose(f, { sales_sgd: sgd(f.sales), sales_count: f.documents, average_basket_sgd: sgd(f.average_basket) }); }) };
         });
         snap.store_months = (s.months || []).slice().reverse().map(function (mm) {
-          return { month: str(mm.month), by_store: per(mm.views, function (f) { return { sales_sgd: sgd(f.sales), units: f.units }; }) };
+          return { month: str(mm.month), by_store: per(mm.views, function (f) { return whose(f, { sales_sgd: sgd(f.sales), units: f.units }); }) };
         });
         var latest = (s.weeks || [])[0];
         if (latest) {

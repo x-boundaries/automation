@@ -169,6 +169,6 @@
   };
   // The views that count by day or week, and the line that says which day a till sale counts on (#292 row 137).
   var BY_DAY = ["home", "sales stores", "sales top", "buying speed", "buying seasons"];
-  function byDay(view) { return BY_DAY.indexOf(view) < 0 ? "" : "A till sale counts on the day it was rung up. Months follow AutoCount's date, so they match the books."; }
+  function byDay(view) { return BY_DAY.indexOf(view) < 0 ? "" : "A till sale counts on the day it was rung up. Months follow AutoCount's date for the stores, so they match the books."; }
   return { common: COMMON, tables: T, other: other, GUIDES: GUIDES, byDay: byDay };
 });

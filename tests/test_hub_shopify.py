@@ -37,7 +37,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
     try {
       switch (c.fn) {
         case 'state': return { on: f.shopify.on, why: f.shopify.why, detail: f.shopify.detail, madeAt: f.shopify.madeAt, orders: f.shopify.orders.length, left: f.shopify.left.map((o) => o.number || o.document), site: f.sg.on, last: cut.days.data_to,
-          own: f.books.model === own.model && f.books.stores === cut.feed.stores && (f.sg.on || f.model === own.model), untouched: JSON.stringify(cut) === given };
+          own: f.sg.on || f.model === own.model, untouched: JSON.stringify(cut) === given };
         case 'days': { const t = {}; for (let n = f.model.dataFrom; n <= f.model.dataTo; n++) { const x = HM.totals(f.model, n, n, c.channels || ['shopify'], { itemLinesOnly: true }); if (x.sales) t[HM.dayIso(n)] = x.sales; } return t; }
         case 'span': { const p = span(c); return HM.totals(f.model, p.from, p.to, c.channels || ['shopify'], {}); }
         case 'tile': return HM.homeTiles(f.model, f.feed, { month: c.month, channels: c.channels || ['shopify'] }).tiles;
@@ -50,12 +50,12 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         case 'snapshot': { const v = view(c); return HB.snapshot(v, HB.itemRows(v, {}), 50); }
         case 'find': return find(c.query).map((x) => x.at === undefined ? 'feed' : [f.rows.docs.orders[+String(x.at).slice(1)].number, x.month]);
         case 'order': { const x = find(c.query)[0], p = c.from ? span(c) : null; return { figures: HB.order(f.rows, f.sg, x.at, p), card: HB.orderCard(f.rows, f.sg, x.at, ui, p) }; }
-        case 'stores': return { stores: f.books.stores, compare: HM.storeCompare(f.books.model, f.books.stores.views, c.month), note: HS.storesNote(f.shopify) };
+        case 'stores': return { stores: f.stores, compare: HF.storeCompare(f, c.month), note: HS.storesNote(f.shopify) };
         case 'was': return { stores: cut.feed.stores, compare: HM.storeCompare(own.model, cut.feed.stores.views, c.month) };
         case 'basis': return HF.basis(f, { spans: [c.month ? month(c.month) : span(c)], channels: c.channels || ['shopify'] });
         case 'line': return HF.lineHtml(HF.basis(f, { spans: [month(c.month)], channels: c.channels || ['shopify'] }), esc);
-        case 'issue': { const p = month(c.month); return HS.month(f.shopify, c.month, HM.totals(f.books.model, p.from, p.to, ['shopify'], {}).sales, f.books.model.dataTo); }
-        case 'issueHtml': { const p = month(c.month); return HS.issue(f.shopify, c.month, HM.totals(f.books.model, p.from, p.to, ['shopify'], {}).sales, f.books.model.dataTo, ui); }
+        case 'issue': { const p = month(c.month); return HS.month(f.shopify, c.month, HM.totals(f.model, p.from, p.to, ['shopify'], {}).sales, f.model.dataTo); }
+        case 'issueHtml': { const p = month(c.month); return HS.issue(f.shopify, c.month, HM.totals(f.model, p.from, p.to, ['shopify'], {}).sales, f.model.dataTo, ui); }
         case 'words': { const C = require(D + '/shared/xb_columns.js').make(hub('hub_words')); return c.columns.map(([k, l]) => C.meaning(k, l)); }
         case 'market': return [f.raw, f.feed];
       }
@@ -353,6 +353,8 @@ class OrderLookup(Nights):
 
 
 class StoresPage(Nights):
+    OWN = {"own": "AutoCount's figure"}          # no weekly file here, so the Marketplace column says whose it is
+
     def test_weeks_months_and_the_comparison_follow_and_the_shops_stay(self):
         self.night()
         got, was = self.hub({"fn": "stores", "month": "2026-11"}, {"fn": "was", "month": "2026-11"})
@@ -363,16 +365,16 @@ class StoresPage(Nights):
             checked += new["views"]["shopify"]["sales"] != old["views"]["shopify"]["sales"]
             for name in new["views"]:
                 if name != "shopify":
-                    self.assertEqual(new["views"][name], old["views"][name], (first, name))
+                    self.assertEqual(new["views"][name], dict(old["views"][name], **self.OWN if name == "marketplace" else {}), (first, name))
             self.assertEqual([new["views"]["shopify"][k] for k in ("documents", "average_basket")], [old["views"]["shopify"][k] for k in ("documents", "average_basket")])
         self.assertGreater(checked, 1, "some weeks must differ, or this proves nothing")
         for new, old in zip(got["stores"]["months"], was["stores"]["months"]):
-            self.assertEqual({k: v for k, v in new["views"].items() if k != "shopify"}, {k: v for k, v in old["views"].items() if k != "shopify"})
+            self.assertEqual({k: v for k, v in new["views"].items() if k != "shopify"}, {k: dict(v, **self.OWN if k == "marketplace" else {}) for k, v in old["views"].items() if k != "shopify"})
         for new, old in zip(got["compare"]["rows"], was["compare"]["rows"]):
             if new["name"] == "shopify":
                 self.assertEqual((new["sales"], new["then"]), (self.in_month("2026-11"), self.in_month("2026-10")))
             else:
-                self.assertEqual(new, old)
+                self.assertEqual(new, dict(old, thenOwn=self.OWN["own"], **self.OWN) if new["name"] == "marketplace" else old)
         self.assertEqual(got["note"], "Shopify here is put right as on Home, up to 30 Nov 2026. Its number of sales and average basket count AutoCount's invoices.")
 
     def test_the_top_items_of_a_week_are_its_items(self):
@@ -383,7 +385,7 @@ class StoresPage(Nights):
         want = {s["code"]: (s["units"], s["sales"]) for g in view["groups"] for p in g["products"] for s in p["skus"]}
         self.assertEqual({i["item_code"]: (i["units"], round(i["sales"] * 100)) for i in week}, want)
         quiet = next(i for i, w in enumerate(got["stores"]["weeks"]) if w["week_start"] == "2026-11-02")
-        self.assertEqual(got["stores"]["weeks"][quiet], was["stores"]["weeks"][quiet])
+        self.assertEqual(got["stores"]["weeks"][quiet]["views"]["shopify"], was["stores"]["weeks"][quiet]["views"]["shopify"])
 
 
 class WhenTheListCannotBeUsed(Nights):

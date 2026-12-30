@@ -12,6 +12,9 @@
  * Shopify is put right first, here and nowhere else: the nightly list of what differs from Shopify's own sales goes into the
  * item file before any figure is made from it (hub_shopify.js). Without a list that can be used, Shopify is AutoCount's.
  *
+ * The store tables of the sales feed are AutoCount's too. The Stores page shows them with Shopify put right and with the Marketplace
+ * column made from the same orders as every other page, so its months are Home's; each figure of that column that is AutoCount's says so.
+ *
  * The files come in cut to finished days (hub_finished.js), so SiteGiant's orders and the running month end on one day.
  */
 (function (root, factory) {
@@ -132,6 +135,49 @@
     return { state: why.length ? "provisional" : "final", final_since: "", reason: why[0] || "no order of it can change any more", reasons: why, restated: [] };
   }
 
+  /* market(shared, from, to, had) -> what stands in the Marketplace column of the store tables for these days (day numbers), or only whose figure it
+   * is when SiteGiant's part is not used. Sales, units and orders count on the day of the order, as on every page; the number of sales is the
+   * orders with goods sold. had = the column as it was: the running month has neither the number of sales nor the average basket. */
+  var OWN = "AutoCount's figure";
+  function market(sh, from, to, had) {
+    if (!sh.on) return { own: OWN };
+    var c = 0, units = 0, sold = 0, all = 0, own = 0;
+    sh.orders.forEach(function (o) {
+      var day = HM.dayNum(o.day);
+      if (day < from || day > to || !o.lines.length && !o.loose) return;
+      all++;
+      if (o.source !== SITE) own++;
+      if (o.lines.some(function (l) { return l.units > 0; })) sold++;
+      c += o.loose || 0;
+      o.lines.forEach(function (l) { c += l.net; units += l.units - l.back; });
+    });
+    var out = { sales: sgd(c), units: Math.round(units * 10000) / 10000, own: !own ? "" : own === all ? OWN : own + " of " + all + " orders from AutoCount" };
+    return "documents" in had ? Object.assign(out, { documents: sold, average_basket: sold ? sgd(Math.round(c / sold)) : null }) : out;
+  }
+  /* storeCompare(figures, month) -> HM.storeCompare for the Stores page, where the Marketplace row also has own and thenOwn. */
+  function storeCompare(f, ym) {
+    var c = f.stores && f.stores.views ? HM.storeCompare(f.model, f.stores.views, ym) : null;
+    if (!c) return null;
+    var p = HM.monthPeriod(f.model, ym), cp = HM.comparePeriod(f.model, p), own = function (x) { return market(f.sg, x.from, x.to, {}).own; };
+    return Object.assign({}, c, { rows: c.rows.map(function (r) { return r.name === MARKET ? Object.assign({}, r, { own: own(p), thenOwn: own(cp) }) : r; }) });
+  }
+  // Whose figure a cell has, under the figure; a column of its own in Excel. "" when there is nothing to say.
+  function ownHtml(v, label, esc) { return v && v.own ? '<div class="small muted"><span data-xsub="' + esc(label) + ', whose figure">' + esc(v.own) + "</span></div>" : ""; }
+  /* storesWords(figures) -> { note, how, workbook }: the words of the Stores page. note = what the Marketplace and Shopify columns are;
+   * how = what the number of sales counts; workbook = what the weekly workbook, made in AutoCount's figures, does not have. */
+  function storesWords(f) {
+    var has = function (name) { return !!f.stores && (f.stores.views || []).some(function (x) { return x.name === name; }); }, two = has(MARKET), shop = has(HS.CHANNEL), note = [];
+    if (two && f.sg.on) note.push("Marketplace is Shopee and Lazada after returns, by the day of the order, the same as on Home. Its number of sales counts orders. A figure with orders that SiteGiant does not have says that they are from AutoCount.");
+    if (two && !f.sg.on) {
+      var b = basis(f, { spans: [{ from: f.model.dataFrom, to: f.model.dataTo }], channels: ["esales"] });
+      note.push(b.line.slice(b.lead.length).trim() + " Marketplace is AutoCount's figure here, by the day of its documents: a return that was never booked there is still in it.");
+    }
+    if (shop) note.push(HS.storesNote(f.shopify));
+    return { note: note.join(" "),
+      how: "The number of sales counts receipts and invoices" + (two && f.sg.on ? "; for Marketplace it counts the orders with goods sold, and the average basket is after returns" : "") + ".",
+      workbook: two || shop ? "The workbook has AutoCount's own figures" + (two ? ": a return that was never booked there is still in its Marketplace part" : "") + "." : "" };
+  }
+
   /* of({ days, raw, model, feed, read, index, shopify, docs }) -> the figures every page reads.
    * days, raw = the nightly item file and the margin feed on finished days; model, feed = the same two as HM.parseItemDays and
    * HM.parseMarginFeed read them; read = XBHubMarketplace.items() of the weekly file; index = the stock item list, or null;
@@ -139,8 +185,9 @@
    * -> { sg: the answer of XBHubMarketplace.shared(), model, raw, feed: the three with Shopee and Lazada from SiteGiant (the ones
    *      that came in when that cannot be used), ts, rows, cat: the rows of Top sellers and of Items and brands,
    *      keep: may a version of the report be kept from these figures,
-   *      shopify: the list as XBHubShopify.read() gives it, books: { model, stores }: AutoCount's Shopee and Lazada with Shopify put
-   *      right, for the Stores page }
+   *      shopify: the list as XBHubShopify.read() gives it,
+   *      stores: the store tables for the Stores page, with these figures in Shopify's and the Marketplace's column. In the latter
+   *      own = whose figure it is where it is not all SiteGiant's, else "" }
    * The parts are proved equal to each other to the cent, or SiteGiant's part is refused as a whole. */
   function of(input) {
     var list = HS.read(input.shopify, input.days, input.docs), days = input.days, books = input.model, tables = input.raw.stores;
@@ -154,7 +201,7 @@
       var raw = sh.on ? months(sh, model, rows, cat, input.raw) : input.feed ? countSold(input.raw) : input.raw, feed = raw === input.raw ? input.feed : HM.parseMarginFeed(raw);
       if (sh.on) HM.reconcile(model, feed);
       rows.shopify = list;
-      return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent", shopify: list, books: { model: books, stores: tables } };
+      return { sg: sh, model: model, raw: raw, feed: feed, ts: ts, rows: rows, cat: cat, keep: sh.on || sh.why === "absent", shopify: list, stores: HM.storeColumn(tables, sh.days, MARKET, function (from, to, had) { return market(sh, from, to, had); }) };
     }
     try { return use(HN.shared(days, input.raw, input.read)); }
     catch (e) { return use(HN.shared(days, input.raw, { block: null, why: "refused", detail: String((e && (e.message || e.code)) || "rows") })); }
@@ -187,5 +234,5 @@
     return [{ key: key, name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
   }
 
-  return { of: of, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile };
+  return { of: of, storeCompare: storeCompare, storesWords: storesWords, ownHtml: ownHtml, basis: basis, lineHtml: lineHtml, weeklyFile: weeklyFile };
 });
