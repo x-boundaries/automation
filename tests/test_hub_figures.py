@@ -42,7 +42,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         case 'trend': return TS.trendRows(f.raw, c.platform);
         case 'ask': return TS.feedTabSnapshot(f.raw, 'overview', { month: c.month, platform: c.platform || 'all' });
         case 'report': return HM.reportTables(HM.monthlyReport(f.feed, c.month, { model: f.model, basis: HF.basis(f, { spans: [span(c.month)], channels: ['esales'] }) }));
-        case 'page': return RV.make({ esc: String, howBox: (h) => '<how>' + [].concat(h).join('|') + '</how>', dayOf: String, timeOf: String, refCode: String }).html({ view: HM.reportTables(HM.monthlyReport(f.feed, c.month, { model: f.model })), old: null, list: [], asOf: 'NIGHT', readOn: f.sg.readOn, moved: {}, ready: true, canRead: true, trouble: '' });
+        case 'page': return RV.make({ esc: String, howBox: (h) => '<how>' + [].concat(h).join('|') + '</how>', dayOf: String, timeOf: String, refCode: String }).html({ view: HM.reportTables(HM.monthlyReport(f.feed, c.month, { model: f.model })), old: null, list: [], asOf: 'NIGHT', readOn: f.sg.readOn, own: f.raw.months.find((m) => m.month === c.month).own_files, moved: {}, ready: true, canRead: true, trouble: '' });
         case 'late': return HM.homeAlerts({ feed: f.feed, month: c.month, marketplaceSold: true, targetPace: null, speed: null, stock: null, files: HF.weeklyFile(f), now: c.now }).find((a) => a.kind === 'files');
         case 'basis': return HF.basis(f, { spans: c.months.map(span), channels: c.channels || [] });
         case 'line': return HF.lineHtml(HF.basis(f, { spans: c.months.map(span), channels: c.channels || [] }), (t) => t.replace(/'/g, '&#39;'));
@@ -98,6 +98,19 @@ class Files(MadeUp):
         """A past month that is not in SiteGiant's part."""
         keep = lambda m: (m["month"], m["platform"]) != (month, platform)  # noqa: E731
         self.net["sitegiant"]["months"] = [m for m in self.net["sitegiant"]["months"] if keep(m)]
+
+    OWN = {SHOP: "Shopee's income file", LAZ: "Lazada's income report"}
+
+    def from_own_files(self):
+        """August from the platforms' own files, as marketplace_own_files.py writes it, all of it Confirmed. OLD-AUGUST is in Shopee's file."""
+        self.orders += [(SHOP, "OLD-AUGUST", "2026-08-20", [["CAP-ONE", 2, 1, 0, 6540, -654, -3270, 300, 100, 90, 0, 0, 0, 2000]]),
+                        (LAZ, "OWN-LAZADA", "2026-08-21", [["SOCK-S", 1, 0, 0, 1090, 0, 0, 109, 0, 0, 0, 0, 0, 400], ["CAP-ONE", 1, 0, 0, 2180, 0, 0, 218, 0, 0, 0, 0, 0, 900]])]
+        self.invoice(LAZ, "OWN-LAZADA", "IV-OWN", "2026-08-21", [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, 0, -2.5, 0]])
+        self.net = self.file(self.orders)
+        for platform, source in self.OWN.items():
+            self.confirm("2026-08", platform)
+            next(m for m in self.net["months"] if (m["month"], m["platform"]) == ("2026-08", platform))["source"] = source
+        return self
 
     def get(self, *calls, net=None):
         return run(self.days, self.feed, self.net if net is None else net, *calls)
@@ -251,6 +264,53 @@ class MonthsWithoutSiteGiant(unittest.TestCase):
         self.assertEqual((raw["status"][SHOP]["state"], raw["status"][LAZ]["state"]), ("provisional", "provisional"))
         self.assertEqual(tiles["tiles"][0]["cents"], 1000)
         self.assertEqual(ask["month_summary"][1]["status_reasons"], ["no sales yet"])
+
+
+class AMonthFromThePlatformsOwnFiles(unittest.TestCase):
+    """#520 row 235: August 2026. The weekly file names the source of the month, and the pages only pass that name on."""
+    NAMED = "Aug 2026 is from Shopee's income file and Lazada's income report, because SiteGiant does not have that month."
+
+    @classmethod
+    def setUpClass(cls):
+        cls.before, cls.fx = Files(), Files().from_own_files()
+
+    def test_the_figures_are_the_files_and_no_other_month_moves(self):
+        raw, view = self.fx.get({"fn": "raw", "month": "2026-08"}, {"fn": "view", "month": "2026-08", "channel": "marketplace"})
+        self.assertEqual({p: (cents(raw["platforms"][p]["sales"]), cents(raw["platforms"][p]["fees"]), cents(raw["platforms"][p]["cost"])) for p in (SHOP, LAZ)},
+                         {SHOP: (2400, -450, 2000), LAZ: (3000, -300, 1300)})
+        self.assertEqual({i["code"]: (i["net"], i["units"]) for i in view["items"]}, {"CAP-ONE": (4400, 2), "SOCK-S": (1000, 1)})
+        self.assertEqual([raw["status"][p]["state"] for p in (SHOP, LAZ)], ["final", "final"])
+        self.assertEqual({r["name"] for r in raw["fee_items"]}, {NAMES["commission"], NAMES["payment"], NAMES["programme"]}, "the platforms' own kinds, not AutoCount's one fee")
+        for month in MONTHS[1:]:
+            calls = [{"fn": "raw", "month": month}] + ([{"fn": "view", "month": month, "channel": "marketplace"}] if month > "2026-09" else [])   # September's view is compared with August
+            self.assertEqual(self.fx.get(*calls), self.before.get(*calls), month)
+
+    def test_the_month_is_named_after_its_files_and_not_after_autocount(self):
+        alone, against, later = self.fx.get(*({"fn": "basis", "months": months, "channels": ["esales"]} for months in (["2026-08"], ["2026-10", "2026-08"], ["2026-10"])))
+        self.assertEqual(alone["line"], "Before ads, campaign packages and Lazada's programme fee. " + self.NAMED)
+        self.assertEqual(against["line"], alone["line"], "a month that is only compared with")
+        self.assertNotIn("Aug 2026", later["line"] + " ".join(later["more"]))
+        self.assertIn(RETURNS, " ".join(alone["more"]))
+        self.assertIn("The list of goods received back was read on 9 Nov 2026.", alone["more"])
+        self.assertNotIn("SiteGiant's figures were read", " ".join(alone["more"]))
+
+    def test_the_report_is_headed_by_the_files(self):
+        own, other = self.fx.get({"fn": "page", "month": "2026-08"}, {"fn": "page", "month": "2026-10"})
+        self.assertIn("From Shopee's income file and Lazada's income report, AutoCount's figures of NIGHT", own)
+        self.assertIn("SiteGiant's figures of 2026-11-09, AutoCount's of NIGHT", other)
+
+    def test_an_order_that_the_file_lacks_is_no_new_order(self):
+        fx = Files().from_own_files()
+        fx.invoice(LAZ, "LACKED", "IV-LACKED", "2026-08-22", [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, 0, -2.5, 0]])
+        line = fx.get({"fn": "basis", "months": ["2026-08"], "channels": ["esales"]})[0]["line"]
+        self.assertTrue(line.endswith(self.NAMED + " 1 order uses AutoCount's vouchers and fees: Lazada's income report does not have it."), line)
+
+    def test_a_source_that_is_no_name_is_refused(self):
+        for source in ("", "AutoCount", 5, None):
+            net = json.loads(json.dumps(self.fx.net))
+            net["months"][0]["source"] = source
+            with self.assertRaises(AssertionError, msg=source):
+                self.fx.get({"fn": "state"}, net=net)
 
 
 class WhenTheWeeklyFileCannotBeUsed(unittest.TestCase):

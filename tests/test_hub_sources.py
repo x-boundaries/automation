@@ -238,6 +238,19 @@ class TheStateFollowsTheFiles(Case):
         s = self.page(**self.all_confirmed())["states"]["market"]
         self.assertEqual((s["level"], s["word"]), ("ok", "Confirmed"))
 
+    def test_a_month_from_the_platforms_own_files_is_named_and_not_waited_for(self):
+        """Shopee's own files are checked from September on, and SiteGiant's payment reports will never have August."""
+        fx = checked(figures.Files().from_own_files())
+        steps = {"data": {"months": [{"month": m, "platform": p} for m in ("2026-09", "2026-10") for p in (SHOP, LAZ)],
+                          "missing": [{"month": "2026-08", "platform": p, "source": source, "why": "made up"} for p, source in fx.OWN.items()]}, "line": ""}
+        got = self.page(files=fx)
+        august = next(m for m in got["months"]["rows"] if m["label"] == "Aug 2026")["cells"]
+        self.assertEqual([(c["level"], c["word"]) for c in august[1:3]], [("ok", "Confirmed")] * 2)
+        self.assertIn("Aug 2026 is from Shopee's income file and Lazada's income report.", got["states"]["market"]["now"])
+        self.assertIn("AutoCount's figures, compared with nothing: Nov 2026.", got["states"]["market"]["now"])
+        exports = {"data": {**steps["data"], "months": [{**m, "steps": [], "list": {}, "why": ""} for m in steps["data"]["months"]]}, "line": ""}
+        self.assertNotIn("Months missing", str(self.page(files=fx, exports=exports)["states"]["export"]))
+
     def test_without_the_weekly_file_nothing_is_called_compared(self):
         got = self.page(net=None)
         for i in ("market", "fees"):

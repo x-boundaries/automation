@@ -164,6 +164,7 @@ class Compared:
     where: str = ""  # where a return was found that the report does not show
     still_sold: Counter = field(default_factory=Counter)  # units that came back while the report still has their sale
     from_own_files: Fraction = Fraction(0)  # what the return they show took off, in cents without GST
+    estimated: bool = False  # what they show fits no goods, so that part of the sale is an estimate
     confirmed: int = None  # cents this order was Confirmed at, in this run or an earlier one; None while it is Provisional
     still_open: str = ""  # what can still change it, also after it was Confirmed; never empty while it is Provisional
 
@@ -197,6 +198,7 @@ class Returns:
     own_files: str = ""  # see Compared
     closed_settled: bool = False  # Shopee took money back for the closed ones too
     where: str = ON_LIST  # where `later` was found
+    estimated: bool = False  # see Compared
     not_refunded: tuple = None  # (given back, not decided): the units that the refund in the report is not for. None: all on the list
 
 
@@ -217,7 +219,7 @@ class Comparer:
     def __init__(self, gst_percent, refund_line_code, bundle_code):
         self._gst_percent, self._refund_line_code, self._bundle_code = Fraction(gst_percent), refund_line_code, bundle_code
 
-    def _ex(self, cents):
+    def ex_gst(self, cents):
         return Fraction(cents) * 100 / (100 + self._gst_percent)
 
     def compare(self, order, booked, rule):
@@ -240,7 +242,7 @@ class Comparer:
         if order.net_sale and (order.returned_whole and not (share_kept and _only_share_left(order)) or order.return_started and not not_final and not problem):
             result = self._half_shown(order, booked)
         else:
-            net, refund = self._ex(order.net_sale - later), self._ex(order.refund + later)
+            net, refund = self.ex_gst(order.net_sale - later), self.ex_gst(order.refund + later)
             reason, note = (NO_REASON, problem) if problem else self._reason(order, booked, net, later, returns.where)
             not_final.update(self._still_to_come(order, booked, reason, returns))
             if ESTIMATE in not_final:
@@ -275,8 +277,9 @@ class Comparer:
         result.refund_not_listed, result.own_files = returns.refund_not_listed, returns.own_files
         result.where = HALF_SHOWN if LEFT_OUT in result.not_final else returns.where
         result.still_sold = self._still_sold(order, booked, returns, result.not_final)
+        result.estimated = returns.estimated
         if returns.own_files:
-            result.from_own_files = self._ex(returns.later)
+            result.from_own_files = self.ex_gst(returns.later)
         result.note = _join(result.note, fitted, "this refund has no return on the return list" if result.refund_not_listed else "")
         return result
 
@@ -338,7 +341,7 @@ class Comparer:
                 charge = max(0, charge - returns.later + HANDLING_FEE)
             charge = min(charge, order.net_sale - returns.later)
         if charge:
-            found[ADJUSTED] = self._ex(charge)
+            found[ADJUSTED] = self.ex_gst(charge)
         if not _has_amounts(order) and order.status.casefold() not in ENDED:
             found.update({NO_AMOUNTS: booked.sales()} if booked.of("IV") else {NOTHING_YET: None})
         if reason == CREDIT_EARLY:
@@ -373,7 +376,7 @@ class Comparer:
                 for shipping in (0, order.unpaid_shipping):
                     fitted = replace(order, refund=order.refund - gone - shipping)
                     if fitted.refund > 0 and self._is_sale(lines, fitted):
-                        return fitted, f"SiteGiant shows the refund before the seller voucher of {cash(self._ex(gone))}" if gone else ""
+                        return fitted, f"SiteGiant shows the refund before the seller voucher of {cash(self.ex_gst(gone))}" if gone else ""
         return order, ""
 
     def _half_shown(self, order, booked):
@@ -381,7 +384,7 @@ class Comparer:
 
         An order that came back whole is not a sale, so the rest is taken out. Otherwise it stays in, and is named.
         """
-        rest, sold = self._ex(order.net_sale), self._ex(order.net_sale + order.refund)
+        rest, sold = self.ex_gst(order.net_sale), self.ex_gst(order.net_sale + order.refund)
         what = LEFT_OUT if order.returned_whole else STARTED
         reason, booked_sales = what, booked.sales()
         if not booked.of("IV"):
@@ -389,11 +392,11 @@ class Comparer:
             reason = CREDIT_ALONE if booked.of("CN") else what
         elif abs(booked_sales) <= ROUNDING:
             state = "credit note booked"
-        elif any(abs(booked_sales - sale) <= ROUNDING for sale in (sold, sold - self._ex(order.rebate))):
+        elif any(abs(booked_sales - sale) <= ROUNDING for sale in (sold, sold - self.ex_gst(order.rebate))):
             state = "no credit note yet"
         else:
             reason, state = NO_REASON, "AutoCount holds neither the whole sale nor nothing"
-        net, refund = (Fraction(0), sold) if order.returned_whole else (rest, self._ex(order.refund))
+        net, refund = (Fraction(0), sold) if order.returned_whole else (rest, self.ex_gst(order.refund))
         note = f"{'taken out of' if order.returned_whole else 'still in'} net sales {cash(rest)}; {state}"
         return Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, {what: rest})
 
@@ -435,7 +438,7 @@ class Comparer:
         Units that the invoice does not have count as the dearest ones left on it.
         """
         price, missing, left = Fraction(0), 0, []
-        goods = _goods(c.booked.of("IV"))
+        goods = goods_of(c.booked.of("IV"))
         for item in {**goods, **c.order.returned}:
             units, value = goods.get(item, (0, 0))
             back = min(units, c.order.returned[item])
@@ -466,7 +469,7 @@ class Comparer:
             return self._after_refund(order, kept or [booked.of("IV")])
         found = self._given_back(order, booked, kept) if order.returned else Returns()
         if not found.problem and order.undecided:
-            left = self._ex(order.net_sale - found.later) - found.not_final.get(MORE_ON_LIST, 0)
+            left = self.ex_gst(order.net_sale - found.later) - found.not_final.get(MORE_ON_LIST, 0)
             worth = self._undecided(order, kept or [booked.of("IV")], left)
             if worth:
                 found.not_final[UNDECIDED] = worth
@@ -475,13 +478,13 @@ class Comparer:
     def _without_invoice(self, order):
         """Lazada's report decides the net sale, but without an invoice no item has a price: all that is left can still move."""
         found = self._open_share(order)
-        left = self._ex(order.net_sale) - found.not_final.get(SHARE, 0)
+        left = self.ex_gst(order.net_sale) - found.not_final.get(SHARE, 0)
         if left > ROUNDING and not (order.refund_shown and _one_unit(order)):
             found.not_final[MORE_ON_LIST if order.returned else UNDECIDED] = left
         return found
 
     def _open_share(self, order):
-        share = min(self._ex(order.share_left), self._ex(order.net_sale))
+        share = min(self.ex_gst(order.share_left), self.ex_gst(order.net_sale))
         return Returns(not_final={SHARE: share} if share > ROUNDING else {}, refund_not_listed=order.refund_not_listed)
 
     def _after_refund(self, order, choices):
@@ -497,7 +500,7 @@ class Comparer:
         known = [lines for lines in choices if _price(lines, listed) is not None]
         if not listed or not known and order.returns == 1 and (_one_unit(order) or self._is_all_of(order, listed, choices)):
             return found
-        left = max(Fraction(0), self._ex(order.net_sale) - share)
+        left = max(Fraction(0), self.ex_gst(order.net_sale) - share)
         refund = self._refunded(order, known or choices)
         worth = lambda units: _price(refund.lines, units) * left / refund.left if refund.left > 0 else Fraction(0)  # noqa: E731
         if _price(refund.lines, order.returned) is None:
@@ -517,9 +520,9 @@ class Comparer:
 
     def _is_all_of(self, order, listed, choices):
         """Whether the refund is the price of as many units as the list has, with every listed item the invoice knows."""
-        back = self._ex(order.items_back)
+        back = self.ex_gst(order.items_back)
         for lines in choices:
-            goods = _goods(lines)
+            goods = goods_of(lines)
             fits = {(0, Fraction(0))}  # units and price
             for item, (units, value) in goods.items():
                 least = min(listed[item], units)
@@ -535,10 +538,10 @@ class Comparer:
         When several fit, the ones with the fewest units that are not on the list count, then the ones with the most
         units given back, then the closest price.
         """
-        back, best = self._ex(order.items_back), None
+        back, best = self.ex_gst(order.items_back), None
         for lines in choices:
             sums = {Fraction(0): ((0, 0), Counter())}  # price -> the best units with that price, and how they rank
-            for item, (units, value) in _goods(lines).items():
+            for item, (units, value) in goods_of(lines).items():
                 grown = {}
                 for price, (rank, chosen) in sums.items():
                     for n in range(units + 1):
@@ -579,13 +582,13 @@ class Comparer:
             return Returns(problem="it is not clear which credit note is for a cancelled item, so the return cannot be valued")
         value = shares[0] * order.net_sale
         if order.platform == LAZADA:  # its report decides, and it has no refund yet
-            return Returns(not_final={MORE_ON_LIST: self._ex(value)})
+            return Returns(not_final={MORE_ON_LIST: self.ex_gst(value)})
         return Returns(value) if shares[0] == 1 else self._part_return(order, value)
 
     def _covered(self, order, choices):
         """The units given back that Shopee's refund pays for in full: the ones that use up the most of it."""
         lines = max((lines for lines in choices if _share(lines, order.returned) is not None), key=lambda lines: _share(lines, order.returned))
-        goods, total, sums = _goods(lines), _total(lines), {Fraction(0): Counter()}  # price -> units with that price
+        goods, total, sums = goods_of(lines), _total(lines), {Fraction(0): Counter()}  # price -> units with that price
         for item, back in order.returned.items():
             units, value = goods[item]
             sums = {more: chosen + Counter({item: n}) for price, chosen in sums.items() for n in range(back + 1)
@@ -627,32 +630,33 @@ class Comparer:
             return
         if known and more > 0 and not returns.lacks and (found := self._share_taken(order, booked, lines, taken, released)):
             share, certain = found
+            returns.estimated = not certain
             returns.later, returns.problem = max(returns.later, share * order.net_sale), ""
             returns.own_files, returns.where = ONLY_SHOPEE, IN_SHOPEES_FILES
             if not certain and settled:  # no later file says more, so the amount itself is the answer (INT-AUT520-024)
                 returns.note = "the return is an estimate: what Shopee took back fits no goods, so it counts as the same part of the sale"
             elif not certain:
-                returns.not_final[ESTIMATE] = self._ex(returns.later)
+                returns.not_final[ESTIMATE] = self.ex_gst(returns.later)
             if all_there:
                 returns.not_final.pop(SECOND, None)
             if UNDECIDED in returns.not_final:
-                left = self._ex(order.net_sale - returns.later)
+                left = self.ex_gst(order.net_sale - returns.later)
                 returns.not_final[UNDECIDED] = min(returns.not_final[UNDECIDED], left)
                 if left <= ROUNDING:
                     del returns.not_final[UNDECIDED]
             if not all_there and SECOND not in returns.not_final:
                 self._can_still_be_taken(order, returns, listed)
             return
-        left = self._ex(order.net_sale - returns.later) - sum(returns.not_final.get(what, 0) for what in (SECOND, UNDECIDED))
+        left = self.ex_gst(order.net_sale - returns.later) - sum(returns.not_final.get(what, 0) for what in (SECOND, UNDECIDED))
         extra = abs(more) * order.net_sale / released if released > 0 else order.net_sale
-        returns.not_final[TAKEN_BACK] = max(Fraction(0), min(left, self._ex(extra)))
+        returns.not_final[TAKEN_BACK] = max(Fraction(0), min(left, self.ex_gst(extra)))
         returns.own_files = NOT_CLEAR
 
     def _can_still_be_taken(self, order, returns, cents):
         """Hold the order for `cents` with GST that Shopee can take back on top of what is out already, up to what is left of the sale."""
-        left = self._ex(order.net_sale - returns.later) - sum(returns.not_final.get(what, 0) for what in (SECOND, UNDECIDED, TAKEN_BACK))
+        left = self.ex_gst(order.net_sale - returns.later) - sum(returns.not_final.get(what, 0) for what in (SECOND, UNDECIDED, TAKEN_BACK))
         if left > ROUNDING:
-            returns.not_final[TAKEN_BACK] = returns.not_final.get(TAKEN_BACK, 0) + min(left, self._ex(cents))
+            returns.not_final[TAKEN_BACK] = returns.not_final.get(TAKEN_BACK, 0) + min(left, self.ex_gst(cents))
 
     def _each_was_taken(self, order, booked, returns, lines, released, closed):
         """Whether every return that was given back, and each of `closed`, has deductions of its own that fit its goods.
@@ -708,7 +712,7 @@ class Comparer:
         paid = _buyer_paid(order)  # the coins come last, so that nobody looks them up when they cannot settle it
         lacks = WITH_REBATE if order.rebate else NO_FIT if not 0 < order.buyer_refund <= paid else NO_COINS if order.coins is None else ""
         if lacks:
-            return Returns(estimate, {ESTIMATE: self._ex(estimate)}, lacks=lacks)
+            return Returns(estimate, {ESTIMATE: self.ex_gst(estimate)}, lacks=lacks)
         return Returns(Fraction(order.buyer_refund * order.net_sale, paid))
 
     def _second_return(self, order, choices):
@@ -720,7 +724,7 @@ class Comparer:
             return Returns()
         shares = [max(_shares(choices, units)) for units in order.given_back]
         sale = order.net_sale + order.refund - order.rebate
-        rest = min(self._ex((sum(shares) - max(shares)) * sale), self._ex(order.net_sale))
+        rest = min(self.ex_gst((sum(shares) - max(shares)) * sale), self.ex_gst(order.net_sale))
         return Returns(not_final={SECOND: rest})
 
     def _undecided(self, order, choices, left):
@@ -733,7 +737,7 @@ class Comparer:
         if not _shares(choices, order.returned + order.undecided):
             return left
         sale = order.net_sale + order.refund - order.rebate if order.refund_shown else order.net_sale
-        return min(left, self._ex(max(_shares(choices, order.undecided)) * sale))
+        return min(left, self.ex_gst(max(_shares(choices, order.undecided)) * sale))
 
     @staticmethod
     def _not_refunded(order, share):
@@ -744,7 +748,7 @@ class Comparer:
         """Whether AutoCount's lines are what the report counts as sold, with or without the rebate."""
         sold = order.net_sale + order.refund
         total = sum(line.cents for line in lines if line.kind != "fee")
-        return any(abs(total - self._ex(sale)) <= ROUNDING for sale in (sold, sold - order.rebate))
+        return any(abs(total - self.ex_gst(sale)) <= ROUNDING for sale in (sold, sold - order.rebate))
 
     @staticmethod
     def _invoiced_lines(booked):
@@ -780,12 +784,12 @@ class Comparer:
             ended = order.status.casefold() in ENDED
             return (NOT_CREDITED if ended else NO_AMOUNTS), f"SiteGiant status: {order.status}"
         parts = {  # what AutoCount's sales may lack
-            "refund": -self._ex(order.refund), where: -self._ex(later), "rebate": self._ex(order.rebate)}
+            "refund": -self.ex_gst(order.refund), where: -self.ex_gst(later), "rebate": self.ex_gst(order.rebate)}
         if not any(line.kind == "discount" for line in booked.of("IV")):
-            parts["discounts"] = -self._ex(order.discounts)
+            parts["discounts"] = -self.ex_gst(order.discounts)
         lacks = self._lacks(difference, {name: cents for name, cents in parts.items() if cents})
         if lacks is None and booked.of("CN"):  # AutoCount credits Lazada's part with the goods, and Lazada takes it back later
-            share = self._ex(order.share_left - order.rebate_left)
+            share = self.ex_gst(order.share_left - order.rebate_left)
             ahead = {name: cents for name, cents in (("Lazada's open share", share), ("rebate", parts["rebate"])) if cents > ROUNDING}
             ahead = self._lacks(difference, ahead) or ()
             if "Lazada's open share" in ahead:
@@ -868,7 +872,7 @@ def _shares(choices, returned):
     return [share for lines in choices if (share := _share(lines, returned)) is not None]
 
 
-def _goods(lines):
+def goods_of(lines):
     """{item: (units, price of all of them)}, less what credit notes in the lines took off."""
     units, value = Counter(), Counter()
     for line in lines:
@@ -881,7 +885,7 @@ def _goods(lines):
 def _unit_shares(lines):
     """Every part of the product value that some of the units, but not all, can make."""
     total, sums = _total(lines), {Fraction(0)}
-    for units, value in _goods(lines).values():
+    for units, value in goods_of(lines).values():
         sums = {price + Fraction(value * n, units) for price in sums for n in range(units + 1)}
     return sorted(price / total for price in sums if 0 < price < total) if total > 0 else []
 
@@ -892,7 +896,7 @@ def _total(lines):
 
 def _price(lines, returned):
     """The price of the returned items before the order's discounts, or None when they are not on the lines in that number."""
-    goods = _goods(lines)
+    goods = goods_of(lines)
     if any(n > goods.get(item, (0, 0))[0] for item, n in returned.items()):
         return None
     return sum((Fraction(goods[item][1] * n, goods[item][0]) for item, n in returned.items() if n), Fraction(0))
@@ -1607,9 +1611,6 @@ def net_sales_json(sales):
 
     A figure is [as shown, status, changed after Confirmed].
     """
-    def figure(now, confirmed):
-        marked = Marked(now, confirmed)
-        return [marked.shown, marked.status, marked.changed]
     rule = sales.rule
     returns_to = min(rule.newest_returns.get(platform, date.min) for platform in sales.platforms)  # for every channel
     checked = [day and str(day) for day in (rule.shopee_files.first, rule.shopee_files.last)]
@@ -1617,12 +1618,19 @@ def net_sales_json(sales):
         "schema": NET_SALES_SCHEMA, "version": 1, "autocount_read_on": str(rule.read_on),
         "returns_to": None if returns_to == date.min else str(returns_to), "return_days": rule.return_days,
         "shopee_checked_from": checked[0], "shopee_checked_to": checked[1],  # against Shopee's own files; None when never
-        "months": [{
-            "month": str(month), "platform": platform, "figure": figure(entry["net_sales"], entry["confirmed"]),
-            "orders_count": entry["count"], "open": entry["open"], "no_reason": entry["no_reason"],
-            "days": [[day, *figure(*pair)] for day, pair in sorted(entry["days"].items())],
-            "orders": [[number, o["day"], *figure(o["net"] or 0, o["confirmed"]), o["why"]] for number, o in sorted(entry["orders"].items())],
-        } for month, platform, entry in _entries(sales)]}
+        "months": [month_json(month, platform, entry) for month, platform, entry in _entries(sales)]}
+
+
+def month_json(month, platform, entry):
+    """One channel's month of that file."""
+    def figure(now, confirmed):
+        marked = Marked(now, confirmed)
+        return [marked.shown, marked.status, marked.changed]
+    return {
+        "month": str(month), "platform": platform, "figure": figure(entry["net_sales"], entry["confirmed"]),
+        "orders_count": entry["count"], "open": entry["open"], "no_reason": entry["no_reason"],
+        "days": [[day, *figure(*pair)] for day, pair in sorted(entry["days"].items())],
+        "orders": [[number, o["day"], *figure(o["net"] or 0, o["confirmed"]), o["why"]] for number, o in sorted(entry["orders"].items())]}
 
 
 def payment_reports_json(sales, gst_percent):

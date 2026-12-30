@@ -250,9 +250,19 @@ def _all_lines(files):
         for number, amounts in lines.items():
             one = Counter()
             for line in amounts:
-                one[(line.day, _NAMES.get(line.name) or _KINDS.get(line.kind, "") if line.name not in ms.SHOPEE_COLUMNS else "", line.cents)] += 1
+                one[(line.day, what_it_is(line), line.cents)] += 1
             found[number] = found.get(number, Counter()) | one
     return found
+
+
+def what_it_is(line):
+    """One of WHAT, or "" for a part of the payout."""
+    return "" if line.name in ms.SHOPEE_COLUMNS else _NAMES.get(line.name) or _KINDS.get(line.kind, "")
+
+
+def lines_after_payout(lines):
+    """SiteGiantOrder.after_payout of one order's lines in an income file: (one of WHAT, cents) of each line after the payout."""
+    return tuple((what, line.cents) for line in sorted(lines) if (what := what_it_is(line)))
 
 
 def _joined(one, other):

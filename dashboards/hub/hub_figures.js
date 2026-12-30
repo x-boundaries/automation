@@ -26,7 +26,7 @@
   else root.XBHubFigures = api;
 })(typeof self !== "undefined" ? self : this, function (HM, HN, HB, TS, HS, FE) {
   "use strict";
-  var SITE = "SiteGiant", MARKET = "marketplace";
+  var BOOKS = HN.BOOKS, MARKET = "marketplace";
   var KINDS = ["commission", "payment", "programme", "shipping", "affiliate", "other"], NEW_FEES = FE.KINDS.fresh.id;     // the lines are added up by their id
   var NEW_OFF = "New orders", OFF = "Vouchers and discounts";
 
@@ -54,7 +54,7 @@
 
   /* The margin feed in its own shape, with every month's sale, cost, fees, brands and items added up from the shared rows.
    * What only AutoCount knows stays: its data checks, held orders, costs that moved, stores and workbooks. Each month has
-   * `sitegiant`: the platforms whose figures are SiteGiant's. */
+   * `sitegiant`: the platforms with figures per order from SiteGiant or from their own files, and `own_files`: the names of those files. */
   function months(sh, model, rows, cat, raw) {
     var ps = raw.platforms, by = {}, old = {};
     raw.months.forEach(function (m) { old[m.month] = m; });
@@ -66,11 +66,11 @@
     sh.orders.forEach(function (o) {
       var t = at(o.day.slice(0, 7), o.platform);
       if (o.lines.some(function (l) { return l.units > 0; })) t.orders++;   // only a return in it: no second order
-      if (o.source === SITE) t.site++; else t.fresh++;
+      if (o.source === BOOKS) t.fresh++; else t.site++;
     });
     rows.list.forEach(function (r) {
       if (r.channel !== MARKET) return;
-      var ym = HM.dayIso(r.day).slice(0, 7), t = at(ym, r.part), site = sh.orders[r.order].source === SITE;
+      var ym = HM.dayIso(r.day).slice(0, 7), t = at(ym, r.part), site = sh.orders[r.order].source !== BOOKS;
       t.sales += r.net; t.cost += r.cost; t.fees += r.fees;
       if (!site) return;
       t.discounts += r.discounts; put(by[ym].off, OFF, r.part, r.discounts);
@@ -79,7 +79,7 @@
     rows.off.forEach(function (u) { if (ps.indexOf(u.part) >= 0) { var t = at(u.month, u.part); t.sales += u.cents; t.fees += u.fees; } });
     // AutoCount's own names for the fees and vouchers of the orders only it has. In a month of SiteGiant's they are one line.
     sh.orders.forEach(function (o) {
-      if (o.source === SITE) return;
+      if (o.source !== BOOKS) return;
       var ym = o.day.slice(0, 7), t = at(ym, o.platform), m = by[ym];
       o.feed.forEach(function (f) {
         f.documents.forEach(function (d) {
@@ -104,7 +104,8 @@
         v.parts[0].brands.forEach(function (x) { if (!x.without) out.brands.push(line(x, {})); });
       });
       return Object.assign({ month: ym, label: HM.monthLabel(ym), issues: {}, held_orders: {}, orders: [], workbooks: null, changed_since_final: null }, had, out, {
-        whole: figures(whole), fee_items: linesOf(by[ym].fees, ps).map(function (r) { return Object.assign({ id: r.name }, r, { name: FE.line(r.name).name }); }), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }) });
+        whole: figures(whole), fee_items: linesOf(by[ym].fees, ps).map(function (r) { return Object.assign({ id: r.name }, r, { name: FE.line(r.name).name }); }), discount_items: linesOf(by[ym].off, ps), sitegiant: ps.filter(function (p) { return at(ym, p).site > 0; }),
+        own_files: ps.map(function (p) { return sh.months.filter(function (m) { return m.month === ym && m.platform === p; }).map(function (m) { return m.source; })[0]; }).filter(Boolean) });
     }) });
   }
   // The margin feed counts an order in every month it has a document in, so one that only has a credit note there counts twice.
@@ -146,7 +147,7 @@
       var day = HM.dayNum(o.day);
       if (day < from || day > to || !o.lines.length && !o.loose) return;
       all++;
-      if (o.source !== SITE) own++;
+      if (o.source === BOOKS) own++;
       if (o.lines.some(function (l) { return l.units > 0; })) sold++;
       c += o.loose || 0;
       o.lines.forEach(function (l) { c += l.net; units += l.units - l.back; });
@@ -167,7 +168,7 @@
    * how = what the number of sales counts; workbook = what the weekly workbook, made in AutoCount's figures, does not have. */
   function storesWords(f) {
     var has = function (name) { return !!f.stores && (f.stores.views || []).some(function (x) { return x.name === name; }); }, two = has(MARKET), shop = has(HS.CHANNEL), note = [];
-    if (two && f.sg.on) note.push("Marketplace is Shopee and Lazada after returns, by the day of the order, the same as on Home. Its number of sales counts orders. A figure with orders that SiteGiant does not have says that they are from AutoCount.");
+    if (two && f.sg.on) note.push("Marketplace is Shopee and Lazada after returns, by the day of the order, the same as on Home. Its number of sales counts orders. A figure with orders that only AutoCount has says so.");
     if (two && !f.sg.on) {
       var b = basis(f, { spans: [{ from: f.model.dataFrom, to: f.model.dataTo }], channels: ["esales"] });
       note.push(b.line.slice(b.lead.length).trim() + " Marketplace is AutoCount's figure here, by the day of its documents: a return that was never booked there is still in it.");
@@ -224,7 +225,7 @@
   function units(f) {
     var g = factsOf(f, [{ from: f.model.dataFrom, to: f.model.dataTo }], []), shop = g.shop || { line: "" }, on = !!f.shopify && f.shopify.on, whose = [], standIn = [];
     if (g.market && g.shared) {
-      whose = ["Shopee and Lazada units are SiteGiant's: what came back is taken off, on the day of the order."].concat(HB.reading(g), HB.autocounts(Object.assign({}, g, { monthOrders: 0 }), HB.UNITS));
+      whose = ["Shopee and Lazada units are SiteGiant's: what came back is taken off, on the day of the order."].concat(HB.reading(g), HB.ownFiles(g), HB.autocounts(Object.assign({}, g, { monthOrders: 0 }), HB.UNITS));
       standIn = HB.autocounts(Object.assign({}, g, { newOrders: 0, oldOrders: 0 }), HB.UNITS);
       if ((f.model.dataTo + 1 - HM.dayNum(g.readOn)) * 1440 > HM.DEFAULTS.late.weekly) standIn.unshift("SiteGiant's figures are too old: they were last read on " + +g.readOn.slice(8) + " " + HM.monthLabel(g.readOn.slice(0, 7)) + ". Newer Shopee and Lazada orders use AutoCount's units until the next weekly file.");
     } else if (g.market) standIn = HB.autocounts(g, HB.UNITS).concat("A return that was never booked in AutoCount still counts as sold there.");

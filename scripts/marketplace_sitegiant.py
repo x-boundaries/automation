@@ -530,24 +530,29 @@ def counts_as(platform, column):
 
 def _lazada_order(row, returns):
     """Lazada's report has one signed column per fee name, the same names as on its statement."""
-    amounts = {fee: row.cents(fee) for fee in ms.LAZADA_FEES if row.has(fee)}
+    number = row.number(_LAZADA_ORDER)
+    return lazada_order(number, row.day(_DAY), row.needed(_LAZADA_STATUS), {fee: row.cents(fee) for fee in ms.LAZADA_FEES if row.has(fee)},
+                        row.newest_day(_ENTRY_DAYS), _units(returns, (LAZADA, number)))
+
+
+def lazada_order(number, day, status, amounts, last_entry, units, exported=None):
+    """An order from {fee name: signed cents}, wherever they were read. `units`: what _units gives of its returns."""
     total = lambda pick: sum(cents for fee, cents in amounts.items() if pick(fee))  # noqa: E731
     steps = Counter()
     for fee, cents in amounts.items():
         steps[_lazada_step(fee)] += cents
     back, rebate = steps[REFUNDED], steps[REBATES]
     net = steps[SALE] + back + rebate
-    number, status = row.number(_LAZADA_ORDER), row.needed(_LAZADA_STATUS)
     sold, sold_back = amounts.get(ms.ITEM_SOLD, 0), amounts.get(ms.ITEM_RETURNED, 0)
     part = Fraction(-sold_back, sold) if sold else Fraction(0)  # of the goods that was refunded
     left = {taken: max(Fraction(0), part * amounts.get(paid, 0) + amounts.get(taken, 0)) for paid, taken in LAZADA_SHARE.items()}
     return SiteGiantOrder(
-        LAZADA, number, row.day(_DAY), status, net, -back, rebate,
+        LAZADA, number, day, status, net, -back, rebate,
         -steps[FEES], -steps[AFFILIATE], -steps[SHIPPING], -steps[OTHER],
         **{name: -total(lambda fee, both=both: fee in both) for name, both in LAZADA_NAMED_FEES.items()},
         return_shipping=-total(lambda fee: ms.LAZADA_FEES[fee] == ms.RETURN_SHIPPING), list_price=sold,
-        items_back=-sold_back, discounts=sold - steps[SALE], share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
-        last_entry=row.newest_day(_ENTRY_DAYS), returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
+        items_back=-sold_back, discounts=sold - steps[SALE], share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **units,
+        last_entry=last_entry, exported=exported, returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
         return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))),
         lines=tuple(amounts.items()))
 
