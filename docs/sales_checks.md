@@ -14,7 +14,7 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 
 ## What it compares
 
-- **Shopify's figure:** the amount less GST of the product lines and the refund adjustments, on the day in Singapore on which each sale, exchange or refund happened. Shipping, gift cards and test orders are left out. A refund adjustment is on no item, so it goes to the order's largest item of that day.
+- **Shopify's figure:** the amount less GST of the product lines and the refund adjustments, on the day in Singapore on which each sale, exchange or refund happened. Shipping, tips, gift cards and test orders are left out. A refund adjustment is on no item, so it goes to the order's largest item of that day.
 - **AutoCount's figure:** the net sale of its Shopify invoices and credit notes.
 - **Days:** from the first day of AutoCount's file to the day before it was made (`checked_to`), so both sides are whole.
 - **Rounding:** an order that is less than 10 cents off on every day is left out. One with money on no item is on the list also when each day adds up; two such documents that cancel out on one day are no difference. A document without an order number that sells nothing is none either. More than S$1.00 of rounding in one month stops the job.
@@ -22,6 +22,19 @@ AutoCount's Shopify sales are not right for every order: a refund can be taken o
 - **Cost:** AutoCount's cost of the item on the same order, else its newest cost on any order that is not from a marketplace, else none (`null`). The list counts the lines without a cost.
 
 **Nothing is corrected twice.** The list is made new every night and remembers no correction: from the last good list it takes only since when an order stands on it. When finance puts an order right in AutoCount, or the order sync is changed, the order leaves the list or its lines change that same night. Each order carries AutoCount's own total, so a reader that still has last night's list can see that AutoCount has changed since, and leave that order alone.
+
+### Line types
+
+Shopify names nine types of line ([its list](https://shopify.dev/docs/api/admin-graphql/2026-10/enums/SaleLineType)):
+
+| Type | In the net sale |
+| --- | --- |
+| `PRODUCT`, `ADJUSTMENT` | Yes |
+| `GIFT_CARD` | No. The job keeps the line only to explain a difference |
+| `SHIPPING`, `TIP` | No. Shopify's report has a figure of its own for each |
+| `DUTY`, `FEE`, `ADDITIONAL_FEE`, `UNKNOWN`, and any new one | Not decided: the job stops with `shopify_unknown_line` |
+
+**An old order does not stop the job.** Somebody can change an order of years ago, and then the job reads it again. A line of an undecided type from before AutoCount's first day (`data_from`) is on no day that is compared, so it is left out. The run says how many and of which type, on the screen and in the list (`counts.left_out_before_first_day`). From `data_from` on, such a line stops the job.
 
 ## Why an order is on the list
 
@@ -86,7 +99,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `shopify_wrong_store` | 1 | The key or `store_gid` is of another store |
 | `shopify_not_reached` | 1 | Nothing on the first night: the next run tries again. Then look at the internet connection and Shopify's status page |
 | `shopify_cut_short` | 1 | Shopify's answer was not whole or not in the known shape. The word after it names the case. When it comes back, tell Claude |
-| `shopify_unknown_line` | 1 | An order has a type of line (named on the screen) that nobody has decided on, for example a tip or a duty. Decide how it counts, then change the program |
+| `shopify_unknown_line` | 1 | An order has a type of line (named on the screen) that nobody has decided on, for example a duty or a fee. Decide how it counts, then change the program. A line from before AutoCount's first day [does not stop the job](#line-types) |
 | `does_not_add_up` | 1 | AutoCount plus the list is not Shopify's figure for the month that is named. Tell Claude |
 | `autocount_missing`, `autocount_failed`, `autocount_old`, `autocount_incomplete` | 1 | See the health check's row of the nightly sales export. The files must be of last night, whole, and not older than those of the last list. In the first days of a month its sales lines may be missing, as long as the order lines of the same night have no sale in it either |
 | `autocount_unreadable` | 1 | The nightly file has a shape this job does not know: the two programs are not of the same version |
@@ -108,7 +121,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
              "autocount": [1, 5000], "autocount_documents": 2, "autocount_lines": [[40, "ZP001", 1, 5000]], "shopify": [1, 10000], "lines": [[40, "ZP001", 0, 5000, 0]]}],
  "months": {"2026-11": {"autocount": 5000, "shopify": 10000, "rounding_left": 0, "reasons": {"refund_twice": 5000}}},
  "counts": {"orders_compared": 1, "to_put_right": 1, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0,
-            "lines_without_cost": 0, "by_reason": {"refund_twice": 1}}}
+            "lines_without_cost": 0, "by_reason": {"refund_twice": 1}, "left_out_before_first_day": {}}}
 ```
 
 | Field | What it is |
@@ -121,6 +134,7 @@ The screen shows codes, days and counts, never an order number or an amount. The
 | `orders[].since` | The night on which the order came on the list, or went wrong on it ([new orders](#why-an-order-is-on-the-list)). On the first list the order's own last day. With `why`, `lines` and `to_put_right` this is what an email to staff about a new exchange without an invoice needs: which order, which item, how many, and since when |
 | `orders[].lines` | What to **add** to AutoCount: `day` counts from `data_from`; units, net sale and cost in cents are signed. `cost` is `null` when AutoCount never sold the item. `item_code` is empty when Shopify has none. It is `null` on a line that takes off money AutoCount has on no item, see below |
 | `months` | Both totals of each month and the way between them. An order's amount stands under its first reason |
+| `counts.left_out_before_first_day` | How many lines of an undecided [type](#line-types) were left out, by type. Empty when there were none |
 | `counts.new_...` | [New orders](#why-an-order-is-on-the-list): `since`, or the last sale, refund or document, is not older than seven days |
 
 **For a reader:** take a list only when its schema is known and it is at most three days old; a file that cannot be read counts as none. With AutoCount files of another night (`autocount_as_of`), use an order only when AutoCount's sale of it on each day and item, and its number of documents, up to `checked_to`, are still the ones in `autocount_lines` and `autocount_documents`, and it has no line on no item: the orders file does not have that money, so a change of it cannot be seen. Never add the lines beside a document of a day after `checked_to`. Add all lines of an order or none.
