@@ -1015,6 +1015,58 @@ class ItemMarginPages(unittest.TestCase):
         self.assertNotIn("SiteGiant", card)
         self.assertIn("With GST, as SiteGiant shows it", other)
 
+    def came_back(self, *orders, payout=0):
+        """August from Lazada's own file, with `orders` that came back whole and that AutoCount never had: (number, units, cents with GST)."""
+        fx = MadeUp()
+        fx.orders.append(("Lazada", "OWN-SOLD", "2026-08-20", [["CAP-ONE", 1, 0, 0, 3270, 0, 0, 150, 50, 45, 0, 0, 0, 1000]]))
+        fx.net = fx.file(fx.orders)
+        next(m for m in fx.net["months"] if (m["month"], m["platform"]) == ("2026-08", "Lazada"))["source"] = "Lazada's income report"
+        month = next(m for m in fx.net["sitegiant"]["months"] if (m["month"], m["platform"]) == ("2026-08", "Lazada"))
+        for i, (number, *_) in enumerate(orders):
+            paid = 0 if i else payout
+            month["orders"].append([number, "2026-08-21", paid, 0, 0, "AutoCount never had this order", "", []])
+            month["totals"]["payout"] += paid
+            month["totals"]["no_goods"] += paid
+        month["without_item"] = [list(o) for o in orders]
+        return fx
+
+    def test_orders_that_came_back_whole_without_an_item_are_told_with_their_amount(self):
+        """#520 row 235: the platform's file has their units and returns, and no row can show them."""
+        fx = self.came_back(("OWN-BACK-1", 3, 10900), ("OWN-BACK-2", 1, 5450), payout=-1635)
+        page, picked, card, plain = fx.run({"fn": "html", "month": "2026-08", "channel": "Lazada", "sel": {"tab": "items"}},
+                                          {"fn": "html", "month": "2026-08", "channel": "Lazada", "sel": {"tab": "items", "query": "cap"}},
+                                          {"fn": "card", "number": "OWN-BACK-1"}, {"fn": "card", "number": "OWN-BACK-2"})
+        said = "2 orders came back whole and AutoCount never had them: 4 units, S$150.00 sold and the same returned. No item has them, so the units and returns in the rows are without them."
+        for h in (page, picked):
+            self.assertEqual(h.count(said), 1)
+            self.assertNotIn("such as a lost parcel", h)
+        self.assertIn("Not in the total: S$15.00 charged for 1 order that came back whole. With that, the total is S$30.00 net sale and S$2.75 profit. "
+                      "What orders that came back whole were charged counts in the profit only.", page)
+        self.assertIn("S$15.00 was charged for 1 order that came back whole. It is not in the total.", picked)
+        self.assertIn("Sold and came back whole: 3 units, S$109.00 with GST, and the same went back. Lazada charged S$16.35 with GST for it.", card)
+        self.assertIn("Sold and came back whole: 1 unit, S$54.50 with GST, and the same went back.", plain)
+        for h in (card, plain):
+            self.assertIn("AutoCount never had this order", h)
+            self.assertNotIn("Cancelled", h)
+            self.assertNotIn("without goods", h)
+
+    def test_units_that_the_platform_does_not_say_are_left_out_and_never_nothing(self):
+        fx = self.came_back(("OWN-BACK-1", None, 10900), ("OWN-BACK-2", 1, 5450))
+        page, card = fx.run({"fn": "html", "month": "2026-08", "channel": "Lazada", "sel": {"tab": "items"}}, {"fn": "card", "number": "OWN-BACK-1"})
+        self.assertIn("2 orders came back whole and AutoCount never had them: S$150.00 sold and the same returned.", page)
+        self.assertIn("Sold and came back whole: S$109.00 with GST", card)
+
+    def test_an_order_that_was_paid_for_did_not_come_back(self):
+        fx = self.came_back(("OWN-BACK-1", 1, 5450), payout=4000)
+        self.assertIn("could not be used, because they do not add up", fx.run({"fn": "html", "month": "2026-10", "channel": "Lazada", "sel": {"tab": "items"}})[0])
+
+    def test_such_an_order_must_be_in_the_month_and_have_no_items(self):
+        for wrong in (["NOT-THERE", 1, 100], ["OWN-SOLD", 1, 100], ["OWN-BACK-1", 0, 100], ["OWN-BACK-1", 1, 0], ["OWN-BACK-1", 1, 100.5]):
+            with self.subTest(wrong):
+                fx = self.came_back(("OWN-BACK-1", 1, 5450))
+                next(m for m in fx.net["sitegiant"]["months"] if m.get("without_item"))["without_item"] = [wrong]
+                self.assertIn("SiteGiant's figures per item could not be used, because they do not add up.", fx.run({"fn": "html", "month": "2026-10", "channel": "Lazada", "sel": {"tab": "items"}})[0].replace("&#39;", "'"))
+
     def test_the_order_card_adds_up_and_says_how(self):
         orders = self.fx.run({"fn": "orders"})[0]
         pick = next(o for o in orders if o["source"] == "SiteGiant" and len(o["lines"]) == 3 and o["figures"]["total"]["affiliate"])

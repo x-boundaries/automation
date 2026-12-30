@@ -51,6 +51,7 @@ SAID_OTHER_SALE = "The net sale is not the one in SiteGiant's payout"
 SAID_NOT_LOADED = "SiteGiant never got the amounts of this order: AutoCount's sale and fees are used"
 SAID_UNKNOWN = "The returned item is not known: the refund is shared by price and the cost stays"
 SAID_NO_GOODS = "There is no item for this: it is what the platform paid or charged for a parcel that was not sold"
+SAID_CAME_BACK = "AutoCount never had this order, so what was sold and came back is on no item"
 SAID_NO_INVOICE = "AutoCount has no invoice yet, so the items and their cost are not known"
 SAID_OTHER_PRICE = "The price on AutoCount's invoice is not the one in SiteGiant"
 
@@ -111,6 +112,7 @@ class OrderMoney:
     still_sold: tuple  # the same for what came back while SiteGiant still has its sale; not in `returned`
     back_on: str  # the day of a return that is not on the list
     why: str  # where a refund was found that the payout does not show
+    said = ""  # not kept, and SiteGiant's months have none: what else a person must know of the refund (marketplace_own_files.py)
 
     @property
     def sale(self):
@@ -285,6 +287,15 @@ class SplitOrder:
     not_in_payout: int = 0  # what the items add up to beyond SiteGiant's payout
     notes: list = field(default_factory=list)
 
+    @property
+    def came_back_unbooked(self):
+        """A sale that came back whole and that AutoCount never had. No line has it, so the Hub is told beside them. Money paid for it is a claim: that parcel was lost."""
+        return not self.lines and self.money.refund > 0 >= self.money.payout
+
+    def without_item(self):
+        """(number, units or None when the platform does not say them, cents that were sold and came back)"""
+        return [self.money.number, sum(units for _, units, _ in self.money.returned) or None, self.money.refund]
+
     def row(self):
         money = self.money
         return [money.number, money.day, money.payout, money.net, self.not_in_payout, "; ".join(self.notes), self.how, [line.row() for line in self.lines]]
@@ -303,7 +314,7 @@ class ItemRule:
             return order
         if not goods.sold:
             if not money.net:
-                order.notes.append(SAID_NO_GOODS)
+                order.notes.append(SAID_CAME_BACK if order.came_back_unbooked else SAID_NO_GOODS)
                 return order
             goods = Goods()
             goods.sell(NOT_INVOICED, 1, 0, None)
@@ -342,7 +353,7 @@ class ItemRule:
         elif later > NOTHING and not money.refund_in_other:
             order.notes.append(f"{SAID_NOT_SHOWN}: {money.why}" if money.why else SAID_NOT_SHOWN)
         elif later > NOTHING:
-            order.notes += [SAID_OTHER_AMOUNT] if order.not_in_payout else []
+            order.notes += [money.said] if money.said else [SAID_OTHER_AMOUNT] if order.not_in_payout else []
         elif later:
             order.notes.append(SAID_OTHER_SALE)
 
@@ -523,6 +534,8 @@ def block(split, net_sales, gst_percent, reports_read_on, cost_read_on, received
         if abs(off) > MONTH_CENTS:
             raise ItemsError(f"the items of {month} {platform} are {float(off) / 100:.2f} away from the month's net sales")
         months.append({"month": str(month), "platform": platform, "totals": totals, "orders": [order.row() for order in orders]})
+        if unbooked := [order.without_item() for order in orders if order.came_back_unbooked]:
+            months[-1]["without_item"] = unbooked
     return {
         "version": 1, "reports_read_on": str(reports_read_on), "cost_read_on": str(cost_read_on),
         "stock_receives_read_on": received and str(received.read_on),

@@ -185,6 +185,12 @@
         o.net = net;
         return o;
       });
+      // Orders that came back whole and that AutoCount never had: [number, units or null when the platform does not say them, cents with GST of the sale and of the return].
+      list(m.without_item || [], what + " without an item").forEach(function (r) {
+        var o = mine.filter(function (x) { return x.number === r[0] && !x.lines.length && x.payout <= 0 && !x.cameBack; })[0];
+        if (!o || whole(r[2], what + " came back") <= 0 || r[1] !== null && whole(r[1], what + " units back") <= 0) throw bad(what + " came back without an order");
+        o.cameBack = { units: r[1], cents: r[2] };
+      });
       var t = m.totals || {}, lost = mine.filter(function (o) { return !o.lines.length; });
       [["payout", mine, "payout"], ["net_sale", mine, "net"], ["not_in_payout", mine, "notInPayout"], ["no_goods", lost, "payout"]].forEach(function (x) {
         if (sum(x[1], function (o) { return o[x[2]]; }) !== whole(t[x[0]], what + " " + x[0])) throw bad(what + " orders do not add up to " + x[0]);

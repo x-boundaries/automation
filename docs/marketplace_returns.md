@@ -112,7 +112,10 @@ SiteGiant's figures start in September 2026. August 2026 can come from Shopee's 
 ```
 
 - **Which month an order is in:** the month it was placed, also when it was paid out later. An order that SiteGiant's months have stays there, so each order counts once and no other month moves.
-- **A refund after the payout** comes off the month of the order, by the same rule as in SiteGiant's months.
+- **A refund after the payout** comes off the month of the order, by the same rule as in SiteGiant's months. The order says so, and says when its amount is an estimate.
+- **The day of a return** is the day of the refund, or of the payout that holds it. A fee that Shopee books weeks later, such as the return handling fee, never moves it.
+- **Which item came back:** Lazada's report has the item on every line. Shopee's file has a row for each product with its price and its refund, but not our item code. The price tells the item: it is the invoice's price less 0, 5, 10 or 15 percent. For a refund after the payout, it is the only goods whose sale, less the fees, fits what Shopee took back. **When more than one item fits, or none, the order says that the item is not known**, and all of its cost stays.
+- **An order that came back whole and that AutoCount never had** is on no item. The month lists it under `without_item` with its units and amount, and the Hub says below the total how much was sold and returned that way.
 - **Which source a reader sees:** the month in `marketplace_net_sales.json` has a `source` with the name of its file. The Hub and the sales emails take the figures and that name from there. Nothing else decides it.
 - **An order that only AutoCount has** counts from AutoCount, is named as not in the file, and keeps the month Provisional.
 - **An item or a cost that is not known** is named as not known, never 0.
@@ -194,6 +197,7 @@ Every part is a whole cent, and the parts always add up to the order in SiteGian
 | SiteGiant never got the amounts | AutoCount's sale and fees are used. The payout is 0, and `not_in_payout` has all of it |
 | An item was cancelled before delivery | It is left out, also its cost |
 | Money without goods, such as a claim for a lost parcel | Listed without an item, under `no_goods` |
+| It came back whole, and AutoCount never had it | Listed without an item, and in the month's `without_item`: the order, its units (nothing when the platform does not say them), and what was sold and went back |
 | A sale without an invoice in AutoCount yet | One line with the item `NOT IN AUTOCOUNT YET` and no cost |
 
 An order that still waits for its amounts, or that only AutoCount has, is not in the key. The Hub takes it from AutoCount until it is. A cancelled order is listed without items. **An item without a cost in AutoCount** has no cost here either, never 0.

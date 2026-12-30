@@ -164,6 +164,7 @@ class Compared:
     where: str = ""  # where a return was found that the report does not show
     still_sold: Counter = field(default_factory=Counter)  # units that came back while the report still has their sale
     from_own_files: Fraction = Fraction(0)  # what the return they show took off, in cents without GST
+    estimated: bool = False  # what they show fits no goods, so that part of the sale is an estimate
     confirmed: int = None  # cents this order was Confirmed at, in this run or an earlier one; None while it is Provisional
     still_open: str = ""  # what can still change it, also after it was Confirmed; never empty while it is Provisional
 
@@ -197,6 +198,7 @@ class Returns:
     own_files: str = ""  # see Compared
     closed_settled: bool = False  # Shopee took money back for the closed ones too
     where: str = ON_LIST  # where `later` was found
+    estimated: bool = False  # see Compared
     not_refunded: tuple = None  # (given back, not decided): the units that the refund in the report is not for. None: all on the list
 
 
@@ -275,6 +277,7 @@ class Comparer:
         result.refund_not_listed, result.own_files = returns.refund_not_listed, returns.own_files
         result.where = HALF_SHOWN if LEFT_OUT in result.not_final else returns.where
         result.still_sold = self._still_sold(order, booked, returns, result.not_final)
+        result.estimated = returns.estimated
         if returns.own_files:
             result.from_own_files = self.ex_gst(returns.later)
         result.note = _join(result.note, fitted, "this refund has no return on the return list" if result.refund_not_listed else "")
@@ -435,7 +438,7 @@ class Comparer:
         Units that the invoice does not have count as the dearest ones left on it.
         """
         price, missing, left = Fraction(0), 0, []
-        goods = _goods(c.booked.of("IV"))
+        goods = goods_of(c.booked.of("IV"))
         for item in {**goods, **c.order.returned}:
             units, value = goods.get(item, (0, 0))
             back = min(units, c.order.returned[item])
@@ -519,7 +522,7 @@ class Comparer:
         """Whether the refund is the price of as many units as the list has, with every listed item the invoice knows."""
         back = self.ex_gst(order.items_back)
         for lines in choices:
-            goods = _goods(lines)
+            goods = goods_of(lines)
             fits = {(0, Fraction(0))}  # units and price
             for item, (units, value) in goods.items():
                 least = min(listed[item], units)
@@ -538,7 +541,7 @@ class Comparer:
         back, best = self.ex_gst(order.items_back), None
         for lines in choices:
             sums = {Fraction(0): ((0, 0), Counter())}  # price -> the best units with that price, and how they rank
-            for item, (units, value) in _goods(lines).items():
+            for item, (units, value) in goods_of(lines).items():
                 grown = {}
                 for price, (rank, chosen) in sums.items():
                     for n in range(units + 1):
@@ -585,7 +588,7 @@ class Comparer:
     def _covered(self, order, choices):
         """The units given back that Shopee's refund pays for in full: the ones that use up the most of it."""
         lines = max((lines for lines in choices if _share(lines, order.returned) is not None), key=lambda lines: _share(lines, order.returned))
-        goods, total, sums = _goods(lines), _total(lines), {Fraction(0): Counter()}  # price -> units with that price
+        goods, total, sums = goods_of(lines), _total(lines), {Fraction(0): Counter()}  # price -> units with that price
         for item, back in order.returned.items():
             units, value = goods[item]
             sums = {more: chosen + Counter({item: n}) for price, chosen in sums.items() for n in range(back + 1)
@@ -627,6 +630,7 @@ class Comparer:
             return
         if known and more > 0 and not returns.lacks and (found := self._share_taken(order, booked, lines, taken, released)):
             share, certain = found
+            returns.estimated = not certain
             returns.later, returns.problem = max(returns.later, share * order.net_sale), ""
             returns.own_files, returns.where = ONLY_SHOPEE, IN_SHOPEES_FILES
             if not certain and settled:  # no later file says more, so the amount itself is the answer (INT-AUT520-024)
@@ -868,7 +872,7 @@ def _shares(choices, returned):
     return [share for lines in choices if (share := _share(lines, returned)) is not None]
 
 
-def _goods(lines):
+def goods_of(lines):
     """{item: (units, price of all of them)}, less what credit notes in the lines took off."""
     units, value = Counter(), Counter()
     for line in lines:
@@ -881,7 +885,7 @@ def _goods(lines):
 def _unit_shares(lines):
     """Every part of the product value that some of the units, but not all, can make."""
     total, sums = _total(lines), {Fraction(0)}
-    for units, value in _goods(lines).values():
+    for units, value in goods_of(lines).values():
         sums = {price + Fraction(value * n, units) for price in sums for n in range(units + 1)}
     return sorted(price / total for price in sums if 0 < price < total) if total > 0 else []
 
@@ -892,7 +896,7 @@ def _total(lines):
 
 def _price(lines, returned):
     """The price of the returned items before the order's discounts, or None when they are not on the lines in that number."""
-    goods = _goods(lines)
+    goods = goods_of(lines)
     if any(n > goods.get(item, (0, 0))[0] for item, n in returned.items()):
         return None
     return sum((Fraction(goods[item][1] * n, goods[item][0]) for item, n in returned.items() if n), Fraction(0))
