@@ -59,6 +59,8 @@ FEES = {"commission": "commission", "payment": "payment fee", "programme": "prog
 SHOPEE_BASE = (ms.SHOPEE_PRICE, "Rebate Provided by Shopee", "Voucher Sponsored by Seller", "Cofund Voucher Sponsored by Seller")
 SHOPEE_FEES = {"commission": "Commission fee (Incl. GST)", "payment": "Transaction Fee (Incl. Gst)", "programme": "Service Fee (incl. GST)"}
 LAZADA_BASE = tuple(column for column in sg.LAZADA_SALE if column not in sg.LAZADA_CO_FUND)
+# What a platform books when it pays an order: any column of Shopee's Income sheet, and the price or one of the FEES of Lazada.
+SETTLES = {SHOPEE: tuple(ms.SHOPEE_COLUMNS), LAZADA: (ms.ITEM_SOLD, *(charged for charged, _ in sg.LAZADA_NAMED_FEES.values()))}
 _DAY = timedelta(days=1)
 
 
@@ -184,12 +186,31 @@ class PlatformFiles:
         return data.shopee_income if platform == SHOPEE else data.lazada_income
 
     def gaps(self, platform, month):
-        """Why the income of this month is not here in full, in words."""
+        """Why the income of this month and of its orders is not here in full or not known, in words."""
         income = self.income_of(platform, month)
         if isinstance(income, ms.StatementError):
             return [str(income)]
-        days = income.missing_days(month.first, month.last)
-        return [f"the income {'file' if platform == SHOPEE else 'report'} does not cover {_stretches(days)}"] if days else []
+        days, gaps = income.missing_days(month.first, month.last), self.unknown(platform, month, of_orders=True)
+        return [f"the income {'file' if platform == SHOPEE else 'report'} does not cover {_stretches(days)}", *gaps] if days else gaps
+
+    def unknown(self, platform, month, of_orders=False):
+        """What nobody knows on the sheet Adjustment, in words: the lines of this month and, with `of_orders`, those of its orders.
+
+        Lazada's are not here: each is a fee name, so the check of new fees finds it.
+        """
+        if platform != SHOPEE or not self.shopee:
+            return []
+        ours = lambda line: of_orders and line.number and self.month_of(SHOPEE, self.shopee.orders[line.number]) == month  # noqa: E731
+        lines = [line for line in self.shopee.unknown if Month.of(line.day) == month or ours(line)]
+        names = sorted({_words(line.name) or "without a name" for line in lines})
+        return [f"the sheet Adjustment has {len(lines)} line{'' if len(lines) == 1 else 's'} that nobody knows: {', '.join(month_files._first(names))}"] if lines else []
+
+    def month_of(self, platform, order):
+        """The month in which an order counts: the one it was made in. For an order from before the run that is the last month of the run
+        in which the platform paid it, else no run sees an order that is paid late. None when that was before the run too."""
+        if order.created >= self.months[0].first:
+            return Month.of(order.created)
+        return max((month for line in order.lines if line.name in SETTLES[platform] and (month := Month.of(line.day)) in self.months), key=lambda month: month.first, default=None)
 
     def balances(self, platform, month):
         """The balance lists that have a day of this month, or the StatementError that says why there is none."""
@@ -244,8 +265,9 @@ class SiteGiant:
 
     @staticmethod
     def waits(order):
-        """Whether its amounts are still to come. A cancelled or lost order never gets any."""
-        return not any(cents for _, cents in order.lines) and order.status.casefold() not in ENDED
+        """Whether its payout and fees are still to come. The report has the order's total from the first day, so that says nothing.
+        A cancelled or lost order never gets any."""
+        return not (order.payout or order.fees or order.refund) and order.status.casefold() not in ENDED
 
 
 @dataclass(frozen=True)
@@ -288,30 +310,33 @@ class NewFee(Check):
         places = ((KnownFees.BALANCE, self._balance), (KnownFees.COLUMNS, self._columns), (KnownFees.PROGRAMMES, self._programmes)) if platform == SHOPEE else ((KnownFees.LAZADA_NAMES, self._lazada),)
         for where, read in places:
             try:
-                lines, problems = read(month)
+                lines, here, problems = read(month)
             except ms.StatementError as error:
                 gaps.append(str(error))
                 continue
             gaps += problems
             by_name = {}
-            for line in lines:
+            for line in here:
                 if line.cents:
                     by_name.setdefault(_name(line.name), []).append(line)
-            here = {name: charged for name, charged in sorted(by_name.items()) if any(Month.of(line.day) == month for line in charged)}
-            seen += len(here)
-            findings += [self._new(platform, month, where, name, charged, lines) for name, charged in here.items() if not self._known.has(where, name)]
+            seen += len(by_name)
+            findings += [self._new(platform, month, where, name, charged, lines) for name, charged in sorted(by_name.items()) if not self._known.has(where, name)]
         if not seen and not gaps:
             gaps.append("the files have no charge in this month")
         count = f"{seen} name{'' if seen == 1 else 's'} with money"
         return Look(f"{count}, {len(findings)} of them not on the list" if findings else f"{count}, all known", findings, list(dict.fromkeys(gaps)))
 
+    @staticmethod
+    def _booked(lines, month):
+        return [line for line in lines if Month.of(line.day) == month]
+
     def _balance(self, month):
-        """(lines, what could not be read) of the money beside the order income."""
+        """(lines of the run, those of this month, what could not be read) of the money beside the order income."""
         ledger = self._files.ledger(SHOPEE, month)
         month_files.MonthCheck.need(ledger)
         lines = [ms.FeeLine(line.day, self._without_reason(line.text), line.cents, line.number) for line in self._files.shopee_lines if line.what != ms.INCOME]
         days = ms.missing_days(ledger.periods, month.first, month.last)
-        return lines, [*([f"the balance list does not cover {_stretches(days)}"] if days else []), *([str(ledger.problem)] if ledger.problem else [])]
+        return lines, self._booked(lines, month), [*([f"the balance list does not cover {_stretches(days)}"] if days else []), *([str(ledger.problem)] if ledger.problem else [])]
 
     @staticmethod
     def _without_reason(text):
@@ -323,28 +348,30 @@ class NewFee(Check):
         """The same for the columns of the income file."""
         gaps = self._files.gaps(SHOPEE, month)
         month_files.MonthCheck.need(self._files.income_of(SHOPEE, month))
-        return [ms.FeeLine(line.day, line.name, line.cents, order.number) for order in self._files.shopee.orders.values() for line in order.lines if line.name in ms.SHOPEE_COLUMNS], gaps
+        lines = [ms.FeeLine(line.day, line.name, line.cents, order.number) for order in self._files.shopee.orders.values() for line in order.lines if line.name in ms.SHOPEE_COLUMNS]
+        return lines, self._booked(lines, month), gaps
 
     def _programmes(self, month):
-        """The same for the parts of the service fee."""
+        """The same for the parts of the service fee. They have the day of their order."""
         gaps = self._files.gaps(SHOPEE, month)
         month_files.MonthCheck.need(self._files.income_of(SHOPEE, month))
-        lines, parts = self._files.shopee.programmes, Counter()
+        lines, orders, parts = self._files.shopee.programmes, self._files.shopee.orders, Counter()
         for line in lines:
             parts[line.number] += line.cents
-        unnamed = [order for order in self._files.shopee.orders.values() if any(Month.of(line.day) == month for line in order.lines) and sum(line.cents for line in order.named(SHOPEE_FEES["programme"])) != parts[order.number]]
+        unnamed = [order for order in orders.values() if any(Month.of(line.day) == month for line in order.lines) and sum(line.cents for line in order.named(SHOPEE_FEES["programme"])) != parts[order.number]]
         if unnamed:
             gaps.append(f"the sheet {ms.SHOPEE_PROGRAMMES} does not name the whole programme fee of {_orders(len(unnamed))}")
-        return lines, gaps
+        return lines, [line for line in lines if self._files.month_of(SHOPEE, orders[line.number]) == month], gaps
 
     def _lazada(self, month):
         gaps = self._files.gaps(LAZADA, month)
         month_files.MonthCheck.need(self._files.income_of(LAZADA, month))
         report = self._files.lazada
-        return [*report.shop_lines, *(ms.FeeLine(line.day, line.name, line.cents, order.number) for order in report.orders.values() for line in order.lines)], gaps
+        lines = [*report.shop_lines, *(ms.FeeLine(line.day, line.name, line.cents, order.number) for order in report.orders.values() for line in order.lines)]
+        return lines, self._booked(lines, month), gaps
 
-    def _new(self, platform, month, where, name, charged, lines):
-        here = [line for line in charged if Month.of(line.day) == month]
+    def _new(self, platform, month, where, name, here, lines):
+        charged = [line for line in lines if line.cents and _name(line.name) == name]
         first, cents, orders = min(line.day for line in charged), sum(line.cents for line in here), {line.number for line in here if line.number}
         shown = _words(charged[0].name)
         on = f" on {_orders(len(orders))}" if orders else ""
@@ -416,7 +443,7 @@ class Rates(Check):
     name = RATE
 
     def look(self, platform, month):
-        orders = [one for one in self._every_order(platform) if Month.of(one.day) == month]
+        orders = [one for one in self._every_order(platform) if self._month(platform, one) == month]
         compared, why = [one for one in orders if one.parts], Counter(one.why for one in orders)
         parts = [f"{count} from {says}" for source, says in ((platform, f"{platform}'s file"), (SITEGIANT, SITEGIANT)) if (count := sum(one.source == source for one in compared))]
         text = f"{_orders(len(compared))} compared{': ' if parts else ''}{', '.join(parts)}"
@@ -433,9 +460,9 @@ class Rates(Check):
             gaps.append("no order of this month can be compared")
         for fee, says in FEES.items():
             missed, unknown = self._missed(platform, fee)
-            if none := {one.number for one in unknown if Month.of(one.day) == month}:
+            if none := {one.number for one in unknown if self._month(platform, one) == month}:
                 gaps.append(f"no rate is known for the {says} of {_orders(len(none))}")
-            here = [miss for miss in missed if Month.of(miss.day) == month]
+            here = [miss for miss in missed if self._month(platform, miss) == month]
             if not here:
                 continue
             if len({miss.number for miss in missed}) < RATE_ORDERS:
@@ -452,6 +479,12 @@ class Rates(Check):
         saw = [f"{_orders(len(orders))} from {_text(min(days))} to {_text(max(days))} were charged {seen}. The nearest rate we know is {nearest}",
                f"That is {_money(abs(cents))} too much, or a new rate" if more else f"That is {_money(abs(cents))} less than expected: a new rate, or the most that one item can be charged"]
         return self._finding(platform, month, f"{fee}|{'more' if more else 'less'}|{seen}", f"{platform} charges a {FEES[fee]} we do not know: {seen}", saw, abs(cents), days, orders)
+
+    def _month(self, platform, one):
+        """The month in which a Seen, a Charged or a Miss counts. An order from before the run is only of interest when the platform's own files have it."""
+        statement = self._files.income(platform)
+        own = statement.orders.get(one.number) if statement and one.day < self._files.months[0].first else None
+        return self._files.month_of(platform, own) if own else Month.of(one.day)
 
     @functools.cache
     def _missed(self, platform, fee):
@@ -618,6 +651,7 @@ class AddsUp(Check):
         checks = [check for check in month_files.MonthCheck(month, self._files.data(month)).checks if check.platform == platform]
         wrong = [check for check in checks if check.status == month_files.DIFFERENT]
         gaps = [f"{check.name}: {check.text}" for check in checks if check.status == NOT_CHECKED]
+        gaps += self._files.unknown(platform, month)
         text = f"{sum(check.status == OK for check in checks)} of {len(checks)} checks of the month are OK"
         if not wrong:
             return Look(text, gaps=gaps)
@@ -690,7 +724,7 @@ class TwoSources(Check):
             else:
                 same += 1
         if why["waits"]:
-            gaps.append(f"{_orders(why['waits'])} {'has' if why['waits'] == 1 else 'have'} no amounts yet")
+            gaps.append(f"{_orders(why['waits'])} {'has' if why['waits'] == 1 else 'have'} no payout yet")
         if why["young"]:
             gaps.append(f"{_orders(why['young'])} {'was' if why['young'] == 1 else 'were'} less than {SETTLED.days} days old in SiteGiant's report")
         if why["open"]:
@@ -763,7 +797,7 @@ class Share(Check):
         gaps = [f"{_weeks(count[why])} {says}" for why, says in (("early", f"without {WEEKS_BEFORE} weeks before"), ("cut", "that SiteGiant's reports do not have in full")) if count[why]]
         gaps += self._sitegiant.gaps(platform, month)
         if waiting:
-            gaps.append(f"{_orders(waiting)} of these weeks {'has' if waiting == 1 else 'have'} no amounts yet")
+            gaps.append(f"{_orders(waiting)} of these weeks {'has' if waiting == 1 else 'have'} no payout yet")
         if not count["judged"] and not gaps:
             gaps.append(f"no whole week with {WEEK_ORDERS} orders")
         text = f"{count['judged']} whole week{'' if count['judged'] == 1 else 's'} compared"
