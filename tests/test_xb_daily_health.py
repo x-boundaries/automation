@@ -1495,7 +1495,7 @@ class MonthlyFilesTests(unittest.TestCase):
 
     def test_a_file_that_is_not_the_contract_is_no_status(self):
         for bad in (None, [], {}, {**monthly_files_status(), "file": "x"}, *(monthly_files_status(**change) for change in (
-                {"schema": "x"}, {"finished_at": "2026-11-19T07:25:12"}, {"code": "other"}, {"code": None}, {"exit": 3}, {"exit": 2}, {"code": "stopped"}, {"exit": True},
+                {"schema": "x"}, {"finished_at": "2026-11-19T07:25:12"}, {"code": "other"}, {"code": "other", "exit": 2}, {"code": None}, {"exit": 3}, {"exit": 2}, {"code": "stopped"}, {"exit": True},
                 {"files_to_do": -1}, {"files_to_do": "2"}, {"reminder": "x"}, {"unsent_of": "2026-02-30"}, {"unsent_of": 1}))):
             self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
 

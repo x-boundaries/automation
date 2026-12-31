@@ -1177,10 +1177,12 @@ class ListTest(DeskCase):
         """One that starts before the 25th is for November too."""
         both = "Income.released.sg.20261115_20261231.xlsx"
         self.filed(both, self.make(lambda: self.save_shopee(days="20261115_20261231", period=("2026-11-15", "2026-12-31")))[both])
-        self.filed("Income.released.sg.20261101_20261114.xlsx", b"PK damaged", SAVED - timedelta(days=30))
         self.put("again.xlsx", self.there()[f"Shopee/{both}"])
-        self.desk(expect=1)
-        self.assertEqual(self.loose(), {"again.xlsx": "hidden"})
+        for days in ("20261101_20261114", "20261216_20261231"):
+            damaged = self.filed(f"Income.released.sg.{days}.xlsx", b"PK damaged", SAVED - timedelta(days=30))
+            self.desk(expect=1)
+            self.assertEqual(self.loose(), {"again.xlsx": "hidden"}, days)
+            damaged.unlink()
 
     def test_a_file_that_is_in_stands_on_the_row_of_its_own_month_only(self):
         """Else the page tells the wrong month of a file that somebody imports again."""
