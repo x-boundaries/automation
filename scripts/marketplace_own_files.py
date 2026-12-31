@@ -367,50 +367,59 @@ class OwnMonth:
                 yield f"  {orders:5d}  {reason}{f' (still open: {why})' if why else ''}"
 
 
+# Every income file by its name as downloaded, and Lazada's also with something before it, as finance names the ones it joins.
+INCOME_NAMES = {SHOPEE: ("Income.released*.xlsx",), LAZADA: ("*Income*.csv", "*Income*.xlsx")}
+
+
+def read_income_files(folder, platform):
+    """(the platform's files as one _File or None, [(name, error)] of what could not be used).
+
+    One that cannot be read is left out. The name is "" when it is about all of them, and the error None when there is no file.
+    """
+    def read(paths):
+        return _ShopeeFile(ms.read_shopee(paths, [])) if platform == SHOPEE else _LazadaFile(ms.read_lazada(paths, []))
+    try:
+        paths = sorted({path for name in INCOME_NAMES[platform] for path in (Path(folder) / platform).glob(name) if not path.name.startswith("~$")})
+    except Exception as error:  # the shared drive went away
+        return None, [("", error)]
+    if not paths:
+        return None, [("", None)]
+    try:
+        return read(paths), []
+    except Exception:  # which one is it?
+        good, problems = [], []
+    for path in paths:
+        try:
+            read([path])
+            good.append(path)
+        except Exception as error:
+            problems.append((path.name, error))
+    try:
+        return read(good) if good else None, problems
+    except Exception as error:  # each can be read, but they contradict each other
+        return None, [*problems, ("", error)]
+
+
 class ReturnedItems:
     """The items that came back in the orders of SiteGiant's months, as the platforms' own files name them.
 
     Only for an order of more than one item of which a part came back. Else there is nothing to tell.
     """
 
-    # Every income file by its name as downloaded, and Lazada's also with something before it, as finance names the ones it joins.
-    NAMES = {SHOPEE: ("Income.released*.xlsx",), LAZADA: ("*Income*.csv", "*Income*.xlsx")}
-
     def __init__(self, folder, comparer, booked, nothing_booked, rule, months):
         """`months`: {(month, platform): [OrderMoney]} of SiteGiant. It is left as it is; the attribute `months` has the same with the items."""
         self._comparer, self._rule, self._booked, self._nothing_booked = comparer, rule, booked, nothing_booked
         self.not_read = []  # (name, why) of each file or folder that could not be used
-        self._files = {platform: self._read(Path(folder) / platform, platform) for platform in SOURCES}
+        self._files = {platform: self._read(folder, platform) for platform in SOURCES}
         self._counts = {}  # (month, platform) -> Counter of "part", "named" and "other"
         self.months = {key: self._of_month(key, orders) for key, orders in months.items()}
 
     def _read(self, folder, platform):
         """The platform's files, or None when there is none. One that cannot be read is left out."""
-        def read(paths):
-            return _ShopeeFile(ms.read_shopee(paths, [])) if platform == SHOPEE else _LazadaFile(ms.read_lazada(paths, []))
-        all_files = f"the income files of {platform}"
-        try:
-            paths = sorted({path for name in self.NAMES[platform] for path in folder.glob(name) if not path.name.startswith("~$")})
-        except Exception as error:  # the shared drive went away
-            return self._not_used(all_files, error)
-        if not paths:
-            return self._not_used(all_files, "there is none, or the folder cannot be opened")
-        try:
-            return read(paths)
-        except Exception:  # which one is it?
-            good = [path for path in paths if self._is_good(read, path)]
-        try:
-            return read(good) if good else None
-        except Exception as error:  # each can be read, but they contradict each other
-            return self._not_used(all_files, error)
-
-    def _is_good(self, read, path):
-        try:
-            read([path])
-        except Exception as error:
-            self._not_used(path.name, error)
-            return False
-        return True
+        file, problems = read_income_files(folder, platform)
+        for name, error in problems:
+            self._not_used(name or f"the income files of {platform}", "there is none, or the folder cannot be opened" if error is None else error)
+        return file
 
     def _not_used(self, name, why):
         """Keep it for the CHECK line. Whatever is wrong, a damaged file and a fault in this tool alike, no run waits for these files."""
