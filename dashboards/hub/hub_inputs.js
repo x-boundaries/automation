@@ -20,7 +20,8 @@
  *     takes: { endings: ["csv", ...], most_bytes },                 what the server PC takes: how a file can end, and how large it can be
  *     months: [{ month: "2027-01", files: [{ kind, name, platform ("Shopee" or "Lazada"), status (a key of STATUS), words (the status
  *       in words), why, choose (the days), address, path (the menu path), waits (what waits for this file), file,
- *       sha256: [...] }] }],                                          of every file of the row of which all counts; of a held or damaged one it is not here
+ *       sha256: [...],                                                of every file of the row of which all counts; of a held or damaged one it is not here
+ *       parts }] }],                                                  as in loose, and only for a "wrong_file" that came in parts. Then id is "", and each part has its own line in loose
  *     loose: [{ name, code (a key of LOOSE), reason, words, id, changed, parts }],   files in the upload folder that are on no row. reason says the code
  *       exactly (REASON has those that need a line of their own); parts, of a part only: { have, of, sha256 }, how many are here and of which file
  *     not_readable: [{ platform, name, code, reason, words }] }      files that are in and that a check cannot read. name "": the income files of the
@@ -46,6 +47,7 @@
  *   - the file is not found, and the folder has more files than the page can see: "Cannot be told";
  *   - two files have one name and one time and not the same reason, so a person cannot tell them apart: "Cannot be told";
  *   - the folder was not read: "Cannot be told".
+ *   A row whose file came in parts says what the line of these parts says, and names its file: they are told apart by the sha256 in their names.
  *   Every file in the folder is shown, and every entry too, but for one that a file with "Cannot be told" stands for.
  *
  * The parts of one file (partOf in hub_import.js) are one line, with the name that the person gave it. mine: those with a line of their own beside the
@@ -171,7 +173,7 @@
           var none = code === "?", words = text(x, "words", what, none), file = text(x, "file", what, none || !STATUS[code].isIn && code !== "wrong_file");
           if (!none && ((code === "checked") !== (words === IN_CHECKED) || /^in,/i.test(words) && !STATUS[code].isIn || file && !STATUS[code].isIn && code !== "wrong_file")) throw bad(what + " contradicts itself");
           return { kind: kind, name: text(x, "name", what), platform: x.platform, status: code, words: none ? NOT_KNOWN : words, why: text(x, "why", what, code !== "wrong_file"),
-            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file, shas: shas(x, what), seen: fileOf(x, what, code !== "wrong_file") };
+            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file, shas: shas(x, what), parts: code === "wrong_file" ? partsOf(x, what) : null, seen: fileOf(x, what, code !== "wrong_file") };
         }) };
       }),
       loose: list(raw, "loose", "list", true).map(function (x, i) {
@@ -253,7 +255,7 @@
   // ---- The files in the upload folder now, against what the list says of them. The rule is at the top (which file is which).
   // -> { files: what stands in the folder part, rows: [{ file, words }], what a row says of its file in the upload folder }
   function folderView(list, here, now, more, mine) {
-    var at = Date.parse(list.lookedAt), arrived = isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, shown = [], rest = [], rows = [];
+    var at = Date.parse(list.lookedAt), arrived = isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, shown = [], rest = [], rows = [], inParts = [], lines;
     var files = (here || []).map(function (r) {
       var part = IM.partOf(r.title), f = { id: r.id, group: part && part.sha, name: String(part ? part.name : r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), isFolder: r.mimeType === FOLDER, state: "", why: "" };
       f.time = isNaN(f.changed) ? "" : when(new Date(f.changed).toISOString(), now);
@@ -261,7 +263,7 @@
     });
     function line(pill, name, words, group) { return { tone: pill[0], pill: pill[1], name: name, words: words, group: group || "" }; }
     var entries = list.loose.map(function (x) { return { seen: x.seen, name: x.name, why: x.words, pill: pillOf(x), group: x.parts && x.parts.sha }; });
-    list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.file && !STATUS[f.status].isIn) entries.push({ seen: f.seen, name: f.file, why: f.why, row: f }); }); });
+    list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.parts) inParts.push(f); else if (f.file && !STATUS[f.status].isIn) entries.push({ seen: f.seen, name: f.file, why: f.why, row: f }); }); });
     entries.forEach(function (e) {
       var f = e.file = files.filter(function (x) { return e.seen.id && x.id === e.seen.id; })[0];
       e.state = !here ? "unread" : f ? (f.isFolder || Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : !more ? "gone" : "unseen";
@@ -291,7 +293,14 @@
       else if (sure) shown.push(line(e.pill, e.file.name, [e.why, e.file.which].filter(Boolean).join(" "), e.group));
       else if (!e.file && !(e.state === "unsure" && can.length >= open.length)) shown.push(line(["idle", e.state === "gone" ? "Not found in the folder" : UNTOLD], e.name, SAY[e.state], e.group));
     });
-    return { files: oneLineEach(shown.concat(rest), arrived).filter(function (l) { return !l.group || mine.indexOf(l.group) < 0; }), rows: rows };
+    lines = oneLineEach(shown.concat(rest), arrived);
+    // A wrong file in parts: when its line is the one of the list, it stands on the row, and only there.
+    inParts.forEach(function (f) {
+      var l = lines.filter(function (x) { return x.group === f.parts.sha; })[0], sure = l && f.why === f.file + ": " + l.words;
+      rows.push({ file: f, words: sure ? f.why : !here ? SAY.unread : l ? l.words || SAY.changed : SAY.unsure });
+      if (sure) lines.splice(lines.indexOf(l), 1);
+    });
+    return { files: lines.filter(function (l) { return !l.group || mine.indexOf(l.group) < 0; }), rows: rows };
   }
   // The parts of one file are one line. While they do not all say the same, some of them came or went since the look: then the file is on its way.
   function oneLineEach(lines, arrived) {

@@ -179,11 +179,11 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | `less` | `has_less` | The one that is in has more. You can delete this one. |
 | `less` | `has_other` | The one that is in has lines that this one lacks. Choose all days of the month and download it again. When that does not help, leave it here and tell the owner. |
 | `less` | `other_total` | Another statement of this month is in, with another total. Leave both and tell the owner. |
-| `less` | `is_older` | It is older than the one that is in, so it would not count. Download it again. When that does not help, leave it here and tell the owner. |
+| `less` | `is_older` | It is older than the one that is in, so it would not count. Export it again: a copy of the old export does not help. When that does not help, leave it here and tell the owner. |
 | `wrong_days` | `not_a_whole_month` | This is the statement of {days}, not of a whole month. |
 | `wrong_days` | `two_months` | It has the days {days}. Download each month by itself. |
-| `wrong_days` | `not_over` | It was saved before {month} was over. Download it again from the 3rd of the next month. |
-| `wrong_days` | `no_date` | It does not say when it was saved, so nobody can tell whether {month} was over by then. Download it again. |
+| `wrong_days` | `not_over` | It was saved before {month} was over. Export it again from the 3rd of the next month. A copy of the old export does not help. |
+| `wrong_days` | `no_date` | It does not say when it was saved, so nobody can tell whether {month} was over by then. Export it again. A copy of the old export does not help. |
 | `wrong_days` | `before_the_list` | It has only days from before {month}, the first month of the list. You can delete it. |
 | `changed` | `google_file` | Google changed this file. Import it on the Hub's page instead, just as it was downloaded. |
 | `changed` | `zipped` | This is a zip file. Import the file that is in it. |
@@ -207,7 +207,7 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | `cannot_tell` | `pc_problem` | This file could not be checked. It stays where it is and is looked into. |
 | `cannot_tell` | `no_right` | This PC has no right to open or move this file. It stays where it is and is looked into. |
 | `unknown` | `parts_missing` | Only {have} of {of} parts have arrived. Import the same file again. |
-| `changed` | `checksum_wrong` | The parts do not make the file that was sent. Delete its parts and import the file again. |
+| `changed` | `checksum_wrong` | The parts do not make the file that was sent. Import the file again. |
 | `have_it` | `parts_left_over` | The file is in. Its parts are put away at the next look. |
 
 Words in braces are filled in: days, a month, a count or the name of a kind of file. They never hold a word of the file.
