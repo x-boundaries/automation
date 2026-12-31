@@ -400,6 +400,13 @@
     if (f.lackOrders) out.push(many(f.lackOrders, "order uses", "orders use") + uses + ": " + f.lacks.join(" and ") + (f.lacks.length === 1 ? " does" : " do") + " not have " + (f.lackOrders === 1 ? "it." : "them."));
     return out;
   }
+  /* faultsIn(text) -> the sentences of standsIn() in a text that was written before, such as the note of a kept version of the report: its figures had
+   * those faults, whatever today's have. A new sentence there needs its line here; tests/test_hub_faults_open.py holds the two together. */
+  var USES = "AutoCount's vouchers and fees", FAULTS = new RegExp(["The weekly file with SiteGiant's figures (?:was not found|could not be loaded)\\. Shopee and Lazada use " + USES + " until it is(?: there)?\\.",
+    "Shopee and Lazada use " + USES + ": SiteGiant's figures per item are not in the weekly file yet\\.",
+    "SiteGiant's figures per item could not be used, because they do not add up\\. Shopee and Lazada use " + USES + " until that is fixed\\.(?: Reference: [\\w-]+\\.)?",
+    "[\\d,]+ orders? uses? " + USES + ": [^.]+ do(?:es)? not have [^.]+\\."].join("|"), "g");
+  function faultsIn(text) { return String(text || "").match(FAULTS) || []; }
   // Orders that SiteGiant cannot have: nothing is wrong, and the new ones come by themselves.
   function waiting(f, of) {
     var w = of || MONEY;
@@ -421,7 +428,7 @@
     var u = f.unbooked;
     return !u.orders ? [] : [many(u.orders, "order", "orders") + " came back whole and AutoCount never had " + (u.orders === 1 ? "it" : "them") + ": " + (u.units === null ? "" : many(u.units, "unit", "units") + ", ") + s(u.cents) + " sold and the same returned. No item has " + (u.orders === 1 ? "it" : "them") + ", so the units and returns in the rows are without " + (u.orders === 1 ? "it." : "them.")];
   }
-  /* basis(f, compared) -> { line, lead: its first sentence, faults, rest, more } for a page whose total holds every sale (Home, Trend, the Marketplace report). f = the facts of
+  /* basis(f, compared) -> { line, lead: its first sentence, faults, rest, more } for a page whose total holds every sale (Home, Summary, the Marketplace report). f = the facts of
    * the days shown, compared = of those days and the ones they are compared with. line = its one line, more = the rest.
    * faults = the sentences of line that say what is missing or stands in for it, rest = line without them: a page keeps the first in plain sight. */
   function basis(f, compared) {
@@ -913,6 +920,6 @@
     return names.length ? { names: names, all: !Object.keys(no).length } : null;
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, sideIn: sideIn, pickBrand: pickBrand, brandNames: brandNames, notes: notes, facts: facts, reading: reading, ownFiles: ownFiles, standsIn: standsIn, kept: kept, autocounts: autocounts, UNITS: UNITS, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, sideIn: sideIn, pickBrand: pickBrand, brandNames: brandNames, notes: notes, facts: facts, reading: reading, ownFiles: ownFiles, standsIn: standsIn, faultsIn: faultsIn, kept: kept, autocounts: autocounts, UNITS: UNITS, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
     join: join, noDocs: noDocs, panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

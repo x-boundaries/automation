@@ -1,16 +1,16 @@
 /* XB Performance Hub: the Marketplace report's one layout for screen, email, PDF and Excel, and what changed between
  * two versions in plain words (#292 row 85).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_report_sum.js. tests/test_hub_report.py runs it
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_brands.js and hub_report_sum.js. tests/test_hub_report.py runs it
  * with Node on made-up data. Pure: no DOM, no network, no clock. Every figure comes in as a display string from
  * XBHubMetrics.reportTables() and hub_report_sum.js; nothing here works one out, so all four outputs show the same strings.
  */
 (function (root, factory) {
   "use strict";
-  var node = typeof module === "object" && module.exports, api = node ? factory(require("./hub_metrics.js"), require("./hub_report_sum.js")) : factory(root.XBHubMetrics, root.XBReportSum);
+  var node = typeof module === "object" && module.exports, api = node ? factory(require("./hub_metrics.js"), require("./hub_report_sum.js"), require("./hub_brands.js")) : factory(root.XBHubMetrics, root.XBReportSum, root.XBHubBrands);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBReportOut = api;
-})(typeof self !== "undefined" ? self : this, function (HM, RS) {
+})(typeof self !== "undefined" ? self : this, function (HM, RS, HB) {
   "use strict";
   // Colours and fonts from the private XB brand guide (Drive). Change them there first.
   var C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", sand: "#f6f4ee", line: "#e3dfd2", strong: "#8c867d", navy: "#0f1e3d", onNavy: "#ffffff", onNavyMuted: "#c9d2e3",
@@ -28,18 +28,20 @@
   }
   /* layout(view, forFile): the report in reading order, the answer first: sum (hub_report_sum.js) and the tables of the lines behind it,
    * where a cost is a plain figure and money back a minus. forFile: the sum as tables too, for the outputs that draw no boxes.
-   * days: "1 to 29 Dec" of a month that still runs, for the title. faults: sentences of the report's own words on what is missing: they come out
-   * of the notes, to stand at the top (view.faults on the screen, under the first title in a file).
+   * days: "1 to 29 Dec" of a month that still runs, for the title.
+   * faults: the sentences of the report's own note on what is missing in its figures, a kept version's as well as today's: they come out of
+   * the notes, to stand at the top (on the screen under the state, in a file under its first title).
    * states: how far the marketing costs and each platform are, for the top: [{ final, name, text }].
    * A kept version without the tables of the sum keeps the tables it has. */
-  function layout(view, forFile, days, faults) {
+  function layout(view, forFile, days) {
     var sum = RS.of(view), laid = plain(sum ? Object.assign({}, view, { tables: view.tables.map(function (t) { return t.key === "expenses" || t.key === "marketing" ? lines(t) : t; }) }) : view, forFile);
     laid.states = (sum ? [RS.state(sum)] : []).concat(view.status.map(function (s) { return { final: s.state === "final", name: s.state === "final" ? "Final" : "Provisional", text: statusLine(s), platform: s.platform }; }));
     laid.faults = [];
     if (!sum) return laid;
     var all = sum.names, cols = function (first) { return [first].concat(all.slice(0, -1), ["Total"]); }, row = function (id, label, cells, total) { return { id: id, label: label, cells: cells, total: !!total }; };
     var basis = String(rowTable(view, "summary").note || "");
-    (faults || []).forEach(function (t) { if (basis.indexOf(t) >= 0) { laid.faults.push(t); basis = basis.replace(t, function () { return ""; }).replace(/  +/g, " ").trim(); } });
+    laid.faults = HB.faultsIn(basis);
+    laid.faults.forEach(function (t) { basis = basis.replace(t, function () { return ""; }).replace(/  +/g, " ").trim(); });
     basis = basis.replace(/^S\$ ex-GST\. Margins and expenses are % of sales\. ?/, "").replace(/^Before ads/, RS.AFTER.split(",")[0] + ", as in the top lists, is before ads");
     var before = { key: "before", title: "Profit before fees", columns: cols("Figure"), how: [], rows: [row("sales", "Sales", sum.sales), row("cost", "Cost of the goods", sum.cost), row("total", "Profit before fees", sum.before.cells, true)] };
     var tables = laid.tables.filter(function (t) { return t.key !== "summary"; });

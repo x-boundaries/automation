@@ -137,6 +137,45 @@ class NoFigureIsLost(Case):
         self.assertIn("Jan 2025", js_page.split("Month by month")[1])
 
 
+class TheDetails(Case):
+    """What stood on Trend and fees only (#292 row 134): the orders and the vouchers of each platform, in one fold after the report."""
+
+    def fold(self, **more):
+        page = self.page("2026-10", more=True, **more)
+        m = re.search(r'<details class="more">.*?</details>', page, re.S)
+        return page, m.group(0) if m else ""
+
+    def test_orders_and_every_voucher_line_stand_there_with_their_totals(self):
+        m = next(x for x in self.feed["months"] if x["month"] == "2026-10")
+        m["discount_items"] = [{"id": "a", "name": "Shop voucher", "by_platform": {SHOP: -120.5, LAZ: -30}, "total": -150.5}, {"id": "b", "name": "Bundle deal", "by_platform": {SHOP: -1000.25}, "total": -1000.25}]
+        m["platforms"][SHOP]["discounts"], m["platforms"][LAZ]["discounts"], m["whole"]["discounts"] = -1120.75, -30, -1150.75
+        m["platforms"][SHOP]["orders"], m["platforms"][LAZ]["orders"], m["whole"]["orders"] = 1812, 9, 1821
+        _, fold = self.fold()
+        self.assertEqual(table_rows(fold, "orders"), {"Orders": ["1,812", "9", "1,821"]})
+        self.assertEqual(table_rows(fold, "vouchers"), {"Shop voucher": ["-120.50", "-30.00", "-150.50"], "Bundle deal": ["-1,000.25", "0.00", "-1,000.25"], "Total": ["-1,120.75", "-30.00", "-1,150.75"]})
+        self.assertNotIn('class="report"', fold, "each table has its own Excel button, as every table that is not the report's")
+
+    def test_a_platform_whose_orders_wait_says_so_unless_its_figures_are_sitegiants(self):
+        m = next(x for x in self.feed["months"] if x["month"] == "2026-10")
+        m["held_orders"] = {SHOP: {"text": "3 orders wait for their fees."}, LAZ: {"text": "1 order waits for its fees."}}
+        m["sitegiant"] = [LAZ]
+        fold = words(self.fold()[1])
+        self.assertIn("Shopee: 3 orders wait for their fees.", fold)
+        self.assertNotIn("1 order waits", fold)
+
+    def test_it_is_no_part_of_an_earlier_version_and_no_table_of_the_report(self):
+        now = self.view("2026-10")
+        old = {"id": "2026-10_2026-12-01-0300", "byHand": False, "view": dict(now, savedAt="2026-12-01T03:00:00.000Z"), "after": {"same": True, "main": [], "more": []}}
+        page, fold = self.fold(old=old, view=old["view"])
+        self.assertEqual(fold, "")
+        self.assertIn("You are reading the version of", page)
+        self.assertNotIn("rpt-vouchers", json.dumps(now))
+
+    def test_one_button_leads_to_the_monthly_workbooks_of_the_month(self):
+        self.assertEqual(re.findall(r'data-books="([^"]*)">([^<]*)<', self.page("2026-10", books=True)), [("2026-10", "Monthly workbooks of Oct 2026")])
+        self.assertNotIn("data-books", self.page("2026-10"))
+
+
 class TheSum(Case):
     def test_it_adds_up_to_the_cent_for_each_platform_and_both(self):
         for month in MONTHS:
