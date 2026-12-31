@@ -214,6 +214,10 @@ ALERT_TITLES = {
         "Order and checkout checks did not run": "[ Website Checks ] Order and Checkout Checks Did Not Run",
         "Prices that clash with the member discount": "[ Website Checks ] Prices That Clash with the Member Discount",
         "Small markdown check did not run": "[ Website Checks ] Small Markdown Check Did Not Run",
+        "Website is down": "[ Website Checks ] Website Is Down",
+        "Website is partly down": "[ Website Checks ] Website Is Partly Down",
+        "Website is back": "[ Website Checks ] Website Is Back",
+        "Site check did not run": "[ Website Checks ] Site Check Did Not Run",
     },
 }
 

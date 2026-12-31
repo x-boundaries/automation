@@ -73,7 +73,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
 | `n8n_workflows` | The workflows named, through the local n8n API (this runbook, section "Rules"). For `error_runs`, read the `energygrid_monitor_error_log` rows first: a row with workflow `1` and execution `231` is n8n's editor test sample, not a real failure (the #288 editor-sample fix stops writing it once it is live). |
 | `simba_intake` | The SIMBA invoice workflows in n8n ([simba_invoice_intake.md](simba_invoice_intake.md)). |
 | `item_import` | The workflow it names, in n8n: `Item Import - Read Stock Master Sheet`, `Item Import - Send Emails` or `Item Import - Error Alert` ([item_sheet_reader.md](item_sheet_reader.md#when-it-stops)). `error_alert_unlinked`: set the error alert as Error workflow again (Settings of that workflow) and keep failed runs off. `item_emails_old`: the emails workflow is on and does not run through; look for its alert, then whether n8n starts it. |
-| `website_checks` | The code on the row, in the table of [website_checks.md](website_checks.md#when-a-check-did-not-run). For an old run or none: is the workflow of that check switched on in n8n (orders without stock: `XB Website Checks - Same Day`; high-risk orders and checkouts: `XB Website Checks - Orders And Checkouts`), and did n8n run at all? A run that could not write its row ends as failed and shows here as an old run. |
+| `website_checks` | The code on the row, in the table of [website_checks.md](website_checks.md#when-a-check-did-not-run). For an old run or none: is the workflow of that check switched on in n8n (orders without stock: `XB Website Checks - Same Day`; high-risk orders and checkouts: `XB Website Checks - Orders And Checkouts`; whether the website is up: `XB Website Checks - Site Up`), and did n8n run at all? A run that could not write its row ends as failed and shows here as an old run. |
 | `server_tasks` | Add the task to the daily health settings or remove it (section "Jobs"). |
 | `checker` | The server PC is on, and Task Scheduler "XB-DailyHealth" (section "How it works"). |
 | `drive_folder` | Google Drive for desktop is running and signed in on the server PC. |
@@ -657,11 +657,11 @@ The event changes again (**28** jobs), and the settings gain `sales_checks_folde
 
 ### Website checks
 
-The [website checks](website_checks.md) look every hour for web orders that were cancelled without stock, for high-risk orders and for unusual checkouts, and email about each one themselves. This row only says whether they still look. It names the check, and it looks only at the workflows whose IDs are in the `WATCH` list:
+The [website checks](website_checks.md) look every hour for web orders that were cancelled without stock, for high-risk orders and for unusual checkouts, and every 10 minutes whether the website is up, and email about each one themselves. This row only says whether they still look. It names the check, and it looks only at the workflows whose IDs are in the `WATCH` list:
 
 | What | In the email |
 | --- | --- |
-| No run of a check for more than three hours, or none among the last 250 rows (about three days) | WARN with the time of the last run |
+| No run of a check for more than three hours, or none among the last 250 rows (about two and a half days) | WARN with the time of the last run |
 | The last run of a check could not check everything | WARN with its code. The check has sent its own email about it that day, in words |
 | The list of its runs in n8n could not be read | WARN |
 | A check is switched off in its `Run Settings` (`off`) | Nothing |
@@ -674,6 +674,7 @@ The event changes again (**29** jobs) and the settings gain one `expected` key, 
 | HW1 | After the workflow is imported, switched off ([website_checks.md](website_checks.md#live-steps), step W6). **n8n first,** as HJ1: backup, drift check, private import copy with the ID of `xb_website_check_runs` in `Read Website Checks` and the workflow's ID in the `WATCH` list, PUT only if `versionId` is unchanged, `/activate`, read back `Validate Health Event`, `Read Website Checks`, `Judge And Build Email` and `Decide Dead-Man`. **Then the server, same sitting:** back up `config\daily_health.local.json` (sha256); bring the clone the task runs from to this change's merge commit or later; add `"website_checks": "not_installed"` to `expected`; `check-settings` (`{"ok": true}`), then `run --no-send`: 29 jobs, `website_checks` `NA`, every other job as in that morning's record. Next morning: the 07:30 record says `posted`, no `HEALTH_*` rejection. | the owner's OK for the live update | As HJ1. |
 | HW2 | On the day the workflow is switched on ([website_checks.md](website_checks.md#live-steps), step W9), server only: back up the settings (sha256); set `"website_checks": "on"`; `check-settings`. The next 07:30 email counts it among the OK jobs. | part of that step | Restore the settings backup; `check-settings`. |
 | HW3 | On the day `XB Website Checks - Orders And Checkouts` is switched on ([website_checks.md](website_checks.md#live-steps), step C4), or on the day of HW2 when that comes later. **n8n only:** backup, drift check, private import copy with that workflow's ID in the `WATCH` list, PUT only if `versionId` is unchanged, `/activate`, read back `Read Website Checks` and `Judge And Build Email`. The next 07:30 email counts the website checks among the OK jobs. Until this step the row says nothing about high-risk orders and checkouts | the owner's OK for the live update | Put the backup back |
+| HW5 | On the day `XB Website Checks - Site Up` is switched on ([website_checks.md](website_checks.md#the-site-check), step S4), or on the day of HW2 when that comes later. **n8n only,** as HW3, with the ID of that workflow in place of `REPLACE_WITH_SITE_UP_WORKFLOW_ID`. Until this step the row says nothing about the site check | the owner's OK for the live update | Put the backup back |
 
 ### Item poster and item import
 

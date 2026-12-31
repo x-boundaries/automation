@@ -1,6 +1,6 @@
 # Website checks
 
-The website checks look at the web shop by themselves and email our own mailbox when a person has to do something. Four are here, in three n8n workflows that do not need each other:
+The website checks look at the web shop by themselves and email our own mailbox when a person has to do something. Five are here, in four n8n workflows that do not need each other:
 
 | Workflow | Check | You get an email when |
 | --- | --- | --- |
@@ -8,6 +8,7 @@ The website checks look at the web shop by themselves and email our own mailbox 
 | `XB Website Checks - Orders And Checkouts` | High-risk orders | Shopify marks an order as high risk, at once or up to 14 days later |
 | the same | Checkouts | many visitors go to the checkout and nobody buys, which can be somebody testing stolen cards, or a broken checkout |
 | `XB Website Checks - Product Prices` | Small markdowns | an active product has a lowered price that clashes with the online member discounts, or an old price that was left behind |
+| `XB Website Checks - Site Up` | Site down | the website does not open for customers, and when it is back |
 
 More checks follow one by one.
 
@@ -38,6 +39,14 @@ More checks follow one by one.
 - **It shows "not lowered":** only empty "Compare-at price" on every size. Leave the price as it is.
 
 See [small markdowns](#small-markdowns).
+
+**Website is down:** open the website on a phone, without our own wifi.
+
+- **It does not open there either:** look at [Shopify's status page](https://www.shopifystatus.com), then forward the email to Claude.
+- **It opens there:** forward the email to Claude too. The trouble may be on our side only.
+- One email comes when it goes down and one when it is back, never one in between. "Partly down" means that one of the two pages opened and the other did not.
+
+See [site down](#site-down).
 
 **All of them:**
 
@@ -137,9 +146,45 @@ A Shopify automatic discount shows no crossed-out price on the product page by i
 2. Make the automatic discount with the same four, and "combine with product discounts" on. The label only shows a price and the discount charges it, so the two must be the same.
 3. Put one of the items in the cart. The cart must show the price that the product page shows.
 
+## Site down
+
+The n8n workflow is `XB Website Checks - Site Up` ([`xb_website_checks_site_up.workflow.json`](../n8n-workflows/xb_website_checks_site_up.workflow.json)). It looks every 10 minutes, day and night.
+
+1. It opens the home page and, 10 seconds later, the list of collections, as any visitor can. It needs no key, opens no checkout and sends no form. Its client name is plain and does not name us.
+2. It asks two well-known sites, one of Google and one of Cloudflare, whether this computer has internet.
+3. It reads its own earlier rows, decides, sends one email when the table below asks for one, and writes one row.
+
+**What a page shows:**
+
+| The page | In the email | Counts as |
+| --- | --- | --- |
+| Opens, and its code names Shopify | `Opens` | Up |
+| Gives no answer within 20 seconds | `No answer` | Down |
+| Answers with an error, such as 404 or 503 | `Shows an error` | Down |
+| Sends visitors on to another address | `Sends visitors to another page` | Down |
+| Opens, but is not a page of the shop, such as the notice of a domain that ran out | `Shows a page that is not our shop` | Down |
+| Answers 403, 429 or 430, or with Cloudflare's test for robots | `Turned our check away` | Nothing: it says nothing about visitors |
+
+**What follows from it:**
+
+| What the looks show | What happens |
+| --- | --- |
+| A page is down at one look, and not at the next | No email. One slow or lost answer is not an outage |
+| A page is down at two looks in a row, up to 30 minutes apart | One email, within about 20 minutes of the start: `Website is down`, or `Website is partly down` when the other page opened |
+| It stays down | Nothing more |
+| Both pages open again | One email: `Website is back`, with the time when the trouble began |
+| The shop and both well-known sites give no answer | `no_internet`: this computer has no internet. **Never "the website is down"** |
+| No page is down, but the shop turned our check away | `check_blocked`. Never "the website is down" |
+
+- **A look that did not work is told when it happens twice in a row, once a day:** `Site check did not run`. Once alone is normal: the shop sometimes answers one request with "too many".
+- **Without internet no email can leave.** The first look that works again says from when to when nobody could see the website. If that day already had such an email, only the rows show it.
+- **An email that did not leave** is sent by the next look, also when it is about an outage.
+- **Rows:** one row an hour while all is well, one for every look that is not `ok`, and one for the first look after that. They are its only memory. When they cannot be read (`runs_not_read`), one email a day leaves at 09:00; when a page does not open at that moment as well, it leaves at once, and once an hour at most.
+- **When the row cannot be written,** the run ends as failed in n8n and the next look does not know what this one saw. So **an outage that starts while no row can be written is not told**. The daily health check says the next morning that the rows stopped.
+
 ## When a check did not run
 
-Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the checks of the second workflow also as `off` (switched off in `Run Settings`). A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again; the small-markdown check looks again the next morning. An email that the sender held back as a repeat counts as not sent (`emailed` is `false`), so a fault that begins just before midnight still gives the new day its own email. When n8n's own note of that email cannot be read (the table of runs, or for the second workflow the sender's log), it leaves at 09:20 or 09:40 only, so that it never comes every hour; the daily health check says the same at 07:30.
+Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the checks of the second workflow also as `off` (switched off in `Run Settings`). A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again; the small-markdown check looks again the next morning. The site check has [rules of its own](#site-down), because it looks every 10 minutes. An email that the sender held back as a repeat counts as not sent (`emailed` is `false`), so a fault that begins just before midnight still gives the new day its own email. When n8n's own note of that email cannot be read (the table of runs, or for the second workflow the sender's log), it leaves at 09:20 or 09:40 only, so that it never comes every hour; the daily health check says the same at 07:30.
 
 | Code | What happened | First look |
 | --- | --- | --- |
@@ -158,26 +203,29 @@ Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the
 | `told_not_read` | The log of sent emails could not be read, so nobody knows what was told. No email about an order or a checkout leaves until it can | The table `xb_alert_email_log` and its ID in `Read Told Emails` |
 | `list_not_saved` | An order could not be written in that table | The table's columns, and n8n's space for tables |
 | `email_not_sent` | An email did not leave | The newest `WEBSITE` rows in `xb_alert_email_log` |
+| `no_internet` | Site check: the shop and two well-known sites gave no answer, so this computer had no internet | The server PC's internet and the router |
+| `check_blocked` | Site check: the website answered our check with a refusal or a test for robots. That says nothing about visitors | The website on a phone. When it opens there and this lasts for a day, the check needs a slower pace or another page |
+| `runs_not_read` | Site check: its earlier rows could not be read, so nobody knows what was told | The table `xb_website_check_runs` and its ID in `Read Earlier Looks` |
 | `step_not_run` | n8n could not run a Code step and handed on its input | n8n's task runner; restart n8n with the owner's OK |
 
-When an hourly run cannot even write its own row, it ends as failed in n8n and no email leaves. The daily health check sees that as "no new run" after three hours, under [Website checks](daily_health_check.md#website-checks).
+When a run cannot even write its own row, it ends as failed in n8n, and no email about that leaves. The daily health check sees that as "no new run" after three hours, under [Website checks](daily_health_check.md#website-checks).
 
 ## The two tables in n8n
 
-Both are n8n data tables. The second and the third workflow need only the first one, and the second reads the sender's `xb_alert_email_log`, which is there already. Create them with exactly these columns (n8n adds `id`, `createdAt` and `updatedAt`).
+Both are n8n data tables. The other three workflows need only the first one, and the second reads the sender's `xb_alert_email_log`, which is there already. Create them with exactly these columns (n8n adds `id`, `createdAt` and `updatedAt`).
 
-**`xb_website_check_runs`**: one row per check and run.
+**`xb_website_check_runs`**: one row per check and run (site check: [fewer](#site-down)).
 
 | Column | Type | Holds |
 | --- | --- | --- |
-| `check_name` | string | `no_stock`, `high_risk`, `checkouts` or `small_markdowns` |
+| `check_name` | string | `no_stock`, `high_risk`, `checkouts`, `small_markdowns` or `site_up` |
 | `ran_at` | string | When the run started (UTC) |
 | `day` | string | The day in Singapore, `YYYY-MM-DD` |
 | `result` | string | `ok`, `found`, `did_not_run` or `off` |
-| `found` | number | What needs a person, told before or not. No stock: orders told for the first time, still offered, or not readable. High risk: orders. Checkouts: lines over a limit in the last three days. Small markdowns: the products in the email |
-| `looked_at` | number | Orders that Shopify returned; for `checkouts` the days, for `small_markdowns` all active products |
+| `found` | number | What needs a person, told before or not. No stock: orders told for the first time, still offered, or not readable. High risk: orders. Checkouts: lines over a limit in the last three days. Small markdowns: the products in the email. Site check: the pages that are down |
+| `looked_at` | number | Orders that Shopify returned; for `checkouts` the days, for `small_markdowns` all active products, for `site_up` the two pages |
 | `code` | string | The code above, or empty |
-| `emailed` | boolean | This run's "did not run" email left. `false` when there was none, or the sender held it back or could not send it |
+| `emailed` | boolean | This run's "did not run" email left. `false` when there was none, or the sender held it back or could not send it. On a row `ok` or `found` of the site check: the email that the website is down or back left, which is how the next look knows |
 
 **`xb_orders_no_stock`**: the one list of orders cancelled without stock.
 
@@ -195,17 +243,18 @@ Both are n8n data tables. The second and the third workflow need only the first 
 | `closed_at` | string | When the check finished with the order (UTC). Empty until `closed` |
 | `cause` | string | Why the stock was wrong. Empty: a later job fills it, and this workflow never writes it |
 
-The two hourly workflows write three rows an hour, about 26,000 small rows a year; the third writes one row a day. Rows older than a year may be deleted.
+The two hourly workflows write three rows an hour, about 26,000 small rows a year; the third writes one row a day, and the site check about 9,000 a year. Rows older than a year may be deleted.
 
 ## Settings
 
-All in `Run Settings` of each workflow. `XB Website Checks - Product Prices` has only the first three:
+All in `Run Settings` of each workflow. `XB Website Checks - Product Prices` has only the first three, and `XB Website Checks - Site Up` only `DRY_RUN` and `SITE_DOMAIN`:
 
 | Name | Value |
 | --- | --- |
 | `DRY_RUN` | `true` in this file: nothing is written or sent. Only `false` switches the writing and sending on |
 | `API_VERSION` | `2026-10` |
 | `SHOP_DOMAIN` | The store's myshopify domain, set privately |
+| `SITE_DOMAIN` | Site check only. The domain that customers type, and nothing else. It must open by itself, without sending visitors on to another address |
 | `LOOK_BACK_DAYS` | 3. The trials use 60, and 89 for the checkouts |
 | `LATE_RISK_DAYS` | Second workflow only. 14: how old an order may be when Shopify marks it as high risk later |
 | `HIGH_RISK_ON` | Second workflow only. `true` in this file |
@@ -217,7 +266,7 @@ All in `Run Settings` of each workflow. `XB Website Checks - Product Prices` has
 
 Each step needs the owner's OK of its own. Steps marked **owner** are done by the owner; the rest by Claude.
 
-**The workflows do not wait for each other.** W1 to W9 switch on the no-stock check and need nothing of the second workflow. C1 to C9 come after W5; C1 to C4 (high-risk orders) use the app of W2 and do not wait for the second app. P1 to P4 switch on the small-markdown check. They need only W1, W2, W4 and the table `xb_website_check_runs` of W5.
+**The workflows do not wait for each other.** W1 to W9 switch on the no-stock check and need nothing of the second workflow. C1 to C9 come after W5; C1 to C4 (high-risk orders) use the app of W2 and do not wait for the second app. P1 to P4 switch on the small-markdown check. They need only W1, W2, W4 and the table `xb_website_check_runs` of W5. S1 to S5 switch on the site check. They need only W1 and that same table: no Shopify app and no key.
 
 ### The no-stock check
 
@@ -246,7 +295,7 @@ The text of the credential in steps W4 and C7:
 
 | # | Step | Undo |
 | --- | --- | --- |
-| C1 | **Import, switched off.** Needs W1 to W5. Bind the credential of W4 on `Get Token For Orders` only. Set `SHOP_DOMAIN`, the ID of `xb_alert_email_log` in `Read Told Emails`, the ID of `xb_website_check_runs` in `Save The Runs`, and the ID of `XB Ops Alert Email`. Look at the oldest row of `xb_alert_email_log`: it must be older than a week, which shows that nothing cleans the live table. Read back: switched off, `DRY_RUN` `true`, `HIGH_RISK_ON` `true`, `CHECKOUTS_ON` `false`, no saved executions | Archive the workflow |
+| C1 | **Import, switched off.** Needs W1 to W5. Bind the credential of W4 on `Get Token For Orders` only. Set `SHOP_DOMAIN`, the ID of `xb_alert_email_log` in `Read Told Emails`, the ID of `xb_website_check_runs` in `Save The Runs`, and the ID of `XB Ops Alert Email`. Look at the oldest row of `xb_alert_email_log`: it must be more than **15 days** old, which is as far back as this workflow reads (`LATE_RISK_DAYS` plus one day), and shows that nothing cleans the live table earlier. When it is younger, wait with C4 until it is that old. Read back: switched off, `DRY_RUN` `true`, `HIGH_RISK_ON` `true`, `CHECKOUTS_ON` `false`, no saved executions | Archive the workflow |
 | C2 | **The 60-day trial for orders, read only.** `LOOK_BACK_DAYS` 60, `DRY_RUN` `true`, run by hand. `Decide What To Tell` must name exactly the orders that Shopify's own order list shows as high risk and not cancelled. **Then prove the search for late marks:** run by hand again with `LOOK_BACK_DAYS` 3 and `LATE_RISK_DAYS` 60: it must name the same orders, except those that Shopify only advises to cancel. When Shopify's list has no high-risk order older than three days, nothing is proven: write that down, and look again at the first one. The order numbers stay private; the public record gets a yes or no. Then `LOOK_BACK_DAYS` 3 and `LATE_RISK_DAYS` 14 | Nothing was written |
 | C3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: the high-risk orders of the last 14 days if there are any (up to eight in one email), one row `high_risk` and one row `checkouts` with `off`. Run once more: no email | `DRY_RUN` `true` |
 | C4 | **Switch on for high-risk orders.** When C3 was more than two days ago, first run once by hand with `LOOK_BACK_DAYS` the days since C3 plus one, then set it back to 3: else an order placed in between is seen only when it is marked "high", and not when Shopify only advises to cancel it. Activate. After the next 40 past: two new rows. The same day step HW3 of the [daily health check](daily_health_check.md#website-checks) | Deactivate the workflow, and undo HW3 |
@@ -267,9 +316,19 @@ Done before the online member discounts are switched on.
 | P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, and one email when the trial named a product. Run once more within the hour: a second row and no second email | `DRY_RUN` `true`; delete the rows |
 | P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision | Deactivate the workflow |
 
+### The site check
+
+| # | Step | Undo |
+| --- | --- | --- |
+| S1 | **Import, switched off.** Needs W1 and the table `xb_website_check_runs` of W5. No credential. Set `SITE_DOMAIN`, the ID of the table in `Read Earlier Looks` and in `Save This Look`, and the ID of `XB Ops Alert Email` in both sending steps. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
+| S2 | **The trial, read only.** `DRY_RUN` `true`, run by hand twice, ten minutes apart. `Decide What To Tell` must show `ok`, `looked_at` 2 and no alert both times; `Ask Google` must show 204 and `Ask Cloudflare` 200 | Nothing was written |
+| S3 | **The first real emails, by hand, on a copy** that is switched off. In the copy: `SITE_DOMAIN` `website.invalid` (a name that never exists), `DRY_RUN` `false`. Run it twice within 30 minutes: nothing after the first run, one email `Website is down` after the second. Set the right `SITE_DOMAIN` and run once more: one email `Website is back`. **Delete the rows** `site_up` of this trial, then archive the copy | Delete the rows; archive the copy |
+| S4 | **Switch on.** Needs S3 done and its rows deleted, else an outage of the trial can stay open. `DRY_RUN` `false`, activate. After the next full 10 minutes: one new row `site_up` with `ok`, and one more an hour later. Then a look at the rows every day for the first week: more than a few rows `check_blocked` means that the shop turns us away too often | Deactivate the workflow |
+| S5 | **The daily health check learns the row,** the same day: step HW5 of the [daily health check](daily_health_check.md#website-checks) | Undo HW5 |
+
 ## What is proven, and what only the trial proves
 
-**Proven here, offline:** all three whole workflows and the committed sender run in tests the way n8n 3.6.4 runs them, against a made-up shop: every row of the code table, repeats, reminders, missed runs, long lists, and the email at phone and computer width.
+**Proven here, offline:** all four whole workflows and the committed sender run in tests the way n8n 3.6.4 runs them, against a made-up shop: every row of the code table, repeats, reminders, missed runs, long lists, and the email at phone and computer width.
 
 **Proven only by steps W7 and W8:**
 
@@ -292,6 +351,14 @@ Done before the online member discounts are switched on.
 - that the app of W2 may read prices and sizes, that Shopify takes the question, and that its counts agree with the sizes it lists;
 - how long the whole list takes.
 
+**Proven only by steps S2 to S4:**
+
+- that n8n's request step gives an answer without a status when a name does not exist or nobody answers, and never follows an address that sends visitors on;
+- that the shop lets a look every 10 minutes through for days. In a few requests on 31 Dec 2026 both pages opened, and one larger page of the shop once answered "too many";
+- that the wait of 10 seconds, the two emails and the rows work in n8n itself.
+
+**Not tried at all, only in the offline tests:** this computer without internet, and a real outage of the shop.
+
 ## Limits
 
 - **A cancellation without the reason "not enough stock" is not seen.** Shopify only knows the reason that staff choose.
@@ -305,6 +372,11 @@ Done before the online member discounts are switched on.
 - **Small markdowns are seen once a day**, at 07:10. A price lowered at 08:00 is told the next morning.
 - **The small-markdown check does not know why a price is low**, and does not look at running sales yet.
 - **Nobody is told when the small-markdown check itself stops** (switched off, or its row could not be written): the daily health check does not watch it yet. Until it does, look for its newest row in `xb_website_check_runs`.
+- **An outage shorter than about 10 minutes is not told**, nor one that comes and goes between the looks.
+- **The site check looks from the server PC only**, at two pages. The website can be down in another country, or a product page or the checkout can be broken, while both pages open.
+- **Two pages that fail in turn count as one outage:** the home page at one look and the collections at the next.
+- **While n8n or the server PC is off nobody looks.** The daily health check says so the next morning, not at once.
+- **A sale that hides the shop behind a password page** is told as down, because visitors are sent on to that page.
 - **A bot that never reaches the checkout page is not seen**, nor one that Shopify does not count at all.
 
 ## Changing it

@@ -8,6 +8,7 @@
 // (shopify.dev, "Access scopes", and "Migrate to the read_locations scope": read_inventory opens the ID of a shop only).
 // Each sign-in step stands for one app with its own rights. Visitor counts are asked for in ShopifyQL, and every number comes back
 // as text (shopify.dev, "shopifyqlQuery"); a question it does not understand gives no table but a parse error.
+// The shop's public pages open for anybody. `pages` says what a page does instead: an HTTP status, 'lost' for no answer, or its text.
 'use strict';
 const fs = require('fs');
 
@@ -109,7 +110,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     constructor(story) {
       Object.assign(this, { orders: [], items: {}, products: [], tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
         runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false,
-        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity, lostSizes: [] });
+        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity, lostSizes: [], internet: true, pages: {}, waits: [] });
       this.senderFile = JSON.parse(fs.readFileSync(story.sender, 'utf8'));
       this.mail = new SenderWorld({});
       this.mail.fixedClock = true;
@@ -169,6 +170,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         if (fault.lost) throw new Error('ECONNRESET');
         return copy(fault.answer);
       }
+      if (request.method === 'GET') return this.publicPage(new URL(request.url));
       if (request.url.endsWith('/admin/oauth/access_token')) {
         this.signedIn.push(step);
         return { statusCode: 200, body: { access_token: 'fake-access-token-' + (this.signedIn.length - 1), expires_in: 86399 } };
@@ -198,6 +200,14 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       };
       return { statusCode: 200, body: { data: pick(fields, root, variables), extensions: { cost: { requestedQueryCost: points },
         ...(warnings.length ? { search: [{ path: ['orders'], warnings }] } : {}) } } };
+    }
+    // The shop's public pages, and the two well-known sites that say whether this computer has internet.
+    publicPage({ hostname, pathname }) {
+      const known = { 'www.google.com/generate_204': 204, 'www.cloudflare.com/cdn-cgi/trace': 200 }[hostname + pathname];
+      const does = known ? this.pages[hostname] ?? known : hostname === 'shop.example.com' && ['/', '/collections'].includes(pathname) ? this.pages[pathname] ?? 200 : 'lost';
+      if (!this.internet || does === 'lost') throw new Error('getaddrinfo ENOTFOUND ' + hostname);
+      const [statusCode, text] = typeof does === 'number' ? [does, '<html><script src="/cdn/shop/fake.js"></script><script>window.Shopify = {};</script></html>'] : [200, does];
+      return { statusCode, headers: this.pageHeaders || {}, file: Buffer.from(text) };
     }
     dataTable(operation, given, limit, { table, filters }, item) {
       const name = Object.keys(this.tableNames).find((one) => this.tableNames[one].id === table);
@@ -243,6 +253,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     const shots = [];
     for (const [what, given] of story.events) {
       if (what === 'at') clock.ahead = Date.parse(given) - clock.now();
+      else if (what === 'pages') world.pages = given;
       else if (what === 'item') Object.assign(world.items[given.id] = world.items[given.id] || {}, given);
       else if (what === 'order') {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });

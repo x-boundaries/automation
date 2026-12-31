@@ -1402,6 +1402,31 @@ class JudgeTests(unittest.TestCase):
             plan = judge_plan(event, judge_reads(workflows=live, website=website))
             self.assertEqual((plan["row"]["verdict"], job_lines(plan, "Website checks")), ("OK", []))
 
+    def test_the_site_check_counts_once_its_workflow_is_bound(self):
+        """#325 row 49, PR 3: a look every ten minutes that writes a row an hour while all is well."""
+        event = checker_event(expected=dict(settings()["expected"], website_checks="on"))
+        ids = ["wfWebsiteChk01", "wfWebsiteChk03"]
+        live = WORKFLOWS_ALL + [{"id": name, "name": "fake", "active": True} for name in ids]
+        bound = configured_workflow({**CONFIGURED, "REPLACE_WITH_SITE_UP_WORKFLOW_ID": ids[1]})
+        self.addCleanup(lambda: Path(bound).unlink(missing_ok=True))
+        other = {"id": 1, "check_name": "no_stock", "ran_at": "2026-11-18T23:20:00.000Z", "day": "2026-11-19", "result": "ok", "found": 0, "looked_at": 3, "code": "", "emailed": False}
+
+        def row(ran_at, result, code="", found=0):
+            return {**other, "id": 9, "check_name": "site_up", "ran_at": ran_at, "result": result, "code": code, "found": found, "looked_at": 2}
+
+        fresh = "2026-11-18T23:20:00.000Z"
+        for name, website, workflows, wrong in [
+                ("all good", [row(fresh, "ok"), other], live, None),
+                ("an outage has its own email", [row(fresh, "found", found=2), other], live, None),
+                ("the last look did not work", [row(fresh, "did_not_run", "check_blocked"), other], live,
+                 "WARN | 19 Nov | The last run could not check whether the website is up (check_blocked)"),
+                ("it stopped", [other, row("2026-11-18T19:20:00.000Z", "ok")], live, "WARN | 19 Nov | Whether the website is up: no new run for 4 h (last 03:20)"),
+                ("it is switched off", [row(fresh, "ok"), other], live[:-1] + [dict(live[-1], active=False)], "FAIL | 19 Nov | Inactive: site check")]:
+            with self.subTest(name):
+                plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=bound)
+                self.assertEqual(job_lines(plan, "Website checks"), [] if wrong is None else ["- Website checks | " + wrong])
+        self.assertEqual(job_lines(judge_plan(event, judge_reads(workflows=live, website=[other])), "Website checks"), [], "not bound yet")
+
     def test_since_for_n8n_jobs_comes_from_the_run_log(self):
         runs = [{"date": d, "kind": "check", "verdict": "FAIL", "fail_jobs": "n8n_workflows,checker",
                  "warn_jobs": "", "email": "sent"} for d in ("2026-11-17", "2026-11-18")]

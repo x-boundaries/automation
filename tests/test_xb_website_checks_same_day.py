@@ -1,5 +1,6 @@
 """The website checks, walked as whole workflows (#325 row 49): web orders cancelled without stock, and in a workflow of
-their own high-risk orders and unusual checkouts, both hourly; and once a day small markdowns (#268 row 89).
+their own high-risk orders and unusual checkouts, both hourly; once a day small markdowns (#268 row 89); and every ten
+minutes whether the website is up.
 
 The committed workflows, the committed alert sender and their Code steps run offline the way n8n 3.6.4 runs them
 (tests/intake_whole_run.js), against a made-up shop that answers a query with the fields it names and nothing else
@@ -28,6 +29,7 @@ import n8n_code_runtime as runtime  # noqa: E402
 WORKFLOW = ROOT / "n8n-workflows" / "xb_website_checks_same_day.workflow.json"
 SECOND = ROOT / "n8n-workflows" / "xb_website_checks_orders_checkouts.workflow.json"
 THIRD = ROOT / "n8n-workflows" / "xb_website_checks_product_prices.workflow.json"
+FOURTH = ROOT / "n8n-workflows" / "xb_website_checks_site_up.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 WALKER = ROOT / "tests" / "intake_whole_run.js"
 WORLD = ROOT / "tests" / "website_checks_world.js"
@@ -1416,6 +1418,246 @@ class PricesDidNotRunTests(PriceCase):
         self.check_row(right, "found", found=1, looked_at=2)
         wrong, = prices([self.SMALL, ["set", {"rights": ["read_orders", "read_inventory", "read_locations"]}], ["run"]])
         self.check_failed(wrong, "shop_refused")
+
+
+# ---- the fourth workflow: is the website up ---- #
+HOME, COLLECTIONS, GOOGLE, CLOUDFLARE = "Open Home Page", "Open Collections Page", "Ask Google", "Ask Cloudflare"
+JUDGE_SITE = "Decide What To Tell"
+DOWN, PARTLY, BACK, SITE_FAILED = "Website is down", "Website is partly down", "Website is back", "Site check did not run"
+UP, LOST = ["pages", {}], ["pages", {"/": "lost", "/collections": "lost"}]
+NO_INTERNET, INTERNET = ["set", {"internet": False}], ["set", {"internet": True}]
+
+
+def site(events, **settings):
+    return play([at("28 10:00"), *events], {"SITE_DOMAIN": "shop.example.com", **settings}, FOURTH)
+
+
+def every_ten(first, count):
+    """`count` looks, ten minutes apart, from "28 10:00" on."""
+    start = datetime.datetime.strptime("2026-12-" + first, "%Y-%m-%d %H:%M")
+    return runs(*[(start + datetime.timedelta(minutes=10 * i)).strftime("%d %H:%M") for i in range(count)])
+
+
+class SiteCase(RunCase):
+    def told(self, shots):
+        """The subject of every email of these looks, with the number of the look it left in."""
+        return [(at_look, title) for at_look, shot in enumerate(shots) for title in subjects(shot)]
+
+    def said(self, shot):
+        (message,) = emails(shot)
+        return " ".join(text_of(message).split())
+
+    def check_look(self, shot, result, code="", found=0, looked_at=2, emailed=False):
+        self.assertIsNone(shot["stopped_at"], shot["message"])
+        row = shot["tables"]["runs"][-1]
+        self.assertEqual({key: row[key] for key in ("check_name", "result", "code", "found", "looked_at", "emailed")},
+                         {"check_name": "site_up", "result": result, "code": code, "found": found, "looked_at": looked_at, "emailed": emailed})
+
+
+class SiteUpTests(SiteCase):
+    def test_one_look_that_fails_is_not_an_outage(self):
+        for name, broken in {"both pages": LOST, "one page": ["pages", {"/": "lost"}], "an error": ["pages", {"/": 503}]}.items():
+            with self.subTest(broken=name):
+                shots = site([["run"], broken, *runs("28 10:10"), UP, *every_ten("28 10:20", 3)])
+                self.assertEqual(self.told(shots), [])
+                self.assertEqual([row["result"] for row in shots[-1]["tables"]["runs"]], ["ok", "found", "ok"])
+
+    def test_two_failed_looks_in_a_row_give_one_email_and_one_more_when_it_is_back(self):
+        shots = site([["run"], LOST, *every_ten("28 10:10", 12), UP, *every_ten("28 12:10", 3)])
+        self.assertEqual(self.told(shots), [(2, subject(DOWN)), (13, subject(BACK))])
+        self.check_look(shots[1], "found", found=2)
+        self.check_look(shots[2], "found", found=2, emailed=True)
+        self.check_look(shots[3], "found", found=2)
+        self.check_look(shots[13], "ok", emailed=True)
+        down, back = self.said(shots[2]), self.said(shots[13])
+        self.assertIn("The website does not open for customers, first seen at 28 Dec 2026, 10:10 and again at 28 Dec 2026, 10:20.", down)
+        self.assertIn("Next: Open the website on a phone, without our own wifi.", down)
+        self.assertIn("The website opens again, seen at 28 Dec 2026, 12:10. The trouble began at 28 Dec 2026, 10:10.", back)
+        self.assertIn("Next: Nothing to do.", back)
+        self.assertEqual([sent["request"]["severity"] for shot in (shots[2], shots[13]) for sent in shot["sent"]], ["WARN", "INFO"])
+        for shot in (shots[2], shots[13]):
+            self.assertEqual(str(emails(shot)[0]["To"]), "REPLACE_WITH_OPERATIONS_INBOX")
+            self.assertNotIn("shop.example.com", html_of(emails(shot)[0]))
+
+    def test_what_a_visitor_gets_on_a_page(self):
+        """The table of the runbook. `None`: the page counts as open; `blocked`: the look did not work; else the words of the email."""
+        cases = {200: None, 503: "Shows an error", 500: "Shows an error", 404: "Shows an error", 402: "Shows an error", 204: "Shows an error",
+                 302: "Sends visitors to another page", 301: "Sends visitors to another page", "lost": "No answer",
+                 "<html>This domain is for sale</html>": "Shows a page that is not our shop", "": "Shows a page that is not our shop",
+                 403: "blocked", 429: "blocked", 430: "blocked"}
+        for does, wanted in cases.items():
+            with self.subTest(does=does):
+                first, second = site([["pages", {"/": does}], *every_ten("28 10:00", 2)])
+                if wanted is None:
+                    self.check_look(first, "ok")
+                elif wanted == "blocked":
+                    self.check_look(first, "did_not_run", "check_blocked")
+                    self.assertEqual(subjects(second), [subject(SITE_FAILED)])
+                else:
+                    self.assertEqual(subjects(second), [subject(PARTLY)])
+                    answer = str(does) if isinstance(does, int) else "-" if does == "lost" else "200"
+                    self.assertEqual([row["cells"] for row in second["sent"][0]["request"]["report"]["sections"][0]["rows"]],
+                                     [["Home page", "FAIL", answer, wanted], ["Collections", "OK", "200", "Opens"]])
+                    self.assertIn("A page of the website does not open for customers", self.said(second))
+
+    def test_a_challenge_page_is_not_an_outage(self):
+        shots = site([["set", {"pageHeaders": {"cf-mitigated": "challenge"}}], ["pages", {"/": 503}], *every_ten("28 10:00", 2)])
+        self.check_look(shots[0], "did_not_run", "check_blocked")
+        self.assertEqual(self.told(shots), [(1, subject(SITE_FAILED))])
+
+    def test_a_page_that_is_down_beside_one_that_turns_us_away_is_told(self):
+        _, second = site([["pages", {"/": 503, "/collections": 429}], *every_ten("28 10:00", 2)])
+        self.assertEqual(subjects(second), [subject(PARTLY)])
+        self.assertEqual([row["cells"][1] for row in second["sent"][0]["request"]["report"]["sections"][0]["rows"]], ["FAIL", "WARN"])
+
+    def test_two_failed_looks_far_apart_are_two_first_looks(self):
+        shots = site([LOST, ["run"], *runs("28 15:00", "28 15:10")])
+        self.assertEqual(self.told(shots), [(2, subject(DOWN))])
+        self.assertIn("first seen at 28 Dec 2026, 15:00", self.said(shots[2]))
+        missed_one = site([LOST, *runs("28 10:00", "28 10:20")])
+        self.assertEqual(self.told(missed_one), [(1, subject(DOWN))])
+
+    def test_a_second_outage_within_the_hour_is_told_too(self):
+        shots = site([LOST, *every_ten("28 10:00", 2), UP, *runs("28 10:20"), LOST, *every_ten("28 10:30", 2), UP, *runs("28 10:50")])
+        self.assertEqual(self.told(shots), [(1, subject(DOWN)), (2, subject(BACK)), (4, subject(DOWN)), (5, subject(BACK))])
+
+    def test_n8n_was_off_while_the_website_came_back(self):
+        shots = site([LOST, *every_ten("28 10:00", 2), UP, *runs("29 08:00")])
+        self.assertEqual(self.told(shots), [(1, subject(DOWN)), (2, subject(BACK))])
+
+    def test_a_quiet_day_writes_one_row_an_hour(self):
+        shots = site(every_ten("28 10:00", 13))
+        self.assertEqual(self.told(shots), [])
+        self.assertEqual([row["ran_at"][11:16] for row in shots[-1]["tables"]["runs"]], ["02:00", "03:00", "04:00"])
+
+    def test_it_only_opens_public_pages_and_says_nothing_about_us(self):
+        shot, = site([["run"]])
+        self.assertEqual([(one["step"], one["url"], one.get("body")) for one in shot["requests"]], [
+            (HOME, "https://shop.example.com/", None), (COLLECTIONS, "https://shop.example.com/collections", None),
+            (GOOGLE, "https://www.google.com/generate_204", None), (CLOUDFLARE, "https://www.cloudflare.com/cdn-cgi/trace", None)])
+        for one in shot["requests"]:
+            self.assertEqual(one["headers"], {"User-Agent": "Website-Uptime-Check/1.0"})
+        self.assertLess(shot["steps"].index(HOME), shot["steps"].index("Pause Between The Pages"))
+        self.assertLess(shot["steps"].index("Pause Between The Pages"), shot["steps"].index(COLLECTIONS))
+
+    def test_a_dry_run_writes_and_sends_nothing(self):
+        for setting in (True, "false", None):
+            with self.subTest(setting=setting):
+                shots = site([LOST, *[["run", {"DRY_RUN": setting}]] * 2])
+                self.assertEqual([(shot["sent"], shot["tables"]["runs"], shot["steps"][-1]) for shot in shots], [([], [], "Real Run")] * 2)
+                self.assertEqual(shots[0]["answer"]["run"], {"result": "found", "code": "", "found": 2, "looked_at": 2})
+
+
+class SiteCheckDidNotRunTests(SiteCase):
+    def test_no_internet_here_is_never_an_outage_and_is_told_when_it_is_back(self):
+        """Without internet no email can leave either, so the sender is down for the same looks."""
+        shots = site([["run"], NO_INTERNET, ["gmail", ["ENOTFOUND"]], *every_ten("28 10:10", 6), INTERNET, ["gmail", [""]], *every_ten("28 11:10", 3)])
+        for shot in shots[1:7]:
+            self.check_look(shot, "did_not_run", "no_internet")
+        self.assertEqual(self.told(shots), [(7, subject(SITE_FAILED))])
+        self.check_look(shots[7], "ok")
+        said = self.said(shots[7])
+        self.assertIn("From 28 Dec 2026, 10:10 to 28 Dec 2026, 11:00 nobody could see whether the website was up. The check looks again now.", said)
+        self.assertIn("This computer had no internet (no_internet)", said)
+        self.assertNotIn("does not open", said)
+
+    def test_one_look_without_internet_is_not_told(self):
+        shots = site([["run"], NO_INTERNET, *runs("28 10:10"), INTERNET, *every_ten("28 10:20", 2)])
+        self.assertEqual(self.told(shots), [])
+        self.assertEqual([row["code"] for row in shots[-1]["tables"]["runs"]], ["", "no_internet", ""])
+
+    def test_one_well_known_site_that_answers_is_enough(self):
+        for lost in ("www.google.com", "www.cloudflare.com"):
+            with self.subTest(lost=lost):
+                shots = site([["pages", {**LOST[1], lost: "lost"}], *every_ten("28 10:00", 2)])
+                self.assertEqual(self.told(shots), [(1, subject(DOWN))])
+        both = {"www.google.com": "lost", "www.cloudflare.com": "lost"}
+        neither, _ = site([["pages", {**LOST[1], **both}], *every_ten("28 10:00", 2)])
+        self.check_look(neither, "did_not_run", "no_internet")
+        # A login page of a hotel or a router answers for every site, but not with the right answer.
+        for wrong in ({"www.google.com": 200, "www.cloudflare.com": 302},):
+            self.check_look(site([["pages", {**LOST[1], **wrong}], ["run"]])[0], "did_not_run", "no_internet")
+        # An error page of the shop is an answer: the internet is there.
+        self.assertEqual(self.told(site([["pages", {"/": 503, "/collections": 503, **both}], *every_ten("28 10:00", 2)])), [(1, subject(DOWN))])
+
+    def test_the_internet_goes_away_in_the_middle_of_an_outage(self):
+        shots = site([LOST, *every_ten("28 10:00", 2), NO_INTERNET, *every_ten("28 10:20", 5), INTERNET, *runs("28 11:10"), UP, *runs("28 11:20")])
+        self.assertEqual(self.told([shots[1], shots[8]]), [(0, subject(DOWN)), (1, subject(BACK))])
+        self.assertNotIn(subject(DOWN), subjects(shots[7]))
+        self.assertIn("The trouble began at 28 Dec 2026, 10:00.", self.said(shots[8]))
+
+    def test_a_look_that_did_not_work_twice_is_told_once_a_day(self):
+        blocked = ["pages", {"/": 429, "/collections": 429}]
+        shots = site([blocked, *every_ten("28 10:00", 12), *runs("29 08:00", "29 08:10"), UP, *runs("29 09:30")])
+        self.assertEqual(self.told(shots), [(1, subject(SITE_FAILED)), (12, subject(SITE_FAILED))])
+        self.check_look(shots[14], "ok")
+        self.check_look(shots[1], "did_not_run", "check_blocked", emailed=True)
+        said = self.said(shots[1])
+        self.assertIn("(check_blocked)", said)
+        self.assertIn("It tries again every 10 minutes; this is the only email about it today.", said)
+        self.assertNotIn("every hour", said)
+
+    def test_a_code_step_that_n8n_could_not_run_is_never_silent(self):
+        for error in (False, True):
+            with self.subTest(own_error=error):
+                shots = site([["set", {"runner": {"step": JUDGE_SITE, "error": error}}], *every_ten("28 10:00", 3)])
+                self.check_look(shots[0], "did_not_run", "step_not_run", looked_at=0)
+                self.assertEqual(self.told(shots), [(1, subject(SITE_FAILED))])
+
+    def test_missed_looks_that_were_told_before_midnight_are_not_told_again_when_it_works(self):
+        blocked = ["pages", {"/": 429, "/collections": 429}]
+        shots = site([blocked, *runs("28 22:30", "28 22:40"), UP, *runs("29 00:10")])
+        self.assertEqual(self.told(shots), [(1, subject(SITE_FAILED))])
+
+    def test_an_email_that_did_not_leave_is_sent_by_the_next_look(self):
+        broken, fine = ["set", {"senderDown": "Send Site Email"}], ["set", {"senderDown": False}]
+        shots = site([LOST, *runs("28 10:00"), broken, *runs("28 10:10"), fine, *runs("28 10:20"), UP, broken, *runs("28 10:30"), fine, *every_ten("28 10:40", 2)])
+        self.check_look(shots[1], "did_not_run", "email_not_sent", found=2)
+        self.assertEqual(self.told(shots), [(2, subject(DOWN)), (4, subject(BACK))])
+        self.check_look(shots[3], "did_not_run", "email_not_sent")
+        for shot in (shots[2], shots[4]):
+            self.assertIn("28 Dec 2026, 10:00", self.said(shot))
+
+    def test_an_outage_whose_email_cannot_leave_for_hours_is_told_as_an_outage(self):
+        shots = site([LOST, *runs("28 10:00"), ["set", {"senderDown": True}], *every_ten("28 10:10", 8), ["set", {"senderDown": False}], *runs("28 11:30")])
+        self.assertEqual(self.told(shots), [(9, subject(DOWN))])
+        self.assertIn("first seen at 28 Dec 2026, 10:00", self.said(shots[9]))
+        # When only the site email fails, the "did not run" email names it.
+        shots = site([LOST, *runs("28 10:00"), ["set", {"senderDown": "Send Site Email"}], *every_ten("28 10:10", 3)])
+        self.assertEqual(self.told(shots), [(2, subject(SITE_FAILED))])
+        self.assertIn(DOWN, self.said(shots[2]))
+
+    def test_an_email_about_missed_looks_that_did_not_leave_stays_due(self):
+        shots = site([NO_INTERNET, ["set", {"senderDown": True}], *every_ten("28 10:00", 3), INTERNET, *runs("28 10:30"), ["set", {"senderDown": False}], *every_ten("28 10:40", 2)])
+        self.check_look(shots[3], "did_not_run", "email_not_sent")
+        self.assertEqual(self.told(shots), [(4, subject(SITE_FAILED))])
+        self.assertIn("From 28 Dec 2026, 10:00 to 28 Dec 2026, 10:20 nobody could see", self.said(shots[4]))
+        self.check_look(shots[5], "ok")
+
+    def test_a_row_that_cannot_be_written_fails_the_run_and_the_email_comes_once_an_hour_at_most(self):
+        shots = site([LOST, *runs("28 10:00"), ["set", {"tablesDown": ["runs insert"]}], *every_ten("28 10:10", 6), ["set", {"tablesDown": []}], *runs("28 11:00")])
+        self.assertEqual({shot["stopped_at"] for shot in shots[1:7]}, {"Save This Look"})
+        self.assertEqual(self.told(shots), [(1, subject(DOWN))])
+
+    def test_an_email_that_the_sender_holds_back_as_a_repeat_counts_as_left(self):
+        """The email left at 10:10, only its row was not written: the next look writes that down, and nothing is told twice."""
+        shots = site([LOST, *runs("28 10:00"), ["set", {"tablesDown": ["runs insert"]}], *runs("28 10:10"), ["set", {"tablesDown": []}], *every_ten("28 10:20", 8)])
+        self.assertEqual(self.told(shots), [(1, subject(DOWN))])
+        self.check_look(shots[2], "found", found=2, emailed=True)
+
+    def test_earlier_looks_that_cannot_be_read_are_never_silent(self):
+        for echo in (False, True):
+            unread = ["set", {"tablesDown": ["runs get"], "echo": echo}]
+            with self.subTest(input_handed_on=echo):
+                # All well: once a day, at 09:00, because nobody knows what was told.
+                quiet = site([unread, *runs("28 08:50"), *every_ten("28 09:00", 3)])
+                self.check_look(quiet[0], "did_not_run", "runs_not_read")
+                self.assertEqual(self.told(quiet), [(1, subject(SITE_FAILED))])
+                # The website does not open: at once, and again once more than an hour has passed.
+                shots = site([unread, LOST, *every_ten("28 10:00", 8)])
+                self.check_look(shots[0], "did_not_run", "runs_not_read", found=2, emailed=True)
+                self.assertEqual(self.told(shots), [(0, subject(SITE_FAILED)), (7, subject(SITE_FAILED))])
+                self.assertIn("The website did not open just now", self.said(shots[0]))
 
 
 if __name__ == "__main__":
