@@ -1620,6 +1620,23 @@ class PcTest(DeskCase):
         self.desk()
         self.assertEqual(self.loose(), {})
 
+    def test_a_file_that_goes_away_during_the_look_has_no_long_name(self):
+        """The folder still lists it, and then it is not there. Only one that Windows never finds is said, and it is no question of its name."""
+        real = desk._stat
+        for finds, said in ((1, {}), (0, {"export.xlsx": "pc_problem"})):
+            asked = []
+
+            def stat(path):
+                if path.name == "export.xlsx":
+                    asked.append(path)
+                    if len(asked) > finds:
+                        raise FileNotFoundError(2, "made up", str(path))
+                return real(path)
+            self.put("export.xlsx", self.made[INCOME])
+            with mock.patch.object(desk, "_stat", stat):
+                self.desk(expect=2 if said else 0)
+            self.assertEqual((self.loose(), len(asked) >= 2), (said, True))
+
     def test_a_file_with_the_name_of_the_folder_for_the_parts(self):
         """Row 260. No look gets past it, so "the next look tries again" would be told for ever."""
         self.put("Joined parts", b"x", folder=self.folder)

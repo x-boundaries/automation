@@ -374,8 +374,8 @@ class UploadFolder:
         sets = {}
         for path, stat in sorted(after.items()):
             if isinstance(stat, FileNotFoundError):
-                if path in before:  # else it came or went just now
-                    self._stay(path, None, Why.LONG_NAME)
+                if isinstance(before.get(path), FileNotFoundError):  # else it came or went just now
+                    self._stay(path, None, Why.PC_PROBLEM)
             elif isinstance(stat, OSError):
                 if not NOT_OURS.fullmatch(path.name):
                     self._stay(path, None, why_of(stat))
