@@ -72,11 +72,18 @@ class WhatIsSent(unittest.TestCase):
         self.assertEqual(got, {"sent": 0, "lines": [["again.csv", "In, checked", "You have this one already, so it was not sent. It is the December 2026 file of: made up.", "ok"]], "said": ""})
 
     def test_only_the_parts_that_are_not_there_are_sent(self):
-        """Also when somebody else sent the others, under another name of the same file."""
-        got = js("""const f = file('mine.csv', 2 * P + 5), sha = await shaOf(f); world.files = [1, 3].map((n) => ({ id: "x" + n, title: M.partName("theirs.csv", sha, 0, n, 3) }));
-            world.files.push({ id: "y", title: M.partName("mine.csv", "ab".repeat(32), 0, 2, 3) }, { id: "z", title: M.partName("mine.csv", sha, 0, 2, 4) }, { id: "w", title: "mine.csv" });
+        """Also when the others went under another name of the same file. One that was saved at another time is not there: the desk goes by that time."""
+        got = js("""const f = file('mine.csv', 2 * P + 5), sha = await shaOf(f), at = f.lastModified; world.files = [1, 3].map((n) => ({ id: "x" + n, title: M.partName("renamed.csv", sha, at, n, 3) }));
+            world.files.push({ id: "y", title: M.partName("mine.csv", "ab".repeat(32), at, 2, 3) }, { id: "z", title: M.partName("mine.csv", sha, at, 2, 4) }, { id: "v", title: M.partName("mine.csv", sha, at - 1000, 2, 3) }, { id: "w", title: "mine.csv" });
             await s.add([f]); const n = world.sent.length; await s.add([f]); return { sent: world.sent.map((c) => c.title.slice(-14)), n, lines: lines().length };""")
         self.assertEqual(got, {"sent": [".2-of-3.xbpart"], "n": 1, "lines": 1}, "a second press sends nothing twice, and one file is one line")
+
+    def test_the_same_content_saved_later_is_sent(self):
+        """The first one was refused for its time, and nothing has changed at the platform since."""
+        got = js("""await s.add([file('a.csv', P + 5, '2027-01-31T18:00:00+08:00')]); await s.add([file('a (1).csv', P + 5, '2027-02-03T09:00:00+08:00')]);
+            return { sent: world.sent.map((c) => c.title.replace(/[0-9a-f]{64}/, "SHA")), lines: lines().map((l) => l.slice(0, 2)) };""")
+        self.assertEqual(got, {"sent": [f"{name}.SHA.{at}.{n}-of-2.xbpart" for name, at in (("a.csv", "20270131-180000"), ("a (1).csv", "20270203-090000")) for n in (1, 2)],
+                               "lines": [["a (1).csv", "Sent, being checked"]]})
 
     def test_the_same_file_picked_twice_is_one_line(self):
         got = js("await s.add([file('a.csv', 10), file('copy of a.csv', 10)]); return { sent: world.sent.length, lines: lines().map((l) => l[0]) };")
@@ -111,7 +118,7 @@ class WhenGoogleDriveDoesNotTakeIt(unittest.TestCase):
             got = js("""world.plan = ['ok', x.step]; if (x.step === 'odd') { const f = world.files.push; world.files.push = function (r) { return world.sent.length === 2 ? 0 : f.call(this, r); }; }
                 await s.add([file('a.csv', 2 * P + 5), file('b.csv', 10)]); const first = { sent: world.sent.length, lines: lines().map((l) => l.slice(0, 3)), said: s.said(), again: s.html().includes("Try again") };
                 await s.again(); return { first, sent: world.sent.map((c) => c.title.slice(0, 5) + c.title.slice(-13, -7)), last: lines().map((l) => l[1]), said: s.said() };""", step=step)
-            self.assertEqual(got["first"], {"sent": 2, "said": "2 files not sent.", "again": True, "lines": [
+            self.assertEqual(got["first"], {"sent": 2, "said": "1 file not sure. 1 file not sent.", "again": True, "lines": [
                 ["a.csv", "Not sure", "Google Drive did not answer in time, so a part may be missing. Press Try again: only what is not there is sent."],
                 ["b.csv", "Not sent", "It was not its turn yet, because the file before it could not be sent."]]}, step)
             self.assertEqual((got["sent"], got["last"], got["said"]), (["a.csv1-of-3", "a.csv2-of-3", "a.csv2-of-3", "a.csv3-of-3", "b.csv1-of-1"], ["Sent, being checked"] * 2, "2 files sent."), step)
@@ -119,6 +126,11 @@ class WhenGoogleDriveDoesNotTakeIt(unittest.TestCase):
     def test_no_answer_and_the_folder_cannot_be_read_either(self):
         got = js("world.plan = ['lost cancelled']; world.onSend = () => { world.folder = 'upstream_error'; }; await s.add([file('a.csv', 10)]); return [world.sent.length, lines()[0][1]];")
         self.assertEqual(got, [1, "Not sure"])
+
+    def test_a_file_that_is_not_sure_is_counted_as_that(self):
+        """It may well be there, so the line for all may not say that it was not sent."""
+        got = js("""world.plan = ['ok', 'gone upstream_error']; await s.add([file('a.csv', 10), file('b.csv', 10, '', 1), file('photo.jpg', 10)]); const one = s.said(); await s.again(); return [one, s.said()];""")
+        self.assertEqual(got, ["1 file sent. 1 file not sure. 1 file not sent.", "2 files sent. 1 file not sent."])
 
     def test_too_many_requests_are_waited_for(self):
         """Google Drive did not look at the call at all, so the same part goes again, and only then."""
@@ -148,6 +160,11 @@ class WhatItSays(unittest.TestCase):
             world.list[sha] = { isIn: true, tone: "ok", pill: "In, checked", words: "Made-up month." }; out.push(lines()[0]); return out;""")
         self.assertNotRegex(got[0], r"(?i)\bin,|\bthere\b|\barrived\b")
         self.assertEqual(got[1:], [True, ["a.csv", "Not used", "Made-up reason.", "warn"], False, ["a.csv", "In, checked", "Made-up month.", "ok"]])
+
+    def test_an_answer_is_awaited_for_45_minutes(self):
+        """Then the page stops asking Google Drive each minute, also when it stays open for days."""
+        got = js("""await s.add([file('a.csv', 10)]); const at = Date.parse(x.now), out = []; for (const m of [44, 46, 3000]) { x.now = new Date(at + m * 60000).toISOString(); out.push(s.waits()); } return out;""")
+        self.assertEqual(got, [True, False, False])
 
     def test_what_is_settled_makes_room_for_the_next_files(self):
         got = js("""const f = file('in.csv', 10); await s.add([f, file('photo.jpg', 3), file('sent.csv', 10, '', 5)]); world.list[await shaOf(f)] = { isIn: true, tone: "ok", pill: "In, checked", words: "" };
@@ -199,6 +216,29 @@ class OnThePage(unittest.TestCase):
             self.assertEqual(got["no"]["mine"][0][3], "Google Drive refused it. Your Google account may have no right to add files to this folder. Ask the owner.")
             self.assertEqual((got["no"]["told"], got["no"]["low"], got["no"]["wide"]), ("2 files not sent.", [], 0), width)
             self.assertEqual(([m[0] for m in got["yes"]["mine"]], got["at"]), (["Sent, being checked"] * 2, "Import files|"), "the button is gone, so the keyboard goes on from the other one")
+
+    def test_no_right_to_the_folder_is_told_apart(self):
+        """Another folder of the same name is not the list's, and only a missing right is the owner's business. Only the look of the press fails here, so its line stays to be read."""
+        steps = """    const from = world.asked.length, first = () => world.asked.slice(from).filter((a) => a.startsWith("folder ")).length === 1;
+    world.wrong = Object.defineProperty({}, x.what, { get: () => first() ? x.value : undefined }); await pick(%s); for (let i = 0; i < 4; i++) await settle(); out.no = look(); out.sent = world.sent.length;""" % self.FILES
+        no_right, no_look = "Your Google account cannot open the upload folder. Ask the owner.", "The upload folder could not be read, so nothing was sent. Wait a minute. Then press Try again."
+        for what, value, words in (("unseen", True, no_right), ("folder", "folder_missing", no_right), ("files", "folder_missing", no_right), ("folder", "network", no_look)):
+            got = on_the_page(steps, SCREENS[:1], what=what, value=value)[1280]
+            self.assertEqual((got["sent"], got["no"]["mine"][0][0], got["no"]["mine"][0][3]), (0, "Not sent", words), (what, value))
+
+    def test_after_a_press_the_page_reads_the_folder_again(self):
+        """Once to see what is there, and once more when it is done: then the parts stand on the page also after it was opened anew."""
+        steps = """    const n = () => world.asked.filter((a) => a.startsWith("folder ")).length, was = n(); await pick(%s); for (let i = 0; i < 4; i++) await settle(); out.looks = n() - was;""" % self.FILES
+        self.assertEqual(on_the_page(steps, SCREENS[:1])[1280]["looks"], 2)
+
+    def test_a_look_into_the_folder_that_never_ends_ends_the_press(self):
+        steps = """    world.wrong.hang = x.where; await pick(%s); out.during = look(); world.wrong = {}; await over(); for (let i = 0; i < 4; i++) await settle(); out.after = look(); out.sent = world.sent.length;
+    await press("again"); for (let i = 0; i < 4; i++) await settle(); out.again = look();""" % self.FILES
+        for where in ("folder", "files"):
+            got = on_the_page(steps, SCREENS[:1], where=where)[1280]
+            self.assertEqual((got["during"]["mine"][0][0], got["sent"], got["after"]["mine"][0][0], got["after"]["mine"][0][3], got["after"]["told"]),
+                             ("Sending", 0, "Not sent", "The upload folder could not be read, so nothing was sent. Wait a minute. Then press Try again.", "2 files not sent."), where)
+            self.assertEqual([m[0] for m in got["again"]["mine"]], ["Sent, being checked"] * 2, "Try again works")
 
     def test_the_reader_goes_to_another_page_while_it_sends(self):
         steps = """    let go; world.wrong.slow = new Promise((r) => { go = r; }); await pick(%s); world.on = "line"; view.innerHTML = "<p>Home</p>"; go(); for (let i = 0; i < 6; i++) await settle(); out.home = view.innerHTML; world.on = "page"; draw(); await settle(); out.back = look();""" % self.FILES

@@ -6,7 +6,7 @@
  *   partName(name, sha256, saved, n, of) -> "<the first 40 letters of the name>.<sha256 of the whole file>.<when it was saved, as
  *     20270104-090000 in Singapore>.<n>-of-<of>.xbpart". saved: the file's own time in ms. part_name in scripts/marketplace_file_desk.py makes the
  *     same name, and a test holds the two together.
- *   partOf(title) -> { name, sha, n, of }, or null when it is no such name.
+ *   partOf(title) -> { name, sha, saved, n, of }, or null when it is no such name. saved: as it stands in the name.
  *
  * make(env) -> the files of this visit, one line for each:
  *   { add(files) sends what was picked, again() sends once more what was not sent, html() -> the lines, said() -> the one line for all, sends() ->
@@ -20,6 +20,7 @@
  * What it never does: send a file that is in, or a part that is in the folder already; send again by itself after an answer that did not
  *   come (AMBIGUOUS): then it looks into the folder, and what is not there waits for the person. Google Drive said "too many" (rate_limited): nothing
  *   was sent, so the same part may go again after the wait.
+ *   The same content saved at another time is another download, so it goes: the first one can have been refused for its time.
  * Every press asks Google Drive anew. Nothing of an earlier refusal is remembered.
  * No file name, id or amount is stored or logged. Tests: tests/test_hub_import.py. */
 (function (root, factory) {
@@ -64,9 +65,11 @@
     return letters(name).slice(0, KEEPS).join("") + "." + sha + "." + at + "." + n + "-of-" + of + ENDING;
   }
   function partOf(title) {
-    var m = /^([^]+)\.([0-9a-f]{64})\.\d{8}-\d{6}\.(\d{1,2})-of-(\d{1,2})(?: \(\d+\))?\.xbpart$/.exec(String(title));
-    return m && +m[3] >= 1 && +m[3] <= +m[4] ? { name: m[1], sha: m[2], n: +m[3], of: +m[4] } : null;
+    var m = /^([^]+)\.([0-9a-f]{64})\.(\d{8}-\d{6})\.(\d{1,2})-of-(\d{1,2})(?: \(\d+\))?\.xbpart$/.exec(String(title));
+    return m && +m[4] >= 1 && +m[4] <= +m[5] ? { name: m[1], sha: m[2], saved: m[3], n: +m[4], of: +m[5] } : null;
   }
+  // Two names with the same key are the same part, whatever the person called the file.
+  function keyOf(title) { var p = partOf(title); return p && [p.sha, p.saved, p.of, p.n].join(); }
 
   // ---- The bytes
   async function shaOf(bytes) {
@@ -143,16 +146,17 @@
       try { now = await env.folder(); } catch (e) { throw { code: e && has(WORDS, e.code) && AMBIGUOUS.indexOf(e.code) < 0 ? e.code : "look" }; }
       look.fresh = true; look.id = now.id;
       look.parts = {};
-      now.files.forEach(function (f) { var p = partOf(f.title); if (p) look.parts[[p.sha, p.of, p.n]] = true; });
+      now.files.forEach(function (f) { var key = keyOf(f.title); if (key) look.parts[key] = true; });
     }
-    function isThere(look, x) { return has(look.parts, [x.sha, x.of, x.n]); }
+    function titleOf(x) { return partName(x.name, x.sha, x.file.lastModified, x.n, x.of); }
+    function isThere(look, x) { return has(look.parts, keyOf(titleOf(x))); }
     async function put(x, bytes, look) {
-      var input = { title: partName(x.name, x.sha, x.file.lastModified, x.n, x.of), parentId: look.id, contentMimeType: "application/octet-stream", disableConversionToGoogleType: true, base64Content: base64(bytes) };
+      var input = { title: titleOf(x), parentId: look.id, contentMimeType: "application/octet-stream", disableConversionToGoogleType: true, base64Content: base64(bytes) };
       for (var turn = 1; ; turn++) {
         try {
           var r = await answered(env.create(input));
           if (!r || !r.id) throw { code: "no_answer" };       // whatever came is no confirmation
-          look.parts[[x.sha, x.of, x.n]] = true;
+          look.parts[keyOf(input.title)] = true;
           return;
         } catch (e) {
           if (e && e.code === "rate_limited" && turn < TRIES) { await pause(Math.min(e.retryAfterMs || WAIT_MS, LONGEST_WAIT_MS)); continue; }
@@ -188,9 +192,9 @@
       }).join("") + "</ul>" + (!running && items.some(rest) ? '<div><button type="button" data-in="again">Try again</button></div>' : "");
     }
     function said() {
-      var n = function (f) { return items.filter(f).length; }, left = n(function (x) { return x.state === "wait" || x.state === "send"; }), sent = n(function (x) { return x.state === "sent"; }), not = n(rest) + n(function (x) { return x.state === "no"; });
+      var n = function () { var states = Array.from(arguments); return items.filter(function (x) { return states.indexOf(x.state) >= 0; }).length; }, left = n("wait", "send");
       if (running && left) return "Sending: " + count(left) + " to go. Leave this page open until it is done.";
-      return [sent ? count(sent) + " sent." : "", not ? count(not) + " not sent." : ""].filter(Boolean).join(" ");
+      return [[n("sent"), "sent"], [n("unsure"), "not sure"], [n("not", "no"), "not sent"]].filter(function (x) { return x[0]; }).map(function (x) { return count(x[0]) + " " + x[1] + "."; }).join(" ");
     }
     function waits() { return items.some(function (x) { return x.state === "sent" && Date.parse(env.now()) - Date.parse(x.at) < STILL_MS && !env.told(x.sha, x.at); }); }
     return { add: add, again: again, html: html, said: said, sends: function () { return running; }, waits: waits, shas: function () { return items.map(function (x) { return x.sha; }).filter(Boolean); } };

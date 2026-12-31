@@ -219,9 +219,9 @@ A call from the Hub's page to Google Drive holds 1 MiB, so the page sends every 
 `<name>.<sha256 of the whole file>.<when it was saved>.<n>-of-<number of parts>.xbpart`, for example `Order details.csv.<64 letters and digits>.20270104-090000.2-of-4.xbpart`
 
 - `<name>` is the first 40 characters of the file's own name: with more, Windows could not open the path. The sha256 is in small letters, and the first part is 1. At most 99 parts and 25 MB in all.
-- **When it was saved** is the time of the file on the person's computer, in Singapore. The desk judges and files the whole file by it, so an old file that is sent late does not count as the newest. A time after the arrival of its parts is not believed: then the arrival counts. A file without a time stays, with the reason `no_date`.
+- **When it was saved** is the time of the file on the person's computer, in Singapore. The desk judges and files the whole file by it, so an old file that is sent late does not count as the newest. A time after the arrival of a part is not believed: then the arrival counts. The same content can come again, saved later, for example when nothing was added to the month since an early download. Then the **latest** time counts, and the parts of that download are the ones that are joined. A file without a time stays, with the reason `no_date`.
 - The desk waits until all parts are there, joins them on the PC, and goes on only when the sha256 is right. Then it files the whole file and moves the parts to `Marketplace/Joined parts`. They can be deleted there at any time.
-- When parts are still missing 15 minutes after the newest one came, the list says so. Importing the same file again sends only the missing ones.
+- When parts are still missing 15 minutes after the newest one came, the list says so. Importing the same file again sends only the missing ones. A new download of it, with another save time, goes in full.
 
 ### The list for the Hub
 

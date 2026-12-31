@@ -749,11 +749,12 @@ class PartsTest(DeskCase):
         said = send("return x.cases.map((c) => { const name = M.partName(...c); return [name, M.partOf(name)]; });", cases=[[name, whole, clock(saved) * 1000, n, of] for name, whole, saved, n, of in cases])
         for case, (name, back) in zip(cases, said):
             self.assertEqual(name, desk.part_name(*case))
-            self.assertEqual(back, {"name": case[0][:40], "sha": case[1], "n": case[3], "of": case[4]})
+            self.assertEqual(back, {"name": case[0][:40], "sha": case[1], "saved": f"{case[2]:%Y%m%d-%H%M%S}", "n": case[3], "of": case[4]})
             self.assertEqual(desk._part_of(name), (case[0][:40], *case[1:]))
         emoji = "x" * 39 + "\U0001f600.csv"  # the 40th letter is two for the page: half of it is no letter
         self.assertEqual(send("return M.partName(x.name, 'ab'.repeat(32), 0, 1, 1);", name=emoji), desk.part_name(emoji, "ab" * 32, datetime(1970, 1, 1, 8, 0), 1, 1))
-        self.assertEqual([send("return M.partOf(x.name);", name=name) for name in ("Order details.csv", f"a.csv.{'ab' * 32}.20270104-090000.3-of-2.xbpart", f"a.csv.{'AB' * 32}.20270104-090000.1-of-2.xbpart")], [None] * 3)
+        no_part = ["Order details.csv", *(f"a.csv.{whole}.20270104-090000.{place}.xbpart" for whole, place in (("ab" * 32, "3-of-2"), ("ab" * 32, "0-of-2"), ("ab" * 32, "0-of-0"), ("AB" * 32, "1-of-2")))]
+        self.assertEqual((send("return x.names.map(M.partOf);", names=no_part), [desk._part_of(name) for name in no_part]), ([None] * 5, [None] * 5))
 
     def test_the_guide_beside_the_button_names_all_five_files(self):
         """Also the ones that are in: where to click and which days are written for every kind, out of one table."""
@@ -821,12 +822,81 @@ class PartsTest(DeskCase):
         self.assertEqual(self.loose(), {"import.csv": "parts_arriving"})
 
     def test_two_people_send_the_same_file(self):
-        """It was there at the earlier time, and the parts of both make one file."""
+        """The parts of both make one file. It still had this content at the later time, so by that one it is judged and filed."""
         for says, leave_out in ((SAVED - timedelta(hours=1), (1,)), (SAVED - timedelta(hours=2), (2,))):
             self.put_parts(self.made[REPORT], says=says, leave_out=leave_out)
         self.desk()
-        self.assertEqual((self.folder / "Lazada" / REPORT).stat().st_mtime, clock(SAVED - timedelta(hours=2)))
+        self.assertEqual((self.folder / "Lazada" / REPORT).stat().st_mtime, clock(SAVED - timedelta(hours=1)))
         self.assertEqual(list(self.upload.iterdir()), [])
+
+    def test_a_clock_that_is_fast_does_not_hide_the_new_download(self):
+        """The first download is refused. The second one says a time a little after its arrival: then it was saved by its arrival, not at the first time."""
+        self.put_parts(self.made[INCOME], says=datetime(2026, 12, 31, 18, 0), saved=datetime(2027, 1, 3, 9, 0))
+        self.put_parts(self.made[INCOME], says=SAVED + timedelta(minutes=3), saved=SAVED)
+        self.desk()
+        self.assertEqual((self.folder / "Shopee" / INCOME).stat().st_mtime, clock(SAVED))
+
+    def test_a_damaged_part_does_not_spoil_the_new_download(self):
+        """The same file once more, saved later: its own parts are taken before the old ones, whatever the names say first."""
+        for first, then in (("a.csv", "b.csv"), ("b.csv", "a.csv")):
+            with self.subTest(first):
+                old = self.put_parts(self.made[REPORT], name=first, says=SAVED - timedelta(hours=2))
+                old[1].write_bytes(b"damaged")
+                self.desk(expect=1)
+                self.assertEqual(set(self.loose().values()), {"checksum_wrong"})
+                self.put_parts(self.made[REPORT], name=then, says=SAVED - timedelta(hours=1))
+                self.desk()
+                self.assertEqual((self.loose(), self.there()[f"Lazada/{REPORT}"], list(self.upload.iterdir())), ({}, self.made[REPORT], []))
+                (self.folder / "Lazada" / REPORT).unlink()
+
+    def test_parts_of_another_size_are_another_set(self):
+        """Somebody sent the same file while the page still cut it in another way. The parts of the two ways do not fit together."""
+        self.put_parts(self.made[REPORT], size=700)
+        self.put_parts(self.made[REPORT], size=len(self.made[REPORT]) // 2 + 1, leave_out=(2,))
+        self.desk(expect=1)
+        self.assertEqual((self.loose(), self.there()[f"Lazada/{REPORT}"]), ({"import.csv": "parts_missing"}, self.made[REPORT]))
+        self.desk()
+        self.assertEqual((self.loose(), self.there()[f"Lazada/{REPORT}"], list(self.upload.iterdir())), ({}, self.made[REPORT], []))
+
+    # --- the same content, saved again later
+    def by_button(self, data, name, saved, now):
+        """One press on the Hub's page, with the page's own code, for this upload folder. How many parts went."""
+        got = send("""world.files = x.there.map((title, i) => ({ id: "F" + i, title })); await s.add([new File([Buffer.from(x.data, "base64")], x.name, { lastModified: x.saved })]); return world.sent;""",
+                   there=[path.name for path in self.upload.iterdir()], data=base64.b64encode(data).decode(), name=name, saved=clock(saved) * 1000, now=f"{now.isoformat()}+08:00")
+        for call in got:
+            self.put(call["title"], base64.b64decode(call["base64Content"]), now)
+        return len(got)
+
+    def by_hand(self, data, name, saved, now):
+        self.put(name, data, saved)
+        return 1
+
+    def test_the_same_content_downloaded_again_later_is_taken(self):
+        """The person does what the page says: "Download it again". Nothing was added to the month since, so the new file has the same bytes."""
+        first, again = datetime(2027, 1, 4, 9, 0), datetime(2027, 1, 5, 9, 0)
+        reasons = {"not_over": datetime(2026, 12, 31, 18, 0), "no_date": datetime(1970, 1, 1, 8, 0), "is_older": datetime(2027, 1, 3, 9, 0)}
+        ways = self.by_button, self.by_hand
+        for proper, (reason, saved), before, after in itertools.product((INCOME, REPORT), reasons.items(), ways, ways):
+            with self.subTest(proper, reason=reason, before=before.__name__, after=after.__name__):
+                platform, ending = "Lazada" if proper == REPORT else "Shopee", Path(proper).suffix
+                kind = platform.lower() + "_income"
+                if reason == "is_older":
+                    self.filed(proper, b"PK damaged", datetime(2027, 1, 3, 12, 0))
+                self.assertEqual(before(self.made[proper], "export" + ending, saved, first), 1)
+                self.desk(expect=1, now=first + timedelta(minutes=10))
+                self.assertIn(kinds.Why[reason.upper()].value[1].split("{")[0].split(".")[0], json.dumps([self.row(kind), self.list()["loose"]]))
+                self.assertEqual(self.row(kind)["sha256"], [])
+                self.assertEqual(after(self.made[proper], "export (1)" + ending, again - timedelta(minutes=5), again), 1, "the new download goes, although its content is there")
+                left = before == self.by_hand or reason == "is_older"  # a person's own first file and the damaged one stay, and the list says so. Parts go at the look after
+                self.desk(expect=0 if before == after == self.by_button and not left else 1, now=again + timedelta(minutes=10))
+                self.desk(expect=1 if left else 0, now=again + timedelta(minutes=25))
+                new = [path for path in (self.folder / platform).iterdir() if path.read_bytes() == self.made[proper]]
+                self.assertEqual([path.stat().st_mtime for path in new], [clock(again - timedelta(minutes=5))])
+                self.assertEqual(self.row(kind)["sha256"], [sha(self.made[proper])], "the page calls it in")
+                self.assertEqual([path.name for path in self.upload.iterdir()], ["export" + ending] if before == self.by_hand else [])
+            for path in self.folder.rglob("*"):
+                if path.is_file():
+                    path.unlink()
 
     def test_parts_become_the_file(self):
         parts = {path.name: path.read_bytes() for path in self.put_parts(self.made[REPORT], name="Order details")}
@@ -1028,6 +1098,34 @@ class ListTest(DeskCase):
             self.desk(expect=1)
         self.assertEqual((self.row("shopee_income")["status"], self.row("shopee_income")["sha256"]), ("not_checked", []))
 
+    def test_a_file_that_a_damaged_one_of_other_days_hides_is_not_called_in(self):
+        """Nothing of it counts, so the page must send a new download, and the desk says why that does not help. Its parts stay until then."""
+        self.filed(INCOME)
+        bad = self.filed("Income.released.sg.20261201_20261215.xlsx", b"PK damaged")
+        self.put_parts(self.made[INCOME], size=10 ** 6, name="again.xlsx")
+        for _ in range(2):
+            self.desk(expect=1)
+            self.assertEqual((self.row("shopee_income")["status"], self.row("shopee_income")["sha256"], self.loose()), ("cannot_read", [], {"again.xlsx": "hidden"}))
+        bad.unlink()
+        self.desk()
+        self.assertEqual((self.row("shopee_income")["sha256"], self.loose(), list(self.upload.iterdir())), ([sha(self.made[INCOME])], {}, []))
+
+    def test_a_file_that_is_in_stands_on_the_row_of_its_own_month_only(self):
+        """Else the page tells the wrong month of a file that somebody imports again."""
+        self.settings["first_month"] = "2026-11"
+        november = self.make(lambda: self.save_pdf(days=("2026-11-01", "2026-11-30")))[PDF]
+        self.filed("monthly_report_20261101.pdf", november)
+        self.filed(PDF)
+        self.desk()
+        self.assertEqual([self.row("shopee_statement", month)["sha256"] for month in ("2026-11", "2026-12")], [[sha(november)], [sha(self.made[PDF])]])
+
+    def test_a_file_under_the_name_of_other_days_is_not_called_in(self):
+        """The readers do not take it for the days that are in it, so the page may not say that it is in."""
+        self.filed(INCOME)
+        self.filed("Income.released.sg.20261201_20261215.xlsx", self.less())
+        self.desk()
+        self.assertEqual(self.row("shopee_income")["sha256"], [sha(self.made[INCOME])])
+
     def test_left_out_on_purpose(self):
         self.settings["left_out"] = ["2026-12 lazada_balance"]
         self.desk()
@@ -1181,6 +1279,24 @@ class ListTest(DeskCase):
             with open(f"{path}:user.drive.id", "w", encoding="ascii") as handle:  # the way Google Drive gives it on Windows
                 handle.write(text)
             self.assertEqual(desk.drive_id(path), found)
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has a longest path")
+    def test_the_id_of_a_file_with_a_name_too_long_for_windows(self):
+        """By it the page puts the reason beside the file. A Windows with long paths switched on finds it at once, so the limit is imitated."""
+        path = self.upload / ("x" * (262 - len(str(self.upload)) - 6) + ".xlsx")
+        real = open
+
+        def limited(name, *more, **options):
+            if str(name).startswith(str(path)):
+                raise FileNotFoundError(2, "made up", str(name))
+            return real(name, *more, **options)
+        try:
+            with open(f"\\\\?\\{path}:user.drive.id", "w", encoding="ascii") as handle:
+                handle.write("MADE-UP-LONG")
+            with mock.patch.object(desk, "open", limited, create=True):
+                self.assertEqual(desk.drive_id(path), "MADE-UP-LONG")
+        finally:
+            os.remove(f"\\\\?\\{path}")
 
     def test_no_personal_data(self):
         """I6: not in the list, not in the log, not on the screen."""
@@ -1688,6 +1804,19 @@ class PcTest(DeskCase):
         self.desk(expect=1)
         self.assertEqual((self.loose(), self.month()["shopee_income"], self.row("shopee_statement")["file"]), ({}, "waits", PDF))
         self.assertEqual((self.month()["shopee_balance"], self.row("shopee_balance")["why"][:46]), ("wrong_file", "odd.xlsx: It does not say when it was saved, s"))
+
+    def test_a_time_that_no_calendar_has_stops_no_other(self):
+        """Row 262. A broken clock can write a year after 9999, and Python has no word for it."""
+        real = desk._stat
+
+        def stat(path):
+            found = real(path)
+            return os.stat_result((*found[:7], 0, 4 * 10 ** 11, 0)) if path.name == "odd.xlsx" else found
+        self.put("odd.xlsx", self.made[BALANCE])
+        self.put("export.xlsx", self.made[INCOME])
+        with mock.patch.object(desk, "_stat", stat):
+            self.desk(expect=1)
+        self.assertEqual((self.month()["shopee_income"], self.month()["shopee_balance"], self.row("shopee_balance")["why"][:46]), ("waits", "wrong_file", "odd.xlsx: It does not say when it was saved, s"))
 
     def test_no_right_to_open_a_filed_file(self):
         full = self.filed(INCOME)

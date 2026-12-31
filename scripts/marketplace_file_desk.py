@@ -304,21 +304,22 @@ class PartSet:
 
     def __init__(self, sha, of, away):
         self.sha, self.of, self.name, self._away = sha, of, "", away
-        self.seen, self._paths = [], {}  # number -> its files: Google Drive can keep two of one name
-        self._came, self._says = datetime.min, datetime.max
+        self.seen, self._paths = [], {}  # number -> its files, as (when the file was saved, path): Google Drive can keep two of one name
+        self._came = datetime.min
 
     def add(self, path, name, saved, n, stat):
         self.name = self.name or name
         self.seen.append(Seen(path, stat))
-        self._paths.setdefault(n, []).append(path)
-        self._came = max(self._came, self.seen[-1].saved)
-        self._says = min(self._says, saved)
+        came = self.seen[-1].saved
+        self._paths.setdefault(n, []).append((min(saved, came), path))
+        self._came = max(self._came, came)
 
     @property
     def saved(self):
-        """When the file was saved on the person's computer. Two people can send the same file: it was there at the earlier time. A time
-        after its arrival is from a clock that is wrong, and is not believed: a file from the future would count as the newest for ever."""
-        return min(self._says, self._came)
+        """When the file was saved on a person's computer, the latest time of all its parts. The same content can come more than once: a
+        download of the finished month can have the same bytes as an early one, and it proves that nothing was missing in that. A time after
+        the arrival is from a clock that is wrong. The arrival counts then: a file from the future would count as the newest for ever."""
+        return max(saved for files in self._paths.values() for saved, _ in files)
 
     @property
     def parts(self):
@@ -328,12 +329,12 @@ class PartSet:
         """Put the whole file into `scratch`, a folder on this PC, or say why that is not possible."""
         if len(self._paths) < self.of:
             raise Refused(Why.PARTS_ARRIVING if now - self._came < PARTS_WAIT else Why.PARTS_MISSING, **self.parts)
-        first = [self._paths[n][0] for n in range(1, self.of + 1)]
-        if sum(path.stat().st_size for path in first) > kinds.MOST_BYTES:
+        newest = [max(self._paths[n])[1] for n in range(1, self.of + 1)]  # of the download that was saved last: an older one can be damaged
+        if sum(path.stat().st_size for path in newest) > kinds.MOST_BYTES:
             raise Refused(Why.TOO_LARGE)
         self.source = scratch / "joined"
         with open(self.source, "wb") as whole:
-            for path in first:
+            for path in newest:
                 whole.write(path.read_bytes())
         if _sha(self.source) != self.sha:
             raise Refused(Why.CHECKSUM_WRONG)
@@ -354,7 +355,7 @@ class PartSet:
     def after(self):
         """Put the parts away, once the whole file is in its place."""
         self._away.mkdir(exist_ok=True)
-        for path in [path for paths in self._paths.values() for path in paths]:
+        for path in [path for files in self._paths.values() for _, path in files]:
             for n in range(MOST_COPIES + 1):
                 try:
                     move_to_new_name(path, self._away / (f"{path.name[:-len(PART_ENDING)]} ({n}){PART_ENDING}" if n else path.name))
@@ -550,11 +551,11 @@ class Filed:
             raise Refused(Why.NOT_SURE)
 
     def shas_of(self, kind, month):
-        """The sha256 of every file of a kind and month of which all counts. By it the Hub's page knows a file that is in already."""
+        """The sha256 of every file of a kind and month of which all counts. By it the Hub's page knows a file that need not be sent again."""
         if self.is_unsure(kind):
             return []
         return sorted({file.sha for file in self._of(kind) if file.has_its_name and file.days[0] <= month.last and file.days[1] >= month.first
-                       and self._is_in(kind, file.content)})
+                       and self._is_of_use(kind, file.content)})
 
     def names_of(self, kind, month):
         """The names of a kind and month, also of files that could not be read."""
@@ -593,12 +594,16 @@ class Filed:
         lines, days = self._what_counts(kind)
         return not content.lines - lines and content.days <= days
 
+    def _is_of_use(self, kind, content):
+        """Whether all of it counts, and no damaged file keeps the readers from the month."""
+        return self._is_in(kind, content) and not self._is_hidden(kind, content)
+
     def has(self, sha):
-        """The kind of the filed file with exactly this content, when all that is in it counts. Else None."""
+        """The kind of the filed file with exactly this content, when all that is in it counts and can be read. Else None."""
         for file in self._files:
             if file.sha == sha and file.kind and file.has_its_name:
                 self._must_be_sure(file.kind)
-                if self._is_in(file.kind, file.content):
+                if self._is_of_use(file.kind, file.content):
                     return file.kind
         return None
 
