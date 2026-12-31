@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+from tests import test_hub_buying
 from tests.test_hub_brands import MadeUp
 from tests.test_xb_dash_top import find_chrome, run_chrome
 
@@ -714,6 +716,45 @@ class WithARealMouse(unittest.TestCase):
                 self.assertEqual(hand.js("S.fold"), True)
                 self.assertTrue(0 <= hand.js("top_(%s) - menuH()" % title) <= 24, "the list from its title: %s" % hand.js("top_(%s)" % title))
                 self.assertGreater(hand.js("box('#orders').bottom"), hand.js("menuH()"), "the short list is in the window")
+
+    def test_show_all_under_a_list_goes_on_with_the_next_row(self):
+        """Clear speed has the button in its heading and once more under its first hundred rows. The real list, at item level."""
+        made = test_hub_buying.BuyingViews()
+        made.setUpClass()
+        few, every = made.run_(*(dict(fn="speed", s=dict(level="item", showAll=x)) for x in ({}, {"bSpeed": True})), raw=made.many(250))
+        button = '<button type="button" data-showall="bSpeed">Show</button>'
+        lists = [re.sub(r'(<h3>By item</h3>)<button data-showall="bSpeed">', r'<div class="tbar">\1' + button + "</div>", x).replace('<button data-showall="bSpeed">', button) for x in (few, every)]
+        page = heads_page()
+        i = page.index("(async function () {\n  for (var i = 0; i < jobs")
+        page = page[:i] + "var all = false, LISTS = " + json.dumps(lists).replace("</", "<\\/") + """;
+          drawView = function () { $("view").innerHTML = '<section class="panel">' + LISTS[all ? 1 : 0] + '</section><div style="height: 300px">End</div>'; };
+          $("view").addEventListener("click", function (e) { if (e.target.closest("[data-showall]")) { all = !all; place.hold(drawView); } });
+          var rows = function () { return el("#bSpeed").tBodies[0].querySelectorAll("tr:not(.total)"); }, under = function () { return Array.from(document.querySelectorAll("#view [data-showall]")).pop(); };
+          place.open(drawView); window.READY = true;</script>"""
+        for width, height in ((1280, 720), (375, 812)):
+            with self.subTest(width=width), Hand(page, width, height) as hand:
+                focus = "Array.from(rows()).indexOf(document.activeElement)"
+
+                def down():
+                    hand.js("window.scrollTo(0, scrollY + top_(under()) - innerHeight + 60)")
+                    hand.frames()
+                self.assertEqual(hand.js("rows().length"), 100)
+                down()
+                was = hand.js("[rows()[99].textContent, top_(rows()[99])]")
+                hand.press("under()")
+                self.assertEqual(hand.js("rows().length"), 250)
+                self.assertEqual(hand.js("[rows()[99].textContent, top_(rows()[99])]"), was, "the last row that was read stays where it is, and the next one follows")
+                self.assertEqual(hand.js(focus), 100, "the keyboard goes on from the first new row")
+                down()
+                hand.press("under()")
+                self.assertEqual(hand.js("rows().length"), 100)
+                self.assertTrue(0 <= hand.js("top_('#view .tbar') - menuH()") <= 80, "the short list from its title: %s" % hand.js("top_('#view .tbar')"))
+                self.assertTrue(hand.js("(function (h) { var b = box(h); return document.elementFromPoint(b.left + 5, b.top + b.height / 2) === h; })(el('#view .tbar h3'))"), "nothing covers the title")
+                self.assertEqual(hand.js(focus), 0)
+                # In the heading nothing changes: the button and the rows stay where they are.
+                at = hand.js("top_('#view [data-showall]')")
+                hand.press("el('#view [data-showall]')")
+                self.assertEqual([hand.js("rows().length"), hand.js("top_('#view [data-showall]')"), hand.js("document.activeElement === el('#view [data-showall]')")], [250, at, True])
 
 
 class HeadingsFollow(unittest.TestCase):

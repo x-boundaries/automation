@@ -166,9 +166,9 @@ class BuyingViews(unittest.TestCase):
         self.assertFalse(none["held"])
         self.assertIn("nothing to show for these dates", none["note"])
 
-    def many(self):
-        """120 made-up items in stock from the first day, each with other sales: more rows than the list shows."""
-        codes = ["ZZ-%03d" % n for n in range(120)]
+    def many(self, n=120):
+        """Made-up items in stock from the first day, each with other sales: more rows than the list shows."""
+        codes = ["ZZ-%03d" % k for k in range(n)]
         return l3.small_raw(self.raw, [("2026-08-05", c, n + 1) for n, c in enumerate(codes)], [("2026-07-03", c, "ES1", 1000 - 3 * n, "OPEN") for n, c in enumerate(codes)])
 
     def listed(self, h):
