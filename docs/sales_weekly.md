@@ -157,8 +157,8 @@ Staff type each month's targets on the Sales targets page of the XB Performance 
 - **Names:** MG store = MG POS, JBM store = JBM POS, Wholesale and other = Other / wholesale.
 - **Month target:** as typed for that month.
 - **Week target:** each month's target shared evenly over its days: target x days of the week in that month / days of the month. A week across two months adds both parts. Example (made up): 3,100 for December and 6,200 for January give the week of 28 Dec to 3 Jan 4 x 100 + 3 x 200 = 1,000. A month in it without a target leaves the week at `-`, and a line names that month and its channels.
-- **Two channels with one target** (`MG store + Shopify`, `Shopee + Lazada`): a row of its own above the Total, with their sales added up. When a week's other month has a target for each of the two instead, that row adds those up.
-- **Total:** has a target only when every channel has one, its own or together with another. It then counts a together target instead of the two.
+- **Six channels, one target each** (built 31 Dec 2026). A row of the Sheet for two channels together (`MG store + Shopify`, `Shopee + Lazada`) is no target and goes in `targets_bad_rows`; none was ever saved.
+- **Total:** has a target only when every channel has one: the sum of the six.
 - **Of target:** net sales / target, one decimal, worked out from the exact target and not from the rounded one shown. `-` when there is no target or it is 0.
 - **Whole dollars:** with the two target columns, By channel is in whole dollars, a change from 100% has no decimal, and the monthly email heads its months `Dec` and `Nov` without the year. Six columns fit a phone (360 px) only that way, up to S$999,999 in a column. The headline has the total to the cent.
 - **Setting off:** no target columns, and By channel is in dollars and cents.

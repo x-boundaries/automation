@@ -692,13 +692,11 @@ class PaceTests(HubCase):
         self.assertEqual(b["text"], "No target typed yet for JBM store, Wholesale and other (not split by customer yet).")
         self.assertNotIn("plan", b)
 
-    def test_the_joint_shopify_and_mg_budget_needs_both(self):
-        call = dict(fn="budget", itemDays=self.pace["item_days"], feed=self.pace["feed"], sel={"asOfMonth": "2027-03", "channels": ["shopify"]})
-        b = self.call(supplied=self.fx["supplied_2027"], **call)
-        self.assertEqual((b["state"], b["text"]), ("none", "No target typed yet for Shopify."))
-        twice = json.loads(json.dumps(self.fx["supplied_2027"]))
-        twice["budget"]["groups"]["shopify"] = twice["budget"]["groups"]["shopify_mg"]
-        self.assertEqual(self.error(supplied=twice, **call), "supplied_shape")
+    def test_a_target_for_two_channel_groups_together_is_refused(self):
+        joint = json.loads(json.dumps(self.fx["supplied_2027"]))
+        joint["budget"]["groups"]["shopify_mg"] = joint["budget"]["groups"].pop("mg")
+        del joint["budget"]["groups"]["shopify"]
+        self.assertEqual(self.error(fn="budget", itemDays=self.pace["item_days"], feed=self.pace["feed"], supplied=joint, sel={"asOfMonth": "2027-03", "channels": ["shopify"]}), "supplied_shape")
 
     def test_target_pace_shopee(self):
         t = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})

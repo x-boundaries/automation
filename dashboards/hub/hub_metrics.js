@@ -72,8 +72,6 @@
     { key: "mg", label: "MG store", channels: ["mg_pos"] },
     { key: "jbm", label: "JBM store", channels: ["jbm_pos"] }
   ];
-  // One target can stand for the MG store and Shopify together.
-  var BUDGET_JOINS = { shopify_mg: ["mg", "shopify"] };
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
   // Every limit behind Home's alerts, in this one place: the alerts, their words and the pages their buttons open all read it.
@@ -829,31 +827,25 @@
   }
 
   /* budgetPace(model, supplied, sel) -> sales against the target for the picked channel groups.
-   * supplied: null, or { budget: { source, note, year, groups: { <group key, or a BUDGET_JOINS key>: { months: {ym: cents} }
-   * or { annual_cents } } } }. A joint figure counts only when all of its groups are picked. sel: { asOfMonth, channels }. The as-of day is the file's last day in its
-   * last month, else the month end. */
+   * supplied: null, or { budget: { source, note, year, groups: { <group key>: { months: {ym: cents} } or { annual_cents } } } }.
+   * The picked groups are added up. sel: { asOfMonth, channels }. The as-of day is the file's last day in its last month, else the
+   * month end. */
   function budgetPace(model, supplied, sel) {
     var b = supplied && supplied.budget;
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
     var nameOf = function (k) { return planName(model, k); }, channelsLabel = selectionLabel(pick, nameOf, "All channels");
     if (!b) return { state: "none", text: NO_TARGET, channels: channelsLabel, how: NO_TARGET_HOW };
     var label = suppliedLabel(b, "budget");
-    var plansFor = {};    // budget key -> the picked groups it covers
-    Object.keys(b.groups || {}).forEach(function (k) {
-      var parts = has(BUDGET_JOINS, k) ? BUDGET_JOINS[k] : [k];
-      if (parts.some(function (x) { return groupOptions(model).indexOf(x) < 0; })) throw fail("supplied_shape", "budget group " + k + " is not a channel group");
-      if (parts.length > 1 && parts.some(function (x) { return has(b.groups, x); })) throw fail("supplied_shape", "budget group " + k + " is also given in parts");
-      if (parts.every(function (x) { return keys.indexOf(x) >= 0; })) plansFor[k] = parts;
-    });
-    var budgeted = [].concat.apply([], Object.keys(plansFor).map(function (k) { return plansFor[k]; }));
-    var lacking = keys.filter(function (k) { return budgeted.indexOf(k) < 0; });
+    var given = Object.keys(b.groups || {});
+    given.forEach(function (k) { if (groupOptions(model).indexOf(k) < 0) throw fail("supplied_shape", "budget group " + k + " is not a channel group"); });
+    var lacking = keys.filter(function (k) { return given.indexOf(k) < 0; });
     if (lacking.length) {
       return { state: "none", label: label, channels: channelsLabel, text: NO_TARGET + " for " + lacking.map(nameOf).join(", ") + ".",
         how: "Compared only when every picked channel group has a target." };
     }
-    var lacks = [], plans = Object.keys(plansFor).map(function (k) {
+    var lacks = [], plans = keys.map(function (k) {
       var pl = planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k);
-      if (pl.lacks.length) lacks.push({ name: plansFor[k].map(nameOf).join(" + "), months: pl.lacks });
+      if (pl.lacks.length) lacks.push({ name: nameOf(k), months: pl.lacks });
       return pl;
     });
     if (lacks.length) return Object.assign(lackingMonths(lacks), { label: label, channels: channelsLabel });

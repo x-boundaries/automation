@@ -856,12 +856,7 @@ def read_market(settings, snap):
         return None, "refused"
 
 
-TARGET_CHANNELS = ("MG store", "Shopify", "MG store + Shopify", "JBM store", "Shopee", "Lazada", "Shopee + Lazada",
-                   "Wholesale and other")
-# A target for two channels together stands in for theirs in the month's total.
-TOGETHER = {"MG store + Shopify": ("MG store", "Shopify"), "Shopee + Lazada": ("Shopee", "Lazada")}
-# The channels that add up to the total.
-TOTAL_CHANNELS = tuple(c for c in TARGET_CHANNELS if not any(c in two for two in TOGETHER.values()))
+TARGET_CHANNELS = ("MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other")
 TARGET_NONE = "none"  # typed or saved in a row: the target was taken away
 TARGET_MONEY_RE = re.compile(r"([0-9]{1,3}(,[0-9]{3})+|[0-9]+)(\.[0-9]{1,2})?")
 TARGET_MAX = Decimal(10_000_000)
@@ -905,17 +900,10 @@ class TargetBook:
         """Whether any channel has a target for the month."""
         return any(self.of(month, c) is not None for c in TARGET_CHANNELS)
 
-    def _worth(self, month, channel):
-        """of(), and for two channels without a target together: theirs added up, when both have one."""
-        parts = [self.of(month, channel)]
-        if parts == [None] and channel in TOGETHER:
-            parts = [self.of(month, c) for c in TOGETHER[channel]]
-        return None if None in parts else sum(parts, ZERO)
-
     def total(self, month):
-        """The month's target, or None unless every channel has one, its own or together with another."""
-        parts = [self._worth(month, c) for c in TOTAL_CHANNELS]
-        return None if None in parts else sum(parts, ZERO)
+        """The month's target, or None unless every channel has one."""
+        each = [self.of(month, c) for c in TARGET_CHANNELS]
+        return None if None in each else sum(each, ZERO)
 
     def over(self, first, last, channel=None):
         """The target of the days from first to last (without a channel: of all of them) as an exact Fraction: each
@@ -930,15 +918,11 @@ class TargetBook:
         return out
 
     def _for(self, month, channel):
-        return self._worth(month, channel) if channel else self.total(month)
+        return self.of(month, channel) if channel else self.total(month)
 
     def missing(self, first, last, channel=None):
         """The months over() has no target for, among those these days touch."""
         return [m for m in months_between(first, last) if self._for(m, channel) is None]
-
-    def together(self, first, last):
-        """The pairs of TOGETHER with a target typed for a month these days touch."""
-        return [both for both in TOGETHER if any(self.of(m, both) is not None for m in months_between(first, last))]
 
 
 def fetch_answer(url, headers, body, timeout):
@@ -1576,8 +1560,7 @@ WHOLE_DOLLARS = "Whole dollars, so rows may not add up exactly to the Total."
 
 def _channel_section(ctx, this, prior, this_label, prior_label, target_label):
     """The By channel table of the two All channels emails. With the setting `targets` on it also has the target of the
-    shown days and the share of it, "-" where none is typed; a target typed for two channels together has a row of its
-    own above the Total. Its six columns fit a phone in whole dollars only."""
+    shown days and the share of it, "-" where none is typed. Its six columns fit a phone in whole dollars only."""
     book = ctx.extras.targets
 
     def row(label, names, channel, style=None):
@@ -1590,20 +1573,10 @@ def _channel_section(ctx, this, prior, this_label, prior_label, target_label):
         return out
 
     rows = [row(label, [label], channel) for label, channel in CHANNEL_OF.items()]
-    rows += [row(name, names, both, "muted") for name, names, both in _with_target(ctx) if len(names) > 1] if book else []
     rows.append(row("Total", list(CHANNEL_OF), None, "total"))
     targets = [_col(target_label), _col("Of target")] if book else []
     return _table("By channel", [_col("Channel", "left"), _col(this_label), *targets, _col(prior_label), _col("Change")], rows,
                   intro=WHOLE_DOLLARS if book else None)
-
-
-def _with_target(ctx):
-    """[(name, its ALL_ROWS labels, its channel in the TargetBook)]: every channel once, two with one target as one."""
-    pair_of = {c: both for both in ctx.extras.targets.together(ctx.start, ctx.end) for c in TOGETHER[both]}
-    names = {}
-    for label, channel in CHANNEL_OF.items():
-        names.setdefault(pair_of.get(channel, channel), []).append(label)
-    return [(" + ".join(labels), labels, channel) for channel, labels in names.items()]
 
 
 def _week_target_line(ctx, table):
@@ -1617,10 +1590,10 @@ def _week_target_line(ctx, table):
         parts = ["%d of %d in %s" % (days, of_days, month_label(month)[:3])
                  for month, days, of_days in days_by_month(ctx.start, ctx.end)]
         lines.append("Week target: the month's target shared evenly over its days (%s)." % ", ".join(parts))
-    missing = {name: book.missing(ctx.start, ctx.end, channel) for name, _, channel in _with_target(ctx)}
+    missing = {label: book.missing(ctx.start, ctx.end, channel) for label, channel in CHANNEL_OF.items()}
     months = months_between(ctx.start, ctx.end)
     for month in months if len(months) > 1 else ():
-        names = [name for name, without in missing.items() if without == [month]]
+        names = [label for label, without in missing.items() if without == [month]]
         if names:
             lines.append("No week target where none is typed for %s: %s." % (month_label(month), ", ".join(names)))
     return [_bullets("", lines)] if lines else []
@@ -1702,11 +1675,11 @@ def _channel_charts(ctx, this, prior, moving):
 
     if ctx.extras.targets and not ctx.extras.targets.problem:
         rows = []
-        for name, labels, channel in _with_target(ctx):
-            net, before = (sum((side[label] for label in labels), ZERO) for side in (this, prior))
-            rows.append(tagged({"name": name, "amount": money_whole(net), "change": change_narrow(net, before),
-                                "parts": [{"colour": BOARD_COLOUR[label], "value": _dollars(this[label])} for label in labels],
-                                **_against_target(ctx, net, channel)}, labels))
+        for label, channel in CHANNEL_OF.items():
+            net = this[label]
+            rows.append(tagged({"name": label, "amount": money_whole(net), "change": change_narrow(net, prior[label]),
+                                "parts": [{"colour": BOARD_COLOUR[label], "value": _dollars(net)}],
+                                **_against_target(ctx, net, channel)}, [label]))
         if any("target" in row for row in rows):
             charts = [{"kind": "targets", "heading": "Channels against target", "rows": rows}]
             total, sold = sum(this.values(), ZERO), [label for label in this if _dollars(this[label]) > 0]

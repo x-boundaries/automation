@@ -7,10 +7,10 @@
 .tg-page button:disabled { opacity: .6; cursor: default; }
 .tg-page h3:focus { outline: none; }
 
-/* The year on a computer: eight columns, the two for two channels tinted. */
+/* The year on a computer: a column for each channel. */
 table.tg { width: 100%; font-size: .88rem; } table.tg th { white-space: normal; vertical-align: bottom; }
 table.tg th, table.tg td { padding-inline: 5px; } table.tg td:first-child { white-space: nowrap; font-weight: 600; } table.tg td:first-child .muted { font-weight: 400; }
-table.tg .two { background: var(--accent-soft); } table.tg td.t { font-weight: 600; }
+table.tg td.t { font-weight: 600; }
 table.tg.edit td { vertical-align: top; padding-block: 4px; } table.tg.edit td:first-child, table.tg.edit td.t { padding-top: 11px; } table.tg tr.every td { background: var(--sunk); }
 .tg-box { width: 100%; min-width: 84px; min-height: 34px; padding: 5px 7px; text-align: right; background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--radius-control); font-variant-numeric: tabular-nums; }
 .tg-was { display: block; min-height: 1.35em; line-height: 1.35; font-size: .76rem; color: var(--muted); }   /* its line is always there, so typing moves nothing */
@@ -35,7 +35,7 @@ table.tg.edit td { vertical-align: top; padding-block: 4px; } table.tg.edit td:f
 .tg-top { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 48px; padding: 8px 14px; border: 0; background: transparent; text-align: left; }
 .tg-top span { font-weight: 400; color: var(--muted); } .tg-top::after { content: "\25B8"; color: var(--accent); } .tg-card.on .tg-top::after { content: "\25BE"; } .tg-top span { margin-left: auto; }
 .tg-top:focus-visible { outline-offset: -3px; }
-.tg-f { display: grid; grid-template-columns: minmax(0, 1fr) 136px; align-items: center; gap: 2px 10px; min-height: 40px; padding: 5px 14px; border-top: 1px solid var(--line); } .tg-f > div { text-align: right; } .tg-f.two { background: var(--accent-soft); }
+.tg-f { display: grid; grid-template-columns: minmax(0, 1fr) 136px; align-items: center; gap: 2px 10px; min-height: 40px; padding: 5px 14px; border-top: 1px solid var(--line); } .tg-f > div { text-align: right; }
 @media (max-width: 640px) {
   .tg-box { min-height: 44px; font-size: 16px; }      /* under 16 px an iPhone zooms the whole page on a tap */
   .tg-page button, .tg-page select { min-height: 44px; }
