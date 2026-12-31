@@ -289,7 +289,33 @@ class StockAndOrderTests(unittest.TestCase):
 
     def test_target_seasons_run_from_the_current_one(self):
         t = self.call({"fn": "targets"})[0]
-        self.assertEqual(t, {"current": "26FW", "list": ["26FW", "27SS", "27FW", "28SS", "28FW"], "defaultTarget": "27SS"})
+        self.assertEqual((t["current"], t["list"]), ("26FW", ["26FW", "27SS", "27FW", "28SS", "28FW"]))
+
+    def test_the_order_opens_on_the_next_season_with_sales_to_start_from(self):
+        """#292 row 291: it opened on 27SS, which starts from 26SS and so never gets a figure. 26FW has 184 days: half are held on 31 October."""
+        for raw, opens, why in ((self.raw, "27FW", "26SS is not held, 26FW is for more than half"),
+                                (self.held_to("2026-10-31"), "27FW", "the first day that half of 26FW is held"),
+                                (self.held_to("2026-10-30"), "27SS", "a day before that no season has a base: the next season, as before"),
+                                (self.shops, "27SS", "26SS is held, so the next season itself has a figure"),
+                                (self.held_to("2027-05-01"), "27FW", "in 27SS the next season is 27FW, which has a figure")):
+            targets, order = self.call({"fn": "targets"}, {"fn": "order"}, raw=raw)
+            self.assertEqual((targets["defaultTarget"], order["target"]), (opens, opens), why)
+            self.assertIn(opens, targets["list"], why)
+
+    def test_an_order_without_a_season_is_the_order_of_the_season_it_opens_on(self):
+        for fn in ("order", "draft"):
+            opened, named = self.call({"fn": fn, "title": "x"}, {"fn": fn, "opts": {"target": "27FW"}, "title": "x"}, raw=self.raw)
+            self.assertEqual(opened, named, fn)
+        self.assertTrue(self.call({"fn": "order"}, raw=self.raw)[0]["available"], "it opens on a figure")
+
+    def test_a_season_that_is_named_wins_over_the_one_it_opens_on(self):
+        out = self.call({"fn": "order", "opts": {"target": "27SS"}}, {"fn": "order", "opts": {"target": "28SS"}}, raw=self.raw)
+        self.assertEqual([(o["target"], o["available"]) for o in out], [("27SS", False), ("28SS", False)])
+        self.assertEqual(out[0]["reason"], self.NO_BASE % ("27SS", "26SS (Feb to Jul 2026)"))
+
+    def test_with_no_season_to_start_from_it_opens_on_the_next_one_and_says_why(self):
+        out = self.call({"fn": "order"}, raw=self.held_to("2026-09-30"))[0]
+        self.assertEqual((out["target"], out["available"], out["reason"]), ("27SS", False, self.NO_BASE % ("27SS", "26SS (Feb to Jul 2026)")))
 
     def test_stock_by_size_totals_the_stock_file_and_the_open_pos(self):
         out = self.call({"fn": "stock", "opts": {"filter": {"brand": "FAKEBRAND"}}})[0]
@@ -363,7 +389,7 @@ class StockAndOrderTests(unittest.TestCase):
     NO_BASE = "No order figure for %s. It would start from the sales of %s. The Hub's sales by size start on 1 August 2026."
 
     def test_no_base_season_says_why_for_every_channel_pick(self):
-        """#292 row 265: 26SS was held by the old AutoCount only, which has no shop and no channel. The page opens on this target."""
+        """#292 row 265: 26SS was held by the old AutoCount only, which has no shop and no channel."""
         for channels in (None, ["marketplace"], ["shopify"], SHOPS, ["mg_pos"], ["jbm_pos"], ["other"], ["marketplace"] + SHOPS):
             out = self.order({"target": "27SS", "channels": channels}, raw=self.raw)
             self.assertEqual((out["available"], out["reason"]), (False, self.NO_BASE % ("27SS", "26SS (Feb to Jul 2026)")), channels)
