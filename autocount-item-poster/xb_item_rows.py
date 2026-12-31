@@ -375,11 +375,13 @@ def look(style: str) -> str:
 
 def one_slip(a: str, b: str) -> bool:
     """One typing mistake apart: a character is another one, is missing or too many, or two neighbours changed places."""
+    if abs(len(a) - len(b)) > 1:
+        return False
     if len(a) == len(b):
         off = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
         return len(off) == 1 or len(off) == 2 and off[1] == off[0] + 1 and a[off[0]] == b[off[1]] and a[off[1]] == b[off[0]]
     short, long = sorted((a, b), key=len)
-    return len(long) == len(short) + 1 and any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
 class NearStyles:
@@ -392,14 +394,15 @@ class NearStyles:
 
     def __init__(self, book: BookFacts, lines: Iterable[SheetRow]):
         self._look: dict[str, list[Style]] = {}
-        self._name: dict[str, list[Style]] = {}  # by the style name, as letters and digits
+        self._name: dict[str, dict[str, list[Style]]] = {}  # by the style name, as letters and digits, then by the look of the number
         in_use = {ip._key(s.code) for s in book.styles}
         unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
-        on_sheet = (Style.of(line.values, line.row) for line in lines)
+        on_sheet = {(s.code, s.brand, s.name, s.gender): s for s in (Style.of(line.values, line.row) for line in lines)}.values()  # each once
         for style in (*sorted(book.styles, key=lambda s: (s.code, s.brand, s.name, s.gender)), *on_sheet):
             if style.code and not SHEET_ERROR_RE.match(style.code):
-                self._look.setdefault(look(style.code), []).append(style)
-                self._name.setdefault(_plain(style.name), []).append(style)
+                seen_as = look(style.code)
+                self._look.setdefault(seen_as, []).append(style)
+                self._name.setdefault(_plain(style.name), {}).setdefault(seen_as, []).append(style)
         for style in unused:  # nothing says what they are, so only the look of the number counts
             self._look.setdefault(look(style.code), []).append(style)
 
@@ -407,8 +410,9 @@ class NearStyles:
         """The other one, AutoCount's first; None: there is none."""
         new = Style.of(row.values, row.row)
         mine, name = look(new.code), _plain(new.name)
-        by_name = [s for n in {name, ""} for s in self._name.get(n, ())] if name else [s for same in self._name.values() for s in same]
-        for found in (self._look.get(mine, ()), (s for s in by_name if one_slip(mine, look(s.code)) and self._may_equal(s.gender, new.gender))):
+        by_name = [self._name.get(n, {}) for n in (name, "")] if name else self._name.values()
+        slips = (s for looks in by_name for other, styles in looks.items() if one_slip(mine, other) for s in styles if self._may_equal(s.gender, new.gender))
+        for found in (self._look.get(mine, ()), slips):
             others = [s for s in found if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
             if others:
                 return min(others, key=lambda s: (s.row > 0, s.code, s.row))
