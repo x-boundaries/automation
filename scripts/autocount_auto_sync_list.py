@@ -1,4 +1,4 @@
-"""Daily list of AutoCount items that need auto-sync (#546 rows 3, 82 and 85). Read-only.
+"""Daily list of AutoCount items that need auto-sync (#546 rows 3, 82, 84, 85, 94 to 96, 98 and 99). Read-only.
 
 Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGiant), and only for items on
 the plugin's auto-sync list. An item whose shop side was made before its AutoCount side stays off that list
@@ -7,11 +7,16 @@ until a person ticks it, and the shops show it as sold out. This job reads AutoC
 * in_stock   linked to SiteGiant, stock at a place that the shops sell from, not on auto-sync: sold out in the shops
              by mistake;
 * no_stock   the same without stock at those places: a number, and the new ones by name;
-* no_item    in SiteGiant, but no AutoCount item has that code: a number, and the new ones by name;
+* no_item    in SiteGiant, but no AutoCount item has that code: a number, and the new ones by name. A code with a space
+             in front is told apart: it has to be corrected in SiteGiant, never imported;
+* switched_off  like in_stock and no_stock, but Auto Sync is off on the item card: on purpose, or by mistake. Counted,
+             never asked for, and named once when it has stock for the shops;
+* places     a place that the shops sell from is gone from the plugin's table, or new in it: only stock there counts;
 * source     whether the plugin's own list of SiteGiant products (iSKUs) in AutoCount can be trusted today. When it is
-             older than the newest item or than rule.source_max_age_days, when nobody can tell its age, or when it is
-             empty or clearly shorter than in the last days, the job says that it cannot know and asks for a refresh.
-             It never says "nothing missing" from such a list.
+             older than the newest item or than rule.source_max_age_days, when nobody can tell its age, when it is
+             empty or clearly shorter than in the last days, or when clearly more items on auto-sync have no product in
+             it, the job says that it cannot know and asks for a refresh. It never says "nothing missing" from such a
+             list.
 
 Products drop out of the plugin's list for hours and come back. So an open item that is not in it today stays open,
 marked so. It is solved when it is on auto-sync, inactive, or without stock at the places that the shops sell from.
@@ -91,15 +96,20 @@ EMAIL_CODES = (
     EMAIL_SENT, EMAIL_NOTHING, EMAIL_DISABLED, EMAIL_NO_SEND, EMAIL_FAILED, EMAIL_NOT_SIGNED, EMAIL_ERROR, EMAIL_RUN_FAILED,
 )
 
-IN_STOCK, NO_STOCK, NO_ITEM = PARTS = ("in_stock", "no_stock", "no_item")
-TODO_TICK, TODO_IMPORT = "tick_auto_sync", "import_item"
+IN_STOCK, NO_STOCK, NO_ITEM = STATUS_PARTS = ("in_stock", "no_stock", "no_item")  # the health check reads these three
+SWITCHED_OFF = "switched_off"
+PARTS = STATUS_PARTS + (SWITCHED_OFF,)
+TODO_TICK, TODO_IMPORT, TODO_CODE, TODO_CARD = "tick_auto_sync", "import_item", "correct_code", "check_item_card"
 SOURCE_FRESH, SOURCE_OLD, SOURCE_UNKNOWN = SOURCE_STATES = ("fresh", "old", "unknown")
 OLD_REASONS = OLDER_THAN_ITEM, OLDER_THAN_LIMIT = ("older_than_newest_item", "older_than_limit")
-UNKNOWN_REASONS = NO_WRITE_TIME, LIST_EMPTY, LIST_FELL = ("no_write_time", "list_empty", "list_fell")
+UNKNOWN_REASONS = NO_WRITE_TIME, LIST_EMPTY, LIST_FELL, PRODUCTS_MISSING = ("no_write_time", "list_empty", "list_fell", "products_missing")
 SOURCE_REASONS = OLD_REASONS + UNKNOWN_REASONS
-COUNT_DAYS = 7  # a fall is measured against the most products of this many days before
+COUNT_DAYS = 7  # a fall or a rise is measured against the best count of this many days before
 
 MAX_NAMED = 20  # rows per table in the email (the sender's limit is 25, and up to two rows count the rest)
+# With every table full the email must stay under the sender's size limit, or it goes out without its tables.
+MAX_FEW = 10  # rows of the two rare tables: switched off on the card, and codes with a space in front
+MAX_PLACES = 5  # the shops have a handful of places
 MAX_TEXT = 200
 MINUTE = "%Y-%m-%dT%H:%M"
 TIME_RE = re.compile(r"\A([01]\d|2[0-3]):([0-5]\d)\Z")
@@ -123,8 +133,16 @@ LINK_QUERY = (
     "FROM dbo.TD_SG_ISku AS s"
 )
 AUTO_SYNC_QUERY = "SELECT a.ItemCode, a.IsActive FROM dbo.TD_SG_AutoSyncItem AS a"
-# The places whose stock the plugin sends to the shops.
-ONLINE_PLACE_QUERY = "SELECT o.Location FROM dbo.TD_SG_OnlineLocation AS o"
+# The field Auto Sync on the item card, one row per unit. It is not the plugin's list: only a change of it on the card
+# makes a row there.
+CARD_QUERY = "SELECT u.ItemCode, u.UDF_AutoSync AS AutoSync FROM dbo.ItemUOM AS u"
+# The places whose stock the plugin sends to the shops, and whether it sends the supplier goods there too.
+ONLINE_PLACE_QUERY = (
+    "SELECT o.Location, o.IncludeConsignmentQty AS SupplierGoods, l.Description AS LocationDescription "
+    "FROM dbo.TD_SG_OnlineLocation AS o LEFT JOIN dbo.Location AS l ON l.Location = o.Location"
+)
+# Supplier goods (consignment). AutoCount keeps what stands with us as a balance below 0.
+SUPPLIER_STOCK_QUERY = "SELECT c.ItemCode, c.Location, c.BalQty FROM dbo.CSGNItemBalQty AS c"
 # The plugin keeps no date with its products, so SQL Server itself says when that table was last written, on the
 # server's clock like CreatedTimeStamp. It forgets this when it restarts.
 LINK_WRITTEN_QUERY = (
@@ -134,7 +152,8 @@ LINK_WRITTEN_QUERY = (
 QUERIES = {
     "identity": stock.IDENTITY_QUERY, "sql_time": stock.SQL_TIME_QUERY, "balances": stock.BALANCE_QUERY,
     "multi_uom": stock.MULTI_UOM_QUERY, "items": ITEM_QUERY, "links": LINK_QUERY, "auto_sync": AUTO_SYNC_QUERY,
-    "links_written": LINK_WRITTEN_QUERY, "online_places": ONLINE_PLACE_QUERY,
+    "links_written": LINK_WRITTEN_QUERY, "online_places": ONLINE_PLACE_QUERY, "cards": CARD_QUERY,
+    "supplier_stock": SUPPLIER_STOCK_QUERY,
 }
 
 
@@ -214,8 +233,10 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
                     "links": session._fetch_dicts(LINK_QUERY),
                     "auto_sync": [row["ItemCode"] for row in session._fetch_dicts(AUTO_SYNC_QUERY)
                                   if stock._clean(row["IsActive"]) == "T"],
-                    "online_places": [row["Location"] for row in session._fetch_dicts(ONLINE_PLACE_QUERY) if stock._clean(row["Location"])],
+                    "online_places": [row for row in session._fetch_dicts(ONLINE_PLACE_QUERY) if stock._clean(row["Location"])],
                     "items": session._fetch_dicts(ITEM_QUERY),
+                    "cards": session._fetch_dicts(CARD_QUERY),
+                    "supplier_stock": session._fetch_dicts(SUPPLIER_STOCK_QUERY),
                     "balances": session.read_balances(),
                 }
                 guard = stock.check_uom_guard(book["balances"], session.read_multi_uom_item_count())
@@ -228,7 +249,8 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
         if guard["result"] != "pass":
             raise RunFailure(stock.FAILURE_UOM, "Stock is kept in more than one unit, so pieces cannot be added up")
         # An empty list of products is not among these: it comes and goes, and judge_source says "cannot know".
-        for name in ("auto_sync", "online_places", "items"):
+        # Nor are the supplier goods: there may be none.
+        for name in ("auto_sync", "online_places", "items", "cards"):
             if not book[name]:
                 raise RunFailure(FAILURE_EMPTY, "The read of %s gave no rows" % name)
         return book
@@ -257,16 +279,28 @@ class Book:
         self.items = {fold(row["ItemCode"]): row for row in book["items"]}
         self.links = {fold(row["iSKU"]): row for row in book["links"] if stock._clean(row["iSKU"])}
         self.auto_sync = {fold(code) for code in book["auto_sync"]}
-        online = {fold(place) for place in book["online_places"]}
-        self.places = {}
+        # Off on every unit of the item. An empty field counts as on.
+        self.off_card = {fold(row["ItemCode"]) for row in book["cards"]} - {
+            fold(row["ItemCode"]) for row in book["cards"] if stock._clean(row["AutoSync"]) != "F"}
+        # The one stock rule: only the places that the plugin sends to the shops. Stock elsewhere (wholesale, defective,
+        # in transit) never reaches them, so it is no stock here.
+        self.online = {fold(row["Location"]): row for row in book["online_places"]}
+        own, supplier = Counter(), Counter()  # (item, place): pieces
         for row in book["balances"]:
-            pieces = stock.to_decimal(row["BalQty"])
-            # The one stock rule: only the places that the plugin sends to the shops. Stock elsewhere (wholesale,
-            # defective, in transit) never reaches them, so it is no stock here.
-            if pieces > 0 and fold(row["Location"]) in online:
-                place = {"location": stock._clean(row["Location"]), "name": stock._clean(row["LocationDescription"]),
-                         "pieces": number(pieces)}
-                self.places.setdefault(fold(row["ItemCode"]), []).append(place)
+            own[fold(row["ItemCode"]), fold(row["Location"])] += stock.to_decimal(row["BalQty"])
+        for row in book["supplier_stock"]:
+            place, balance = fold(row["Location"]), stock.to_decimal(row["BalQty"])
+            if balance < 0 and place in self.online and stock._clean(self.online[place]["SupplierGoods"]) == "T":
+                supplier[fold(row["ItemCode"]), place] -= balance
+        # Our own stock alone: the few supplier goods must not hide a stock table that came back empty.
+        self.has_own_stock = any(pieces > 0 and place in self.online for (_, place), pieces in own.items())
+        self.places = {}
+        for item, place in sorted({*own, *supplier}):
+            pieces = own[item, place] + supplier[item, place]
+            if pieces > 0 and place in self.online:
+                self.places.setdefault(item, []).append({
+                    "location": stock._clean(self.online[place]["Location"]), "name": stock._clean(self.online[place]["LocationDescription"]),
+                    "pieces": number(pieces), "consigned": number(min(supplier[item, place], pieces))})
 
     def is_live(self, key):
         item = self.items.get(key)
@@ -280,24 +314,32 @@ class Book:
             linked = key in self.links
             if key not in self.items:
                 if linked:
-                    row = self.links[key]
-                    found[key] = {"code": as_stored(row["iSKU"]), "part": NO_ITEM, "todo": TODO_IMPORT,
-                                  "name": stock._clean(row["ItemName"]), "kit": stock._clean(row["IsKit"]) == "T"}
+                    row, code = self.links[key], as_stored(self.links[key]["iSKU"])
+                    twin = self.items.get(fold(code.lstrip()))
+                    found[key] = {"code": code, "part": NO_ITEM, "todo": TODO_IMPORT if code == code.lstrip() else TODO_CODE,
+                                  "name": stock._clean(row["ItemName"]), "kit": stock._clean(row["IsKit"]) == "T",
+                                  "item_without_space": twin and as_stored(twin["ItemCode"])}
             elif self.is_live(key) and key not in self.auto_sync:
                 item = self.items[key]
                 places = sorted(self.places.get(key, []), key=lambda place: (-place["pieces"], place["location"]))
                 if linked or places:
+                    part = SWITCHED_OFF if key in self.off_card else IN_STOCK if places else NO_STOCK
                     found[key] = {
-                        "code": as_stored(item["ItemCode"]), "part": IN_STOCK if places else NO_STOCK, "todo": TODO_TICK,
+                        "code": as_stored(item["ItemCode"]), "part": part, "todo": TODO_CARD if part == SWITCHED_OFF else TODO_TICK,
                         "name": stock._clean(item["Description"]), "size": stock._clean(item["StockSize"]),
                         "colour": stock._clean(item["StockColour"]), "pieces": number(sum(p["pieces"] for p in places)),
-                        "places": places, "linked": linked,
+                        "consigned": number(sum(p["consigned"] for p in places)), "places": places, "linked": linked,
                     }
         return found
 
     def may_come_back(self, key):
         """Solved only because the plugin's list does not have it today: when it is back, it is no news."""
         return key not in self.links and key not in self.auto_sync and (key not in self.items or self.is_live(key))
+
+    def off_but_listed(self):
+        """How many items are off on the item card and still on the plugin's list. Counted only: whether the plugin still
+        sends their stock is not known."""
+        return sum(self.is_live(key) for key in self.off_card & self.auto_sync & set(self.links))
 
     def newest_item(self, now):
         """When the newest live stock item was made. A time after the server's own clock is no use."""
@@ -313,9 +355,12 @@ def minute(value):
     return None if value is None else value.strftime(MINUTE)
 
 
-def judge_source(written, newest, now, linked, days, rule):
-    """Whether the plugin's own list can be trusted today. ``days``: {day: number of products} of the days before."""
+def judge_source(written, newest, now, linked, days, without_product, without_days, rule):
+    """Whether the plugin's own list can be trusted today. ``linked`` products are in it, and ``without_product`` items on
+    auto-sync have none there. ``days`` and ``without_days``: {day: the same count} of the days before. The second count
+    sees what the first cannot: products that left while as many others came."""
     fell = max(max(days.values(), default=linked) - linked, 0)
+    rose = max(without_product - min(without_days.values(), default=without_product), 0)
     reasons = []
     if written is None:
         reasons.append(NO_WRITE_TIME)
@@ -326,10 +371,23 @@ def judge_source(written, newest, now, linked, days, rule):
             reasons.append(OLDER_THAN_LIMIT)
     if not linked:
         reasons.append(LIST_EMPTY)
-    elif fell >= rule["clear_fall"]:
-        reasons.append(LIST_FELL)
+    else:
+        if fell >= rule["clear_fall"]:
+            reasons.append(LIST_FELL)
+        if rose >= rule["clear_fall"]:
+            reasons.append(PRODUCTS_MISSING)
     state = SOURCE_UNKNOWN if set(reasons) & set(UNKNOWN_REASONS) else SOURCE_OLD if reasons else SOURCE_FRESH
-    return {"state": state, "reasons": reasons, "written_at": minute(written), "newest_item_at": minute(newest), "linked": linked, "fell": fell}
+    return {"state": state, "reasons": reasons, "written_at": minute(written), "newest_item_at": minute(newest), "linked": linked, "fell": fell,
+            "without_product": without_product, "rose": rose}
+
+
+def place_changes(online, known):
+    """(gone, new): the plugin's places against the ``known`` ones, {code: name}, of the last email. None yet: no change."""
+    today, before = {fold(code): code for code in online}, {fold(code): code for code in known or {}}
+    if known is None:
+        return [], []
+    return ([{"code": before[key], "name": known[before[key]]} for key in sorted(before.keys() - today.keys())],
+            [{"code": today[key], "name": online[today[key]]} for key in sorted(today.keys() - before.keys())])
 
 
 def due(told_on, today, repeat_days):
@@ -340,39 +398,47 @@ def merge(book, state, today):
     """Today's entries with their memory: since when each is open and when each part of it was told.
 
     On the very first run there is no "since last time": what stands without stock or without an item that day is a
-    number, never named as new. Items with stock are always named. Returns (entries, away): ``away`` are solved only
+    number, never named as new. Items with stock are always named. When Auto Sync is switched off or on again on the item
+    card, the earlier case is closed and the item starts anew. Returns (entries, away): ``away`` are solved only
     because the plugin's list does not have them today. They are kept, so that they are no news when they come back, and
     so that stock which arrives in the meantime is told."""
     before = {fold(old["code"]): old for old in [*state["open"], *state["away"]]} if state else {}
     entries = book.open_entries(before)
     for key, entry in entries.items():
-        old = before.get(key, {"first_seen": today.isoformat(), "told": {}})
-        entry.update(first_seen=old["first_seen"], told=dict(old["told"]))
-        if state is None and entry["part"] != IN_STOCK:
+        off = entry["part"] == SWITCHED_OFF
+        old = before.get(key)
+        if old is None or old["off"] != off:
+            old = {"first_seen": today.isoformat(), "told": {}}
+        entry.update(first_seen=old["first_seen"], told=dict(old["told"]), off=off)
+        if state is None and entry["part"] in (NO_STOCK, NO_ITEM):
             entry["told"][entry["part"]] = today.isoformat()
     return entries, [old for key, old in before.items() if key not in entries and book.may_come_back(key)]
 
 
-def plan_email(entries, source, source_told, today, repeat_days):
+def plan_email(entries, source, source_told, gone, new, today, repeat_days):
     """What today's email has to say; None when there is nothing to tell.
 
-    Named: items with stock that were never told, or not for repeat_days; and what is new since the last email.
-    More items with stock than fit stay untold, so the next day's email names them."""
+    Named: items with stock that were never told, or not for repeat_days; and what is new since the last email. An item
+    that is switched off on its card is named once, when it has stock. More items with stock than fit stay untold, so the
+    next day's email names them. ``gone`` and ``new``: the places of the shops that changed."""
     rows = sorted(entries.values(), key=lambda e: (-(e.get("pieces") or 0), e["code"]))
     stocked = [e for e in rows if e["part"] == IN_STOCK]
     due_stock = [e for e in stocked if due(e["told"].get(IN_STOCK), today, repeat_days)]
     # An item that was told while it had stock is not new when the last piece is sold.
     new_empty = [e for e in rows if e["part"] == NO_STOCK and not (e["told"].get(NO_STOCK) or e["told"].get(IN_STOCK))]
     new_links = [e for e in rows if e["part"] == NO_ITEM and not e["told"].get(NO_ITEM)]
+    new_off = [e for e in rows if e["part"] == SWITCHED_OFF and e["places"] and not e["told"].get(SWITCHED_OFF)]
     ask_refresh = any(due(source_told.get(reason), today, repeat_days) for reason in source["reasons"])
-    if not (due_stock or new_empty or new_links or ask_refresh):
+    if not (due_stock or new_empty or new_links or new_off or gone or new or ask_refresh):
         return None
     return {"in_stock": due_stock[:MAX_NAMED], "in_stock_waiting": len(due_stock[MAX_NAMED:]),
-            "in_stock_told": len(stocked) - len(due_stock), "no_stock": new_empty, "no_item": new_links}
+            "in_stock_told": len(stocked) - len(due_stock), "no_stock": new_empty, "no_item": new_links,
+            "switched_off": new_off[:MAX_FEW], "switched_off_waiting": len(new_off[MAX_FEW:]), "gone": gone, "new": new}
 
 
-def mark_told(plan, source, state, today):
+def mark_told(plan, source, online, state, today):
     """The memory after an email that was sent."""
+    state["places"] = online
     for part in PARTS:
         for entry in plan[part]:
             entry["told"][part] = today.isoformat()
@@ -414,8 +480,17 @@ def load_state(path):
             date.fromisoformat(day)
             if type(linked) is not int:
                 raise ValueError("linked_days")
+        # A memory from before these three keys: the counts start today, no place is news, nothing was switched off.
+        for day, count in state.setdefault("without_product_days", {}).items():
+            date.fromisoformat(day)
+            if type(count) is not int:
+                raise ValueError("without_product_days")
+        if state.setdefault("places", None) is not None and not all(isinstance(name, str) for name in state["places"].values()):
+            raise ValueError("places")
         for entry in [*state["open"], *state["away"]]:
-            if set(entry) != {"code", "first_seen", "told"} or not isinstance(entry["code"], str):
+            if type(entry.setdefault("off", False)) is not bool:
+                raise ValueError("off")
+            if set(entry) != {"code", "first_seen", "told", "off"} or not isinstance(entry["code"], str):
                 raise ValueError("entry")
             date.fromisoformat(entry["first_seen"])
             for part, told_on in entry["told"].items():
@@ -427,7 +502,7 @@ def load_state(path):
 
 
 def save_state(path, state, entries, run_id):
-    state["open"] = [{key: e[key] for key in ("code", "first_seen", "told")} for _, e in sorted(entries.items())]
+    state["open"] = [{key: e[key] for key in ("code", "first_seen", "told", "off")} for _, e in sorted(entries.items())]
     stock.replace_atomic(path, stock.json_bytes(state), run_id[:8])
 
 
@@ -436,7 +511,7 @@ def build_list(run_id, read_at, entries, source, book):
     def rows(*parts):
         chosen = [e for e in entries.values() if e["part"] in parts]
         chosen.sort(key=lambda e: (PARTS.index(e["part"]), -(e.get("pieces") or 0), e["code"]))
-        return [{key: value for key, value in e.items() if key != "told"} for e in chosen]
+        return [{key: value for key, value in e.items() if key not in ("told", "off")} for e in chosen]
 
     return {
         "schema": LIST_SCHEMA, "run_id": run_id, "read_at": read_at.isoformat(timespec="seconds"),
@@ -444,9 +519,10 @@ def build_list(run_id, read_at, entries, source, book):
         # True: complete up to source.written_at; what was linked after that is not known here. False: the plugin's list
         # cannot be trusted today, so an item that is not on this list may still need auto-sync.
         "complete": source["state"] == SOURCE_FRESH,
-        "source": {key: source[key] for key in ("state", "reasons", "written_at", "newest_item_at", "fell")},
-        "counts": {**count_parts(entries), "linked": source["linked"], "on_auto_sync": len(book.auto_sync)},
-        "items": rows(IN_STOCK, NO_STOCK), "without_item": rows(NO_ITEM),
+        "source": {key: source[key] for key in ("state", "reasons", "written_at", "newest_item_at", "fell", "rose")},
+        "counts": {**count_parts(entries), "linked": source["linked"], "on_auto_sync": len(book.auto_sync),
+                   "without_product": source["without_product"], "switched_off_still_listed": book.off_but_listed()},
+        "items": rows(IN_STOCK, NO_STOCK), "without_item": rows(NO_ITEM), "switched_off": rows(SWITCHED_OFF),
     }
 
 
@@ -466,15 +542,28 @@ def build_event(run_id, today, plan, source, counts):
                  if part and not re.search(r"(?<!\w)%s(?!\w)" % re.escape(part), entry["name"], re.IGNORECASE)]
         return text(", ".join([entry["name"] or entry["code"]] + extra))
 
+    def with_stock(entry):
+        return {"code": text(entry["code"]), "name": label(entry), "pieces": entry["pieces"], "consigned": entry["consigned"],
+                "where": text(", ".join("%s %s" % (p["location"], p["pieces"]) for p in entry["places"])), "linked": entry["linked"]}
+
+    def product(entry):
+        return {"code": text(entry["code"]), "name": text(entry["name"]), "kit": entry["kit"]}
+
+    to_import = [e for e in plan["no_item"] if e["todo"] == TODO_IMPORT]
+    to_correct = [e for e in plan["no_item"] if e["todo"] == TODO_CODE]
     return {
         "schema": EVENT_SCHEMA, "event": EVENT_NAME, "run_id": run_id, "list_of": today.isoformat(), "counts": counts,
-        "source": {key: source[key] for key in ("state", "reasons", "written_at", "linked", "fell")},
-        "in_stock": [{"code": text(e["code"]), "name": label(e), "pieces": e["pieces"],
-                      "where": text(", ".join("%s %s" % (p["location"], p["pieces"]) for p in e["places"])), "linked": e["linked"]} for e in plan["in_stock"]],
+        "source": {key: source[key] for key in ("state", "reasons", "written_at", "linked", "fell", "without_product", "rose")},
+        "in_stock": [with_stock(e) for e in plan["in_stock"]],
         "in_stock_waiting": plan["in_stock_waiting"], "in_stock_told": plan["in_stock_told"],
+        "switched_off": [with_stock(e) for e in plan["switched_off"]], "switched_off_waiting": plan["switched_off_waiting"],
         "no_stock": [{"code": text(e["code"]), "name": label(e)} for e in plan["no_stock"][:MAX_NAMED]],
         "no_stock_more": len(plan["no_stock"][MAX_NAMED:]),
-        "no_item": [{"code": text(e["code"]), "name": text(e["name"]), "kit": e["kit"]} for e in plan["no_item"][:MAX_NAMED]], "no_item_more": len(plan["no_item"][MAX_NAMED:]),
+        "no_item": [product(e) for e in to_import[:MAX_NAMED]], "no_item_more": len(to_import[MAX_NAMED:]),
+        "space_code": [{**product(e), "item": e["item_without_space"]} for e in to_correct[:MAX_FEW]],
+        "space_code_more": len(to_correct[MAX_FEW:]),
+        **{name: [{"code": text(p["code"]), "name": text(p["name"])} for p in plan[part][:MAX_PLACES]]
+           for name, part in (("places_gone", "gone"), ("places_new", "new"))},
     }
 
 
@@ -517,12 +606,19 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
                           settings, environ, sleep)
     read_at = stock._now(stock.load_zone(shared["timezone"]), clock)
     today, book = read_at.date(), Book(book_rows)
-    if not book.places:
+    if not book.has_own_stock:
         raise RunFailure(FAILURE_EMPTY, "No item at all has stock at a place that the shops sell from")
     first_day = (today - timedelta(days=COUNT_DAYS)).isoformat()
-    days = {day: linked for day, linked in (state["linked_days"] if state else {}).items() if day >= first_day}
+
+    def last_days(name):
+        return {day: count for day, count in (state[name] if state else {}).items() if day >= first_day}
+
+    days, without_days = last_days("linked_days"), last_days("without_product_days")
     judged = judge_source(book_rows["links_written"], book.newest_item(book_rows["now"]), book_rows["now"], len(book.links), days,
-                          settings["rule"])
+                          len(book.auto_sync - set(book.links)), without_days, settings["rule"])
+    online = {stock._clean(row["Location"]): stock._clean(row["LocationDescription"]) for row in book.online.values()}
+    known_places = state["places"] if state else None
+    gone, new = place_changes(online, known_places)
     entries, away = merge(book, state, today)
     counts = count_parts(entries)
     result.update(source=judged["state"], counts=counts)
@@ -539,18 +635,22 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
                    if reason in judged["reasons"] and reason not in old_again}
     memory = {"schema": STATE_SCHEMA, "list_of": result["list_of"], "source_told": source_told,
               "written_at": judged["written_at"], "away": away,
-              # The most of each day: a later run of the same day must not forget what the list fell from.
-              "linked_days": {**days, today.isoformat(): max(judged["linked"], days.get(today.isoformat(), 0))}}
+              # The places of the last email, so that a change is told until an email was sent.
+              "places": known_places if gone or new else online,
+              # The best count of each day: a later run of the same day must not forget what the list fell from.
+              "linked_days": {**days, today.isoformat(): max(judged["linked"], days.get(today.isoformat(), 0))},
+              "without_product_days": {**without_days, today.isoformat(): min(judged["without_product"],
+                                                                              without_days.get(today.isoformat(), judged["without_product"]))}}
     try:
         # Before the email: when the memory cannot be written, the same email would go out every day.
         save_state(state_path, memory, entries, run_id)
     except OSError as exc:
         raise RunFailure(stock.FAILURE_WRITE, "The memory file could not be written, so no email was sent") from exc
-    plan = plan_email(entries, judged, source_told, today, settings["rule"]["repeat_days"])
+    plan = plan_email(entries, judged, source_told, gone, new, today, settings["rule"]["repeat_days"])
     result["email"] = send_email(shared["alert"], plan and (lambda: build_event(run_id, today, plan, judged, counts)), send,
                                  environ, transport, credential_reader)
     if result["email"] == EMAIL_SENT:
-        mark_told(plan, judged, memory, today)
+        mark_told(plan, judged, online, memory, today)
         try:
             save_state(state_path, memory, entries, run_id)
         except OSError as exc:
@@ -594,7 +694,7 @@ def publish_status(settings, result, finished):
     """Codes, days and counts only: the daily health check reads this file (AutoSyncListRules)."""
     counts = result["counts"] or {}
     status = {"schema": STATUS_SCHEMA, "finished_at": finished.isoformat(timespec="seconds"), "code": result["code"], "exit": result["exit"],
-              "list_of": result["list_of"], "email": result["email"], "source": result["source"], **{part: counts.get(part) for part in PARTS}}
+              "list_of": result["list_of"], "email": result["email"], "source": result["source"], **{part: counts.get(part) for part in STATUS_PARTS}}
     path = Path(settings["stock"]["output"]["delivery_root"]) / STATUS_NAME
     stock.publish_verified(path, stock.json_bytes(status), result["run_id"][:8])
 
