@@ -223,6 +223,12 @@ function walker(workflow, world, settings) {
             .map((json) => (world.errorBeside ? { json: {}, error: { message: 'data table not reachable' } } : { json }))); // the third form of an error
           else throw new Error('step type not handled: ' + node.type);
         } catch (error) {
+          // A Data Table step that goes on after an error catches it itself (router.ts) and hands its input on with the error beside it.
+          // So "Retry On Fail" sees no error and never tries again.
+          if (kind === 'dataTable' && node.onError) {
+            (node.onError === 'continueErrorOutput' ? failed : answers).push({ ...copy(item), error: { message: String(error.message) } });
+            continue;
+          }
           // As n8n: one item that fails goes to the error output or stays in its place; the other items go on.
           if (items.length === 1 || !node.onError) throw error;
           (node.onError === 'continueErrorOutput' ? failed : answers).push(errorItem(error));
