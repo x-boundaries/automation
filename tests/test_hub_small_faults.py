@@ -20,7 +20,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const j = JSON.parse(s);
   process.stdout.write(JSON.stringify({ dollars: () => j.cents.map(H.wholeDollars), gifts: () => H.giftPieces(j.month),
     sizes: () => { const a = T.parseStockIndex(j.index, null).byCode, b = B.parseItemIndex(j.index).byCode; return Object.keys(a).map((c) => [a[c].size, b[c].size]); },
-    brands: () => H.ac1History(H.parseAc1Money(j.money), { view: 'brands', year: j.year }) }[j.fn]()));
+    brands: () => H.ac1History(H.parseAc1Money(j.money), j.year) }[j.fn]()));
 });
 """
 

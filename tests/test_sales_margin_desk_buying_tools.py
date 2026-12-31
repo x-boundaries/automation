@@ -56,21 +56,20 @@ process.stdin.on('end', () => {
       let state = raw.state ? B.parseStockState(raw.state) : null;
       if (state && state.adjustFields) state = B.applyAdjustRule(state, model);   // L8 files (#246 H4)
       const po = raw.purchasing ? B.parsePurchasing(raw.purchasing) : null;
-      const ac1 = raw.ac1 ? B.parseAc1(raw.ac1) : null;
       if (c.fn === 'speed') return B.salesClearSpeed(model, index, state, c.noPo ? null : po, c.opts || {});
       if (c.fn === 'byAttr') return B.salesByAttribute(model, index, c.opts || {});
-      if (c.fn === 'seasons') return B.seasonHistory(model, ac1, index, c.opts || {});
+      if (c.fn === 'seasons') return B.seasonHistory(model, index, c.opts || {});
       if (c.fn === 'po') return B.openPoBySize(po, index, c.opts || {});
       if (c.fn === 'stock') return B.stockBySize(model, index, state, po, c.opts || {});
-      if (c.fn === 'split') return B.sizeSplit(model, ac1, index, c.noState ? null : state, c.opts || {});
+      if (c.fn === 'split') return B.sizeSplit(model, index, c.noState ? null : state, c.opts || {});
       if (c.fn === 'season') return c.months.map(B.seasonOf);
       if (c.fn === 'seasonSort') {
-        // The Buying page's "Units sold by season and size" Season column: words "<season> <source>", sort value the
+        // The Buying page's "Units sold by season and size" Season column: sort value the
         // season's first month (data-v), sorted by the Hub table kit (#292 row 11). Rows go in newest first.
         const T = require(process.argv[2]);
-        const rows = B.seasonHistory(model, ac1, index, c.opts || {}).seasons.slice().reverse();
-        const cells = rows.map((x) => T.cellValue(x.season + ' ' + x.source, x.firstMonth));
-        const kind = T.columnKind(false, cells), pins = rows.map(() => false), word = (i) => rows[i].season + ' ' + rows[i].source;
+        const rows = B.seasonHistory(model, index, c.opts || {}).seasons.slice().reverse();
+        const cells = rows.map((x) => T.cellValue(x.season, x.firstMonth));
+        const kind = T.columnKind(false, cells), pins = rows.map(() => false), word = (i) => rows[i].season;
         return { kind: kind, firstMonths: rows.map((x) => x.firstMonth), asc: T.sortOrder(cells, pins, 1, kind).map(word), desc: T.sortOrder(cells, pins, -1, kind).map(word) };
       }
       return { error: 'unknown call' };
@@ -164,6 +163,25 @@ def small_raw(base, sales, ledger_moves, close="2026-11-30"):
     d["rows"] = [[(date.fromisoformat(day) - start).days, 0, codes.index(code), u, 0, 0, 0, 0, 0, 0, 0, 0]
                  for day, code, u in sales]
     ledger = dict(raw["stock_ledger"], moves=ledger_moves, close=close)
+    raw["state"], raw["stock_ledger"] = build_state(d, ledger), ledger
+    return raw
+
+
+def longer(raw, sales=None, since="2025-02-01"):
+    """The same files as they would be if the Hub held sales from `since` on: the extra sales [(item, iso day, units)], the fixture's
+    own when none are given, are at the MG till, and what was in stock at the start was there already."""
+    raw = copy.deepcopy(raw)
+    d, ledger = raw["item_days"], raw["stock_ledger"]
+    start, codes = date.fromisoformat(since), [r[0] for r in d["items"]]
+    more = [x for x in (raw["earlier_sales"] if sales is None else sales) if x[1] >= since]
+    for code in [x[0] for x in more]:
+        if code not in codes:
+            codes.append(code)
+            d["items"].append([code, "", "", "", ""])
+    moved, till = (date.fromisoformat(d["data_from"]) - start).days, [c["name"] for c in d["channels"]].index("mg_pos")
+    d["rows"] = [[(date.fromisoformat(day) - start).days, till, codes.index(code), n] + [0] * 8 for code, day, n in more] + [[r[0] + moved] + r[1:] for r in d["rows"]]
+    d["data_from"] = since
+    ledger.update(moves=[[since if kind == "OPEN" else day, code, loc, n, kind] for day, code, loc, n, kind in ledger["moves"]], day0=since, golive=since)
     raw["state"] = build_state(d, ledger)
     return raw
 
@@ -583,51 +601,30 @@ class BuyingToolsTests(unittest.TestCase):
                                                  else "(not in item list)") == r["key"])
             self.assertEqual(r["units"], expect, r["key"])
 
-    def test_season_history_keeps_gaps_empty_and_flags_complete_seasons(self):
+    def test_season_history_flags_complete_seasons(self):
         out = self.call({"fn": "seasons", "opts": MARKET})[0]
-        s = {(x["season"], x["source"]): x for x in out["seasons"]}
-        self.assertEqual(list(s), [("25SS", "AC1"), ("25FW", "AC1"), ("26SS", "AC1"), ("26FW", "AC2")])
-        fw = s[("25FW", "AC1")]
-        months = {m["month"]: m for m in fw["months"]}
-        self.assertIsNone(months["2025-10"]["units"])
-        self.assertTrue(months["2025-10"]["gap"])
-        self.assertTrue(months["2025-11"]["partial"])
-        self.assertFalse(fw["complete"])
-        self.assertEqual({m["month"]: m["units"] for m in s[("26SS", "AC1")]["months"]}["2026-05"], 0)
-        self.assertTrue(s[("25SS", "AC1")]["complete"] and s[("26SS", "AC1")]["complete"])
-        self.assertFalse(s[("26FW", "AC2")]["complete"])
-        self.assertEqual({r["key"]: r["units"] for r in s[("26SS", "AC1")]["rows"]}, {"S": 15, "M": 15, "L": 30})
-        self.assertEqual(s[("26FW", "AC2")]["total"], sum(r[2] for r in demand_rows(self.raw, ["marketplace"])))
+        self.assertEqual([(s["season"], s["complete"]) for s in out["seasons"]], [("26FW", False)], "the file starts on the first day of a season that still runs")
+        self.assertEqual(out["seasons"][0]["total"], sum(r[2] for r in demand_rows(self.raw, ["marketplace"])))
+        self.assertIn("The Hub's sales by size start on 1 August 2026.", out["notes"][0])
+        s = {x["season"]: x for x in self.call({"fn": "seasons", "opts": {}}, raw=longer(self.raw, since="2025-03-10"))[0]["seasons"]}
+        self.assertEqual([(k, x["complete"], len(x["months"])) for k, x in s.items()], [("25SS", False, 5), ("25FW", True, 6), ("26SS", True, 6), ("26FW", False, 4)])
+        self.assertTrue(s["25SS"]["months"][0]["partial"], "March 2025 starts late")
+        self.assertEqual({m["month"]: m["units"] for m in s["26SS"]["months"]}["2026-05"], 0)
+        self.assertEqual({r["key"]: r["units"] for r in s["26SS"]["rows"]}, {"S": 15, "M": 15, "L": 30})
         self.assertEqual(self.call({"fn": "season", "months": ["2026-01", "2026-02", "2026-07", "2026-08", "2027-01"]})[0],
                          ["25FW", "26SS", "26SS", "26FW", "26FW"])
-        self.assertIn("4 AC1 units are on items not in today's item list.", out["notes"])
 
     def test_season_codes_sort_by_season_order_on_the_page(self):
         # G2 PR 533 L2 (#292 row 11): 25SS (Feb-Jul 2025) comes before 25FW (Aug 2025-Jan 2026); as text 25FW sorted first.
-        out = self.call({"fn": "seasonSort", "opts": MARKET})[0]
+        out = self.call({"fn": "seasonSort", "opts": {}}, raw=longer(self.raw))[0]
         self.assertEqual(out["firstMonths"], ["2026-08", "2026-02", "2025-08", "2025-02"])
         self.assertEqual(out["kind"], "date")
-        self.assertEqual(out["asc"], ["25SS AC1", "25FW AC1", "26SS AC1", "26FW AC2"])
-        self.assertEqual(out["desc"], ["26FW AC2", "26SS AC1", "25FW AC1", "25SS AC1"])
+        self.assertEqual(out["asc"], ["25SS", "25FW", "26SS", "26FW"])
+        self.assertEqual(out["desc"], ["26FW", "26SS", "25FW", "25SS"])
 
-    def test_season_history_says_what_a_filter_leaves_out(self):
-        notes = [o["notes"] for o in self.call({"fn": "seasons", "opts": dict(MARKET, filter={"brand": "FAKEBRAND"})},
-                                                {"fn": "seasons", "opts": dict(MARKET, filter={"brand": ""})})]
-        self.assertIn("4 AC1 units could not be matched to today's item list, so filtered views leave them out.", notes[0])
-        # An empty filter value is no filter.
-        self.assertIn("4 AC1 units are on items not in today's item list.", notes[1])
-
-    def test_ac1_and_ac2_in_the_same_season_are_never_added(self):
-        raw = copy.deepcopy(self.raw)
-        raw["item_days"]["data_from"] = "2026-07-01"   # every AC2 row moves 31 days earlier
-        out = self.call({"fn": "seasons", "opts": MARKET}, raw=raw)[0]
-        s = {(x["season"], x["source"]): x for x in out["seasons"]}
-        ac1, ac2 = s[("26SS", "AC1")], s[("26SS", "AC2")]
-        july_ac2 = sum(r[2] for r in demand_rows(raw, ["marketplace"]) if r[0].month == 7)
-        self.assertEqual((ac1["total"], ac2["total"]), (60, july_ac2))
-        self.assertGreater(july_ac2, 0)
-        self.assertNotIn(60 + july_ac2, [x["total"] for x in out["seasons"]])
-        self.assertFalse(ac2["complete"])
+    def test_the_old_autocount_is_in_no_tool(self):
+        """#292 row 265: its sales have no shop and no channel, so no season, no size split and no order starts from them."""
+        self.assertNotRegex(MODULE.read_text(encoding="utf-8"), r"(?i)ac1|old book|go-live; the shops")
 
     def test_open_po_by_size(self):
         out = self.call({"fn": "po", "opts": {}})[0]
@@ -640,37 +637,41 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(brand["totals"], {"ordered": 112, "received": 72, "open": 40})
 
     def test_size_split_sums_to_100_with_its_method_and_inputs(self):
-        out = self.call({"fn": "split", "opts": {}})[0]
+        out = self.call({"fn": "split", "opts": {}}, raw=longer(self.raw))[0]
         pct = {r["key"]: r["pct"] for r in out["rows"]}
-        # Hand sums: 26SS (x3) S15 M15 L30; 25SS (x2) S10 M20 L10. The 4 units not in today's item list
-        # are not a size: left out of the share and named in a note.
-        shares = {"S": (3 * 15 / 60 + 2 * 10 / 40) / 5, "M": (3 * 15 / 60 + 2 * 20 / 40) / 5,
-                  "L": (3 * 30 / 60 + 2 * 10 / 40) / 5}
-        self.assertEqual(pct, {"S": 25.0, "M": 35.0, "L": 40.0})
+        # Hand sums: 26SS (x3) S15 M15 L30; 25FW (x2) S3 M5 L2; 25SS (x1) S10 M20 L10. The 4 units not in today's item
+        # list are not a size: left out of the share and named in a note.
+        shares = {k: (3 * a / 60 + 2 * b / 10 + c / 40) / 6 for k, a, b, c in (("S", 15, 3, 10), ("M", 15, 5, 20), ("L", 30, 2, 10))}
+        self.assertEqual(pct, {"S": 26.7, "M": 37.5, "L": 35.8})
         for k, v in shares.items():
             self.assertAlmostEqual(pct[k], v * 100, delta=0.051)
-        self.assertIn("25SS AC1: 4 units not in today's item list left out of the split.", out["notes"])
-        self.assertEqual(out["inputs"][1]["units"]["(not in item list)"], 4)
+        self.assertIn("25SS: 4 units not in today's item list left out of the split.", out["notes"])
+        self.assertEqual(out["inputs"][2]["units"]["(not in item list)"], 4)
         self.assertEqual(round(sum(pct.values()) * 10), 1000)
-        self.assertEqual(out["label"], "Suggestion")
-        self.assertIn("26SS AC1 x3, 25SS AC1 x2", out["method"])
-        self.assertIn("cannot be", out["method"])
-        self.assertEqual([(i["season"], i["weight"], i["corrected"]) for i in out["inputs"]], [("26SS", 3, False), ("25SS", 2, False)])
-        self.assertTrue(any("Only 2 complete seasons" in n for n in out["notes"]))
-        self.assertTrue(any("25FW AC1 has a gap" in n for n in out["notes"]))
+        self.assertEqual((out["label"], out["reason"]), ("Suggestion", None))
+        self.assertIn("26SS x3, 25FW x2, 25SS x1", out["method"])
+        self.assertEqual([(i["season"], i["weight"], i["corrected"]) for i in out["inputs"]], [("26SS", 3, False), ("25FW", 2, False), ("25SS", 1, False)])
+        fewer = self.call({"fn": "split", "opts": {}}, raw=longer(self.raw, since="2025-08-01"))[0]
+        self.assertIn("Only 2 complete seasons with sales; 3 were asked for.", fewer["notes"])
+
+    def test_no_whole_season_says_when_the_first_one_ends(self):
+        """#292 row 265: without the old AutoCount there is no whole season yet, and the page says so."""
+        out = self.call({"fn": "split", "opts": {}})[0]
+        self.assertEqual((out["rows"], out["inputs"]), ([], []))
+        self.assertEqual(out["reason"], "No size split yet: it needs a whole season of sales. The Hub's sales by size start on 1 August 2026. The first whole season is 26FW, which ends on 31 January 2027.")
+        late = self.call({"fn": "split", "opts": {}}, raw=longer(self.raw, since="2026-07-20"))[0]["reason"]
+        self.assertTrue(late.endswith("start on 20 July 2026. The first whole season is 26FW, which ends on 31 January 2027."), late)
+        none = self.call({"fn": "split", "opts": {"filter": {"brand": "NO SUCH BRAND"}}}, raw=longer(self.raw))[0]
+        self.assertEqual(none["reason"], "No size split: none of these items sold in a whole season the Hub holds.")
 
     def test_size_split_rounding_always_sums_to_exactly_100(self):
-        raw = copy.deepcopy(self.raw)
-        cols = raw["ac1"]["columns"]
         # Three equal sizes: 33.3 + 33.3 + 33.3 would be 99.9.
-        cols["item"], cols["month"], cols["sold"] = [0, 1, 2], [0, 0, 0], [7, 7, 7]
-        raw["ac1"]["months"] = ["2025-%02d" % m for m in range(2, 8)]
-        raw["ac1"]["first_month"], raw["ac1"]["last_month"], raw["ac1"]["gaps"], raw["ac1"]["partial_months"] = "2025-02", "2025-07", [], []
-        out = self.call({"fn": "split", "opts": {}, "noState": True}, raw=dict(raw, item_days=None))[0]
+        raw = longer(self.raw, [(c, "2026-03-15", 7) for c in ("FKA100-RED-S", "FKA100-RED-M", "FKC300-GRN-L")], since="2026-02-01")
+        out = self.call({"fn": "split", "opts": {}, "noState": True}, raw=raw)[0]
         self.assertEqual(sorted(r["pct"] for r in out["rows"]), [33.3, 33.3, 33.4])
 
-    def test_size_split_corrects_ac2_seasons_for_stock_outs(self):
-        # A complete AC2 season (26FW, 184 days): size S in stock all season sold 184; size M in stock
+    def test_size_split_corrects_seasons_for_stock_outs(self):
+        # A complete season (26FW, 184 days): size S in stock all season sold 184; size M in stock
         # 46 days sold 46. Raw split 80/20; per day in stock both sell 1 a day, so 50/50.
         # The stock state comes from the real writer: M's close reaches 0 on its 46th day (15 Sep), which
         # still counts as a day in stock.
@@ -679,7 +680,6 @@ class BuyingToolsTests(unittest.TestCase):
                 [((start + timedelta(days=k)).isoformat(), "FKA100-RED-M", 1) for k in range(46)]
         raw = small_raw(self.raw, sales, [["2026-08-01", "FKA100-RED-S", "ES1", 184, "GR"],
                                           ["2026-08-01", "FKA100-RED-M", "ES1", 46, "GR"]], close="2027-01-31")
-        raw["ac1"] = None
         out = self.call({"fn": "split", "opts": MARKET}, raw=raw)[0]
         self.assertEqual({r["key"]: r["pct"] for r in out["rows"]}, {"S": 50.0, "M": 50.0})
         self.assertEqual(out["inputs"][0]["season"], "26FW")
@@ -732,14 +732,14 @@ class BuyingToolsTests(unittest.TestCase):
         cases = []
         for name, key, err in (("item_days", "schema", "item_days_schema"), ("item_days", "version", "item_days_version"),
                                ("index", "schema", "index_schema"), ("state", "schema_version", "stock_state_version"),
-                               ("purchasing", "schema", "purchasing_schema"), ("ac1", "schema_version", "ac1_version")):
+                               ("purchasing", "schema", "purchasing_schema")):
             part = copy.deepcopy(self.raw[name])
             part[key] = 2 if "version" in key else "xb.other"
             cases.append(({name: part}, err))
         st = copy.deepcopy(self.raw["state"])
         st["fields"] = [f for f in st["fields"] if f != "zero_intervals"]
         cases.append(({"state": st}, "shape"))
-        calls = [{"fn": "split" if "ac1" in c else "speed", "opts": {}, "raw": c, "expectError": True} for c, _ in cases]
+        calls = [{"fn": "speed", "opts": {}, "raw": c, "expectError": True} for c, _ in cases]
         self.assertEqual([o.get("error") for o in self.call(*calls)], [e for _, e in cases])
 
     def test_module_has_no_page_network_storage_or_clock_access(self):
