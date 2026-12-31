@@ -552,6 +552,12 @@ class InSiteGiantsMonths(OwnFilesCase):
         self.part_of_shopee((10900, 0, 0, "Fake Cap 9100001 (new)"), (10900, -10900, 0, "Fake Vest A12345"), invoice=self.SAME_PRICE)
         self.assert_named(self.ORDER, {"SKU-A": 0, "SKU-B": 1})
 
+    def test_rows_in_another_order_than_the_items_are_all_looked_at(self):
+        self.texts = {f"SKU-{letter}": f"FAKE_910000{n}_CAP_M_L_RED" for n, letter in enumerate("CBA", 1)}
+        self.part_of_shopee((10900, 0, 0, "Fake Cap 9100003"), (10900, 0, 0, "Fake Cap 9100001"), (10900, -10900, 0, "Fake Cap 9100002"),
+                            invoice=[(item, 1, 10900) for item in ("SKU-A", "SKU-B", "SKU-C")])
+        self.assert_named(self.ORDER, {"SKU-A": 0, "SKU-B": 1, "SKU-C": 0})
+
     def test_one_style_number_is_enough_for_two_items(self):
         self.styles("FAKE_A12345_CAP_M_L_RED", "FAKE__VEST_M_L_RED")
         self.part_of_shopee((10900, 0, 0, "Fake Cap/a12345"), (10900, -10900, 0, "Fake Vest"), invoice=self.SAME_PRICE)
@@ -594,9 +600,9 @@ class TheSearchEnds(unittest.TestCase):
 
     LATER = next(what for what in sf.OF_THE_SALE if what != sf.PART_REFUND)
 
-    def search(self, items, taken_back, units=1):
-        """Items at 21.80, each with a voucher that differs by a cent, and a refund after the payout."""
-        rows = [ms.Product(2180 * units, 0, -100 - n, "Fake Cap") for n in range(items)]
+    def search(self, items, taken_back, units=1, apart=1):
+        """Items at 21.80, each with a voucher that differs by `apart` cents, and a refund after the payout."""
+        rows = [ms.Product(2180 * units, 0, -100 - n * apart, "Fake Cap") for n in range(items)]
         net = sum(row.price + row.vouchers for row in rows)
         order = SimpleNamespace(after_payout=[(self.LATER, -taken_back)], payout=net, other=0, net_sale=net, fees=0)
         started = time.process_time()
@@ -607,6 +613,10 @@ class TheSearchEnds(unittest.TestCase):
     def test_it_gives_up_and_says_not_known(self):
         self.assertEqual(self.search(8, taken_back=300), {})
         self.assertEqual(self.search(8, taken_back=300, units=20), {})
+
+    def test_two_rows_that_differ_only_in_their_voucher_can_change_places(self):
+        """What Shopee took back is one of the two rows, and nobody knows which item that row is."""
+        self.assertEqual(self.search(2, taken_back=2080 - 1000, apart=1000), {})
 
     def test_a_small_order_is_searched_to_the_end(self):
         """All of it came back, and that is the only answer however the rows are put together."""
