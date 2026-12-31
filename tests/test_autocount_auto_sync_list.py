@@ -4,6 +4,8 @@ No SQL Server, AutoCount, n8n or network: a fake source answers the job's own qu
 the real tables, and a fake transport records the email POST. Every code, name and number is made up.
 """
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -528,6 +530,21 @@ class EmailTests(JobCase):
 
     def test_a_lost_secret_shows_even_on_a_quiet_day(self):
         self.assertEqual(self.run_day(environ={k: v for k, v in ENV.items() if k != "XB_TEST_ALERT_SECRET"})["email"], "secret_unavailable")
+
+    def test_the_secret_and_the_address_go_into_the_request_only(self):
+        """Not into a file, not into what the task prints, whether the email is sent, refused or lost."""
+        self.book.item("JKT-1", stock={"HQ": 1})
+        for day, answer in ((1, 502), (2, OSError("no FAKE-SECRET-0001")), (3, ValueError("https://alerts.example.com")), (4, 200)):
+            self.answer = answer
+            shown = io.StringIO()
+            with contextlib.redirect_stdout(shown):
+                job._print(self.run_day(day))
+            files = [path for folder in (self.archive, self.delivery) for path in folder.rglob("*") if path.is_file()]
+            self.assertIn(job.STATUS_NAME, [path.name for path in files])
+            for text in (shown.getvalue(), *(path.read_text(encoding="utf-8") for path in files)):
+                self.assertNotIn("FAKE-SECRET-0001", text)
+                self.assertNotIn("alerts.example.com", text)
+        self.assertEqual([post["headers"]["X-XB-Alert-Token"] for post in self.posts], ["FAKE-SECRET-0001"] * 4)
 
     def test_more_than_a_table_holds_waits_for_the_next_email(self):
         for n in range(30):

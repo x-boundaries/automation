@@ -84,11 +84,11 @@ EMAIL_NOTHING = "nothing_to_tell"
 EMAIL_DISABLED = "disabled"
 EMAIL_NO_SEND = "no_send"
 EMAIL_FAILED = "send_failed"
-EMAIL_NO_SECRET = "secret_unavailable"
+EMAIL_NOT_SIGNED = "secret_unavailable"
 EMAIL_ERROR = "error"
 EMAIL_RUN_FAILED = "run_failed"
 EMAIL_CODES = (
-    EMAIL_SENT, EMAIL_NOTHING, EMAIL_DISABLED, EMAIL_NO_SEND, EMAIL_FAILED, EMAIL_NO_SECRET, EMAIL_ERROR, EMAIL_RUN_FAILED,
+    EMAIL_SENT, EMAIL_NOTHING, EMAIL_DISABLED, EMAIL_NO_SEND, EMAIL_FAILED, EMAIL_NOT_SIGNED, EMAIL_ERROR, EMAIL_RUN_FAILED,
 )
 
 IN_STOCK, NO_STOCK, NO_ITEM = PARTS = ("in_stock", "no_stock", "no_item")
@@ -472,7 +472,7 @@ def send_email(alert, make_event, send, environ=None, transport=None, credential
     try:
         secret = stock.read_alert_secret(alert, environ, credential_reader) if alert["webhook_enabled"] else None
         if alert["webhook_enabled"] and secret is None:
-            return EMAIL_NO_SECRET  # also on a day without news, so a lost secret shows before it matters
+            return EMAIL_NOT_SIGNED  # also on a day without news, so a lost secret shows before it matters
         if make_event is None:
             return EMAIL_NOTHING
         if not send:
