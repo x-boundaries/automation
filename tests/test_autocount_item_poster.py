@@ -283,13 +283,22 @@ class SameItem(PosterCase):
             with self.subTest(heading):
                 self.assertEqual(self.status(10 + n)[0], "CREATED")
 
-    def test_an_incomplete_line_is_not_the_same_item_on_that_ground(self):
+    def test_a_line_without_size_or_colour_is_the_same_item_only_with_the_same_description(self):
+        """Row 111: with DEFAULT on both lines the whole description decides."""
         self.over = {"may_be_empty": ["UDF_StockSize", "UDF_StockColour"]}
         for n, (heading, value) in enumerate((h, v) for h in ("UDF_StockSize", "UDF_StockColour") for v in ("", "DEFAULT", "Default ")):
             with self.subTest(heading, value=value):
-                self.book.add(row(20 + n, **{heading: value.strip()}))
-                self.twice(self.like(30 + n, 20 + n, **{heading: value}))
-                self.assertEqual(self.status(30 + n)[0], "CREATED")
+                old = row(20 + n, **{heading: value.strip()})
+                self.book.add(old)
+                same, other = self.like(30 + n, 20 + n, **{heading: value}), self.like(40 + n, 20 + n, **{heading: value, "Description": "EX_1234_Example Jacket_Long"})
+                self.twice(same, other, known=[old])
+                self.assertIn("in row 500", self.assert_same(30 + n, 20 + n))
+                self.assertEqual(self.status(40 + n)[0], "CREATED")
+
+    def test_a_line_without_a_size_is_held_also_when_only_autocount_has_the_item(self):
+        self.book.add(row(1, UDF_StockSize="DEFAULT"))
+        self.twice(self.like(2, 1, UDF_StockSize="DEFAULT"))
+        self.assertIn("AutoCount has this item as " + code(1), self.assert_same(2, 1))
 
     def test_two_new_lines_for_one_item_hold_each_other(self):
         self.twice(row(1), self.like(2, 1), row(3))
@@ -309,6 +318,11 @@ class SameItem(PosterCase):
         self.book.add(row(1, UDF_StockColour="Navy"))
         self.twice(self.like(2, 1), known=[row(1)])
         self.assertIn("in row 500", self.assert_same(2, 1))
+
+    def test_full_width_letters_make_no_other_item(self):
+        self.book.add(row(1))
+        self.twice(self.like(2, 1, UDF_StockColour="\uff22\uff4c\uff55\uff45"))  # Blue, as some keyboards type it
+        self.assert_same(2, 1)
 
     def test_every_other_code_is_named_once(self):
         self.book.add(row(1))
@@ -349,7 +363,7 @@ class SameItem(PosterCase):
         """The new code became an item, and the email's line names the old one."""
         self.assertEqual(self.status(n), ("CREATED", ["code_changed:" + code(other)]))
         (event,) = [e for e in self.events("created") if e["item_code"] == code(n)]
-        self.assertEqual(event["message"], f"This line had the code {code(other)} before. AutoCount still has {stock} in stock under it.")
+        self.assertEqual(event["message"], f"The sheet had this item as {code(other)} before. AutoCount still has {stock} in stock under it.")
         self.assertEqual((self.line(n)["message"], self.events("held")), (event["message"], []))
 
     def test_a_changed_code_is_made_and_names_the_old_one_with_its_stock(self):
@@ -382,7 +396,7 @@ class SameItem(PosterCase):
         self.twice(wrong)
         (line,) = self.result()["rows"]
         self.assertEqual((line["status"], line["reasons"]), ("HELD", ["wrong_check_digit"]))
-        self.assertIn(f"had the code {code(1)} before", line["message"])
+        self.assertIn(f"had this item as {code(1)} before", line["message"])
         self.twice(self.like(2, 1))  # corrected
         self.assertEqual(self.status(2), ("CREATED", ["code_changed:" + code(1)]))
 
@@ -436,16 +450,16 @@ class SameItem(PosterCase):
         self.assertEqual((self.status(2)[0], self.status(3)[0], self.bridge.saved), ("HELD", "HELD", []))
         self.assertIn("same_item:" + code(1), self.status(2)[1])
 
-    def test_one_line_that_could_have_been_two_is_held_and_says_that_it_is_not_certain(self):
-        bottles = [row(n, Desc2="Example Bottle", UDF_StockSize="DEFAULT") for n in (1, 2, 3)]
-        for item in bottles[:2]:
+    def test_two_lines_made_into_one_with_a_new_code_name_both_old_codes(self):
+        """Both went in one reading, so nobody can say which of the two lines it was. The item is the same, and it has one line now."""
+        for item in (row(1), self.like(2, 1)):
             self.book.add(item)
-        self.read(known=bottles[:2])
-        self.twice(bottles[2])
-        self.assertEqual(self.assert_same(3, 1, 2), " ".join(f"This line may have had the code {code(n)} before, 0 in stock. That is not certain." for n in (1, 2)))
-
-        self.twice({**bottles[2], "Description": "EX_1234_Example Bottle_Third one"})  # a person writes what is different
-        self.assertEqual((self.status(3)[0], len(self.bridge.saved)), ("CREATED", 1))
+        self.book.stock(code(2), 6)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(self.like(3, 1))
+        self.assertEqual(self.status(3), ("CREATED", ["code_changed:" + code(1), "code_changed:" + code(2)]))
+        self.assertEqual(self.line(3)["message"], f"The sheet had this item as {code(1)} before. AutoCount still has 0 in stock under it. "
+                                                  f"The sheet had this item as {code(2)} before. AutoCount still has 6 in stock under it.")
 
     def test_a_sheet_that_lost_rows_makes_no_changed_code(self):
         """A second line for an item comes while most of the sheet is missing: nobody can say that its line was the old one."""
@@ -454,29 +468,52 @@ class SameItem(PosterCase):
             self.book.add(item)
         self.read(known=old)
         self.twice(self.like(40, 30), known=old[:3])
-        self.assertIn("not certain", self.assert_same(40, 30))
+        self.assertEqual(self.assert_same(40, 30), f"This line may have had the code {code(30)} before, 0 in stock. That is not certain.")
         self.twice(self.like(40, 30), known=old)
         self.assertIn("in row 529", self.assert_same(40, 30))
         self.assertEqual((self.bridge.saved, len(self.events("held"))), ([], 1))
 
-    def test_a_sorted_or_shortened_sheet_has_no_changed_codes(self):
-        incomplete = [row(n, Desc2="Example Bottle", UDF_StockSize="DEFAULT") for n in range(1, 6)]  # five codes, one description
-        for item in incomplete:
+    def test_ten_other_lost_rows_are_still_certain_and_eleven_are_not(self):
+        for lost, status in ((10, "CREATED"), (11, "HELD")):
+            with self.subTest(lost):
+                self.setUp()
+                old = [row(n) for n in range(1, lost + 2)]
+                for item in old:
+                    self.book.add(item)
+                self.read(known=old)
+                self.twice(self.like(40, 1))
+                self.assertEqual(self.status(40)[0], status)
+
+    def test_many_codes_changed_while_their_cells_still_load_are_no_lost_rows(self):
+        old = [row(n) for n in range(1, 16)]
+        for item in old:
             self.book.add(item)
-        new = row(20, Desc2="Example Bottle", UDF_StockSize="DEFAULT", ItemGroup="NO-SUCH")  # stays on the sheet, held for another reason
-        self.twice(new, known=incomplete)
-        for lines in (incomplete[::-1], incomplete[2:], incomplete[:1], incomplete, []):
-            self.twice(new, known=lines)
+        self.read(known=old)
+        self.read(*(self.like(100 + n, n, Desc2="Loading...") for n in range(1, 16)))
+        self.twice(*(self.like(100 + n, n) for n in range(1, 16)))
+        for n in range(1, 16):
+            self.assert_changed(100 + n, n)
+
+    def test_a_sorted_or_shortened_sheet_has_no_changed_codes(self):
+        lines = [row(n) for n in range(1, 6)]
+        for item in lines:
+            self.book.add(item)
+        new = row(20, ItemGroup="NO-SUCH")  # stays on the sheet, held for another reason
+        self.twice(new, known=lines)
+        for known in (lines[::-1], lines[2:], lines[:1], lines, []):
+            self.twice(new, known=known)
             self.assertEqual(self.status(20), ("HELD", ["unknown:ItemGroup"]))
         self.assertEqual(len(self.events("held")), 1)
 
-    def test_a_line_that_came_while_another_was_missing_is_no_changed_code_afterwards(self):
-        bottles = [row(n, Desc2="Example Bottle", UDF_StockSize="DEFAULT") for n in (1, 2)]
-        self.book.add(bottles[0])
-        self.read(known=bottles[:1])
-        self.read(bottles[1])  # the other line is missing in this reading only
-        self.twice(bottles[1], known=bottles[:1])
-        self.assertEqual(self.status(2), ("CREATED", []))
+    def test_a_line_missing_in_one_reading_lets_no_second_line_in(self):
+        """Somebody cuts a row to move it, and the sheet is read before it is pasted."""
+        self.book.add(row(1))
+        self.read(known=[row(1)])
+        for lines in ([row(1)], [row(1)], [], [row(1)]):
+            self.read(self.like(2, 1), known=lines)
+            self.assertEqual(self.bridge.saved, [])
+        self.assert_same(2, 1)
+        self.assertEqual(len(self.events("held")), 1)
 
     def test_a_mistyped_code_that_was_no_item_is_no_old_code(self):
         self.twice(row(1, ItemCode="2000000000016"))
@@ -503,7 +540,7 @@ class SameItem(PosterCase):
         self.twice(self.like(2, 1))
         self.read()
         (event,) = self.events("created")
-        self.assertIn("had the code " + code(1), event["message"])
+        self.assertIn(f"had this item as {code(1)} before", event["message"])
 
     def test_a_line_that_a_person_makes_different_goes_in(self):
         self.book.add(row(1))
@@ -524,7 +561,7 @@ class SameItem(PosterCase):
         self.book.add(row(1))
         self.read(known=[row(1)])
         self.twice(self.like(2, 1), known=[row(1)])
-        for lines in ([row(9), row(1)], [row(9)], [row(1)]):  # moved, deleted, back
+        for lines in ([row(9), row(1)], [row(1)]):  # moved, and back
             self.book.stock(code(1), 1)
             self.twice(self.like(2, 1), known=lines)
             self.assert_same(2, 1)
@@ -532,6 +569,105 @@ class SameItem(PosterCase):
         self.book.add(self.like(3, 1))  # one more code for it is something new
         self.twice(self.like(2, 1), known=[row(1)])
         self.assertEqual(len(self.events("held")), 2)
+
+    # one line for an item, or two (rows 110, 112 and 113; from the review g2-546-7) ------------
+
+    def test_a_second_line_is_held_while_another_line_of_the_item_stands(self):
+        """Item 1 has two codes and two lines. One line is taken off, and later somebody types a line with a third code."""
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(known=[self.like(2, 1)])
+        self.twice(self.like(4, 1), known=[self.like(2, 1)])
+        self.assertEqual(self.status(4), ("HELD", ["same_item:" + code(2), "same_item:" + code(1)]))
+        self.assertEqual(self.line(4)["message"], f"Same item as {code(2)} in row 500 of the sheet, 0 in stock. AutoCount has this item as {code(1)}, 0 in stock.")
+        self.assertEqual(self.bridge.saved, [])
+
+    def test_a_changed_code_is_held_while_a_second_line_of_the_item_stands(self):
+        """One line for an item (INT-AUT546-20): two are named, not guessed away. With the second line off, the code goes in."""
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(self.like(4, 1), known=[self.like(2, 1)])
+        self.assertIn(f"Same item as {code(2)} in row 500", self.assert_same(4, 2, 1))
+        self.twice(self.like(4, 1))
+        self.assertEqual(self.status(4), ("CREATED", ["code_changed:" + code(2)]))
+
+    def test_another_line_whose_cells_still_load_stands_too(self):
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(self.like(4, 1), known=[self.like(2, 1, Desc2="Loading...")])
+        self.assert_same(4, 2, 1)
+
+    def test_a_code_written_over_the_old_one_goes_in_also_after_it_stood_on_a_second_line(self):
+        self.book.add(row(1))
+        self.book.stock(code(1), 5)
+        self.read(known=[row(1)])
+        self.twice(self.like(3, 1), known=[row(1)])  # held, and the email says what to do
+        self.assert_same(3, 1)
+        self.twice(self.like(3, 1))
+        self.assertEqual(self.status(3), ("CREATED", ["code_changed:" + code(1)]))
+        self.assertIn("still has 5 in stock", self.line(3)["message"])
+        self.assertEqual((len(self.events("held")), len(self.events("created"))), (1, 1))
+
+    def test_a_changed_code_goes_in_also_when_another_code_of_the_item_was_taken_off_earlier(self):
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(known=[row(1)])
+        self.twice(self.like(3, 1))
+        self.assert_changed(3, 1)
+
+    def test_a_changed_code_goes_in_also_when_a_cell_still_loads_in_the_first_reading(self):
+        for text in ("Loading...", "#REF!"):
+            with self.subTest(text):
+                self.setUp()
+                self.book.add(row(1))
+                self.read(known=[row(1)])
+                self.read(self.like(3, 1, Desc2=text))
+                self.twice(self.like(3, 1))
+                self.assertEqual(self.status(3), ("CREATED", ["code_changed:" + code(1)]))
+
+    def test_changed_and_back_and_changed_names_the_code_that_the_line_had_last(self):
+        self.book.add(row(1))
+        self.book.stock(code(1), 5)
+        self.read(known=[row(1)])
+        self.twice(self.like(2, 1))
+        self.twice(known=[row(1)])
+        self.twice(self.like(3, 1))
+        self.assert_changed(3, 1, 5)
+
+    def test_a_file_that_is_refused_as_older_changes_nothing_that_is_remembered(self):
+        """Row 114."""
+        self.book.add(row(1))
+        self.read(known=[row(1)])
+        self.read(known=[row(1)])
+        state = self.tmp / "state" / "state.json"
+        before = json.loads(state.read_text(encoding="utf-8"))["sheet"]
+        self.known = ()
+        self.put(row(9), read_at=self.now - timedelta(minutes=30))
+        self.main("run")
+        self.assertEqual([p["code"] for p in self.result()["problems"]], ["rows_file_went_back"])
+        self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["sheet"], before)
+
+    def test_a_memory_from_before_the_times_is_read_and_what_went_then_is_not_certain(self):
+        self.book.add(row(1))
+        self.book.add(row(2))
+        self.read(row(5, ItemGroup="NO-SUCH"), known=[row(1), row(2)])
+        self.read(row(5, ItemGroup="NO-SUCH"), known=[row(1), row(2)])
+        path = self.tmp / "state" / "state.json"
+        first = json.loads(path.read_text(encoding="utf-8"))
+        mark = first["sheet"][code(1)][1]
+        for before in ({"before": {code(9): [code(1)]}}, {}):
+            state = json.loads(path.read_text(encoding="utf-8"))
+            state["sheet"][code(1)] = [code(1), mark, "gone"]  # as the first form of this memory said it: no time
+            path.write_text(json.dumps({**state, **before}), encoding="utf-8")
+            self.twice(row(5, ItemGroup="NO-SUCH"), self.like(3, 1), known=[row(2)])
+            self.assertIn("AutoCount has this item as " + code(1), self.assert_same(3, 1))
+        self.assertEqual((self.result()["series"], len(self.events("held"))), (first["series"], 2))  # the rest is kept: line 5 is not told again
+        self.twice(self.like(4, 2))
+        self.assertEqual(self.status(4), ("CREATED", ["code_changed:" + code(2)]))
 
     def test_a_reading_with_loading_formulas_does_not_forget_what_a_line_was(self):
         self.book.add(row(1))
@@ -1160,7 +1296,7 @@ class DryRunAndStart(PosterCase):
         self.assertEqual(again(), {"CREATED": 21, "HELD": 10, "WAITING": 1})
         first, new = self.bridge.saved[0], self.bridge.saved[-1]
         self.assertNotEqual(first, new)
-        self.assertEqual(self.result()["rows"][0]["message"], f"This line had the code {first} before. AutoCount still has 0 in stock under it.")
+        self.assertEqual(self.result()["rows"][0]["message"], f"The sheet had this item as {first} before. AutoCount still has 0 in stock under it.")
         self.assertTrue(all(ip.ITEM_CODE_RE.match(c) for c in self.book.codes()))  # the probe's clean-up finds them all
         self.later(90)  # step 5, over an hour later
         self.main("run", new_item_class="send")
@@ -1238,6 +1374,17 @@ class TheRowsFile(PosterCase):
         for headings in (list(rows.HEADINGS[:-1]), [*rows.HEADINGS, "Margin"], [*rows.HEADINGS[:-1], "Price"], [h.lower() for h in rows.HEADINGS]):
             self.put(row(1), headings=headings)
             self.assertEqual(self.problem(), "rows_file_headings")
+        for headings in (list(rows.KNOWN_HEADINGS[:-1]), [*rows.KNOWN_HEADINGS, "Price"], [*rows.KNOWN_HEADINGS[:-1], "Price"], "ItemCode"):
+            self.put(row(1), known_headings=headings, known=())
+            self.assertEqual(self.problem(), "rows_file_headings")
+
+    def test_more_known_rows_than_a_sheet_can_have_refuse_the_file(self):
+        self.assertEqual(rows.MAX_ROWS["all"], 100_000)
+        with patch.dict(rows.MAX_ROWS, {"all": 2}):
+            self.put(known=[row(1), row(2)])
+            self.assertEqual(self.main("run")[0], 0)
+            self.put(known=[row(1), row(2), row(3)])
+            self.assertEqual(self.problem(), "rows_file_too_many_rows")
 
     def test_values_are_found_by_heading_not_by_place(self):
         turned = list(reversed(rows.HEADINGS))
@@ -1257,6 +1404,8 @@ class TheRowsFile(PosterCase):
         self.put(rows=[{"row": 1, "values": values}])  # no kind
         self.assertEqual(self.problem(), "rows_file_row")
         self.put(rows=[good, good])
+        self.assertEqual(self.problem(), "rows_file_row")
+        self.put(rows=[{**good, "row": 500}], known=[row(2)])  # the known rows start at 500: one row, twice
         self.assertEqual(self.problem(), "rows_file_row")
         self.put(rows=[{**good, "values": ["", *values[1:]]}])
         self.assertEqual(self.problem(), "rows_file_row_without_code")

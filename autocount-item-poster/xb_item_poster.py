@@ -209,7 +209,7 @@ class ItemReader(ap.SqlReader):
         items = {ip._key(r["code"]): r for r in self._rows("all_items")}
         return rows.BookFacts(
             {key: str(r["code"]).rstrip(" ") for key, r in items.items()}, self._codes("all_barcodes").values(), {n: self._codes("known_" + n) for n in rows.KNOWN_IN_BOOK}, lengths,
-            {key: rows.look_of({h: r[ip.FIELDS[h].column] for h in rows.KNOWN_HEADINGS if h != "ItemCode"}) for key, r in items.items()},
+            {key: rows.mark_of({h: r[ip.FIELDS[h].column] for h in rows.KNOWN_HEADINGS if h != "ItemCode"}) for key, r in items.items()},
             frozenset(key for key, r in items.items() if ip._flag(r["IsActive"]) == "F"))
 
     def stock(self, code: str) -> str:
@@ -304,8 +304,7 @@ class Made:
     said_saved: bool = False  # AutoCount's own answer to the save
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
-    old_code: str = ""  # the code that the row had on the sheet before
-    old_stock: str = ""  # what AutoCount held under that code right before the save
+    old: tuple[tuple[str, str], ...] = ()  # the codes under which the sheet had the item before, each with its stock right before the save
 
 
 class Audit:
@@ -357,7 +356,7 @@ class Audit:
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
             self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
-                                  old_code=e["old_code"], old_stock=e["old_stock"], others=frozenset(ip._key(c) for c in e["others"]))
+                                  old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
         elif kind == "said_saved":
             self.made[key].said_saved = True
         elif kind == "saved_but_not_found":
@@ -389,9 +388,12 @@ class Memory:
 
     def __init__(self, path: Path):
         self.path = path
-        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "sheet": {}, "before": {}, "held": {}, "told": {}, "events": []}
+        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "sheet": {}, "held": {}, "told": {}, "events": []}
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(value, dict) and "sheet" in value:  # its first form had no times. To be removed after the start on the live book
+                value.pop("before", None)
+                value["sheet"] = {key: entry for key, entry in value["sheet"].items() if entry[2] not in ("gone", "gone_with_many")}
             if isinstance(value, dict) and value.get("schema") == STATE_SCHEMA and set(value) == set(self.value):
                 self.value = value
         except (OSError, ValueError):
@@ -416,8 +418,9 @@ class Memory:
                   "missing_since": (old.get("missing_since") or at) if missing else None}
             for key, (digest, missing) in now_seen.items()}
 
-    def see_sheet(self, lines: Iterable[rows.SheetRow]) -> None:
-        self.value["sheet"], self.value["before"] = rows.remember_sheet(self.value["sheet"], self.value["before"], lines)
+    def see_sheet(self, reading: rows.Reading) -> None:
+        """After `see`, which refuses an older reading."""
+        self.value["sheet"] = rows.remember_sheet(self.value["sheet"], reading.sheet, reading.read_at)
 
     def tell(self, key: str, what: str | None, event: Mapping[str, Any] | None = None) -> None:
         """An event, once for as long as `what` stays the same. None: there is nothing to tell any more."""
@@ -473,12 +476,10 @@ class Verdict:
     words: Mapping[str, str] = field(default_factory=dict)  # reason -> its sentence, where the run knows more than REASONS says
 
 
-def old_code_words(code: str, stock: str) -> tuple[list[str], dict[str, str]]:
-    """The reason, and its sentence, of a line whose code was changed on the sheet. Both empty: it was not."""
-    if not code:
-        return [], {}
-    reason = "code_changed:" + code
-    return [reason], {reason: rows.message(reason) + f" AutoCount still has {stock} in stock under it."}
+def old_code_words(old: Iterable[tuple[str, str]]) -> tuple[list[str], dict[str, str]]:
+    """The reasons, and their sentences, of a line whose code was changed on the sheet: one for each old code with its stock."""
+    words = {(reason := "code_changed:" + code): rows.message(reason) + f" AutoCount still has {stock} in stock under it." for code, stock in old}
+    return list(words), words
 
 
 class Poster:
@@ -543,8 +544,6 @@ class Poster:
         reading, book = self.reading(), self.reader.facts()
         rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
         self._rules, self.in_book = rules, set(book.items)
-        self.memory.see_sheet(reading.sheet)
-        self._same = rows.SameItems(book, reading.sheet, self.memory.value["sheet"], self.memory.value["before"])
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
@@ -554,6 +553,8 @@ class Poster:
             by_key.setdefault(ip._key(row.code), []).append(row)
         digests = {key: ap.sha256_hex("".join(sorted(r.digest for r in same)).encode()) for key, same in by_key.items()}
         self.memory.see(reading.read_at, {key: (digests[key], any(found[r.row][0] for r in same)) for key, same in by_key.items()})
+        self.memory.see_sheet(reading)
+        self._same = rows.SameItems(book, reading.sheet, self.memory.value["sheet"])
         self.read_at = reading.read_at
         for key, same in by_key.items():
             self.verdicts[key] = [self._verdict(r, key, digests[key], book, *found[r.row]) for r in same]
@@ -576,17 +577,22 @@ class Poster:
         if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
         # Only now, for a line that would become an item: items that share a description already are left in peace.
-        old = self._same.old_code(row)
+        old = self._same.old_codes(row)
         others = [] if old else self._same.others(row)
         if missing or wrong or others:
             words = {"same_item:" + o.code: self._other_words(o, others) for o in others}
             if old:
-                words["wrong_check_digit"] = f"{rows.message('wrong_check_digit')} {rows.message('code_changed:' + old)}"
+                words["wrong_check_digit"] = " ".join(rows.message(r) for r in ("wrong_check_digit", *("code_changed:" + code for code in old.codes)))
             return Verdict(row, HELD, [*missing, *wrong, *("same_item:" + o.code for o in others)], words=words)
+        if old and self.read_at - old.went < self.settings.settle:  # that row may only be on its way to another place
+            return Verdict(row, WAITING, ["seen_once"])
         if made and made.digest == digest and self._given_up(made):
             return Verdict(row, HELD, made.reasons)
-        reasons, words = old_code_words(old, self.reader.stock(old)) if old else ([], {})
+        reasons, words = old_code_words(self._with_stock(old))
         return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, reasons, since, side_by_side(self._rules.to_write(row), None), words)
+
+    def _with_stock(self, old: rows.OldCodes | None) -> list[tuple[str, str]]:
+        return [(code, self.reader.stock(code)) for code in old.codes] if old else []
 
     def _other_words(self, other: rows.Other, others: list[rows.Other]) -> str:
         """Where the same item is, for the email: within the 105 characters that the email shows, for a code as long as a barcode."""
@@ -619,8 +625,8 @@ class Poster:
 
     @staticmethod
     def _made(row: rows.SheetRow, status: str, made: Made, reasons: list[str], fields: list[dict[str, str | None]] | None = None) -> Verdict:
-        """An item that this tool made, with the code that its line had before."""
-        old, words = old_code_words(made.old_code, made.old_stock)
+        """An item that this tool made, with the codes that the sheet had for it before."""
+        old, words = old_code_words(made.old)
         return Verdict(row, status, [*reasons, *old], fields=side_by_side(made.fields, made.holds) if fields is None else fields, words=words)
 
     def _check(self, row: rows.SheetRow, made: Made) -> Verdict:
@@ -676,8 +682,7 @@ class Poster:
             return True
         fields = self._rules.to_write(row)
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
-        old = self._same.old_code(row) or ""
-        self.audit.append("create_intent", item_code=row.code, old_code=old, old_stock=self.reader.stock(old) if old else "", kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
+        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
                           fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
@@ -851,7 +856,7 @@ class Poster:
         """For every item made since then: what this tool would have written beside what AutoCount holds, and what the rules would have said."""
 
         reading, book = rows.read_rows(path, rows.SCOPE_ALL), self.reader.facts()
-        rules, twice, same_items = self.rules(book), rows.twice_in_sheet(reading.rows), rows.SameItems(book, reading.sheet, {}, {})
+        rules, twice, same_items = self.rules(book), rows.twice_in_sheet(reading.rows), rows.SameItems(book, reading.sheet, rows.remember_sheet({}, reading.sheet, reading.read_at))
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             by_key.setdefault(ip._key(row.code), []).append(row)

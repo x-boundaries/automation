@@ -146,7 +146,7 @@ class WhatItWrites(ReaderCase):
             self.main("run")
             self.later()
         self.assertEqual(self.status(11), ("CREATED", ["code_changed:" + code(1)]))
-        self.assertEqual(self.line(11)["message"], f"This line had the code {code(1)} before. AutoCount still has 3 in stock under it.")
+        self.assertEqual(self.line(11)["message"], f"The sheet had this item as {code(1)} before. AutoCount still has 3 in stock under it.")
         self.assertEqual(self.status(12), ("HELD", ["same_item:" + code(2)]))
         self.assertIn(f"Same item as {code(2)} in row 2 of the sheet", self.line(12)["message"])
 

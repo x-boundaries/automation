@@ -32,7 +32,8 @@ MAX_ROWS = {SCOPE_NEW: 5000, SCOPE_ALL: 100_000}
 HEADINGS = tuple(name for name, spec in ip.FIELDS.items() if spec.sheet)
 # What says which item a line is: brand, style number, style name, size, colour and gender.
 ITEM_IS = ("ItemBrand", "ItemClass", "Desc2", "UDF_StockSize", "UDF_StockColour", "UDF_StockGender")
-# A complete line has all of these; only the gender may be empty. The stock export, too, reads DEFAULT as no size or colour (blank_values).
+# With all of these a line says which item it is; only the gender may be empty. Without one of them, or with DEFAULT as its size or
+# colour (the stock export reads that as none, too), its whole description must be the same as well.
 NO_VALUE = {"ItemBrand": ("",), "ItemClass": ("",), "Desc2": ("",), "UDF_StockSize": ("", "default"), "UDF_StockColour": ("", "default")}
 KNOWN_HEADINGS = ("ItemCode", "Description", *ITEM_IS)  # what the file holds of a line whose code AutoCount has: no price, no cost
 KNOWN_IN_BOOK = (*ip.MASTERS, "UOM")  # AutoCount must already know the code
@@ -48,8 +49,8 @@ MAX_TEXT = 1000
 NEW = "new"  # the only kind of line this version knows: a new item. Another kind refuses the file
 KINDS = (NEW,)
 KNOWN = "known"  # a line that is only there to compare with: AutoCount had its code when the sheet was read
-MANY_ROWS_GONE = 10  # more lines than this gone in one reading, without a new code for them: rows were deleted or not read
-ON_SHEET, GONE, GONE_WITH_MANY = "", "gone", "gone_with_many"  # what is remembered of a code of the sheet
+MANY_ROWS_GONE = 10  # more codes than this gone in one reading, and no other line for their items: rows were deleted or not read
+ON_SHEET = ""  # what is remembered of a code that stands on the sheet, in place of the time it went
 
 # One plain sentence for each reason a row is not created. {field} is the sheet's heading.
 REASONS = {
@@ -58,7 +59,7 @@ REASONS = {
     "sheet_error": "{field} shows an error in the sheet.",
     "code_has_blanks": "The item code has a blank before or after it.",
     "code_is_a_rounded_number": "The sheet turned the item code into a rounded number. Type it again as text.",
-    "wrong_check_digit": "The last digit does not fit the barcode: a digit is wrong.",
+    "wrong_check_digit": "The last digit does not fit, so a digit is wrong.",
     "code_characters": "The item code is longer than 30 characters or has a character AutoCount codes do not use.",
     "example_code": "This is a made-up test code. It never goes into the real book.",
     "hidden_character": "{field} has a hidden character or a line break in it.",
@@ -73,7 +74,7 @@ REASONS = {
     "unknown": "AutoCount does not know this {field}. Add it in AutoCount or correct the sheet.",
     "too_long": "{field} is longer than AutoCount allows. It is never cut.",
     # no reason to hold: the item is made, and its line says so
-    "code_changed": "This line had the code {field} before.",
+    "code_changed": "The sheet had this item as {field} before.",
     # after a try to create it
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
     "save_failed": "The item could not be saved this time. The next run tries again, three times in all.",
@@ -222,25 +223,18 @@ def file_bytes(rows: Iterable[tuple[int, Mapping[str, str]]], read_at: datetime,
 # --------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Look:
-    """What a line, or an item of AutoCount, says that it is: a short fingerprint. Two with the same one are the same item when
-    `complete`; without a size or colour they only read the same. An empty mark: it says too little, or shows an error."""
-
-    mark: str = ""
-    complete: bool = False
-
-
-def look_of(values: Mapping[str, Any]) -> Look:
-    """Capitals and extra blanks make no difference; price, group and the like do not count."""
+def mark_of(values: Mapping[str, Any]) -> str:
+    """What a line, or an item of AutoCount, says that it is: a short fingerprint. The same one is the same item. Capitals and extra
+    blanks make no difference; price, group and the like do not count. Empty: it says too little, or shows an error."""
     text = {h: " ".join(unicodedata.normalize("NFKC", str(values[h] if values[h] is not None else "")).split()).casefold() for h in ("Description", *ITEM_IS)}
     if any(SHEET_ERROR_RE.match(str(values[h] or "").strip()) for h in text):
-        return Look()
-    complete = all(text[h] not in none for h, none in NO_VALUE.items())
-    if not complete and not text["Description"]:
-        return Look()
-    parts = [text[h] for h in ITEM_IS] + ([] if complete else [text["Description"]])
-    return Look(ap.sha256_hex(json.dumps(parts).encode("ascii"))[:20], complete)
+        return ""
+    parts = [text[h] for h in ITEM_IS]
+    if any(text[h] in none for h, none in NO_VALUE.items()):
+        if not text["Description"]:
+            return ""
+        parts.append(text["Description"])
+    return ap.sha256_hex(json.dumps(parts).encode("ascii"))[:20]
 
 
 @dataclass
@@ -251,7 +245,7 @@ class BookFacts:
     barcodes: Iterable[str]
     known: Mapping[str, Mapping[str, str]]  # KNOWN_IN_BOOK name -> database key -> AutoCount's own spelling
     lengths: Mapping[str, int]  # heading -> most characters; no entry: no limit
-    looks: Mapping[str, Look] = field(default_factory=dict)  # database key -> what the item is
+    marks: Mapping[str, str] = field(default_factory=dict)  # database key -> what the item is
     inactive: frozenset[str] = frozenset()  # database keys
     _near: set[str] = field(init=False)
 
@@ -345,64 +339,72 @@ class Other:
     maybe_before: bool = False  # the line may have had this code before, and that is not certain
 
 
-def remember_sheet(sheet: Mapping[str, list[str]], before: Mapping[str, list[str]], lines: Iterable[SheetRow]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """What is known of the sheet after one more reading of it.
-    `sheet`: database key -> [the code, the mark of its line, ON_SHEET or how it went]. `before`: a code that came -> the codes that
-    were gone by then and whose line said the same. Row numbers play no part, so a sorted sheet changes nothing, and a code that
-    stood on the sheet together with another one never becomes its new code."""
+@dataclass(frozen=True)
+class OldCodes:
+    """The codes under which the sheet had the item of a line before, when that line is the only one of the item now."""
 
-    now: dict[str, tuple[str, str]] = {}
+    codes: tuple[str, ...]
+    went: datetime
+
+
+def remember_sheet(sheet: Mapping[str, list[str]], lines: Iterable[SheetRow], read_at: datetime) -> dict[str, list[str]]:
+    """What is known of the sheet after one more reading of it: database key -> [the code, the mark of its line, when it went].
+    ON_SHEET in place of the time: it stands there. Row numbers play no part, so a sorted sheet changes nothing."""
+
+    now: dict[str, SheetRow] = {}
     for line in lines:
-        now.setdefault(ip._key(line.code), (line.code, look_of(line.values).mark))
-    came = [key for key in now if key not in sheet]
-    marks = {now[key][1] for key in came}
-    went = {key for key, (_code, _mark, state) in sheet.items() if state == ON_SHEET and key not in now}
-    how = GONE_WITH_MANY if sum(sheet[key][1] not in marks for key in went) > MANY_ROWS_GONE else GONE
-    after = {key: [code, mark, how if key in went else state] for key, (code, mark, state) in sheet.items()}
-    for key, (code, mark) in now.items():
-        after[key] = [code, mark or (sheet[key][1] if key in sheet else ""), ON_SHEET]  # a formula that still loads says nothing new
-    gone: dict[str, list[str]] = {}
-    for key, (_code, mark, state) in after.items():
-        if state != ON_SHEET and mark:
-            gone.setdefault(mark, []).append(key)
-    return after, {**before, **{key: gone[now[key][1]] for key in came if now[key][1] in gone}}
+        now.setdefault(ip._key(line.code), line)
+    after = {key: [code, mark, went or read_at.isoformat()] for key, (code, mark, went) in sheet.items() if key not in now}
+    for key, line in now.items():
+        after[key] = [line.code, mark_of(line.values) or (sheet[key][1] if key in sheet else ""), ON_SHEET]  # a formula that still loads says nothing new
+    return after
 
 
 class SameItems:
-    """Which other codes the item of a line has, and which code the line had before."""
+    """Which other codes the item of a line has, and under which one the sheet had it before. One line for an item is the rule
+    (INT-AUT546-20). So with a second line on the sheet nothing is guessed: the lines are named. Without one, the item has a new code."""
 
-    def __init__(self, book: BookFacts, lines: Iterable[SheetRow], sheet: Mapping[str, list[str]], before: Mapping[str, list[str]]):
-        self.book, self.sheet, self.before = book, sheet, before
+    def __init__(self, book: BookFacts, lines: Iterable[SheetRow], sheet: Mapping[str, list[str]]):
+        self.book, self.sheet = book, sheet
         self.lines: dict[str, SheetRow] = {}
         for line in lines:
             self.lines.setdefault(ip._key(line.code), line)
-        self.looks = {key: look_of(line.values) for key, line in self.lines.items()}
-        self.with_mark: dict[str, dict[str, None]] = {}  # the sheet's lines first
-        for key, look in (*self.looks.items(), *book.looks.items()):
-            self.with_mark.setdefault(look.mark, {})[key] = None
-        self.replaced = {old for key, olds in before.items() if key in book.items for old in olds}  # by a code that is an item by now
+        self.standing: dict[str, list[str]] = {}  # mark -> the codes on the sheet, by what their lines said last
+        self.gone: dict[str, list[str]] = {}  # mark -> the items whose code is off the sheet
+        for key, (_code, mark, went) in sheet.items():
+            if mark and (went == ON_SHEET or key in book.items):
+                (self.standing if went == ON_SHEET else self.gone).setdefault(mark, []).append(key)
+        self.in_book: dict[str, list[str]] = {}
+        for key, mark in book.marks.items():
+            self.in_book.setdefault(mark, []).append(key)
+        lost = Counter(went for _code, mark, went in sheet.values() if went != ON_SHEET and mark not in self.standing)
+        self.many_lost = {went for went, count in lost.items() if count > MANY_ROWS_GONE}
 
-    def _gone(self, key: str) -> list[str]:
-        """The items that the line may have been before."""
-        mark = self.looks[key].mark
-        return [old for old in self.before.get(key, ()) if mark and self.sheet[old][1] == mark and old in self.book.items and old not in self.lines and old not in self.replaced]
-
-    def old_code(self, line: SheetRow) -> str | None:
-        """The item that this very line was before somebody changed its code. None: it was none, or that is not certain."""
+    def _went_last(self, line: SheetRow) -> tuple[list[str], str]:
+        """The codes of the item that went last, all in one reading, and when. None as long as another line of the item stands."""
         key = ip._key(line.code)
-        gone = self._gone(key)
-        if len(gone) != 1 or self.sheet[gone[0]][2] != GONE or any(gone[0] in self._gone(other) for other in self.before if other != key and other in self.lines):
+        mark = self.sheet[key][1]
+        gone = self.gone.get(mark, [])
+        if not gone or self.standing[mark] != [key]:
+            return [], ""
+        last = max(self.sheet[k][2] for k in gone)
+        return [k for k in gone if self.sheet[k][2] == last], last
+
+    def old_codes(self, line: SheetRow) -> OldCodes | None:
+        """None: there are none, or that is not certain."""
+        keys, went = self._went_last(line)
+        if not keys or went in self.many_lost:
             return None
-        return self.book.items[gone[0]]
+        return OldCodes(tuple(self.book.items[k] for k in keys), datetime.fromisoformat(went))
 
     def others(self, line: SheetRow) -> list[Other]:
         """The same item under other codes: lines of the sheet first. Look-alikes of the line's own code have a rule of their own."""
         key = ip._key(line.code)
-        look, gone = self.looks[key], self._gone(key)
-        same = [*(self.with_mark[look.mark] if look.complete else ()), *gone]
-        found = {k: Other(self.book.items.get(k) or self.lines[k].code, k in self.book.items, self.lines[k].row if k in self.lines else 0, k in gone)
-                 for k in same if k != key}
-        return sorted((o for o in found.values() if match_key(o.code) != match_key(line.code)), key=lambda o: (not o.row, not o.maybe_before))
+        mark, (before, _went) = self.sheet[key][1], self._went_last(line)
+        same = dict.fromkeys([*self.standing.get(mark, ()), *before, *(self.in_book.get(mark, ()) if mark else ())])
+        found = [Other(self.book.items.get(k) or self.lines[k].code, k in self.book.items, self.lines[k].row if k in self.lines else 0, k in before)
+                 for k in same if k != key]
+        return sorted((o for o in found if match_key(o.code) != match_key(line.code)), key=lambda o: (not o.row, not o.maybe_before))
 
 
 # --------------------------------------------------------------------------

@@ -38,8 +38,8 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 **When a line is an item under another code** ([the rules](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code)):
 
-- **The code was changed on its line:** the new item is made. It has a list of its own, `New items: the code was changed in the sheet`, with the old code and the stock that still stands under it.
-- **A second line for the same item, or a wrong last digit in a barcode:** the line is held. The email names the other code with its row in the sheet and its stock, and says what to do.
+- **It is the only line of the item, and the sheet had the item under another code before:** the code was changed, and the new item is made. It has a list of its own, `New items: the code was changed in the sheet`, with the old code and the stock that still stands under it.
+- **Another line of the item stands too, or the last digit of a barcode is wrong:** the line is held. The email names the other code with its row in the sheet and its stock, and says what to do. When the item has one line again, with the new code, it goes in by itself.
 
 **A held line is emailed also when nothing was imported** (owner decision INT-AUT546-9, 30 Dec 2026), so that nobody waits for an item that will not come. A run with nothing new to say sends no email.
 

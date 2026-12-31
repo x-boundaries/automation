@@ -129,29 +129,42 @@ class AfterAnImport(MailCase):
         message = self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])
         self.assertEqual(str(message["Subject"]), "[ Item Import ] 2 New Items, 2 Held")
         for text in (text_of(message), re.sub(r"<[^>]+>", " ", html_of(message))):
-            for words in ("New items: the code was changed in the sheet", f"This line had the code {code(1)} before. AutoCount still has 5 in stock under it.",
+            for words in ("New items: the code was changed in the sheet", f"The sheet had this item as {code(1)} before. AutoCount still has 5 in stock under it.",
                           "Stock under an old code stays there until somebody moves it in AutoCount.",
-                          f"Same item as {code(2)} in row 500 of the sheet, 7 in stock.", "The last digit does not fit the barcode: a digit is wrong.",
-                          "Then add the item in AutoCount by hand."):
+                          f"Same item as {code(2)} in row 500 of the sheet, 7 in stock.", "The last digit does not fit, so a digit is wrong.",
+                          "Same item: keep one line for it, with the right code.", "Then add the item in AutoCount by hand."):
                 self.assertIn(words.casefold(), " ".join(text.split()).casefold())
             self.assertEqual((text.count(code(11)) >= 1, text.count(code(4)) >= 1), (True, True))
 
     def test_every_sentence_about_another_code_fits_the_email_whole(self):
         self.start()
-        bottles = [poster_row(n, Desc2="Example Bottle", UDF_StockSize="DEFAULT") for n in (5, 6)]
-        for item in (poster_row(1), poster_row(2), *bottles):
+        for item in (poster_row(1), poster_row(2)):
             self.book.add(item, IsActive="F")
             self.book.stock(item["ItemCode"], 1234)
-        self.known = (poster_row(1), *bottles)
+        self.known = (poster_row(1),)
         self.put()
         self.main("run")
         self.later()
         self.known = ()
-        self.run_twice(poster_row(1, ItemCode="2000000000000"), poster_row(2, ItemCode=code(12)), {**bottles[0], "ItemCode": code(15)})
+        self.run_twice(poster_row(1, ItemCode="2000000000000"), poster_row(2, ItemCode=code(12)))
         text = " ".join(text_of(self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])).split())
-        for words in (f"a digit is wrong. This line had the code {code(1)} before.", f"has this item as {code(2)} (inactive), 1234 in stock. Not certain if its code was changed.",
-                      f"may have had the code {code(5)} (inactive) before, 1234 in stock. That is not certain. And 2 more."):
+        for words in (f"a digit is wrong. The sheet had this item as {code(1)} before.", f"has this item as {code(2)} (inactive), 1234 in stock. Not certain if its code was changed."):
             self.assertIn(words, text)
+
+    def test_the_sentence_about_a_sheet_that_lost_rows_fits_the_email_whole(self):
+        self.start()
+        lines = [poster_row(n) for n in range(1, 13)]
+        for item in lines:
+            self.book.add(item, IsActive="F")
+        self.book.stock(code(1), 1234)
+        self.known = lines
+        self.put()
+        self.main("run")
+        self.later()
+        self.known = ()
+        self.run_twice(poster_row(1, ItemCode=code(21)))
+        text = " ".join(text_of(self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])).split())
+        self.assertIn(f"may have had the code {code(1)} (inactive) before, 1234 in stock. That is not certain.", text)
 
     def test_the_words_about_the_same_item_come_only_with_such_a_line(self):
         self.start()

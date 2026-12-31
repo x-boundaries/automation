@@ -40,7 +40,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `sheet_error` + `:<heading>` | waits | The value shows an error in the sheet. |
 | `code_has_blanks` | held | The item code has a blank before or after it. |
 | `code_is_a_rounded_number` | held | The sheet turned the item code into a rounded number. Type it again as text. |
-| `wrong_check_digit` | held | The last digit does not fit the barcode: a digit is wrong. |
+| `wrong_check_digit` | held | The last digit does not fit, so a digit is wrong. |
 | `code_characters` | held | The item code is longer than 30 characters or has a character AutoCount codes do not use. |
 | `example_code` | held | This is a made-up test code. It never goes into the real book. |
 | `hidden_character` + `:<heading>` | held | The value has a hidden character or a line break in it. |
@@ -54,7 +54,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `not_t_or_f` + `:<heading>` | held | The value is neither T nor F. |
 | `unknown` + `:<heading>` | held | AutoCount does not know this value. Add it in AutoCount or correct the sheet. |
 | `too_long` + `:<heading>` | held | The value is longer than AutoCount allows. It is never cut. |
-| `code_changed` + `:<old code>` | made | This line had the code named before. No reason to hold: the item is made, and the email says what stock still stands under the old code. |
+| `code_changed` + `:<old code>` | made | The sheet had this item under the code named before. No reason to hold: the item is made, and the email says what stock still stands under the old code. One reason for each old code. |
 | `save_not_confirmed` | waits | AutoCount gave no answer to the save. The next run looks whether the item is there. |
 | `save_failed` | waits | The item could not be saved this time. The next run tries again, three times in all. |
 | `refused_by_autocount` | held | AutoCount refused this item. Correct the row; a changed row is tried again. |
@@ -80,24 +80,32 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 Decided with INT-AUT117-073, INT-AUT546-18 and INT-AUT546-20: a program finds this out by itself, and nobody keeps a list of old and new codes. **Only a line that would become an item is judged.** Items that share a description already, older rows and lines whose code AutoCount has are left in peace.
 
 - **Wrong digit:** a code of 12, 13 or 14 digits is a barcode, and its last digit must fit the others. Any other code (letters, another length) is not judged. The rule is in `scripts/barcodes.py`.
-- **Same item:** brand (`ItemBrand`), style number (`ItemClass`), style name (`Desc2`), size, colour and gender are those of another code, in AutoCount or on another line of the sheet. Capitals and extra blanks make no difference. Price, group and description do not count.
-  - A line without a brand, style number, name, size or colour, or with `DEFAULT` as its size or colour, says too little and is not held for this.
+- **Same item:** brand (`ItemBrand`), style number (`ItemClass`), style name (`Desc2`), size, colour and gender are those of another code, in AutoCount or on another line of the sheet. Capitals, full-width letters and extra blanks make no difference. Price, group and description do not count.
+  - **Without one of them,** or with `DEFAULT` as size or colour, the whole description must be the same too. The gender may be empty.
+  - The style name counts, because goods can differ in it only (a left and a right zip). So a name spelled in another way is not noticed.
   - An inactive item counts too, and the email calls it inactive.
-- **Code changed on the line:** somebody wrote the vendor's new code over the old one. The new item is made, and the email names the old code and its stock in all places together. The stock stays under the old code until somebody moves it.
-  - The tool knows this from its own memory of the sheet (`state.json`): the new code came when the old one was gone, and the line says the same as before. For a line without a size or colour the whole description must be the same too.
-  - Row numbers play no part, so a sorted sheet changes nothing. Two codes that once stood on the sheet together are never taken for old and new.
-  - **When it is not certain, the line is held and says so:** the tool has no memory of the sheet yet, two vanished codes or two new lines fit each other, or more than 10 other codes vanished in the same reading.
-  - Not seen: the code and one of the six values changed within the same quarter of an hour. Then the line is a new item without a word about the old code.
+- **One line for an item** (INT-AUT546-20) decides between a new code and a second line:
+
+  | On the sheet | What the tool does |
+  | --- | --- |
+  | The new line is the only one of its item, and the item stood there under another code before | Makes the new item. The email names the old code and its stock in all places together. The stock stays there until somebody moves it |
+  | Another line of the item stands too | Holds the new line and names the other one, also when a code was changed. When the other line goes, the new one goes in by itself |
+
+  - The tool knows this from its own memory of the sheet (`state.json`): what the line of each code said last, and when the code went. Row numbers play no part, so a sorted sheet changes nothing.
+  - Of several old codes it names the one that went last. When two went in the same reading, it names both.
+  - An old code counts after two readings without it, so a row that is cut and pasted lets nothing in.
+  - A line whose cells still load, or show an error, counts with what it said before.
+- **Not certain, so held, and the email says so:** the tool does not remember the item on the sheet (its memory is new or lost), or more than 10 other codes went in the same reading and their items have no other line (a sheet that lost rows).
+- **Not seen:** the code and one of the six values changed within the same quarter of an hour. Then the line is a new item without a word about the old code.
 
 **What a person does with a held line:**
 
 | The line is | Do this |
 | --- | --- |
 | The same item, typed again or typed wrong | Correct the code, or delete the line |
+| The same item with the vendor's new code | Write the new code over the old one, or delete the old line. One line stays, and it goes in by itself about half an hour later |
 | Another item | Write on the line what makes it another one: its name, colour or size |
-| The same item, and the code is right as it is | Add the item with this code in AutoCount by hand. The tool then sees that it is there and asks no more |
-
-For the vendor's next new code: write it over the old one on the same line. That goes in by itself.
+| Still held, and everything on it is right | Add the item with this code in AutoCount by hand. The tool then sees that it is there and asks no more |
 
 ### Statuses
 
@@ -319,7 +327,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
    - It takes every item made since that date and compares, field by field, what the tool would have written with what AutoCount holds. This replaces two days of dry runs.
    - **Read back:** the screen shows counts only. The items are in `compare_<time>.json` in the state folder: keep that file private.
-   - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty; `wrong_check_digit` and `same_item` show how many of those items the two rules would have held, and `same_item` also counts vendors' new codes, which go in when the old one is written over), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
+   - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty; `wrong_check_digit` and `same_item` show how many of those items the two rules would have held, and `same_item` also counts vendors' new codes, which go in when the item has one line), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
    - **What it cannot say:** how many products a new style number would hold. `rules_would_hold` never shows `unknown`, because by now AutoCount's lists have everything that was added for those items. A missing line there is no good news: step 5 decides that.
    - **Undo:** nothing to undo; delete the file when done.
 8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created. **Do this once.** A second `--write` after the start also lists the new rows that are waiting at that moment, and then they are never made either. The rows file must be younger than an hour: with the reader's timer still off, run the reader by hand right before this step.
@@ -366,7 +374,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 - **`ac2_login_refused`:** no free licence, or a wrong password. Every run tries once; after three refusals in a row only the 00:12 run does.
 - **`autocount_build_not_qualified`:** AutoCount was updated. Run the probe on the test book again, then put the new hashes in.
 - **`audit_line_invalid` or `state_of_another_book`:** nothing runs. Do not edit `audit.jsonl`: report it.
-- **A lost state folder:** put it back from the backup. Without it the tool still never makes a code AutoCount has, but it no longer knows the older rows, so it creates nothing until step 8 is done again. It also knows no line of the sheet from before, so a code that is changed right after that is held, not made.
+- **A lost state folder:** put it back from the backup. Without it the tool still never makes a code AutoCount has, but it no longer knows the older rows, so it creates nothing until step 8 is done again. It also knows no line of the sheet from before, so a code that was changed right then is held, not made.
 
 ### Two known limits
 
