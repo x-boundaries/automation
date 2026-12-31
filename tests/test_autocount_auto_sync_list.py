@@ -308,6 +308,19 @@ class StayingTests(JobCase):
         self.assertEqual(self.emails(3), [None])
         self.assertEqual(self.file()["items"], [])
 
+    def test_what_was_really_solved_while_it_was_out_of_the_list_is_new_when_it_needs_somebody_again(self):
+        for code in ("TICK-1", "DEAD-1"):
+            self.book.item(code)
+        self.run_day(1)
+        self.book.links = ["OK-1"]
+        self.book.tick("TICK-1")
+        self.book.items["DEAD-1"]["IsActive"] = "F"
+        self.run_day(2)
+        self.book.links += ["TICK-1", "DEAD-1"]
+        self.book.auto_sync.pop()
+        self.book.items["DEAD-1"]["IsActive"] = "T"
+        self.assertEqual([row["code"] for row in self.emails(3)[0]["no_stock"]], ["DEAD-1", "TICK-1"])
+
     def test_an_item_that_was_ticked_and_is_switched_off_again_is_new(self):
         self.book.item("ZERO-1")
         self.run_day(1)

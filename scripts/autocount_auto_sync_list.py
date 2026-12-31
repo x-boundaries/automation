@@ -506,9 +506,8 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
                           settings, environ, sleep)
     read_at = stock._now(stock.load_zone(shared["timezone"]), clock)
     today, book = read_at.date(), Book(book_rows)
-    # A second run on the same day compares with the days before, not with itself.
     first_day = (today - timedelta(days=COUNT_DAYS)).isoformat()
-    days = {day: linked for day, linked in (state["linked_days"] if state else {}).items() if first_day <= day < today.isoformat()}
+    days = {day: linked for day, linked in (state["linked_days"] if state else {}).items() if day >= first_day}
     judged = judge_source(book_rows["links_written"], book.newest_item(book_rows["now"]), book_rows["now"], len(book.links), days,
                           settings["rule"])
     entries, away = merge(book, state, today)
