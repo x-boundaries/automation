@@ -19,10 +19,10 @@ from tests import n8n_code_runtime as runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 WF = ROOT / "n8n-workflows"
-READER, MAILER = WF / "item_sheet_reader.workflow.json", WF / "item_results_mail.workflow.json"
+READER, MAILER, ERRORS = (WF / (name + ".workflow.json") for name in ("item_sheet_reader", "item_results_mail", "item_import_error_alert"))
 SAVE, NOTICES, OPS = (WF / (name + ".workflow.json") for name in ("ap_approvals_save_queue_file", "accounts_notice_email", "ops_alert_email"))
 STATE_TABLE = "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID"
-STATE = {"name": "string", "series": "string", "emailed_no": "number", "sending_no": "number", "alerted_no": "number", "told_file": "string"}
+STATE = {"name": "string", "series": "string", "emailed_no": "number", "sending_no": "number", "alerted_no": "number", "told_file": "string", "checked_at": "string"}
 CALLS = {"Save Rows File": {"path": str(SAVE), "as": "file saver"}, "Send Item Email": {"path": str(NOTICES), "as": "sender"},
          "Send Ops Alert": {"path": str(OPS), "as": "sender"}, "Send Problem Alert": {"path": str(OPS), "as": "sender"}}
 

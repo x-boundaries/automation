@@ -284,6 +284,9 @@ ALERT_CODES = [
     ("ITEM-IMPORT", "WARN", "item_import:mail:poster_rows_file_too_old", "item_import:results",
      "[ Item Import ] The Import Has Problems"),
     ("ITEM-IMPORT", "ERROR", "item_import:mail:ii_email_send", "item_import:emails", "[ Item Import ] Email Not Sent"),
+    ("ITEM-IMPORT", "ERROR", "item_import:read:broke_off_get_sheet_rows", "item_import:sheet_reader",
+     "[ Item Import ] Reading the Sheet Stopped"),
+    ("ITEM-IMPORT", "ERROR", "item_import:broke_off", "item_import:other", "[ Item Import ] A Run Broke Off"),
 ]
 
 # (key, severity, short, report title or None, subject) of the HEALTH and daily summary emails.

@@ -350,6 +350,36 @@ class NeverTwice(PosterCase):
                 self.ends_in_a_check()
                 self.assertEqual([e["other_codes"] for e in self.audit() if e["event"] == "saved_but_not_found"], [["AUTO-1"]])
 
+    def test_a_save_under_another_code_is_seen_also_when_the_rows_own_code_is_there(self):
+        """Row 60: the item of the row is found after all, and AutoCount made one more under another code."""
+        for name, by, was in (("the tool made both", USER, ["CREATED"]), ("staff made the row's own", OTHER_USER, ["EXISTS"]), ("the same, and AutoCount said saved", OTHER_USER, ["EXISTS"])):
+            with self.subTest(name):
+                self.setUp()
+
+                def on(fields):
+                    self.book.add({**fields, "ItemCode": "AUTO-1"}, by=USER)
+                    self.book.add(fields, by=by)
+                    return {"saved": True} if "said" in name else refusal("ac2_refused_duplicate", "duplicate")
+
+                self.bridge.on = on
+                self.run_twice(row(1), row(2))
+                self.assertEqual((self.exit, self.status(1), self.status(2)[0]), (2, ("CHECK", ["also_under_another_code"]), "READY"))
+                self.assertIn("under another code", self.events("check")[0]["message"])
+                self.assertEqual([e["other_codes"] for e in self.audit() if "other_codes" in e], [["AUTO-1"]])
+                for _ in range(3):
+                    self.later()
+                    self.put(row(1), row(2))
+                    self.main("run")
+                self.assertEqual((self.bridge.saved, len(self.events("check")), [p["code"] for p in self.result()["problems"]]), ([code(1)], 1, ["check_first"]))
+                # A person looked, and deleted the wrong one. The next save does not find it again.
+                self.book.drop_item("AUTO-1")
+                self.bridge.on = None
+                self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+                self.later()
+                self.put(row(1), row(2))
+                self.main("run")
+                self.assertEqual(([self.status(1)[0]], self.status(2)), (was, ("CREATED", [])))
+
     def test_an_item_the_user_made_before_is_not_taken_for_the_save(self):
         self.book.add({**row(50), "ItemCode": "BY-HAND-1"}, by=USER)
         self.bridge.on = lambda _fields: refusal()
@@ -685,19 +715,38 @@ class DryRunAndStart(PosterCase):
         self.run_twice(row(1), row(2))
         self.assertEqual([self.status(n)[0] for n in (1, 2)], ["OLDER_ROW", "CREATED"])
 
-    def test_an_older_row_stays_one_when_its_code_is_spelled_another_way(self):
-        self.put({**row(1), "ItemCode": "20 01"}, {**row(2), "ItemCode": "2002"})
+    def test_a_row_that_only_looks_like_an_older_one_is_held_and_told_once(self):
+        """Row 61: it may be a new product. Another person must see it: it is not passed over as an older row."""
+        self.put({**row(1), "ItemCode": "20 01"}, {**row(2), "ItemCode": "2002"}, {**row(3), "ItemCode": "ab-3"})
         self.main("older-rows", "--write")
         self.later()
-        again = {**row(1), "ItemCode": "2001"}, {**row(2), "ItemCode": "02002"}
-        self.run_twice(*again)
-        self.assertEqual(([r["status"] for r in self.result()["rows"]], self.bridge.saved), (["OLDER_ROW"] * 2, []))
-        self.assertEqual(self.main("older-rows")[1], {"ok": True, "listed_before": 2, "would_list": 0})
-        release = self.tmp / "release.txt"
-        release.write_text("02002\n", encoding="utf-8")
-        self.assertEqual(self.main("older-rows", "--release", str(release), "--write")[1], {"ok": True, "released": 1})
-        self.run_twice(*again)
-        self.assertEqual(self.bridge.saved, ["02002"])
+        new = {**row(1), "ItemCode": "2001"}, {**row(2), "ItemCode": "02002"}, {**row(3), "ItemCode": "AB-3"}
+        self.put(*new)
+        self.main("run")
+        self.assertEqual([r["status"] for r in self.result()["rows"]], ["WAITING", "WAITING", "OLDER_ROW"])  # settles first; capitals make no other code
+        for _ in range(3):
+            self.later()
+            self.put(*new)
+            self.main("run")
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", ["like_an_older_row"])] * 2 + [("OLDER_ROW", ["older_row"])])
+        self.assertEqual([(e["item_code"], e["event"], e["reasons"]) for e in self.events()], [(c, "held", ["like_an_older_row"]) for c in ("2001", "02002")])
+        self.assertEqual((self.bridge.saved, self.main("older-rows")[1]), ([], {"ok": True, "listed_before": 3, "would_list": 0}))
+        release = self.tmp / "release.txt"  # it is a new product: somebody takes the code off the list, in either spelling
+        for spelled in ("02002", "20 01"):
+            release.write_text(spelled + "\n", encoding="utf-8")
+            self.assertEqual(self.main("older-rows", "--release", str(release), "--write")[1], {"ok": True, "released": 1})
+        self.later()
+        self.run_twice(*new)
+        self.assertEqual(sorted(self.bridge.saved), ["02002", "2001"])
+
+    def test_the_older_row_itself_stays_quiet_beside_its_look_alike(self):
+        old, new = {**row(1), "ItemCode": "2002"}, {**row(2), "ItemCode": "02002"}
+        self.put(old)
+        self.main("older-rows", "--write")
+        self.later()
+        self.run_twice(old, new)
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("OLDER_ROW", ["older_row"]), ("HELD", ["duplicate_in_sheet", "like_an_older_row"])])
+        self.assertEqual([e["item_code"] for e in self.events()], ["02002"])
 
     def test_the_example_rows_use_codes_that_the_rules_let_through(self):
         for column, odd in (("ItemCategory", "#REF!"), ("ItemClass", " OLD-1"), ("ItemBrand", "\u200bBRAND"), ("ItemType", "0" * 31)):
@@ -898,16 +947,64 @@ class TheResultsFile(PosterCase):
             self.cycle(row(1))
         self.assertEqual((self.status(1)[0], len(self.told())), ("CREATED", 1))
 
-    def test_a_row_that_went_on_and_is_held_again_is_told_again(self):
+    def test_a_row_put_right_and_held_again_for_the_same_reason_is_not_told_again(self):
+        """Owner decision INT-AUT546-9: never twice, whatever the row was in between."""
+        for name, between in (("ready", {"items": [row(1)], "dry_run": True}), ("no turn yet", {"items": [row(1)], "stop": True}), ("gone from the sheet", {"items": []})):
+            with self.subTest(name):
+                self.setUp()
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                self.assertEqual(self.told(), [["zero:Price"]])
+                if between.get("stop"):  # a run that writes, and stops before its first save
+                    self.put(*between["items"])
+                    self.main("run")
+                    self.later()
+                    self.put(*between["items"])
+                    with patch.object(poster.Poster, "_create_ready", side_effect=poster.Stopped):
+                        self.main("run")
+                    self.assertEqual(self.status(1)[0], "READY")
+                    self.later()
+                else:
+                    for _ in range(2):
+                        self.cycle(*between["items"], dry_run=between.get("dry_run", False))
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                self.assertEqual((self.status(1), self.told()), (("HELD", ["zero:Price"]), [["zero:Price"]]))
+                for _ in range(2):  # another reason is news
+                    self.cycle(row(1, Price="0", Rate="2"))
+                self.assertEqual(self.told(), [["zero:Price"], ["rate_not_1", "zero:Price"]])
+
+    def test_what_was_told_is_forgotten_once_the_item_is_in_autocount(self):
+        for name in ("made by this tool", "made by staff"):
+            with self.subTest(name):
+                self.setUp()
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                if name == "made by staff":
+                    self.book.add(row(1))
+                    self.cycle()  # the reader leaves it out by now
+                else:
+                    for _ in range(2):
+                        self.cycle(row(1))
+                    self.assertEqual(self.status(1)[0], "CREATED")
+                    self.cycle(row(1))
+                    self.main("resolve", "--item-code", code(1))
+                self.book.drop_item(code(1))
+                for _ in range(2):
+                    self.cycle(row(1, Price="0"))
+                self.assertEqual(self.told(), [["zero:Price"]] * 2)
+
+    def test_two_rows_with_one_code_that_change_places_are_not_told_again(self):
+        one, other = row(1, Price="0"), row(1)
         for _ in range(2):
-            self.cycle(row(1, Price="0"))
-        self.assertEqual(self.told(), [["zero:Price"]])
-        for _ in range(2):  # put right: a dry run would create it, a run that writes would have
-            self.cycle(row(1), dry_run=True)
-        self.assertEqual(self.status(1)[0], "WOULD_CREATE")
+            self.cycle(one, other)
+        self.assertEqual(self.told(), [["duplicate_in_sheet", "zero:Price"], ["duplicate_in_sheet"]])
         for _ in range(2):
-            self.cycle(row(1, Price="0"))
-        self.assertEqual(self.told(), [["zero:Price"]] * 2)
+            self.cycle(other, one)
+        self.assertEqual(len(self.told()), 2)
+        for _ in range(2):  # a third row with the code is one more line to correct
+            self.cycle(other, one, other)
+        self.assertEqual([(e["reasons"], e["copy"]) for e in self.events("held")][2:], [(["duplicate_in_sheet"], 3)])
 
     def test_what_a_dry_run_told_is_told_once_more_by_the_real_runs(self):
         for dry_run in (True, False, True, False):
@@ -915,8 +1012,8 @@ class TheResultsFile(PosterCase):
                 self.cycle(row(1, Price="0"), dry_run=dry_run)
         self.assertEqual([e["dry_run"] for e in self.events("held")], [True, False])
 
-    def test_a_row_that_was_gone_for_14_days_is_new_again_and_an_outage_forgets_nothing(self):
-        for days, reading, times in ((13, True, 0), (15, False, 0), (15, True, 1)):
+    def test_what_was_told_outlives_the_14_days_of_the_events_and_an_outage(self):
+        for days, reading in ((13, True), (15, False), (15, True)):
             with self.subTest(days=days, reading=reading):
                 for _ in range(2):
                     self.cycle(row(1, Price="0"))
@@ -928,7 +1025,7 @@ class TheResultsFile(PosterCase):
                 known = {e["no"] for e in self.events()}
                 for _ in range(2):
                     self.cycle(row(1, Price="0"))
-                self.assertEqual(len([e for e in self.events("held") if e["no"] not in known]), times)
+                self.assertEqual([e for e in self.events("held") if e["no"] not in known], [])
 
     def test_a_created_item_is_told_once_also_when_the_reader_drops_and_sends_it_again(self):
         self.run_twice(row(1))
@@ -999,6 +1096,55 @@ class TheResultsFile(PosterCase):
             self.assertNotIn(private, self.text)
 
 
+class TheStatusFile(PosterCase):
+    """What the daily health check reads: how the last run ended, in codes. The results hold cost prices, so it never opens those."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def shown(self) -> dict:
+        return json.loads((self.tmp / "queue" / "status" / "last_run_status.json").read_text(encoding="ascii"))
+
+    def test_every_run_says_how_it_ended(self):
+        self.run_twice(row(1))
+        good = self.shown()
+        self.assertEqual(good, {"schema": "xb.item_poster.status.v1", "finished_at": self.now.isoformat(timespec="seconds"), "book_live": False,
+                                "dry_run": False, "result": "ok", "code": None})
+        example = json.loads((ROOT / "tests" / "fixtures" / "item_poster_status.fake.fixture").read_text(encoding="utf-8"))
+        self.assertEqual(list(example), list(good))  # the health check's tests judge this same example
+        self.later(60)  # the sheet reader stands still
+        self.assertEqual(self.main("run")[0], 2)
+        self.assertEqual((self.shown()["result"], self.shown()["code"], self.shown()["finished_at"]),
+                         ("attention", "rows_file_too_old", self.now.isoformat(timespec="seconds")))
+        (self.tmp / "state" / "STOP").touch()
+        self.assertEqual(self.main("run")[0], 3)
+        self.assertEqual((self.shown()["result"], self.shown()["code"]), ("stopped", None))
+
+    def test_it_holds_codes_only(self):
+        self.run_twice(row(1), row(2, Price="0"))
+        text = (self.tmp / "queue" / "status" / "last_run_status.json").read_text(encoding="ascii")
+        for value in (code(1), code(2), row(1)["Description"], "HELD"):
+            self.assertNotIn(value, text)
+
+    def test_a_code_in_no_known_form_is_called_unknown(self):
+        with patch.object(poster.Poster, "_judge", side_effect=ap.PosterError("Login failed for 'someone'")):
+            self.assertEqual(self.main("run")[0], 2)
+        self.assertEqual((self.shown()["result"], self.shown()["code"]), ("attention", "unknown"))
+
+    def test_a_results_file_that_was_not_written_shows_in_the_status(self):
+        (self.tmp / "queue" / "results" / "item_results.json").mkdir()
+        self.put(row(1))
+        self.main("run")
+        self.assertEqual((self.shown()["result"], self.shown()["code"]), ("attention", "results_not_written"))
+
+    def test_a_status_that_cannot_be_written_is_a_problem_of_the_run(self):
+        (self.tmp / "queue" / "status" / "last_run_status.json").mkdir()
+        self.put(row(1))
+        self.assertEqual(self.main("run")[1]["problems"], ["status_not_written"])
+        self.assertEqual(self.status(1), ("WAITING", ["seen_once"]))  # the results are there all the same
+
+
 class Compare(PosterCase):
     """What the tool would have written, beside what AutoCount holds. Reads only."""
 
@@ -1047,6 +1193,8 @@ class SettingsAndSource(PosterCase):
         self.assertTrue(self.main("check-rights", "--user", USER)[1]["ok"])
         self.book = self.new_book(rights=(*RIGHTS, "STK_ITEM_EDIT"))
         self.assertEqual(self.main("check-rights", "--user", USER)[1]["extra"], ["STK_ITEM_EDIT"])
+        (self.tmp / "queue" / "status").rmdir()
+        self.assertEqual(self.main("check-config")[1]["error"], "status_folder_missing")
         (self.tmp / "queue" / "results").rmdir()
         self.assertEqual(self.main("check-config")[1]["error"], "results_folder_missing")
 

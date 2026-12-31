@@ -220,6 +220,17 @@ class AccountsNoticeFaultTests(SenderCase):
         self.assertEqual((again["emails"], again["answer"]), ([], {"outcome": "held", "reason": "NOTICE_DUPLICATE"}))
         self.check_rows(again["new_rows"], 1)
 
+    def test_a_notice_goes_once_however_many_came_after_it(self):
+        """The whole sender: 1,100 other rows of a busy month lie over this notice's own row."""
+        (first,) = play([notice()])
+        old = [{**one, "sent_at": ago(60 * 24 * 20)} for one in first["rows"]]
+        busy = [row(60 * 24 * 2, "ITEM_IMPORT:run:%d" % n, system="ACCOUNTS-TEST") for n in range(1100)]
+        for story in ([*old, *busy], [*busy, *old]):
+            (again,) = play([notice(story)])
+            self.assertEqual((again["emails"], again["answer"]), ([], {"outcome": "held", "reason": "NOTICE_DUPLICATE"}))
+        (other,) = play([notice(busy)])
+        self.assertEqual((len(other["emails"]), other["answer"]["outcome"]), (1, "sent"))
+
     def test_a_notice_is_never_lost_silently_when_any_code_step_fails(self):
         # Staff get no half-made notice: it ends as not sent, somebody is told, and the next try sends it once.
         kind, ref = NOTICE["request"]["kind"], NOTICE["request"]["ref"]

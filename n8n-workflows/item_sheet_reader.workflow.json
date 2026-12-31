@@ -566,8 +566,8 @@
         -640
       ],
       "parameters": {
-        "content": "## Item Import - Read Stock Master Sheet\nHands the new rows of the stock master sheet to the item poster on the AutoCount server, which makes AutoCount items of them.\n\n**Starts:** every 15 minutes at :03, :18, :33 and :48 (Singapore time), or Run Once By Hand. The poster reads the file at :12, :27, :42 and :57.\n**Reads:** the sheet's heading row, the 18 AutoCount columns, and AutoCount's item list (stock_item_index.json.gz, hourly).\n**Finds a column** by its exact heading, never by its place. ItemCode once on the sheet, the other 17 once from ItemCode on.\n**Writes:** item_rows.json in the poster's queue: every row whose code AutoCount lacks, also unfinished and doubled ones. Never the sheet.\n**A row that just changed** waits in the poster, until two readings show it the same.\n**The whole sheet, for the poster's compare:** set by_hand_scope to all and run by hand. It writes item_rows_all.json, which no run reads. The timer always writes the new rows only.\n**Stops:** a heading missing or there twice, a sheet without a single item code, a sheet, list or folder it cannot read, or more than 5,000 new rows -> no file, one ITEM-IMPORT alert (an hour apart), the run ends as failed.\n**Keeps no runs:** the rows hold cost prices.\nRunbook: docs/item_sheet_reader.md.",
-        "height": 460,
+        "content": "## Item Import - Read Stock Master Sheet\nHands the new rows of the stock master sheet to the item poster on the AutoCount server, which makes AutoCount items of them.\n\n**Starts:** every 15 minutes at :03, :18, :33 and :48 (Singapore time), or Run Once By Hand. The poster reads the file at :12, :27, :42 and :57.\n**Reads:** the sheet's heading row, the 18 AutoCount columns, and AutoCount's item list (stock_item_index.json.gz, hourly).\n**Finds a column** by its exact heading, never by its place. ItemCode once on the sheet, the other 17 once from ItemCode on.\n**Writes:** item_rows.json in the poster's queue: every row whose code AutoCount lacks, also unfinished and doubled ones. Never the sheet.\n**A row that just changed** waits in the poster, until two readings show it the same.\n**The whole sheet, for the poster's compare:** set by_hand_scope to all and run by hand. It writes item_rows_all.json, which no run reads. The timer always writes the new rows only.\n**Stops:** a heading missing or there twice, a sheet without a single item code, a sheet, list or folder it cannot read, or more than 5,000 new rows -> no file, one ITEM-IMPORT alert (an hour apart), the run ends as failed.\n**A step that breaks off:** Item Import - Error Alert tells it, one alert an hour.\n**Keeps no runs:** the rows hold cost prices.\nRunbook: docs/item_sheet_reader.md.",
+        "height": 500,
         "width": 760
       }
     },
@@ -581,8 +581,8 @@
         -640
       ],
       "parameters": {
-        "content": "## Required manual configuration\n- Reader Settings: the sheet, its tab, the poster's rows folder, and the folder with stock_item_index.json.gz. by_hand_scope stays new.\n- Google Drive OAuth2 login of digital@ on Read Heading Row, Read Item Columns, Find Item List and Download Item List.\n- Save Rows File: the id of AP Approvals - Save Queue File, in the version that takes files up to 20 MB.\n- Send Ops Alert: the id of XB Ops Alert Email, in the version that knows ITEM-IMPORT.\n- Switch on only with the owner's OK: docs/item_sheet_reader.md, Live steps.",
-        "height": 300,
+        "content": "## Required manual configuration\n- Reader Settings: the sheet, its tab, the poster's rows folder, and the folder with stock_item_index.json.gz. by_hand_scope stays new.\n- Google Drive OAuth2 login of digital@ on Read Heading Row, Read Item Columns, Find Item List and Download Item List.\n- Save Rows File: the id of AP Approvals - Save Queue File, in the version that takes files up to 20 MB.\n- Send Ops Alert: the id of XB Ops Alert Email, in the version that knows ITEM-IMPORT.\n- Workflow settings, Error workflow: Item Import - Error Alert, which must be published first.\n- Switch on only with the owner's OK: docs/item_sheet_reader.md, Live steps.",
+        "height": 340,
         "width": 620
       }
     }
@@ -837,7 +837,8 @@
     "saveDataErrorExecution": "none",
     "saveDataSuccessExecution": "none",
     "saveManualExecutions": false,
-    "saveExecutionProgress": false
+    "saveExecutionProgress": false,
+    "errorWorkflow": "REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID"
   },
   "staticData": null,
   "meta": {

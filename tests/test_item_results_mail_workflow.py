@@ -10,7 +10,7 @@ import json
 import re
 import sys
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,8 +130,8 @@ class AfterAnImport(MailCase):
         self.assertEqual([subjects(shot) for shot in (first, same, second, quiet)], [["[ Item Import ] 1 Line Held"], [], ["[ Item Import ] 2 Lines Held"], []])
         self.assertIn("row 101", text_of(self.import_mail(first)))
 
-    def test_a_held_line_that_went_on_before_the_email_is_not_told(self):
-        for status in ("READY", "DIFFERS", "EXISTS"):
+    def test_a_held_line_that_is_in_autocount_before_the_email_is_not_told(self):
+        for status in ("DIFFERS", "EXISTS"):
             with self.subTest(status):
                 self.tell("held", 1)
                 shot = self.play(at(self.now), self.file(line(1, status, "")), RUN)[0]
@@ -147,7 +147,7 @@ class AfterAnImport(MailCase):
         self.tell("held", 1)
         cases = {"stopped": self.file(result="stopped", read_at=None), "no reading": self.file(result="attention", read_at=None),
                  "another item needs a look": self.file(line(9, "CHECK", "x."), result="attention", read_at=None),
-                 "just edited": self.file(line(1, "WAITING", "Not settled yet.")), "not in the last reading": self.file(line(2, "WAITING", ""))}
+                 "just edited": self.file(line(1, "WAITING", "Not settled yet.")), "just put right": self.file(line(1, "READY", "")), "not in the last reading": self.file(line(2, "WAITING", ""))}
         for name, file in cases.items():
             with self.subTest(name):
                 first, then = self.play(at(self.now), file, RUN, self.file(line(1)), RUN)
@@ -215,7 +215,7 @@ class AfterAnImport(MailCase):
         self.assertIn("ItemType shows an error in the sheet. And 3 more.", text)
         # A long list of older held lines is counted, not listed at every import.
         self.tell("created", 999)
-        shot = self.play(at(self.now), self.file(line(1, "READY", ""), *(line(n) for n in range(2, 90))), RUN)[0]
+        shot = self.play(at(self.now), self.file(line(1, "EXISTS", ""), *(line(n) for n in range(2, 90))), RUN)[0]
         self.assertEqual(subjects(shot), ["[ Item Import ] 1 New Item, 88 Held"])
         self.assertIn("And 63 more held, not listed here.", text_of(mails(shot)[0]))
 
@@ -268,8 +268,9 @@ class OnceEach(MailCase):
 
     def test_parts_keep_their_lines_when_the_sheet_changes_before_the_second_try(self):
         """The first part went, the second did not, and meanwhile lines of the first part were put right."""
-        for new, corrected in ((20, 5), (20, 30), (0, 50)):  # the last: nothing at all is left of the first part
-            with self.subTest(new=new, corrected=corrected):
+        # EXISTS leaves the email, READY stays in it. The last pair: with EXISTS nothing at all is left of the first part.
+        for status, new, corrected in ((status, *pair) for status in ("READY", "EXISTS") for pair in ((20, 5), (20, 30), (0, 50))):
+            with self.subTest(status=status, new=new, corrected=corrected):
                 self.events_, self.no = [], 0
                 items, lines = range(1, new + 1), range(100, 170)
                 if new:
@@ -277,7 +278,7 @@ class OnceEach(MailCase):
                 self.tell("held", *lines)
                 made = [line(n, "CREATED", "") for n in items]
                 first = self.file(*made, *(line(n) for n in lines))
-                second = self.file(*made, *(line(n, "READY", "") if n < 100 + corrected else line(n) for n in lines))
+                second = self.file(*made, *(line(n, status, "") if n < 100 + corrected else line(n) for n in lines))
                 shots = self.play(at(self.now), first, ["mail", {"faults": ["", "ECONNREFUSED"], "tries": 0}], RUN, second, ["mail", {"faults": [""], "tries": 0}], RUN, RUN)
                 self.assertEqual([len(subjects(shot)) for shot in shots], [1, 1, 0])  # the first part, then the second
                 told = [found for shot in shots for message in mails(shot, "Send Item Email") for found in set(re.findall(r"20000000\d{5}", html_of(message)))]
@@ -477,6 +478,83 @@ class WhoGetsIt(MailCase):
         self.assertEqual(str(self.import_mail(shot)["To"]), OWNER)
 
 
+class SeenByTheHealthCheck(MailCase):
+    """Every run that got as far as its plan leaves the time in the table, so a workflow that stands still shows the next morning."""
+
+    def checked(self, shot) -> str:
+        (row,) = shot["state"]
+        return row.get("checked_at")
+
+    def test_a_run_with_nothing_to_tell_leaves_its_time_too(self):
+        first, second = self.play(at(self.now), self.file(), RUN, at(self.now + timedelta(minutes=15)), RUN)
+        self.quiet(first)
+        self.quiet(second)
+        moments = [datetime.fromisoformat(self.checked(shot)) for shot in (first, second)]
+        for moment, minutes in zip(moments, (0, 15)):
+            self.assertAlmostEqual((moment - self.now).total_seconds(), minutes * 60, delta=5)
+
+    def test_a_missing_results_file_is_the_posters_trouble_not_this_workflows(self):
+        shot = self.play(at(self.now), RUN)[0]
+        self.assertAlmostEqual((datetime.fromisoformat(self.checked(shot)) - self.now).total_seconds(), 0, delta=5)
+
+    def test_a_run_that_stops_leaves_the_old_time(self):
+        self.tell("created", 1)
+        good, stopped = self.play(at(self.now), self.file(), RUN, at(self.now + timedelta(minutes=15)), ["set", {"faults": [{"step": "Find Results File", "status": 503}]}], RUN)
+        self.assertEqual(stopped["stopped_at"], "End Run As Failed")
+        self.assertEqual(self.checked(stopped), self.checked(good))
+
+
+class WhenAStepBreaksOff(unittest.TestCase):
+    """n8n starts the error workflow for what the two workflows cannot tell themselves: a crash, a time-out, a step without an alert."""
+
+    NAMES = {"Item Import - Read Stock Master Sheet": "[ Item Import ] Reading the Sheet Stopped", "Item Import - Send Emails": "[ Item Import ] Email Not Sent"}
+
+    def alert(self, *errors) -> list[dict]:
+        return support.play(support.ERRORS, [["set", {"senderSettings": SENDER}], *(["run", {"item": error}] for error in errors)], {}, "An Item Workflow Broke Off")
+
+    def broke(self, name, step, **over) -> dict:
+        return {"execution": {"id": "4711", "url": "https://n8n.example.com/x", "mode": "trigger", "lastNodeExecuted": step,
+                              "error": {"message": "secret detail 61.25", "stack": "secret detail"}, **over}, "workflow": {"id": "x", "name": name}}
+
+    def test_both_workflows_are_told_with_their_step(self):
+        self.assertEqual(set(self.NAMES), {load(path)["name"] for path in (support.READER, support.MAILER)})
+        for name, subject in self.NAMES.items():
+            with self.subTest(name):
+                shot = self.alert(self.broke(name, "Any Problem To Tell"))[0]
+                self.assertIsNone(shot["stopped_at"], shot["message"])
+                self.assertEqual(subjects(shot), [subject])
+                (message,) = mails(shot)
+                self.assertIn("Last step: Any Problem To Tell.", text_of(message))
+                self.assertIn("n8n execution 4711.", text_of(message))
+                self.assertNotIn("secret detail", text_of(message) + html_of(message) + json.dumps(shot["log"]))
+
+    def test_a_run_that_told_its_own_stop_is_not_told_again(self):
+        for path in (support.READER, support.MAILER):
+            workflow = load(path)
+            (end,) = [n["name"] for n in workflow["nodes"] if n["type"] == "n8n-nodes-base.stopAndError"]
+            shot = self.alert(self.broke(workflow["name"], end))[0]
+            self.assertEqual((shot["stopped_at"], shot["sent"]), (None, []))
+
+    def test_a_crash_that_names_no_step_and_an_unknown_workflow_are_told_too(self):
+        crash, other = self.alert(self.broke("Item Import - Send Emails", None), {"trigger": {"error": {"message": "secret detail"}}, "workflow": {"id": "y", "name": "Renamed"}})
+        self.assertEqual((subjects(crash), subjects(other)), (["[ Item Import ] Email Not Sent"], ["[ Item Import ] A Run Broke Off"]))
+        self.assertIn("n8n may have stopped", text_of(mails(crash)[0]))
+
+    def test_the_same_step_is_told_once_an_hour(self):
+        error = self.broke("Item Import - Send Emails", "List Emails")
+        self.assertEqual([len(subjects(shot)) for shot in self.alert(error, error)], [1, 0])
+
+    def test_it_is_switched_off_and_needs_no_code_step(self):
+        workflow = load(support.ERRORS)
+        self.assertEqual((workflow["active"], workflow["staticData"], workflow["settings"]["saveDataErrorExecution"], workflow["settings"]["availableInMCP"]), (False, None, "none", False))
+        self.assertNotIn("errorWorkflow", workflow["settings"])  # it would start itself
+        self.assertFalse([n["name"] for n in workflow["nodes"] if "onError" in n])  # an alert that did not go must not look well
+        self.assertEqual({n["type"].split(".")[-1] for n in workflow["nodes"]}, {"errorTrigger", "if", "set", "executeWorkflow", "stickyNote"})
+        self.assertFalse([n["name"] for n in workflow["nodes"] if "credentials" in n])
+        self.assertRegex(next(n for n in workflow["nodes"] if n["name"] == "Send Ops Alert")["parameters"]["workflowId"]["value"], r"^REPLACE_WITH_[A-Z0-9_]+$")
+        self.assertIn("Publish it before the other two", next(n for n in workflow["nodes"] if n["name"] == "Start Here")["parameters"]["content"])
+
+
 class Export(unittest.TestCase):
     def test_it_is_switched_off_with_placeholders_and_keeps_no_runs(self):
         workflow = load(support.MAILER)
@@ -484,6 +562,7 @@ class Export(unittest.TestCase):
         self.assertIsNone(workflow["staticData"])
         settings = workflow["settings"]
         self.assertEqual((settings["saveDataErrorExecution"], settings["saveDataSuccessExecution"], settings["saveManualExecutions"], settings["timezone"]), ("none", "none", False, "Asia/Singapore"))
+        self.assertEqual(settings["errorWorkflow"], "REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID")
         self.assertFalse([n["name"] for n in workflow["nodes"] if "credentials" in n])
         text = json.dumps(workflow)
         for node in workflow["nodes"]:
