@@ -361,7 +361,7 @@ The six Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the 
 14. **No email without a checked result:** step D5 of [email_design.md](email_design.md#live-steps). It also brings step 12's change of this workflow.
 15. **Item import email** (step 1 of [item_sheet_reader.md](item_sheet_reader.md#live-steps)): back up the live copy with its sha256 and check it for drift. Update it from the merged export: the code of **Validate Notice Request**, **Decide Send Or Hold** and **Render Email**, the limit of 1,000 rows in **Read Recent Notices**, the four new steps **Find Same Notice**, **Kind Has A List**, **Read Recipient List** and **Choose Recipients** with their connections, and the two notes. **Find Same Notice** needs the ID of the same Data Table as the other log steps. Keep every private value, `test_mode`, `live_kinds` and the credentials. `recipient_sheet` may stay out: it is optional. Publish.
     - Read back: `active` true, `activeVersionId` equal to the new `versionId`, only those differences from the backup, and `ITEM_IMPORT` not in `live_kinds`. The next real notice of another kind arrives as before.
-    - It goes live with its own owner OK (step 7 there), the list of addresses with another one (step 8 there).
+    - It goes live with its own owner OK (step 8 there), the list of addresses with another one (step 9 there).
     - Rollback: re-apply the backup, with **Item Import - Send Emails** switched off first, because the older sender refuses its kind.
 
 ## Rollback

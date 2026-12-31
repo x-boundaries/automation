@@ -2,7 +2,7 @@
 
 Tool: `autocount-item-poster/xb_item_poster.py`, its rules `xb_item_rows.py` and its AutoCount bridge `ac2_item_poster_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login and file checks, and on the item calls the [item probe](item_create_runbook.md) proved on the test book.
 
-**Status: built and tested offline (30 Dec 2026). Not installed, never run against AutoCount.** Nothing on this page is switched on by a merge.
+**Status: built and tested offline (31 Dec 2026). Not installed, never run against AutoCount.** Nothing on this page is switched on by a merge.
 
 ## What it does
 
@@ -28,7 +28,8 @@ All of these must be true:
 - **Complete:** all 18 AutoCount columns are filled. `may_be_empty` in the settings can name exceptions.
 - **Settled:** two readings of the sheet, at least 10 minutes apart, show the same values. Any change starts the wait again. Moving the row does not.
 - **Correct:** no rule below holds it.
-- **New:** AutoCount has no item with that code, and the row is not on the list of older rows, nor nearly the same as one there.
+- **New:** AutoCount has no item with that code, inactive ones included, and the row is not on the list of older rows, nor nearly the same as one there.
+- **Not an item that is there under another code:** see [the same item under another code](#the-same-item-under-another-code).
 
 The rows that have waited longest go first, at most **20 a run**. The rest follow in the next runs.
 
@@ -39,10 +40,12 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `sheet_error` + `:<heading>` | waits | The value shows an error in the sheet. |
 | `code_has_blanks` | held | The item code has a blank before or after it. |
 | `code_is_a_rounded_number` | held | The sheet turned the item code into a rounded number. Type it again as text. |
+| `wrong_check_digit` | held | The last digit does not fit, so a digit is wrong. |
 | `code_characters` | held | The item code is longer than 30 characters or has a character AutoCount codes do not use. |
 | `example_code` | held | This is a made-up test code. It never goes into the real book. |
 | `hidden_character` + `:<heading>` | held | The value has a hidden character or a line break in it. |
 | `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. |
+| `same_item` + `:<other code>` | held | This item is there already, under the code named. The line says where, and its stock. |
 | `barcode_clash` | held | Another item in AutoCount has this code as its barcode, or has nearly the same code. |
 | `like_an_older_row` | held | The code is nearly the same as that of a row from before the start. Correct it, or have that row taken off the list of older rows. |
 | `not_a_number` + `:<heading>` | held | The value is not a plain number. |
@@ -51,6 +54,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `not_t_or_f` + `:<heading>` | held | The value is neither T nor F. |
 | `unknown` + `:<heading>` | held | AutoCount does not know this value. Add it in AutoCount or correct the sheet. |
 | `too_long` + `:<heading>` | held | The value is longer than AutoCount allows. It is never cut. |
+| `code_changed` + `:<old code>` | made | The sheet had this item under the code named before. No reason to hold: the item is made, and the email says what stock still stands under the old code. One reason for each old code. |
 | `save_not_confirmed` | waits | AutoCount gave no answer to the save. The next run looks whether the item is there. |
 | `save_failed` | waits | The item could not be saved this time. The next run tries again, three times in all. |
 | `refused_by_autocount` | held | AutoCount refused this item. Correct the row; a changed row is tried again. |
@@ -71,6 +75,38 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 - **Capitals:** `ab-1` and `AB-1` are one code to AutoCount. For group, type, brand, category, class and unit the tool sends AutoCount's own spelling.
 - **A new style number** (`ItemClass`) is held as `unknown:ItemClass` while `new_item_class` is `hold`. What AutoCount does with an unknown one is not known yet; step 5 finds out.
 
+### The same item under another code
+
+Decided with INT-AUT117-073, INT-AUT546-18 and INT-AUT546-20: a program finds this out by itself, and nobody keeps a list of old and new codes. **Only a line that would become an item is judged.** Items that share a description already, older rows and lines whose code AutoCount has are left in peace.
+
+- **Wrong digit:** a code of 12, 13 or 14 digits is a barcode, and its last digit must fit the others. Any other code (letters, another length) is not judged. The rule is in `scripts/barcodes.py`.
+- **Same item:** brand (`ItemBrand`), style number (`ItemClass`), style name (`Desc2`), size, colour and gender are those of another code, in AutoCount or on another line of the sheet. Capitals, full-width letters and extra blanks make no difference. Price, group and description do not count.
+  - **Without one of them,** or with `DEFAULT` as size or colour, the whole description must be the same too. The gender may be empty.
+  - The style name counts, because goods can differ in it only (a left and a right zip). So a name spelled in another way is not noticed.
+  - An inactive item counts too, and the email calls it inactive.
+- **One line for an item** (INT-AUT546-20) decides between a new code and a second line:
+
+  | On the sheet | What the tool does |
+  | --- | --- |
+  | The new line is the only one of its item, and the item stood there under another code before | Makes the new item. The email names the old code and its stock in all places together. The stock stays there until somebody moves it |
+  | Another line of the item stands too | Holds the new line and names the other one, also when a code was changed. When the other line goes, the new one goes in by itself |
+
+  - The tool knows this from its own memory of the sheet (`state.json`): what the line of each code said last, and when the code went. Row numbers play no part, so a sorted sheet changes nothing.
+  - Of several old codes it names the one that went last. When two went in the same reading, it names both.
+  - An old code counts after two readings without it, so a row that is cut and pasted lets nothing in.
+  - A line whose cells still load, or show an error, counts with what it said before.
+- **Not certain, so held, and the email says so:** the tool does not remember the item on the sheet (its memory is new or lost), or more than 10 other codes went in the same reading and their items have no other line (a sheet that lost rows).
+- **Not seen:** the code and one of the six values changed within the same quarter of an hour. Then the line is a new item without a word about the old code.
+
+**What a person does with a held line:**
+
+| The line is | Do this |
+| --- | --- |
+| The same item, typed again or typed wrong | Correct the code, or delete the line |
+| The same item with the vendor's new code | Write the new code over the old one, or delete the old line. One line stays, and it goes in by itself about half an hour later |
+| Another item | Write on the line what makes it another one: its name, colour or size |
+| Still held, and everything on it is right | Add the item with this code in AutoCount by hand. The tool then sees that it is there and asks no more |
+
 ### Statuses
 
 | Status | Meaning | Event |
@@ -81,7 +117,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `READY` | Passed every rule; its turn comes in a later run | No |
 | `CREATED` | This tool made it, and it reads back the same | Once |
 | `CHECK` | This tool saved it, and AutoCount holds something else than the sheet, has no item with this code, or got one more item under another code. Nothing more is made until a person has looked | Once |
-| `EXISTS` | AutoCount had it already, the same as the sheet | No |
+| `EXISTS` | AutoCount had it already, the same as the sheet. An inactive item stays inactive | No |
 | `DIFFERS` | AutoCount has it, and holds another value in the fields named; not touched in this version. An empty cell in the sheet never counts | No |
 | `OLDER_ROW` | From before the start; never created | No |
 
@@ -122,12 +158,18 @@ One file, always the newest reading of the sheet:
     ],
     "rows": [
       {"row": 7, "kind": "new", "values": [
-        "2000000000001", "EX_1234_Example Jacket_M_L_Blue", "Example Jacket", "GRP-EX", "TYPE-EX", "BRAND-EX",
+        "2000000000015", "EX_1234_Example Jacket_M_L_Blue", "Example Jacket 1", "GRP-EX", "TYPE-EX", "BRAND-EX",
         "CAT-EX", "CLASS-EX", "GRP-EX", "T", "UNIT", "1", "129.9", "61.25", "Blue", "L", "M", "T"
       ]}
+    ],
+    "known_headings": [
+      "ItemCode", "Description", "ItemBrand", "ItemClass", "Desc2", "UDF_StockSize", "UDF_StockColour", "UDF_StockGender"
+    ],
+    "known": [
+      [6, "2000000000022", "EX_1234_Example Jacket_M_L_Blue", "BRAND-EX", "CLASS-EX", "Example Jacket 2", "L", "Blue", "M"]
     ]
   },
-  "payload_sha256": "4f88ae397a16ba309a906b248d83b7eee9aed02adf0caec462a09485f109f14c"
+  "payload_sha256": "61a6273cbf4dc0378ee4c367f6d6fdb89eb2c85cc0ce22537fd347d89cbb7c45"
 }
 ```
 
@@ -139,6 +181,7 @@ One file, always the newest reading of the sheet:
 | `rows[].row` | The sheet's row number |
 | `rows[].kind` | What the line is for. This version knows only `new`, also in a file with `scope` `all`; any other kind refuses the whole file (`rows_file_kind`) |
 | `rows[].values` | One text for each heading, in that order. An empty cell is `""` |
+| `known_headings`, `known` | The sheet's other lines, whose code AutoCount's item list has: `[row, one text for each of these 8 headings]`. No price and no cost. They only serve to compare with. With `scope` `all` the list is empty |
 | `payload_sha256` | SHA-256, in small hex letters, of `payload` as JSON in UTF-8 with every object's keys sorted, no blanks between parts, and non-English letters left as they are |
 
 - **Values are the cells' values, not how they look.** A number has a point and at most 8 decimals, no thousands comma and no exponent: `1299.5`, not `1,299.50`. A code stays exactly as it is, blanks included. An error cell is its error text, such as `#REF!`.
@@ -178,7 +221,7 @@ Rewritten on every run, also when the run ends early or `STOP` is there. Only ba
 
 **Held rows:** the email after an import lists the lines that are held at that moment, from `rows`. A newly held line is emailed also when nothing was imported, once for each reason (owner decision INT-AUT546-9, 30 Dec 2026): that is its `held` event. A run with nothing new to say sends no email. The line itself is read from `rows` then, too, so one whose item is in AutoCount by now is not told. One that is not `HELD` there, or missing, is told from its event, because the tool does not say it a second time.
 
-An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `copy`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A held row gives one event for each reason: another edit, fewer reasons, or a reading without the row gives no second one. **The same reason is never told twice for one item code**, also when the row was put right in between, was away from the sheet, or was freed with `resolve`. Only when AutoCount has the item does the tool forget what it told. What a dry run told is told once more by the real runs. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again.
+An event also has `at`, `event` (`held`, `created`, `check` or `problem`), `dry_run`, `reasons` and `message`; the first three also have `row`, `kind`, `item_code`, `copy`, `description` and `fields`. All events of one run have the same `at`, so one email can list a whole run. Every item that went in gives one event, also when the run stopped right after the save. A held row gives one event for each reason: another edit, fewer reasons, or a reading without the row gives no second one. **The same reason is never told twice for one item code**, also when the row was put right in between, was away from the sheet, or was freed with `resolve`. Only when AutoCount has the item does the tool forget what it told. What a dry run told is told once more by the real runs. Events stay in the file for 14 days. If the state file is lost, a new series tells the items of the last 14 days again, and a code that is changed right then is held instead of made.
 
 **The email workflow also warns when `written_at` is more than 45 minutes old:** then this tool is not running, and it cannot say so itself.
 
@@ -229,13 +272,14 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 ### On the test book `AED_TESTINGAPI`
 
 1. **Folders and settings.** A test queue folder with `rows`, `results` and `status` in it, a private state folder, and the settings with `dry_run` `true`: the two folders, both server names, the name of the credential and the four hashes from the probe's [`members`](item_create_runbook.md#vm-steps).
+   - The SQL login must be able to read `ItemBatchBalQty` (the stock), besides the item tables. `check-schema` names it under `missing_columns` when it cannot.
    - If `check-schema` says `sql_identity_privileged`, the Windows login is a SQL Server administrator. Use the read-only SQL login (`auth_mode` `sql_login`), or set `allow_privileged_identity` to `true` for this test.
    - **Read back:** `check-config` and `check-schema` both say `"ok": true`.
    - **Undo:** delete the two folders.
 2. **User (OK).** A test-book user that is not in `ADMINS`, with the rights to add, edit and delete stock items (edit and delete are for the clean-up). [Check the book](item_create_runbook.md#check-the-book-before-every-save-by-hand) before every save by hand. The person who knows the password stores it in Windows Credential Manager under the name in `ac2.credential_target`.
    - **Read back:** `python $p check-rights --user <user> --settings $s` lists what the user has. Copy `granted` into `expected_rights` once it is right; then the command says `"ok": true`.
    - **Undo:** make the user inactive and remove the credential.
-3. **Dry run** with 29 made-up rows, read twice. On this book `example-rows` also starts the list of older rows, empty:
+3. **Dry run** with 32 made-up rows, read twice. On this book `example-rows` also starts the list of older rows, empty:
 
    ```powershell
    python $p example-rows --settings $s
@@ -246,11 +290,24 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    ```
 
    - `example_rows_no_good_code`: one of the lists for group, type, brand, category, class or unit has no code that the rules let through. Add one in AutoCount.
-   - **Read back:** the second run says 21 `WOULD_CREATE`, 7 `HELD` and 1 `WAITING`, and the test book has no `XBPROBE-` item.
+   - **Read back:** the second run says 21 `WOULD_CREATE`, 10 `HELD` and 1 `WAITING`, and the test book has no `XBPROBE-` item. Three of the held rows are for the rules above: two lines for one item, each naming the other with its row (`same_item`), and a barcode with a wrong last digit (`wrong_check_digit`).
 4. **Create (OK).** Set `dry_run` to `false`. Run `example-rows --again` and then `run`, and repeat both until every good row is there.
-   - **Read back:** the first run makes 20 at most and leaves the rest `READY`; in the end 21 `CREATED`, none `CHECK`. Compare one item with the sheet row by eye in AutoCount.
+   - **Read back:** the first run makes 20 at most and leaves the rest `READY`; in the end 21 `CREATED`, 10 `HELD`, 1 `WAITING`, none `CHECK`. Compare one item with the sheet row by eye in AutoCount.
    - **Write down which exception really comes** when AutoCount refuses an item: `exception_type` in the last lines of `audit.jsonl`. The offline tests use a stand-in; see the second [known limit](#two-known-limits).
    - **Write down:** the seconds per item (does the budget of 150 seconds fit 20?), and what AutoCount puts in the columns the sheet does not have (`IsCalcBonusPoint`, `AutoUOMConversion`, costing method, flags).
+   - **Then a changed code.** Write another code over that of the first row, whose item is there by now:
+
+     ```powershell
+     python $p example-rows --changed --settings $s
+     python $p run --settings $s
+     # at least 10 minutes later
+     python $p example-rows --again --settings $s
+     python $p run --settings $s
+     ```
+
+     - **To see a stock figure,** give the first item (the lowest `XBPROBE-` code) a few pieces with a stock adjustment in the test book before the last run.
+     - **Read back:** the first row is `CREATED` under the new code, and its `message` names the old code with the stock that AutoCount itself shows for it. Both items are in the book, and the old one is unchanged. The other rows are as before.
+     - **Undo:** delete the stock adjustment first. AutoCount can refuse to delete an item that has stock movements.
    - **Undo:** the probe's `cleanup --write` deletes every `XBPROBE-` item.
 5. **A new style number (OK).** Set `new_item_class` to `send`, then run `example-rows --again` and `run`: one held row has the class `NEW-CLASS`. Without `--again` the rows are too old after an hour (`rows_file_too_old`).
    - **Read back:** `CREATED` means AutoCount took it: look whether `NEW-CLASS` is now in the list of item classes. `refused_by_autocount` means that staff must add a style number in AutoCount first: set it back to `hold`.
@@ -270,7 +327,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
    - It takes every item made since that date and compares, field by field, what the tool would have written with what AutoCount holds. This replaces two days of dry runs.
    - **Read back:** the screen shows counts only. The items are in `compare_<time>.json` in the state folder: keep that file private.
-   - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
+   - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty; `wrong_check_digit` and `same_item` show how many of those items the two rules would have held, and `same_item` also counts vendors' new codes, which go in when the item has one line), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
    - **What it cannot say:** how many products a new style number would hold. `rules_would_hold` never shows `unknown`, because by now AutoCount's lists have everything that was added for those items. A missing line there is no good news: step 5 decides that.
    - **Undo:** nothing to undo; delete the file when done.
 8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created. **Do this once.** A second `--write` after the start also lists the new rows that are waiting at that moment, and then they are never made either. The rows file must be younger than an hour: with the reader's timer still off, run the reader by hand right before this step.
@@ -308,7 +365,8 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
   3. Only when the cause is gone: `resolve` as above. The row is then judged again, and the tool makes the item again if AutoCount still lacks it.
 - **`CHECK`, `also_under_another_code`:** AutoCount has the item of the row, and one more item of the tool's user appeared under another code at that moment. `other_codes` in the last lines of `audit.jsonl` names it.
   1. **Compare that other item with the row** as above. Delete it only when it is the same product a second time; keep it when it is another product whose code staff changed.
-  2. Then `resolve` as above. The row is judged again:
+  2. **About an hour after the save the row is no longer in the results,** because the sheet reader leaves out what is in AutoCount's hourly item list. Then nothing below names a difference, so compare the item with the row by hand before `resolve`.
+  3. Then `resolve` as above. While the reader still sends the row, it is judged again:
      - **The tool made both:** the item's values were read back, so they are in `fields`. The row becomes `CREATED`.
      - **Somebody else made the row's item:** `autocount` is `null` in `fields`. The row becomes `EXISTS`.
      - **Either way** it becomes `DIFFERS` when AutoCount holds another value than the sheet. It names the fields to correct by hand.
@@ -316,7 +374,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 - **`ac2_login_refused`:** no free licence, or a wrong password. Every run tries once; after three refusals in a row only the 00:12 run does.
 - **`autocount_build_not_qualified`:** AutoCount was updated. Run the probe on the test book again, then put the new hashes in.
 - **`audit_line_invalid` or `state_of_another_book`:** nothing runs. Do not edit `audit.jsonl`: report it.
-- **A lost state folder:** put it back from the backup. Without it the tool still never makes a code AutoCount has, but it no longer knows the older rows, so it creates nothing until step 8 is done again.
+- **A lost state folder:** put it back from the backup. Without it the tool still never makes a code AutoCount has, but it no longer knows the older rows, so it creates nothing until step 8 is done again. It also knows no line of the sheet from before, so a code that was changed right then is held, not made.
 
 ### Two known limits
 

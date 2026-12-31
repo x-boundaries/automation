@@ -37,7 +37,7 @@ NUMBERS = ("Rate", "Price", "Cost")
 
 def sheet_row(n=1, item_code=None, **over) -> list:
     """One row as Google hands it out: numbers are numbers."""
-    values = {**GOOD, "ItemCode": code(n) if item_code is None else item_code, **over}
+    values = {**poster_row(n), "ItemCode": code(n) if item_code is None else item_code, **over}
     cells = [float(values[h]) if h in NUMBERS and h not in over else values[h] for h in rows.HEADINGS]
     return ["Example", "Unique", "x", 0.41, "WRONG-UNIT", 99, ""] + cells
 
@@ -122,6 +122,34 @@ class WhatItWrites(ReaderCase):
         self.assertEqual([(line["row"], line["values"][0]) for line in payload(shot)["rows"]], [(2, code(1)), (5, code(3)), (6, code(4)), (7, code(3))])
         self.assertEqual({line["kind"] for line in payload(shot)["rows"]}, {"new"})
 
+    def test_the_other_rows_go_along_in_short_without_price_and_cost(self):
+        shot = self.one(item_list(code(2), "AB-1"), sheet(sheet_row(1), sheet_row(2, UDF_StockSize=42, Cost=61.25), sheet_row(5, item_code="ab-1 ")))
+        self.assertEqual(payload(shot)["known_headings"], list(rows.KNOWN_HEADINGS))
+        self.assertFalse(set(rows.KNOWN_HEADINGS) & {"Price", "Cost"})
+        self.assertEqual([line[:2] for line in payload(shot)["known"]], [[3, code(2)], [4, "ab-1 "]])
+        reading = self.read_by_poster(shot)
+        self.assertEqual([dict(line.values) for line in reading.known][0], {h: {**poster_row(2), "UDF_StockSize": "42"}[h] for h in rows.KNOWN_HEADINGS})
+        self.assertEqual([line.row for line in reading.sheet], [2, 3, 4])
+
+    def test_a_changed_and_a_doubled_line_reach_the_poster_through_the_real_file(self):
+        """Row 108 from the sheet to the poster: item 1 gets a new code in its line, item 2 gets a second line."""
+        self.start()
+        self.book.add(poster_row(1))
+        self.book.add(poster_row(2))
+        self.book.stock(code(1), 3)
+        before = sheet(sheet_row(9, item_code="AB-999"), sheet_row(1), sheet_row(2))
+        after = sheet(sheet_row(2), sheet_row(1, item_code=code(11)), sheet_row(2, item_code=code(12)))
+        for lines in (before, after, after):
+            at = (self.now - timedelta(minutes=9)).isoformat()
+            shot = support.play(support.READER, [["at", at], item_list("AB-999", code(1), code(2)), lines, RUN], SETTINGS, START)[-1]
+            (self.tmp / "queue" / "rows" / "item_rows.json").write_bytes(content(shot))
+            self.main("run")
+            self.later()
+        self.assertEqual(self.status(11), ("CREATED", ["code_changed:" + code(1)]))
+        self.assertEqual(self.line(11)["message"], f"The sheet had this item as {code(1)} before. AutoCount still has 3 in stock under it.")
+        self.assertEqual(self.status(12), ("HELD", ["same_item:" + code(2)]))
+        self.assertIn(f"Same item as {code(2)} in row 2 of the sheet", self.line(12)["message"])
+
     def test_nothing_new_still_leaves_a_fresh_reading(self):
         shot = self.one(item_list(code(1)), sheet(sheet_row(1)))
         self.assertEqual((payload(shot)["rows"], payload(shot)["read_at"]), ([], READ_AT))
@@ -177,7 +205,7 @@ class WhatItWrites(ReaderCase):
         by_hand = reader(*events, ["run", {"start": BY_HAND}], by_hand_scope="all")[-1]
         self.assertEqual(list(by_hand["files"]).count("item_rows.json"), 0)
         reading = self.read_by_poster(by_hand, "item_rows_all.json", "all")
-        self.assertEqual([line.code for line in reading.rows], [code(1), code(2)])
+        self.assertEqual(([line.code for line in reading.rows], reading.known), ([code(1), code(2)], ()))
         # Left on `all` by mistake, the timer still writes its own file.
         timer = reader(*events, RUN, by_hand_scope="all")[-1]
         self.assertEqual((payload(timer)["scope"], len(payload(timer)["rows"])), ("new", 1))
@@ -290,9 +318,13 @@ class Export(unittest.TestCase):
     def test_its_headings_are_the_posters(self):
         for name in ("Find Item Columns", "Build Rows File"):
             source = self.nodes[name]["parameters"]["jsCode"]
+            if "const KNOWN_HEADINGS" in source:
+                self.assertEqual(json.loads(source.split("const KNOWN_HEADINGS = ")[1].split(";")[0].replace("'", '"')), list(rows.KNOWN_HEADINGS))
+            source = source.replace("KNOWN_HEADINGS", "")
             listed = source.split("const HEADINGS = [")[1].split("];")[0] if "const HEADINGS" in source else None
             if listed:
                 self.assertEqual([h.strip(" '\n") for h in listed.replace("\n", " ").split(",") if h.strip()], list(rows.HEADINGS))
+        self.assertIn("const KNOWN_HEADINGS = [", self.nodes["Build Rows File"]["parameters"]["jsCode"])
         self.assertIn("const HEADINGS = [", self.nodes["Find Item Columns"]["parameters"]["jsCode"])
 
 
