@@ -13,7 +13,8 @@ What always holds:
 - The reminder goes once a day, from REMIND_FROM on, for every month whose files can be downloaded, while one is missing or has to be
   downloaded again. What is left out on purpose or waits for another file is not asked for, and neither is a file that is there and of
   which the job does not know the form yet (Lazada's My Balance at first). Then it is silent.
-- A file that is in and that a download does not help (TOLD_ONCE) is told once, and may stand in a reminder that goes anyway.
+- A file that is in and has something the job does not know, does not add up or stays open elsewhere (TOLD_ONCE) is told once, and may
+  stand in a reminder that goes anyway.
 - It goes to the alert workflow of n8n on this PC. The recipients are in n8n only, and nothing of an email is in the log.
 - One that n8n did not take is tried again at every look of the day. The day is noted before the first try, so a work folder that cannot
   be written sends nothing, and the key of an email has its day: n8n folds a second one within the hour.
@@ -33,8 +34,8 @@ from pathlib import Path
 
 import marketplace_daily as daily
 import marketplace_file_desk as desk
-import marketplace_statements as ms
 import marketplace_file_kinds as kinds
+import marketplace_statements as ms
 from marketplace_file_kinds import State, Why
 from marketplace_sales import Month
 from marketplace_weekly import SGT, JobError, RunLock, _json, _write_json
