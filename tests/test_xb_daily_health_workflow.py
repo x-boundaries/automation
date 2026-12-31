@@ -1464,6 +1464,42 @@ class JudgeTests(unittest.TestCase):
         self.assertIn("{ small_markdowns: %(triggerAtHour)d * 60 + %(triggerAtMinute)d }" % rule, code)
         self.assertEqual((rule["field"], rule["daysInterval"], prices["settings"]["timezone"]), ("days", 1, "Asia/Singapore"))
 
+    def test_the_site_check_counts_once_its_workflow_is_bound(self):
+        """#325 row 49, PR 3: a look every ten minutes that writes a row an hour while all is well."""
+        event = checker_event(expected=dict(settings()["expected"], website_checks="on"))
+        ids = ["wfWebsiteChk01", "wfWebsiteChk03"]
+        live = WORKFLOWS_ALL + [{"id": name, "name": "fake", "active": True} for name in ids]
+        bound = configured_workflow({**CONFIGURED, "REPLACE_WITH_SITE_UP_WORKFLOW_ID": ids[1]})
+        self.addCleanup(lambda: Path(bound).unlink(missing_ok=True))
+        other = {"id": 1, "check_name": "no_stock", "ran_at": "2026-11-18T23:20:00.000Z", "day": "2026-11-19", "result": "ok", "found": 0, "looked_at": 3, "code": "", "emailed": False}
+
+        def row(ran_at, result, code="", found=0):
+            return {**other, "id": 9, "check_name": "site_up", "ran_at": ran_at, "result": result, "code": code, "found": found, "looked_at": 2}
+
+        fresh = "2026-11-18T23:20:00.000Z"
+        for name, website, workflows, wrong in [
+                ("all good", [row(fresh, "ok"), other], live, None),
+                ("an outage has its own email", [row(fresh, "found", found=2), other], live, None),
+                ("the last look did not work", [row(fresh, "did_not_run", "check_blocked"), other], live,
+                 "WARN | 19 Nov | The last run could not check whether the website is up (check_blocked)"),
+                ("it stopped", [other, row("2026-11-18T19:20:00.000Z", "ok")], live, "WARN | 19 Nov | Whether the website is up: no new run for 4 h (last 03:20)"),
+                ("it is switched off", [row(fresh, "ok"), other], live[:-1] + [dict(live[-1], active=False)], "FAIL | 19 Nov | Inactive: site check")]:
+            with self.subTest(name):
+                plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=bound)
+                self.assertEqual(job_lines(plan, "Website checks"), [] if wrong is None else ["- Website checks | " + wrong])
+        self.assertEqual(job_lines(judge_plan(event, judge_reads(workflows=live, website=[other])), "Website checks"), [], "not bound yet")
+
+    def test_the_rows_of_a_day_stay_in_sight_during_a_long_outage(self):
+        """The site check then writes a row every ten minutes, beside three hourly ones and one of the price check. At 07:30 the row
+        of 07:10 must still be there, and so must the one of the morning before, else "no run found" hides when it last ran."""
+        read = next(n for n in load()["nodes"] if n["name"] == "Read Website Checks")["parameters"]
+        site = json.loads((ROOT / "n8n-workflows" / "xb_website_checks_site_up.workflow.json").read_text(encoding="utf-8"))
+        rule, = next(n for n in site["nodes"] if n["name"] == "Every Ten Minutes")["parameters"]["rule"]["interval"]
+        an_hour = 3 + 60 // rule["minutesInterval"]
+        self.assertGreater(read["limit"], an_hour * (24 + 20 / 60) + 1)
+        guide = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        self.assertIn("about %d hours during a long outage" % (read["limit"] / an_hour), guide)
+
     def test_since_for_n8n_jobs_comes_from_the_run_log(self):
         runs = [{"date": d, "kind": "check", "verdict": "FAIL", "fail_jobs": "n8n_workflows,checker",
                  "warn_jobs": "", "email": "sent"} for d in ("2026-11-17", "2026-11-18")]

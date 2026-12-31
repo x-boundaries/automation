@@ -1,6 +1,6 @@
 """The website checks' shared code, queries, export and runbook (#325 row 49).
 
-How the three workflows behave as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
+How the four workflows behave as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
 """
 
 import json
@@ -38,6 +38,10 @@ def shared(call):
 class ExportRules:
     """What holds for every export. Each class below says what is its own: PATH, QUERIES, WORDS, NAMED, WHEN, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
 
+    SAVE_FAILS = None  # the run ends there
+    SHOP = {"API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN"}
+    URL = r"^=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SHOP_DOMAIN \}\}/admin/"
+
     @classmethod
     def setUpClass(cls):
         cls.workflow = load(cls.PATH)
@@ -68,7 +72,7 @@ class ExportRules:
             self.assertTrue(query.startswith("query "), query)
         self.assertNotRegex(self.text, r"(?i)\bmutation\b")
         for node in self.of_type("httpRequest"):
-            self.assertRegex(node["parameters"]["url"], r"^=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SHOP_DOMAIN \}\}/admin/")
+            self.assertRegex(node["parameters"]["url"], self.URL)
             self.assertEqual(node["parameters"]["options"]["redirect"], {"redirect": {"followRedirects": False}}, node["name"])
 
     def test_the_export_is_off_and_holds_no_secret(self):
@@ -80,8 +84,7 @@ class ExportRules:
         self.assertEqual((settings["saveDataErrorExecution"], settings["saveDataSuccessExecution"], settings["saveManualExecutions"],
                           settings["saveExecutionProgress"], settings["timezone"]), ("none", "none", False, False, "Asia/Singapore"))
         values = {a["name"]: a["value"] for a in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
-        self.assertEqual(values, {"DRY_RUN": True, "API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
-                                  "STARTED_AT": "={{ Date.now() }}", **self.SETTINGS})
+        self.assertEqual(values, {"DRY_RUN": True, "STARTED_AT": "={{ Date.now() }}", **self.SHOP, **self.SETTINGS})
         (trigger,) = self.of_type("scheduleTrigger")
         self.assertEqual(trigger["parameters"]["rule"]["interval"], [self.WHEN])
         setup = self.nodes["Setup"]["parameters"]["content"]
@@ -100,9 +103,10 @@ class ExportRules:
 
     def test_a_failed_step_goes_on_except_the_one_that_writes_the_run(self):
         for node in self.of_type("httpRequest") + self.of_type("dataTable") + self.of_type("code") + self.of_type("executeWorkflow"):
-            expected = None if node["name"] == self.SAVE else "continueRegularOutput"
+            expected = self.SAVE_FAILS if node["name"] == self.SAVE else "continueRegularOutput"
             self.assertEqual(node.get("onError"), expected, node["name"])
-            self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), 1, node["name"])
+            outputs = 2 if expected == "continueErrorOutput" else 1
+            self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), outputs, node["name"])
 
     def test_the_code_steps_fit_n8ns_limits(self):
         steps = self.of_type("code")
@@ -233,6 +237,42 @@ class ThirdExportTests(ExportRules, unittest.TestCase):
         self.assertIs(read["alwaysOutputData"], True)
 
 
+class FourthExportTests(ExportRules, unittest.TestCase):
+    PATH = same_day.FOURTH
+    SHOP, URL = {}, r"^(=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SITE_DOMAIN \}\}/(collections)?|https://www\.google\.com/generate_204|https://www\.cloudflare\.com/cdn-cgi/trace)$"
+    QUERIES, WORDS, NAMED = 0, set(), []
+    WHEN, SETTINGS, KINDS = {"field": "minutes", "minutesInterval": 10}, {"SITE_DOMAIN": "REPLACE_WITH_WEBSITE_DOMAIN"}, {"wait", "stopAndError"}
+    SENDERS, SAVE, CODE = ["Send Site Email", "Send Did-Not-Run Email", "Send Not-Written Email"], "Save This Look", [same_day.JUDGE_SITE]
+    SAVE_FAILS = "continueErrorOutput"
+
+    def test_it_looks_as_politely_as_a_visitor(self):
+        """Only GET, no key, a plain client name, no second try within a look, and a pause between the two pages of the shop."""
+        for node in self.of_type("httpRequest"):
+            asked = node["parameters"]
+            self.assertEqual((asked["method"], asked["authentication"], "body" in json.dumps(asked).lower()), ("GET", "none", False), node["name"])
+            self.assertEqual(asked["headerParameters"]["parameters"], [{"name": "User-Agent", "value": "Website-Uptime-Check/1.0"}])
+            self.assertNotIn("retryOnFail", node)
+        pause = self.nodes["Pause Between The Pages"]["parameters"]
+        self.assertEqual((pause["unit"], pause["amount"] >= 10), ("seconds", True))
+
+    def test_a_look_is_over_before_the_next_one_starts(self):
+        waits = sum(node["parameters"]["options"]["timeout"] for node in self.of_type("httpRequest")) / 1000 + self.nodes["Pause Between The Pages"]["parameters"]["amount"]
+        self.assertLess(waits, 120)
+
+    def test_a_failed_save_is_tried_again_and_then_ends_the_run_as_failed(self):
+        save = self.nodes["Save This Look"]
+        self.assertEqual((save["retryOnFail"], save["maxTries"], save["waitBetweenTries"]), (True, 3, 5000))
+        ways = self.workflow["connections"]
+        self.assertEqual(ways["Save This Look"]["main"][0], [])
+        for step in ("Outage Not Told", "Send Not-Written Email"):
+            self.assertEqual(ways[step]["main"][-1][0]["node"], "End Run As Failed")
+
+    def test_the_rows_that_it_reads_reach_back_two_weeks(self):
+        read = self.nodes["Read Earlier Looks"]["parameters"]
+        self.assertEqual((read["orderByColumn"], read["orderByDirection"]), ("id", "DESC"))
+        self.assertGreaterEqual(read["limit"], 14 * 24 * 6)
+
+
 class SharedCodeTests(unittest.TestCase):
     def test_the_copies_in_the_steps_are_current(self):
         for script in ("generate_website_checks_code.py", "generate_email_render.py"):
@@ -285,7 +325,8 @@ class RunbookTests(unittest.TestCase):
         nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
         nodes.update({node["name"]: node for node in load(same_day.SECOND)["nodes"] if node["name"] == "Save The Runs"})
         nodes["Save Of The Prices"] = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == "Save This Run")
-        for name, columns in (("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+        nodes["Save This Look"] = next(node for node in load(same_day.FOURTH)["nodes"] if node["name"] == "Save This Look")
+        for name, columns in (("Save This Look", same_day.RUNS), ("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
             not_theirs = ("cause",) if name == "Save Of The Prices" else ("cause", "told")  # only the price check remembers what it told
             self.assertEqual(schema, {key: kind for key, kind in columns.items() if key not in not_theirs}, name)
@@ -305,13 +346,15 @@ class RunbookTests(unittest.TestCase):
         text = SHARED.read_text(encoding="utf-8")
         words = text[text.index("const XB_NOT_RUN_WORDS"):text.index("const xbNotRunAlert")]
         self.assertEqual(set(re.findall(r"(?m)^  ([a-z0-9_]+): '", words)), listed)
-        nodes = [node for path in (same_day.WORKFLOW, same_day.SECOND, same_day.THIRD) for node in load(path)["nodes"]]
+        nodes = [node for path in (same_day.WORKFLOW, same_day.SECOND, same_day.THIRD, same_day.FOURTH) for node in load(path)["nodes"]]
         code = "\n".join([text] + [node["parameters"]["jsCode"] for node in nodes if "jsCode" in node["parameters"]])
         used = set(re.findall(r"(?:stop|fault)\('([a-z0-9_]+)'", code)) | set(re.findall(r"return '([a-z]+_[a-z0-9_]+)'", code))
         used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", re.sub(r"(?m)^// .*$", "", text)))
         used |= {a["value"] for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "problem"}
         used |= {code for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "result"
                  for code in re.findall(r"code: (?:on \? )?'([a-z_]+)'", a["value"])}
+        used |= {code for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "alert"
+                 for code in re.findall(r"code: '([a-z_]+)'", a["value"])}
         self.assertEqual(used, listed)
 
     def test_the_apps_rights_and_customer_data_are_the_smallest(self):
@@ -326,11 +369,48 @@ class RunbookTests(unittest.TestCase):
         part = self.text[self.text.index("## Settings"):self.text.index("## Live steps")]
         listed = set(re.findall(r"(?m)^\| `([A-Z_]+)` \| ", part))
         values = {a["name"]: a["value"] for a in nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
-        self.assertEqual(listed, set(values) - {"STARTED_AT"})
+        self.assertEqual(listed, set(values) - {"STARTED_AT"} | {"SITE_DOMAIN"})
         self.assertIn("**%d or more** visitors at the checkout and no order" % values["COUNTRY_LIMIT"], self.text)
         self.assertIn("**more than %d** visitors at the checkout" % values["DAY_LIMIT"], self.text)
         self.assertIn("const JUDGE_FROM = 8;", nodes[same_day.TELL]["parameters"]["jsCode"])
         self.assertIn("from 08:00", self.text[self.text.index("## High-risk orders and checkouts"):])
+
+    def test_the_log_is_shown_to_reach_back_as_far_as_the_second_workflow_reads(self):
+        """#325 row 64: step C1 looks at the oldest row of the sender's log, and the check needs LATE_RISK_DAYS plus one day of it."""
+        nodes = {node["name"]: node for node in load(same_day.SECOND)["nodes"]}
+        values = {a["name"]: a["value"] for a in nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
+        step = re.search(r"(?m)^\| C1 \| .*$", self.text).group(0)
+        self.assertIn("it must be more than **%d days** old" % (values["LATE_RISK_DAYS"] + 1), step)
+        self.assertNotIn("older than a week", self.text)
+
+    def test_the_rules_of_the_site_check_are_the_ones_of_the_runbook(self):
+        nodes = {node["name"]: node for node in load(same_day.FOURTH)["nodes"]}
+        code = nodes[same_day.JUDGE_SITE]["parameters"]["jsCode"]
+        part = self.text[self.text.index("## Site down"):self.text.index("## When a check did not run")]
+        self.assertIn("const GAP = 35 * 60000;", code)
+        self.assertIn("const BLOCKED = [403, 429, 430];", code)
+        for words in ("every 10 minutes", "up to 30 minutes apart", "403, 429 or 430", "within about 20 minutes", "one row an hour", "tries three times", "one leaves at once** (`row_not_saved`)",
+                      "once a day for each code", "an outage would not be seen"):
+            self.assertIn(words, part)
+        self.assertIn("about two weeks", part)
+        for says in re.findall(r"is\('(?:up|down|blocked)', '([^']+)'\)", code):
+            self.assertIn("`%s`" % says, part)
+        steps = re.findall(r"(?m)^\| (S\d) \| .* \| (.+) \|$", self.text)
+        self.assertEqual([name for name, _ in steps], ["S1", "S2", "S3", "S4", "S5"])
+        trial = re.search(r"(?m)^\| S3 \| .*$", self.text).group(0)
+        self.assertIn("Delete the rows", trial, "an outage of the trial must not stay open")
+        self.assertIn("one email `Site check did not run` with `no_internet`", trial, "this email must have left once before the switch-on")
+        self.assertEqual(dict(steps)["S4"], "Undo HW5, then deactivate the workflow")
+
+    def test_the_health_check_can_learn_any_of_the_checks_first(self):
+        """The no-stock check may still be off when the price check or the site check goes live; its ID is then left out."""
+        text = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        steps = {name: re.search(r"(?m)^\| %s \| .*website_checks\.md.*$" % name, text).group(0) for name in ("HW2", "HW4", "HW5")}
+        for name in ("HW4", "HW5"):
+            self.assertIn("**when the no-stock check is not switched on yet,** its ID in the `WATCH` list is `''` in the same copy", steps[name].replace("**When", "**when"))
+            self.assertNotIn("on the day of HW2 when that comes later", steps[name])
+        self.assertIn("unless HW4 or HW5 came first", steps["HW2"])
+        self.assertIn("set to `on` at step HW2, HW4 or HW5", text)
 
     def test_the_limits_of_the_price_check_are_the_ones_of_the_runbook(self):
         code = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.FIND)["parameters"]["jsCode"]
@@ -352,7 +432,7 @@ class RunbookTests(unittest.TestCase):
         self.assertEqual(sorted((back, empty, wait, left, big)), [back, empty, wait, left, big])
 
     def label(self):
-        return self.text[self.text.index("### The sale label"):self.text.index("## When a check did not run")]
+        return self.text[self.text.index("### The sale label"):self.text.index("## Site down")]
 
     def step_p4(self):
         return re.search(r"(?m)^\| P4 \| .*$", self.text).group(0)
