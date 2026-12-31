@@ -126,6 +126,7 @@ class NoFigureIsLost(Case):
         self.assertEqual(rows["Oct 2026 Not final yet"], ["Shopee 1,290.00 (ads 90.00, campaign packages 1,200.00) \u00b7 Lazada 45.00 (programme fee)", "3,838.50", "1,335.00", "2,503.50"])
         self.assertEqual(rows["Sep 2026 Final"], ["Shopee 120.50 (ads 120.50, campaign packages 0.00) \u00b7 Lazada 80.00 (programme fee)", "4,335.58", "200.50", "4,135.08"])
         self.assertEqual(rows["Nov 2026 Not final yet"], ["Shopee 10.00 (ads 10.00, campaign packages 0.00) \u00b7 Lazada not in yet Not all marketing costs of Nov 2026 are in yet.", "4.50", "not in yet", "not in yet"])
+        self.assertRegex(page, r"Lazada <b>not in yet</b></span></p><p>Not all marketing costs of Nov 2026", "each on a line of its own")
         self.assertEqual(rows["Aug 2026 Not in yet"], ["The marketing costs of Aug 2026 are not in yet.", "12.50", "not in yet", "not in yet"], "a month without any cost says so, and is not 0")
         self.assertEqual(list(rows)[:2], ["Nov 2026 Not final yet", "Oct 2026 Not final yet"], "the newest first")
         self.assertEqual(page.count('aria-current="true"'), 1)

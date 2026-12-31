@@ -165,7 +165,7 @@
           return "<span>" + esc(n) + " <b>" + esc(o.spend.cells[i]) + "</b>" + (own.length ? " (" + own.map(function (x) { return esc(shortly(x.label, n)) + (own.length > 1 ? " " + esc(RS.turn(x.cells[i])) : ""); }).join(", ") + ")" : "") + "</span>";
         }).join(" \u00b7 ");
         return '<tr role="row"' + (m.month === month ? ' class="sel" aria-current="true"' : "") + '><td class="rs-m" role="cell"><b>' + esc(HM.monthLabel(m.month)) + "</b>" + pill(state.final, state.name) + '</td><td class="rs-b" role="cell">' +
-          '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div><p>" + [parts, says].filter(Boolean).join(" ") + "</p></td>" + figure(0, o.after) + figure(1, o.spend) + figure(2, o.end) + "</tr>";
+          '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div><p>" + [parts, says].filter(Boolean).join("</p><p>") + "</p></td>" + figure(0, o.after) + figure(1, o.spend) + figure(2, o.end) + "</tr>";
       }).join("") + "</tbody></table></div>" + '<p class="facts">S$ without GST, Shopee and Lazada together. A striped bar is the profit after fees of a month whose marketing costs are not all in yet.</p>';
     }
     function statusHtml(r) {

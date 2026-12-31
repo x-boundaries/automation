@@ -26,7 +26,7 @@
  * height of what stays.
  *
  * The headings (#292 row 172): while a section is on the screen, its title, its buttons and its column titles stand right under
- * the menu; then the next section's take their place. A table with its heading in its band (XBColumns) has only the band there. A heading in a band (its own, .xb-title, or its table's)
+ * the menu; then the next section's take their place. A table with its heading in its band (XBColumns, or .xb-head on Home) has only the band there. A heading in a band (its own, .xb-title, or its table's)
  * keeps the band, its size and the place of its buttons. They are a second view of what is on the page,
  * in a layer of their own: nothing in the view changes, a press there presses the real button, and a screen reader and the
  * keyboard have only the real ones. A button shows there once its own place is under the heading, so it never stands there twice. Where menu, heading and column titles would take more than HEAD
@@ -287,8 +287,9 @@
     var list = function (l) { return Array.prototype.slice.call(l); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
-    // A heading that stands in its table's band is read there (xb_headings.css).
-    function told(e) { var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
+    // A heading that stands in its table's band, in front of the first column's name or in its place, is read there (xb_headings.css).
+    var IN_BAND = ".xb-band, .xb-head";
+    function told(e) { if (e.matches(IN_BAND)) return true; var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
     // A heading over its table that the page draws on the table's band, by itself or with its row (xb_headings.css): it keeps the band when it follows.
     function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && ["", "::before"].some(function (p) { var s = win.getComputedStyle(e, p); return s.borderLeftStyle === "solid" && (!p || s.content !== "none"); }); }); }
     // Not what a pop-up holds, not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
@@ -312,7 +313,7 @@
           var part = e.tagName === "SUMMARY" ? e.parentNode : null;
           if (part && !part.open) return;
           start(e, e, part || e.closest(BOX) || view);
-        } else if (e.tagName === "TABLE") { var own = e.querySelector(".xb-band"); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
+        } else if (e.tagName === "TABLE") { var own = e.tHead && e.tHead.querySelector(IN_BAND); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
         else if (e.matches(".tbar")) owner(e);
         // The buttons that stand beside the title: not the ones under a chart or a table (Export to Excel).
         else if (last && !last.table && (last.band ? last.from : last.box).contains(e)) {

@@ -627,7 +627,7 @@
     var span = 4 + (c ? 2 : 0) + (fees ? 2 : 0);
     return "<div>" + ui.tbar(o.title, (drawn ? "" : more) + (all.length ? ui.charts.viewSwitch(CHARTS.brands) : "")) + (drawn ? brandsBeside(v, all, o, sel, ui) + ui.tbar("", "") : "") + '<div class="scroll cx' + ui.moreCls("brands") + (drawn ? ui.charts.away(CHARTS.brands) : "") + '"><table id="' + ui.esc(o.id) + '" class="pin1"' + BOX + ' data-tkey="' + ui.esc(o.id) + '" data-ttitle="' + ui.esc(o.sheet) + '"><thead><tr>' + head + "</tr></thead><tbody>" +
       (rows.length ? rows.map(function (b) { return "<tr><td>" + ui.esc(b.brand) + "</td>" + cells(b) + "</tr>"; }).join("") + '<tr class="total"><td>All brands' + (tot.leftOut ? '<div class="small muted">margins without ' + ui.esc(some(tot.leftOut)) + ": no cost</div>" : "") + "</td>" + cells(tot) + "</tr>"
-        : '<tr><td colspan="' + span + '" class="empty">Nothing sold on ' + ui.esc(o.where) + " this month.</td></tr>") + "</tbody></table></div>" + (drawn ? '<div class="split"><h3>Sales and margin by brand' + (o.part ? ", " + ui.esc(o.title) : "") + "</h3>" + brandChart(v, rows, tot, o, sel, ui) + "</div>" : "") + "</div>";
+        : '<tr><td colspan="' + span + '" class="empty">Nothing sold on ' + ui.esc(o.where) + " this month.</td></tr>") + "</tbody></table></div>" + (drawn ? '<div class="split"><h3 class="xb-title">Sales and margin by brand' + (o.part ? ", " + ui.esc(o.title) : "") + "</h3>" + brandChart(v, rows, tot, o, sel, ui) + "</div>" : "") + "</div>";
   }
   function byChannelTable(v, ui) {
     var ps = v.parts.filter(function (p) { return p.brands.length; }), t = v.together;
