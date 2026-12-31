@@ -6,6 +6,8 @@ does it, and writes the list that the Hub shows. See docs/marketplace_month_file
     python scripts/marketplace_file_desk.py look --settings C:/private/marketplace_file_desk.json
     python scripts/marketplace_file_desk.py run --settings C:/private/marketplace_file_desk.json
 
+marketplace_month_job.py runs it on a schedule, and sends the reminder email.
+
 What always holds:
 
 - A person's file is moved once, from the upload folder to Shopee or Lazada, or not touched. Nothing is deleted or written over.
@@ -195,9 +197,10 @@ def _windows_says(path):
 
 class Settings:
     KEYS = {"schema", "marketplace_folder", "upload_folder", "hub_file", "work_folder", "shopee_shop", "first_month", "left_out", "folder_link"}
+    MAY = {"notes", "reminder"}  # reminder: the email of marketplace_month_job.py, which checks it
 
     def __init__(self, raw):
-        for key in sorted(self.KEYS ^ (set(raw) - {"notes"})):
+        for key in sorted(self.KEYS ^ (set(raw) - self.MAY)):
             self._need(False, key)
         self._need(raw["schema"] == SETTINGS_SCHEMA, "schema")
         self.folder, self.upload, self.hub_file, self.work = (self._path(raw, key) for key in ("marketplace_folder", "upload_folder", "hub_file", "work_folder"))
@@ -217,6 +220,7 @@ class Settings:
         left_out = raw["left_out"]
         self._need(isinstance(left_out, list) and all(isinstance(text, str) and re.fullmatch(rf"\d{{4}}-(?:0[1-9]|1[0-2]) (?:{codes})", text) for text in left_out), "left_out")
         self.left_out = {tuple(text.split(" ")) for text in left_out}
+        self.reminder = raw.get("reminder")
 
     @classmethod
     def load(cls, path):
@@ -1023,7 +1027,9 @@ def _screen(desk, raw, acts):
 
 
 def _say(line, stream):
-    """Print a line also where its letters do not exist: a file name can be in any language."""
+    """Print a line also where its letters do not exist: a file name can be in any language. A program without a window has no stream."""
+    if stream is None:
+        return
     encoding = stream.encoding or "utf-8"
     print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
@@ -1046,7 +1052,8 @@ def _working_copies(settings, acts):
         yield Path(scratch)
 
 
-def _work(settings, now, settle, acts):
+def one_look(settings, now, settle, acts):
+    """(exit code, the list for the Hub). The caller holds the RunLock when it acts."""
     settings.check_first_month(now.date())
     if not ms._pdf_program():  # else a good statement would be called one that cannot be read
         raise Stopped("the program pdftotext is not on this PC. It comes with Git for Windows")
@@ -1057,10 +1064,15 @@ def _work(settings, now, settle, acts):
         _say(line, sys.stdout)
     if acts:
         write_list(settings.hub_file, raw)
-    return desk.exit_code
+    return desk.exit_code, raw
 
 
-def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=lambda: time.sleep(2)):
+def settle():
+    """The time between the two readings of the upload folder that tell a file that still grows."""
+    time.sleep(2)
+
+
+def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=settle):
     parser = argparse.ArgumentParser(description="Tell, name and file the monthly files of Shopee and Lazada.")
     parser.add_argument("command", choices=("look", "run"), help="look: only say what would be done; run: do it and write the list for the Hub")
     parser.add_argument("--settings", required=True, help="the private settings file")
@@ -1068,11 +1080,11 @@ def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=l
     try:
         settings = Settings.load(args.settings)
         if args.command == "look":
-            return _work(settings, now(), settle, acts=False)
+            return one_look(settings, now(), settle, acts=False)[0]
         if not settings.work.is_dir():
             raise Stopped("the work folder is not there")
         with RunLock(settings.work):
-            return _work(settings, now(), settle, acts=True)
+            return one_look(settings, now(), settle, acts=True)[0]
     except (Stopped, ms.StatementError) as error:
         _say(f"Stopped: {error}", sys.stderr)
     except JobError:

@@ -91,6 +91,7 @@ class StaticInstallerTests(unittest.TestCase):
             "install_order_paste_list_task.ps1",
             "install_courier_statement_task.ps1",  # the courier statement task runs on the server PC
             "install_marketplace_daily_task.ps1",  # the marketplace net sales task runs on the server PC
+            "install_marketplace_month_task.ps1",  # the task for the monthly files runs on the server PC
             "install_sales_checks_task.ps1",  # the nightly check against Shopify runs on the server PC
         }
         found = {path.name for path in (ROOT / "scripts").glob("install_*.ps1")}

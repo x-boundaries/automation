@@ -2052,7 +2052,7 @@ class SettingsTest(DeskCase):
 
     def test_the_example_has_every_key_and_is_refused_as_it_is(self):
         example = json.loads((REPO / "config" / "marketplace_file_desk.example.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(example) - {"notes"}, set(self.settings))
+        self.assertEqual(set(example) - desk.Settings.MAY, set(self.settings))
         self.desk(expect=2, settings=example)
 
 
