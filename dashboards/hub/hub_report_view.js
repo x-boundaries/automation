@@ -204,7 +204,7 @@
       var money = function (name, vals, total) { return "<tr" + (total ? ' class="total"' : "") + "><td>" + esc(name) + "</td>" + vals.concat(vals.reduce(function (a, b) { return a + b; }, 0)).map(function (c) { return '<td class="n' + minus(c) + '">' + HM.formatCents(c) + "</td>"; }).join("") + "</tr>"; };
       var count = function (n) { return '<td class="n">' + (n === null || n === undefined ? "n/a" : n.toLocaleString("en-SG")) + "</td>"; }, list = m.discount_items || [];
       var held = ps.filter(function (n) { return (m.sitegiant || []).indexOf(n) < 0 && (m.held_orders || {})[n]; }).map(function (n) { return '<p class="note">' + esc(n + ": " + m.held_orders[n].text) + "</p>"; }).join("");
-      return '<details class="more"><summary>Orders, vouchers and discounts, ' + esc(label) + '</summary><div class="more-body">' +
+      return '<details class="more"><summary>Orders, vouchers and discounts, ' + esc(label) + '</summary><div class="more-body stack">' +
         table("rpt-orders", "Orders, " + label, "Shopee and Lazada", "<tr><td>Orders</td>" + ps.map(function (n) { return count(m.platforms[n].orders); }).join("") + count(m.whole && m.whole.orders) + "</tr>") + held +
         (list.length ? table("rpt-vouchers", "Vouchers and discounts, " + label, "Voucher or discount", list.map(function (d) { return money(d.name, ps.map(function (n) { return cents(d.by_platform[n]); })); }).join("") +
           money("Total", ps.map(function (n) { return list.reduce(function (a, d) { return a + cents(d.by_platform[n]); }, 0); }), true)) + '<p class="note">S$ without GST. These are inside sales already: sales are after vouchers and discounts.</p>'
