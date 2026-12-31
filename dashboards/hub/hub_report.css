@@ -18,8 +18,8 @@
 /* In the order of the sum, under each other. */
 .rs-lines { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; } .rs-lines > div { min-width: 0; }
 .rs-lines table.report tr:not(.total) > :is(td:first-child, td.n:last-child) { font-weight: 600; }
-/* A part without a figure yet has the band of a table's heading (xb_headings.css), and its words under it. */
-.rs-lines .rs-band { padding: 7px 10px 7px 8px; background: var(--accent-soft); border-left: 4px solid var(--accent); border-bottom: 2px solid var(--accent); } .rs-lines .rs-band + p { margin: 0; padding: 8px 10px 0 12px; font-size: .88rem; color: var(--muted); }
+/* A part without a figure yet has the band of a table's heading (.xb-over in xb_headings.css), and its words under it. */
+.rs-lines .xb-over + p { margin: 0; padding: 8px 10px 0 12px; font-size: .88rem; color: var(--muted); }
 .rtable { gap: 0; } .rtable h3 { font-size: 1.15rem; } .report-body > .rtable + .rtable { margin-top: 6px; }
 /* The plain line of a cost, and its bar beside the largest one of the fees and the marketing costs. */
 table.report .says { display: block; margin-top: 2px; color: var(--muted); font-size: .82rem; line-height: 1.35; font-weight: 400; white-space: normal; overflow-wrap: break-word; }
@@ -29,7 +29,6 @@ table.report .says { display: block; margin-top: 2px; color: var(--muted); font-
 .rs-months > thead > tr > th.n { white-space: normal; } .rs-months > tbody > tr > td { padding-block: 12px; } .rs-m b { display: block; margin-bottom: 4px; } .rs-m .pill { white-space: nowrap; }
 .rs-b p { margin: 7px 0 0; color: var(--muted); font-size: .84rem; font-variant-numeric: tabular-nums; } .rs-b p b { color: var(--ink); font-weight: 600; }
 .rs-months td.n:last-child { font-size: 1.1rem; font-weight: 700; color: var(--accent); } .rs-months td.n.neg { color: var(--crit); } .rs-months td.n.none { color: var(--muted); font-size: inherit; font-weight: 400; } .rs-months .xbc-key { display: inline-block; width: 11px; height: 11px; margin-right: 6px; }
-.rs-months > tbody > tr[aria-current] > td { background: var(--accent-soft); } .rs-months > tbody > tr[aria-current] > td:first-child { box-shadow: inset 4px 0 0 var(--accent); }
 @media (min-width: 641px) { table.report.rs-months th:first-child { width: 10.6rem; } .rs-months .xb-band { white-space: nowrap; } .rs-months th.n { width: 7.6rem; } .rs-months th.n:last-child { width: 8.6rem; } }
 @media (max-width: 860px) { .rs-sum { grid-template-columns: minmax(0, 1fr); } .rs-sign { line-height: 1.1; } }
 @media (max-width: 640px) {
@@ -40,7 +39,6 @@ table.report .says { display: block; margin-top: 2px; color: var(--muted); font-
   /* A month: its name and status, its bar, then the three figures with their names. The titles stay for a screen reader. */
   table.report.rs-months, .rs-months > :is(thead, tbody) { display: block; } .rs-months > thead > tr { display: block; } .rs-months > thead > tr > th { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .rs-months > tbody > tr { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; border-bottom: 1px solid var(--line); } .rs-months > tbody > tr > td { padding: 0 8px 10px; border: 0; }
-  h3:has(+ .scroll > .rs-months)::before { content: none !important; }      /* no column names under it: the band ends with the heading */
   .rs-m { grid-column: 1 / -1; padding-top: 10px !important; } .rs-m b { display: inline; margin-right: 10px; } .rs-b { grid-column: 1 / -1; } .rs-months > tbody > tr > td.n { display: flex; flex-direction: column; justify-content: end; text-align: left; font-size: 1rem; } .rs-name { display: block; max-width: 6.4rem; white-space: normal; font-size: .8rem; font-weight: 400; color: var(--muted); }
 }
 @media print { .rs-lines > div, .rs-box, .rs-months tr { break-inside: avoid; } }

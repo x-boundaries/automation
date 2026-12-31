@@ -291,7 +291,7 @@
     var IN_BAND = ".xb-band, .xb-head";
     function told(e) { if (e.matches(IN_BAND)) return true; var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
     // A heading over its table that the page draws on the table's band, by itself or with its row (xb_headings.css): it keeps the band when it follows.
-    function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && ["", "::before"].some(function (p) { var s = win.getComputedStyle(e, p); return s.borderLeftStyle === "solid" && (!p || s.content !== "none"); }); }); }
+    function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && win.getComputedStyle(e).borderLeftStyle === "solid"; }); }
     // Not what a pop-up holds, not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
@@ -374,7 +374,7 @@
         var of = th && getComputedStyle(th);
         p.own = !!th && of.position === "sticky" && of.top !== "auto" && !p.scroll.classList.contains("wide");      // the browser holds them
         p.left = b.left + parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft); p.right = b.right - parseFloat(css.borderRightWidth) - parseFloat(css.paddingRight);
-        p.head = put(was.head, "hub-head" + (p.band || p.table && p.title && lit(p.title) ? " xb-title" + (p.table ? " xb-joined" : "") : ""), headHtml(p));
+        p.head = put(was.head, "hub-head" + (p.band || p.table && p.title && lit(p.title) ? " xb-title" : ""), headHtml(p));
         p.head.style.left = p.left - x0 + "px"; p.head.style.width = p.right - p.left + "px";
         p.cols = th && !p.own ? put(was.cols, "hub-cols " + p.scroll.className.replace(/\bscroll\b/, ""), colsHtml(p)) : null;
         if (!p.cols && was.cols) was.cols.remove();

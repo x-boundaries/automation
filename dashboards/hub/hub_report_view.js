@@ -98,7 +98,7 @@
     // most: the largest cost of the report, for the bars of the lines behind the sum.
     function tableHtml(t, most) {
       var numeric = t.columns.map(function (c, j) { return j > 0 && t.rows.length > 0 && t.rows.every(function (row) { return HM.isFigure(row.cells[j - 1]); }); }), last = t.columns.length - 1;
-      var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3' + (most !== undefined && !t.rows.length ? ' class="rs-band"' : "") + ">" + esc(t.title) + "</h3>";
+      var out = '<div class="rtable" data-table="' + esc(t.key) + '"><h3' + (most !== undefined && !t.rows.length ? ' class="xb-over"' : "") + ">" + esc(t.title) + "</h3>";
       if (t.note) out += '<p class="note">' + esc(t.note) + "</p>";
       if (t.text) out += "<p>" + esc(t.text) + "</p>";
       if (t.rows.length) {
@@ -164,7 +164,7 @@
           var own = rows.filter(function (x) { return x.says && RS.cents(x.cells[i]) !== null; });
           return "<span>" + esc(n) + " <b>" + esc(o.spend.cells[i]) + "</b>" + (own.length ? " (" + own.map(function (x) { return esc(shortly(x.label, n)) + (own.length > 1 ? " " + esc(RS.turn(x.cells[i])) : ""); }).join(", ") + ")" : "") + "</span>";
         }).join(" \u00b7 ");
-        return '<tr role="row"' + (m.month === month ? ' class="sel" aria-current="true"' : "") + '><td class="rs-m" role="cell"><b>' + esc(HM.monthLabel(m.month)) + "</b>" + pill(state.final, state.name) + '</td><td class="rs-b" role="cell">' +
+        return '<tr role="row"' + (m.month === month ? ' class="now" aria-current="true"' : "") + '><td class="rs-m" role="cell"><b>' + esc(HM.monthLabel(m.month)) + "</b>" + pill(state.final, state.name) + '</td><td class="rs-b" role="cell">' +
           '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div><p>" + [parts, says].filter(Boolean).join("</p><p>") + "</p></td>" + figure(0, o.after) + figure(1, o.spend) + figure(2, o.end) + "</tr>";
       }).join("") + "</tbody></table></div>" + '<p class="facts">S$ without GST, Shopee and Lazada together. A striped bar is the profit after fees of a month whose marketing costs are not all in yet.</p>';
     }

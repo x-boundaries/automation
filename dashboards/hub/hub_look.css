@@ -90,7 +90,7 @@ table.pay td .under { padding-left: 1.3em; } table.pay tr.sum > td { font-weight
   table.pay table.in td.how, .xb-stack table.in > tbody > tr.ord > td:first-child { white-space: normal; }
   .seg button[data-nettab] { flex: 1 1 100%; text-align: left; } }
 /* The page's own rules for wide tables paint what stays in view white; inside an opened row it has the panel's colour, and titles do not stay. */
-#view :is(.inrow, .xbc-panel) .scroll > table > thead > tr > th { position: static; }
+#view :is(.inrow, .xbc-panel) .scroll > table > thead > tr > th { position: static; } .inrow { --under: var(--bg); }
 #view .inrow .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { background: var(--bg); }
 @media (max-width: 640px) {
   .phone { display: contents; } .cx:not(.more-on) .px { display: none; }
@@ -149,7 +149,7 @@ table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-stro
 }
 @media (max-width: 1080px) {
   #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
-  #view .scroll.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent), var(--head-line); }
+  #view .scroll.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { background: var(--head-back); box-shadow: 1px 0 0 var(--line), var(--head-edge), var(--head-line); }
   #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--cream); }
 }
 @media (max-width: 640px) {
@@ -158,10 +158,9 @@ table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-stro
   #view .scroll.wide > table.pin2 > * > tr > :nth-child(2) { width: var(--name, auto); min-width: var(--name, 0); max-width: var(--name, none); }
   #view .scroll.wide { scroll-snap-type: x proximity; scroll-padding-left: var(--name, 104px); }
   #view .scroll.wide > table > thead > tr > th { scroll-snap-align: start; }
-  #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding-bottom: 4px; }
-  #view :is(:is(.tbar, .xb-title):has(:is(h2, h3, h4)), h3.xb-told, h4.xb-told) + .scroll.wide::before { width: auto; background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); padding: 0 10px 2px 12px; }
+  #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding: 0 10px 4px; }
 }
-/* The names under the band's edge keep clear of it, and the rows line up with them, also in the narrow tables of a phone. */
+/* The names of the first column and the rows under them start in one line with the heading, also in the narrow tables of a phone. */
 #view .scroll > table:not(.pin2) > thead > tr > :first-child, #view .scroll > table:not(.pin2, .in) > tbody > tr:not(.opened, .prod, .sku, .pstep, .sub) > :first-child { padding-left: 10px; }
 .xb-title { padding-left: 6px; }
 

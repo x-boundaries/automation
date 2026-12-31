@@ -170,7 +170,7 @@
     function table(v) {
       var t = v.id === "trend" ? marginColumns(v) : partColumns(v);
       var line = function (r) {
-        return '<tr data-month="' + r.month + '"' + (r.month === env.month() && v.id !== "home" ? ' class="sel"' : "") + '><td data-v="' + r.month + '">' + esc(r.label) + "</td>" + t.cells(r) + (t.last ? t.last(r) : "") + "</tr>";
+        return '<tr data-month="' + r.month + '"' + (r.month === env.month() && v.id !== "home" ? ' class="now"' : "") + '><td data-v="' + r.month + '">' + esc(r.label) + "</td>" + t.cells(r) + (t.last ? t.last(r) : "") + "</tr>";
       };
       return '<div class="scroll' + (v.id === "trend" ? " cx" + env.more().cls : "") + XC.away("sales-" + v.id) + '"><table data-tkey="sales-' + v.id + '" data-ttitle="' + esc(title(v) + ", " + words(v.p)) + '" data-own-period data-xtitle="' + esc(title(v) + ", " + words(v.p)) + '" data-xline="' + esc([v.name + ", S$ without GST."].concat(notes(v)).join("\n")) + '"><thead><tr><th scope="col">Month</th>' + t.head + (t.lastHead || "") + "</tr></thead><tbody>" +
         v.rows.slice().reverse().map(line).join("") + '<tr class="total" data-sc-total="now"><td>' + esc(v.name + ", " + ofMonths(v, v.now.length)) + "</td>" + t.total + (t.lastHead ? "<td></td>" : "") + "</tr></tbody></table></div>";

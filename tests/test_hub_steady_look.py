@@ -18,6 +18,7 @@ from tests.test_hub_sales_charts import MAIN, STORES
 from tests.test_xb_dash_top import run_chrome
 
 WIDTHS = {1280: 800, 1536: 860, 375: 812}
+WHITE = "rgb(255, 255, 255)"
 # The page's own buttons, as the Hub's shell writes them.
 BUTTON = """'<button type="button" class="linkbtn" data-%s="' + %s + '">' + %s + "</button>\""""
 WORK = r"""
@@ -51,14 +52,16 @@ WORK = r"""
     window.walk = async (name, v) => {
       scrollTo(0, 0); await go(name, v); await wait(); const e = bands()[0], h = e && e.querySelector("h2, h3, h4"), out = { bands: bands().length, rest: h ? see(e, h) : null, on: all("[data-xbc-view][aria-pressed=true]").map(words), wide: document.documentElement.scrollWidth - innerWidth };
       let n = e && e.nextElementSibling; while (n && box(n).height < 2) n = n.nextElementSibling; out.under = n ? Math.round(box(n).top - box(e).bottom) : null;
+      const names = (root) => { const t = [...root.querySelectorAll("thead > tr:last-child > *")].filter((x) => x.getClientRects().length); return [...new Set(t.map((x) => [look(x).backgroundColor, look(x).color, look(x).borderBottomWidth, look(x).borderBottomColor].join(" | ")))]; }; if (v === "table" && n) out.names = names(n);
       if (!h) return out;
       const menu = () => box(document.getElementById("ctrls")).bottom; for (let i = 0; i < 2; i++) { scrollTo(0, scrollY + box(e).bottom - menu() + 60); await wait(6); }
       const f = [...document.querySelectorAll(".hub-head")].filter((x) => look(x).visibility !== "hidden"); out.heads = f.length; if (f.length) { out.follow = see(f[0], f[0].querySelector(".hub-head-t b")); out.gap = Math.round(box(f[0]).top - menu()); }
+      if (out.names) out.follows = [...document.querySelectorAll(".hub-cols")].filter((x) => look(x).visibility !== "hidden").flatMap(names);
       scrollTo(0, 0); return out; };
     // A heading without buttons over its table: the colour under it at rest, and in the heading that follows the scroll.
     window.plain = async (name) => {
       scrollTo(0, 0); await go(name, "chart"); const out = {}, heads = () => all(".xb-told").filter((h) => h.getClientRects().length && look(h).position !== "absolute" && !h.closest(".xb-title, .xbc-panel, details"));
-      for (let i = 0; i < heads().length; i++) { const h = heads()[i], at = [h, h.closest(".tbar")].filter(Boolean).flatMap((e) => [look(e), getComputedStyle(e, "::before")]).map((c) => c.backgroundColor).find((c) => c !== "rgba(0, 0, 0, 0)");
+      for (let i = 0; i < heads().length; i++) { const h = heads()[i], at = [h, h.closest(".tbar")].filter(Boolean).map((e) => look(e).backgroundColor).find((c) => c !== "rgba(0, 0, 0, 0)");
         for (let n = 0; n < 2; n++) { scrollTo(0, scrollY + box(h).bottom - box(document.getElementById("ctrls")).bottom + 30); await wait(6); }
         const f = [...document.querySelectorAll(".hub-head")].filter((x) => look(x).visibility !== "hidden"); out[words(h)] = [at, f.map((x) => [words(x.querySelector("b")), look(x).backgroundColor])]; }
       scrollTo(0, 0); return out; };
@@ -145,6 +148,16 @@ class OnEveryPage(unittest.TestCase):
 
     def test_what_stands_under_a_band_never_touches_it(self):
         self.assertEqual({at: r["under"] for at, r in self.seen.items() if r["under"] is None or not 4 <= r["under"] <= 28}, {})
+
+    def test_the_names_of_the_columns_stand_on_white_under_a_band_also_while_it_follows(self):
+        look, some = WHITE + " | rgb(107, 102, 97) | 1px | rgb(140, 134, 125)", 0
+        for at, r in self.seen.items():
+            if at[2] == "table":
+                with self.subTest(at):
+                    self.assertEqual(r["names"], [look])
+                    self.assertLessEqual(set(r["follows"]), {look})
+                some += bool(r["follows"])
+        self.assertGreater(some, 10)
 
     def test_chart_and_table_never_move_between_the_views(self):
         for w in WIDTHS:
@@ -251,9 +264,9 @@ __CSS__ * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 1
     out.views[v.dataset.name] = [...v.querySelectorAll(".scroll")].filter((e) => e.getClientRects().length && !e.closest("td, .how-t")).map((e) => { const a = e.getBoundingClientRect(), t = e.querySelector("table").getBoundingClientRect(); return { of: e.querySelector("table").className + " " + (e.querySelector("table").dataset.tkey || ""), left: Math.round(a.left - c.left - 16), right: Math.round(c.right - 16 - a.right), short: Math.round(a.width - t.width), top: a.top, bottom: a.bottom }; }); }
   __ENDS__
   out.ends = [...document.querySelectorAll("section.card .scroll > table")].filter((t) => t.getClientRects().length && !t.closest("td, .how-t") && t.tHead.getBoundingClientRect().height > 2).map(ends);
-  // A plain heading over its table: where its band ends, and where the band of the column names starts.
+  // A plain heading over its table: its band, and what the names under it stand on.
   out.joined = [...document.querySelectorAll("section.card h3")].filter((h) => h.getClientRects().length && h.nextElementSibling && h.nextElementSibling.matches(".scroll")).map((h) => { const b = getComputedStyle(h, "::before"), own = h.getBoundingClientRect(), t = h.nextElementSibling.getBoundingClientRect(), names = h.nextElementSibling.querySelector("thead").getBoundingClientRect().height > 2;
-    return { of: h.innerText, names, end: Math.round((b.content === "none" ? own.bottom : own.bottom - parseFloat(b.bottom)) - t.top), clear: getComputedStyle(h.nextElementSibling).position }; });
+    return { of: h.innerText, names, band: [getComputedStyle(h).backgroundColor, b.content], under: [...h.nextElementSibling.querySelectorAll("thead > tr > *")].map((e) => getComputedStyle(e).backgroundColor), over: Math.round(own.bottom - t.top) }; });
   window.__xbt_done = true; })();
 </script>"""
 
@@ -291,13 +304,15 @@ class PagesOfTables(unittest.TestCase):
         for w in (1280, 1536):
             self.assertGreaterEqual(sum(even_ends(self, (w,), t) for t in self.r[str(w)]["ends"]), 4, "tables of three columns")
 
-    def test_on_a_phone_the_band_of_a_heading_runs_on_to_the_column_names(self):
+    def test_on_a_phone_the_band_ends_with_the_heading_and_the_names_stand_on_white(self):
         rows = {r["of"]: r for r in self.r["375"]["joined"]}
         self.assertIn("By year", rows)
         for name, r in rows.items():
             if r["names"]:
-                self.assertGreaterEqual(r["end"], 0, "a white line between heading and column names: %s" % name)
-                self.assertEqual(r["clear"], "relative", "the table stands over the end of the band: %s" % name)
+                self.assertNotEqual(r["band"][0], "rgba(0, 0, 0, 0)", name)
+                self.assertEqual(r["band"][1], "none", "nothing blue runs on under it: %s" % name)
+                self.assertEqual(set(r["under"]), {WHITE}, name)
+                self.assertLessEqual(r["over"], 0, "the heading never covers the names: %s" % name)
 
 
 LONG = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --bg: #f6f4ee; --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --warn: #8a5300; --font-body: Arial, sans-serif; }

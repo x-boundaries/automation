@@ -61,6 +61,23 @@ __CSS__</style><p id="far">Far from the top</p><div id="view"></div><p id="end">
 })();</script>"""
 
 
+# A picked line in the pop-up (xb_charts.js): its head runs over the room at both sides of the body, to the edge and no further.
+PICKED = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --bg: #f6f4ee; --surface: #fff; --ink: #1c1d1d; --line: #e3dfd2; --accent: #0f1e3d; --navy: #0f1e3d; --radius: 12px; --font-body: sans-serif; } * { box-sizing: border-box; }
+__CSS__</style><dialog class="xb-layer"><div class="xb-layer-head"><h2>Made-up line</h2></div><div class="xb-layer-body"><section class="xbc-panel"><div class="xbc-panel-head">Units</div><div class="xbc-detail">Words</div></section></div></dialog><script>
+(async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20)); const d = document.querySelector("dialog"); d.showModal(); d.getAnimations().forEach((a) => a.finish());
+  const b = d.lastChild, h = b.querySelector(".xbc-panel-head"), at = b.getBoundingClientRect(), to = h.getBoundingClientRect(), before = b.scrollLeft; b.scrollLeft = 50;
+  window.__xbt_result = { sideways: b.scrollLeft - before, left: to.left - at.left, right: at.right - to.right }; window.__xbt_done = true; })();</script>"""
+
+
+class APickedLine(unittest.TestCase):
+    def test_its_head_is_as_wide_as_the_pop_up_and_nothing_moves_sideways(self):
+        page = PICKED.replace("__CSS__", (SHARED / "xb_layer.css").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            for r in run_chrome(page, tmp, [(str(w), w, 800) for w in (375, 640, 641, 1280)], "picked"):
+                with self.subTest(width=r["scenario"]):
+                    self.assertEqual(r["result"], {"sideways": 0, "left": 0, "right": 0})
+
+
 class OnAPage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
