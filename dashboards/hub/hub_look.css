@@ -4,7 +4,7 @@
 #tabs:empty, #ctrls:not(.fb-host) { display: none; }
 
 /* Home */
-.calm-attn li { grid-template-columns: 104px minmax(0, 1fr) auto; }
+.calm-attn li { grid-template-columns: 104px minmax(0, 1fr) auto; } @media (min-width: 641px) { .calm-attn.issue-list li { grid-template-columns: 112px minmax(0, 1fr); } }   /* "Not compared" with its dot */
 .calm-acts { flex-direction: row; } .calm-acts button { min-height: 36px; }
 .calm-go { background: var(--surface); color: var(--ink); border-color: var(--line-strong); }
 .calm-why { border-color: transparent; color: var(--accent); background: transparent; }
