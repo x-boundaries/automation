@@ -59,6 +59,8 @@ Some runbooks still quote the older style. No email has it any more, except the 
 | `[XB sales] Weekly sales ...`, `Monthly sales ...` | `[ Weekly Sales ] ...`, `[ Monthly Sales ] ...` |
 | (new) the monthly stock issue email, and its alert | `[ Monthly Stock Issues ] ...`, `[ Monthly Stock Issues ] Email Not Sent` |
 | (new) the marketplace job: a changed figure, files it could not use, or a stop | `[ Marketplace Net Sales ] ...` |
+| (new) monthly files of Shopee and Lazada that are missing, once a day (not live: [marketplace_month_files.md](marketplace_month_files.md#live-steps)) | `[ Marketplace Net Sales ] 5 Monthly Files to Do for Dec 2026` |
+| (new) a monthly file that is in and has something the job does not know, or does not add up, once (the same live steps) | `[ Marketplace Net Sales ] 1 Monthly File to Check for Dec 2026` |
 | (new) the website checks: a web order cancelled without stock, a high-risk order, unusual checkouts, days without an order, prices that clash with the member discount, big markdowns on some sizes only, the website down or back, or a check that did not run | `[ Website Checks ] ...` |
 | (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
 | (new) new stock items from the stock master sheet, and the alerts of that import (not live: [item_sheet_reader.md](item_sheet_reader.md#live-steps)) | `[ Item Import ] 2 New Items, 1 Held`, `[ Item Import ] ...` |

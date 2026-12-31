@@ -78,6 +78,14 @@ class WhatIsSent(unittest.TestCase):
             await s.add([f]); const n = world.sent.length; await s.add([f]); return { sent: world.sent.map((c) => c.title.slice(-14)), n, lines: lines().length };""")
         self.assertEqual(got, {"sent": [".2-of-3.xbpart"], "n": 1, "lines": 1}, "a second press sends nothing twice, and one file is one line")
 
+    def test_a_browser_that_does_not_know_when_a_file_was_saved(self):
+        """Row 269. It says the time of now, another one each time that it is asked. So the page asks once, and finds its own parts again."""
+        for plan, sent in ((["ok", "lost server_unavailable", "ok"], [1, 2, 3]), (["ok", "gone server_unavailable", "ok", "ok"], [1, 2, 2, 3])):
+            got = js("""world.plan = x.plan; let now = Date.parse(x.now); const f = file('photo app.csv', 2 * P + 5); Object.defineProperty(f, 'lastModified', { get: () => (now += 4000) });
+                await s.add([f]); if (s.html().includes('Try again')) await s.again();
+                return { sent: world.sent.map((c) => M.partOf(c.title).n), times: new Set(world.sent.map((c) => M.partOf(c.title).saved)).size, files: world.files.length, lines: lines().map((l) => l[1]) };""", plan=plan)
+            self.assertEqual(got, {"sent": sent, "times": 1, "files": 3, "lines": ["Sent, being checked"]}, plan)
+
     def test_the_same_content_saved_later_is_sent(self):
         """The first one was refused for its time, and nothing has changed at the platform since."""
         got = js("""await s.add([file('a.csv', P + 5, '2027-01-31T18:00:00+08:00')]); await s.add([file('a (1).csv', P + 5, '2027-02-03T09:00:00+08:00')]);

@@ -61,11 +61,11 @@ class Why(enum.Enum):
     HAS_LESS = State.LESS, "The one that is in has more. You can delete this one."
     HAS_OTHER = State.LESS, "The one that is in has lines that this one lacks. Choose all days of the month and download it again. When that does not help, leave it here and tell the owner."
     OTHER_TOTAL = State.LESS, "Another statement of this month is in, with another total. Leave both and tell the owner."
-    IS_OLDER = State.LESS, "It is older than the one that is in, so it would not count. Download it again. When that does not help, leave it here and tell the owner."
+    IS_OLDER = State.LESS, "It is older than the one that is in, so it would not count. Export it again: a copy of the old export does not help. When that does not help, leave it here and tell the owner."
     NOT_A_WHOLE_MONTH = State.WRONG_DAYS, "This is the statement of {days}, not of a whole month."
     TWO_MONTHS = State.WRONG_DAYS, "It has the days {days}. Download each month by itself."
-    NOT_OVER = State.WRONG_DAYS, "It was saved before {month} was over. Download it again from the 3rd of the next month."
-    NO_DATE = State.WRONG_DAYS, "It does not say when it was saved, so nobody can tell whether {month} was over by then. Download it again."
+    NOT_OVER = State.WRONG_DAYS, "It was saved before {month} was over. Export it again from the 3rd of the next month. A copy of the old export does not help."
+    NO_DATE = State.WRONG_DAYS, "It does not say when it was saved, so nobody can tell whether {month} was over by then. Export it again. A copy of the old export does not help."
     BEFORE_THE_LIST = State.WRONG_DAYS, "It has only days from before {month}, the first month of the list. You can delete it."
     GOOGLE_FILE = State.CHANGED, "Google changed this file. Import it on the Hub's page instead, just as it was downloaded."
     ZIPPED = State.CHANGED, "This is a zip file. Import the file that is in it."
@@ -89,7 +89,7 @@ class Why(enum.Enum):
     PC_PROBLEM = State.CANNOT_TELL, "This file could not be checked. It stays where it is and is looked into."
     NO_RIGHT = State.CANNOT_TELL, "This PC has no right to open or move this file. It stays where it is and is looked into."
     PARTS_MISSING = State.UNKNOWN, "Only {have} of {of} parts have arrived. Import the same file again."
-    CHECKSUM_WRONG = State.CHANGED, "The parts do not make the file that was sent. Delete its parts and import the file again."
+    CHECKSUM_WRONG = State.CHANGED, "The parts do not make the file that was sent. Import the file again."
     PARTS_LEFT_OVER = State.HAVE_IT, "The file is in. Its parts are put away at the next look."
 
     @property
@@ -99,6 +99,11 @@ class Why(enum.Enum):
     @property
     def state(self):
         return self.value[0]
+
+
+# Reasons after which nobody needs the file any more. All others end with "tell the owner" or go away by themselves, so that file stays.
+NOT_KEPT = {Why.IS_IN, Why.HAS_LESS, Why.NOT_A_WHOLE_MONTH, Why.TWO_MONTHS, Why.NOT_OVER, Why.NO_DATE, Why.BEFORE_THE_LIST, Why.ZIPPED, Why.EMPTY, Why.CUT_OFF,
+            Why.SAVED_AGAIN, Why.JOINED, Why.NOT_ADDING_UP, Why.ANOTHER_SHOP, Why.NOT_ON_THE_LIST, Why.TOO_LARGE, Why.PARTS_MISSING, Why.CHECKSUM_WRONG}
 
 
 class Refused(Exception):
@@ -442,6 +447,11 @@ class FileKind:
             return content.first, content.last
         month = content.months[0] if content.months else Month.of(content.first)
         return month.first, month.last
+
+    def months_of(self, content):
+        """(first, last) month that a file with this content is for. December's file starts in November, and is for December alone."""
+        last = Month.of(content.last)
+        return last if content.first >= self.days_to_choose(last)[0] else Month.of(content.first), last
 
     def days_to_choose(self, month):
         if self.around:

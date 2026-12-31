@@ -85,7 +85,7 @@ class WorkflowShapeTest(unittest.TestCase):
         self.assertNotRegex(code, r"\.headers|\[.headers.\]")
         notes = "\n".join(n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"].endswith("stickyNote"))
         for text in ("Required manual configuration", "REPLACE_WITH_MARKETPLACE_ALERT_WEBHOOK_PATH", "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email",
-                     SYSTEM, "Header Auth", "Changes nothing", daily.ALERT_SCHEMA, "files_not_used", "goods_list_not_used", "job_stopped", "result_changed", "sign_in_needed"):
+                     SYSTEM, "Header Auth", "Changes nothing", daily.ALERT_SCHEMA, "files_not_used", "goods_list_not_used", "job_stopped", "result_changed", "sign_in_needed", "files_missing", "marketplace_month_job.py"):
             self.assertIn(text, notes)
         self.assertNotIn("ourier", self.text)
         readme = README.read_text(encoding="utf-8")

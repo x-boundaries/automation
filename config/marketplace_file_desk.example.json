@@ -6,7 +6,8 @@
     "work_folder: a private folder in the backup for the log, not inside the shared folder and not the one of the weekly job.",
     "shopee_shop: the user name of our Shopee shop, as Shopee's own files show it. A file from another shop is refused.",
     "first_month: the first month of the list. left_out: files that never come, each as month and kind, for example 2027-01 lazada_balance.",
-    "folder_link: the address of the upload folder in Google Drive, for the button on the Hub."
+    "folder_link: the address of the upload folder in Google Drive, for the button on the Hub.",
+    "reminder: one email a day while a file is missing, sent by scripts/marketplace_month_job.py through the workflow Marketplace Net Sales - Alert Email of n8n on this PC. hub_page: the address of the Performance Hub, for the email. The other keys are those of the block email of marketplace_weekly.example.json. Who gets the email is set in n8n. Leave the whole block out and no email goes."
   ],
   "schema": "xb.marketplace_file_desk.settings.v1",
   "marketplace_folder": "REPLACE_WITH_THE_SHARED_MARKETPLACE_FOLDER",
@@ -16,5 +17,12 @@
   "shopee_shop": "REPLACE_WITH_THE_USER_NAME_OF_THE_SHOP",
   "first_month": "2026-12",
   "left_out": [],
-  "folder_link": "https://drive.google.com/drive/folders/REPLACE_WITH_THE_ID"
+  "folder_link": "https://drive.google.com/drive/folders/REPLACE_WITH_THE_ID",
+  "reminder": {
+    "hub_page": "https://claude.ai/REPLACE-WITH-THE-ADDRESS-OF-THE-HUB",
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE-WITH-PRIVATE-PATH",
+    "auth_header_name": "X-XB-Marketplace-Auth",
+    "secret_credential_target": "REPLACE-WITH-CREDENTIAL-TARGET",
+    "timeout_seconds": 10
+  }
 }

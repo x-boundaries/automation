@@ -85,6 +85,7 @@
   function pause(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function make(env) {
+    // saved: read once. A browser that does not know when a file was saved says the time of now, another one each time that it is asked.
     // state: "wait", "send", "sent" (every part is confirmed), "in" (it was in before), "not" (not sent, can go again), "unsure" (the same, but a part may be there), "no" (nothing to send again)
     var items = [], running = false;
     function set(x, state, words) { x.state = state; x.words = words || ""; env.changed(); }
@@ -103,7 +104,7 @@
       items = items.filter(function (x) { return x.state !== "no" && x.state !== "in" && !answer(x); });      // what is settled makes room
       Array.from(files).forEach(function (file) {
         var why = refused(file);
-        items.push({ file: file, name: file.name, state: why ? "no" : "wait", words: why, sha: "", n: 0, of: 0, at: "" });
+        items.push({ file: file, name: file.name, saved: file.lastModified, state: why ? "no" : "wait", words: why, sha: "", n: 0, of: 0, at: "" });
       });
       return go();
     }
@@ -148,7 +149,7 @@
       look.parts = {};
       now.files.forEach(function (f) { var key = keyOf(f.title); if (key) look.parts[key] = true; });
     }
-    function titleOf(x) { return partName(x.name, x.sha, x.file.lastModified, x.n, x.of); }
+    function titleOf(x) { return partName(x.name, x.sha, x.saved, x.n, x.of); }
     function isThere(look, x) { return has(look.parts, keyOf(titleOf(x))); }
     async function put(x, bytes, look) {
       var input = { title: titleOf(x), parentId: look.id, contentMimeType: "application/octet-stream", disableConversionToGoogleType: true, base64Content: base64(bytes) };
