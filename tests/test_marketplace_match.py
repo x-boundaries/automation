@@ -150,6 +150,7 @@ class Case(unittest.TestCase):
         self.dir = Path(self._tmp.name)
         self.shopee, self.adjustments, self.lazada, self.sales, self.more_shopee = [], [], [], [], []
         self.read_on, self.month_end = "2026-12-29", "28"
+        self.texts = {}  # AutoCount's name of an item, where it is not its code
         self.period, self.statements_to = ("2026-07-16", "2026-12-28"), "2026-09-20"
         self.settings = json.loads(json.dumps(SETTINGS))
         # A plain Shopee sale in December keeps the extract newer than every statement line.
@@ -158,7 +159,7 @@ class Case(unittest.TestCase):
     # --- building blocks
     def sale_row(self, platform, order, doc, day, kind, code, qty, subtotal, doc_type="IV"):
         self.sales.append([
-            day, doc_type, doc, "1", order, "marketplace", platform, "FAKE-LOC", "", code, code, kind,
+            day, doc_type, doc, "1", order, "marketplace", platform, "FAKE-LOC", "", code, self.texts.get(code, code), kind,
             f"{qty:.2f}", subtotal, "0.00", subtotal])
 
     def invoice(self, platform, order, doc, day, products, fees=(), doc_type="IV"):
