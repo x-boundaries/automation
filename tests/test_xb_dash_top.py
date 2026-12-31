@@ -1066,6 +1066,8 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(r["log"]["tabs"], ["sales", "report", "buying"], "a pressed tab reaches the page's onTab")
             self.assertEqual(r["current"], "home")
             self.assertEqual(r["badCurrent"], "XBT_CONFIG", "an unknown tab is refused")
+            self.assertEqual(r["hidden"], ["home", "report", "sales"], f"{key}: a page can take a tab away, never the one that is open")
+            self.assertEqual(r["shown"], ["home", "report", "sales", "buying"], f"{key}: and bring it back")
 
     def test_tabs_show_short_labels_at_phone_width(self):
         for key in SHELLS:

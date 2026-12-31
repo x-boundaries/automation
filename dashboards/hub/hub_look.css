@@ -58,7 +58,7 @@ footer details summary { cursor: pointer; color: var(--accent); font-weight: 600
 #subview .filters.end { justify-content: flex-start; }
 table.top th { white-space: normal; max-width: 104px; } table.top td:first-child, table.top th:first-child { min-width: 170px; max-width: none; }
 table.top td, table.top th { padding-inline: 7px; }
-@media (max-width: 640px) { td:has(> .under), .pin1 td:first-child, .pin2 td:nth-child(2) { min-width: 116px; } #szSeasons .book td { position: static; } .sz-run { grid-template-columns: repeat(5, minmax(0, 1fr)); } table.top td:first-child, table.top th:first-child { min-width: 130px; } }
+@media (max-width: 640px) { td:has(> .under), .pin1 td:first-child, .pin2 td:nth-child(2) { min-width: 116px; } .sz-run { grid-template-columns: repeat(5, minmax(0, 1fr)); } table.top td:first-child, table.top th:first-child { min-width: 130px; } }
 
 /* Margin per item: Top sellers, Items and brands, and what a row opens. A row that is open holds one cell over the whole
  * table; what is in it stays in view when the table scrolls sideways (the container is the table's own .scroll). */
@@ -173,3 +173,4 @@ table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-stro
   html:not(.xbt-chat-open) .xbt-fab { right: 0; bottom: calc(88px + env(safe-area-inset-bottom, 0px)); width: 28px; height: 64px; border-right: 0; border-radius: 10px 0 0 10px; transform: none !important; }
   html:not(.xbt-chat-open) .xbt-fab svg { width: 18px; height: 18px; }
 }
+.hub-views { justify-self: start; }   /* the views of a tab, above what they show (hub_menu.js) */
