@@ -299,6 +299,7 @@ const XB_NAMES = {
   'STOCK-BILLS': 'Stock Bills', // sent under CONSIGN-INV, see XB_KEY_WORDS
   WEBSITE: 'Website Checks',
   'ITEM-IMPORT': 'Item Import',
+  'AUTO-SYNC': 'Auto Sync List',
   HEALTH: 'Daily Health',
   heartbeat: 'XB Heartbeat', // apps-script/xb_heartbeat_watch/Code.js looks for this exact subject
   AR_OVERDUE_WEEKLY: 'Accounts',

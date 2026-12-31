@@ -35,6 +35,10 @@ TARGETS = {
     "xb_website_checks_site_up.workflow.json": {
         "Decide What To Tell": [EMAIL],
     },
+    # Not a website check: the daily auto-sync list emails item names, which need the same clean-up.
+    "auto_sync_list_email.workflow.json": {
+        "Check List And Build Email": [TEXT],
+    },
 }
 # workflow file -> {Set step name: [(shared file, block name)]}
 SET_TARGETS = {
@@ -54,7 +58,7 @@ def render(file_name, blocks):
     """(current text, generated text) of one workflow file, its Code steps and its Set steps."""
     current, generated = render_workflow(ROOT / "n8n-workflows" / file_name, TARGETS[file_name], blocks)
     workflow = json.loads(generated)
-    for step_name, names in SET_TARGETS[file_name].items():
+    for step_name, names in SET_TARGETS.get(file_name, {}).items():
         step = next(node for node in workflow["nodes"] if node["name"] == step_name)
         (value,) = step["parameters"]["assignments"]["assignments"]
         value["value"] = apply_blocks(value["value"], names, blocks)

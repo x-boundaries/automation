@@ -1,0 +1,46 @@
+{
+  "timezone": "Asia/Singapore",
+  "schedule": {
+    "run_time": "06:55",
+    "logon_type": "S4U"
+  },
+  "source": {
+    "server": "EXAMPLE-SQL-HOST\\EXAMPLE",
+    "odbc_driver": "ODBC Driver 17 for SQL Server",
+    "expected_database": "AED_EXAMPLE_BOOK",
+    "allowed_databases": [
+      "AED_EXAMPLE_BOOK"
+    ],
+    "encrypt": false,
+    "trust_server_certificate": false
+  },
+  "identity": {
+    "auth_mode": "windows_integrated",
+    "sql_login": null,
+    "credential_target": null,
+    "allow_privileged_identity": false
+  },
+  "read": {
+    "lock_timeout_ms": 5000,
+    "query_timeout_seconds": 60,
+    "max_attempts": 3,
+    "retry_backoff_seconds": 2
+  },
+  "output": {
+    "archive_root": "C:\\EXAMPLE\\automation\\auto_sync_list",
+    "delivery_root": "D:\\EXAMPLE\\Drive\\Automation Source Data\\Auto-sync list"
+  },
+  "rule": {
+    "source_max_age_days": 7,
+    "repeat_days": 7,
+    "clear_fall": 10
+  },
+  "alert": {
+    "webhook_enabled": false,
+    "webhook_url": null,
+    "auth_header_name": "X-XB-Alert-Token",
+    "secret_env_var": null,
+    "secret_credential_target": null,
+    "timeout_seconds": 10
+  }
+}

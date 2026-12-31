@@ -1101,6 +1101,7 @@ FROM_FACTS = {"AP_APPROVE", "AP_POSTED"}
 NOTICE_SHORT = {kind: short for kind, short, _ in want.NOTICES if kind not in LINES_ONLY | FROM_FACTS}
 # The workflows that build a report themselves, and the alert systems they send it for (none: a notice).
 REPORT_BUILDERS = {
+    "auto_sync_list_email": ["AUTO-SYNC"],
     "ac2_arap_alert": ["AC2-ARAP"], "ac2_sales_alert": ["AC2-SALES"], "ac2_stock_alert": ["AC2-STOCK"],
     "courier_statement_alert": ["COURIER"], "energygrid_local_failure_monitor": ["ENERGYGRID"],
     "marketplace_net_sales_alert": ["NET-SALES"], "member_pos_exceptions_alert": ["MEMBER-POS"],
