@@ -367,6 +367,16 @@ class Ac1MoneyBuildTests(unittest.TestCase):
         kw.setdefault("partial_months", ("2026-01",))
         return b.build_money(self.ac1, self.index, built_at="2026-12-08T00:00:00+08:00", **kw)
 
+    def test_both_files_carry_the_one_agreed_name(self):
+        """#292 row 290: a next build wrote "the shops only", which nobody can confirm (INT-AUT292-071)."""
+        self.standard_set()
+        agreed = "Old AutoCount, all sales in the report"
+        self.assertIn('OLD_BOOK = "%s"' % agreed, (ROOT / "dashboards" / "hub" / "hub_metrics.js").read_text(encoding="utf-8"), "the Hub's own name for it")
+        for data, manifest in (self.run_build(), b.build(self.ac1, self.index, last_month="2026-02", partial_months=("2026-01",))):
+            self.assertEqual((data["label"], manifest["label"]), (agreed, agreed))
+            for text in (json.dumps(data), json.dumps(manifest), b.__doc__):
+                self.assertNotRegex(" ".join(text.split()), r"(?i)shops only|MG and JBM|AC1 history \(|size mix and seasonality")
+
     def test_happy_path_money_columns_and_totals(self):
         self.standard_set()
         data, manifest = self.run_build()

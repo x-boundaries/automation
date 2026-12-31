@@ -276,7 +276,7 @@ Page rules that use it (documented here so the numbers can be checked): low stoc
 
 ## Buying analysis files (#292 S2)
 
-Pre-go-live AC1 history (size mix and seasonality only) is a separate one-off file built outside this exporter: see [AC1 sales history build runbook](ac1_sales_history_runbook.md).
+The sales from before go-live (the old AutoCount, for questions about past sales only) are in a separate one-off file built outside this exporter: see [AC1 sales history build runbook](ac1_sales_history_runbook.md).
 
 Design: private mailbox `mailbox/292/20261108-1530-g0r2-design.md` sections 3-5 and 9 (S2). Off by default (`analysis.enabled: false`); nothing below happens until the owner switches it on at VM proof step P3.
 
