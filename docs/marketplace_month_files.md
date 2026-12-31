@@ -13,7 +13,7 @@ Each month one person saves five files from the seller sites. They show what Sho
 ### Three rules
 
 1. **Do not open and save a file in Excel.** Excel rounds the long order numbers. To look inside, open a copy.
-2. **Keep the names of the table.** The check finds the files by their names. Once the import button and the file desk are switched on, you press **Import files** on the Hub's page [Monthly files](autocount2-automation/sales_margin_runbook.md#monthly-files-on-the-hub) and pick the files under any name. The rest is done for you, and the page has a short guide to the five files beside the button.
+2. **Keep the names of the table.** The check finds the files by their names. Or press **Import files** on the Hub's page [Monthly files](autocount2-automation/sales_margin_runbook.md#monthly-files-on-the-hub) and pick the files under any name. Then the rest is done for you, and the page has a short guide to the five files beside the button.
 3. **Never put a bank statement in this folder.**
 
 ### December 2026
@@ -130,7 +130,7 @@ Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was c
 
 `scripts/marketplace_file_desk.py` takes the files that people send with the Hub's import button, or put by hand into `Automation Source Data/Marketplace/Upload here`, under any name. It tells each file by its content, gives it the name of part 1 and moves it to `Shopee` or `Lazada`. Then it writes the list that the Hub's page [Monthly files](autocount2-automation/sales_margin_runbook.md#monthly-files-on-the-hub) shows.
 
-**Built 31 Dec 2026.** Until the [live steps](#live-steps) are done it is run by hand. After them the [month job](#the-month-job) runs it on a schedule, and one email a day asks for the files that are missing.
+**Live since 31 Dec 2026.** For now a loop on the server PC starts it every 15 minutes. After the [live steps](#live-steps) the [month job](#the-month-job) runs it on a schedule, and one email a day asks for the files that are missing.
 
 Only look, and change nothing:
 
@@ -164,7 +164,7 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 
 `scripts/marketplace_month_job.py` is one look of the file desk and then the reminder email. The Windows task `\XB\XB-MonthlyFiles` starts it.
 
-- **How often:** every 5 minutes from 07:00 to 22:55, and every hour at night. By day a person who has just sent a file waits for the answer: the page says "Sent, being checked" until the next look. A look takes well under a minute. At night the list only has to stay fresh, because the page calls it old after 2 hours.
+- **How often:** every 5 minutes from 07:00 to 22:55, and every 15 minutes at night. By day a person who has just sent a file waits for the answer: the page says "Sent, being checked" until the next look. A look takes well under a minute. The page says at any time that a new file is checked within about 15 minutes, and it calls the list old after 2 hours. So whoever makes the night slower changes those words too.
 - **Never two at once:** a run takes the lock `run.lock` in the work folder. The file desk by hand takes the same lock. The second one says "another run is still going" and does nothing.
 - **What it uses:** the settings file and the work folder of the file desk, as they are.
 - **No window:** what the last run said is in `last_run.txt` in the work folder.
@@ -200,14 +200,14 @@ After every run the job writes `last_run_status.json` in the work folder: codes,
 
 ### Live steps
 
-In this order. Until step 5 the file desk goes on by hand.
+In this order. Until step 4 the loop goes on with the file desk of the old clone.
 
 | # | Step | Owner's OK | Undo |
 | --- | --- | --- | --- |
 | 1 | **The Hub's page first:** publish it with this version of `hub_inputs.js` and `hub_import.js`. It reads the new `parts` on a row of a wrong file; the page from before would not show the reason there | No: an update of the page | Publish the version before |
 | 2 | **Pinned clone** of the merge commit, `C:\XB\golive\automation-month-job-<sha7>`. With the settings file as it is: `marketplace_month_job.py check-settings` (it says that the reminder is off), then `marketplace_file_desk.py look` | No: it only reads | Remove the clone |
 | 3 | **Dry run** of `install_marketplace_month_task.ps1` from the clone, with `-DryRun`, `-PythonExe`, `-UserId` (the user who is signed in to Google Drive) and `-ConfigPath` (the settings file). It must say `Pinned clone: yes` | No | Nothing to undo |
-| 4 | **Stop the runs by hand:** end the loop that starts the old file desk, and wait until `run.lock` is free. Then one `marketplace_month_job.py run` from the new clone. `last_run_status.json` says `done`, and the page shows the time of this look. Settings file, work folder, log and list stay where they are | No: the same work as by hand | Start the loop again from the old clone |
+| 4 | **Stop the runs by hand:** end the loop that starts the old file desk every 15 minutes, and wait until `run.lock` is free. Then one `marketplace_month_job.py run` from the new clone. `last_run_status.json` says `done`, and the page shows the time of this look. Settings file, work folder, log and list stay where they are | No: the same work as by hand | Start the loop again from the old clone |
 | 5 | **The task:** the installer without `-DryRun`. It registers the task switched off. Add `XB-MonthlyFiles` to `known_tasks` of the daily health check the same day. Then `Enable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`. After 10 minutes `last_run_status.json` is new, no window opened, and the last result is 0 or 1 | **Yes** | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`, then the loop again. To remove it: `Unregister-ScheduledTask` |
 | 6 | **The email in n8n:** step B1 of [marketplace returns](marketplace_returns.md#switching-the-job-on-live-steps), with the export of this version or later. When B1 was done with an older one: backup, drift check, update the workflow, read `Validate Alert Event` back | **Yes**; the owner types the secret | As B1 |
 | 7 | **The reminder:** back up the settings file. Add the block `reminder` of `config/marketplace_file_desk.example.json`, with the webhook address, header name and Credential Manager entry of step 6. `check-settings` says that the reminder is on. Then `send-test`: one test email arrives. From the next look the real one goes when a file is missing | **Yes**: it emails people | Put the backup back. The file desk from before this version refuses the block, so do this too before going back to an old clone |

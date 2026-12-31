@@ -1442,8 +1442,8 @@ class SalesChecksRules:
 
 
 class MonthlyFilesRules:
-    """The closed status file of the month job (``\\XB\\XB-MonthlyFiles`` on this PC, every 5 minutes by day and every hour
-    at night), written by ``scripts/marketplace_month_job.py`` after every run (schema
+    """The closed status file of the month job (``\\XB\\XB-MonthlyFiles`` on this PC, every 5 minutes by day and every 15
+    minutes at night), written by ``scripts/marketplace_month_job.py`` after every run (schema
     ``xb.marketplace_month_job.status.v1``). Default-deny: a file that is not exactly that shape is ``status_missing``.
     Codes, a day and a count only."""
 

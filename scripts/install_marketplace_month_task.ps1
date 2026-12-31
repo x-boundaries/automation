@@ -7,9 +7,9 @@ NOT RUN BY THE BUILD. Registering this task needs a separate owner OK.
 Run the dry run first; see docs/marketplace_month_files.md, section "Live steps".
 
 Behaviour:
-- Every 5 minutes from 07:00 to 22:55, and every hour from 23:00 to 06:00. By day a person waits on the Hub's page
-  for the answer about a file that they just sent, and a look takes well under a minute. At night the list only has
-  to stay fresh: the page calls it old after 2 hours.
+- Every 5 minutes from 07:00 to 22:55, and every 15 minutes from 23:00 to 06:45. By day a person waits on the Hub's
+  page for the answer about a file that they just sent, and a look takes well under a minute. The page promises an
+  answer "within about 15 minutes" at any time, and calls the list old after 2 hours, so the night keeps both true.
 - StartWhenAvailable: a missed run starts as soon as the user is next logged on.
 - The task is registered DISABLED. Nothing runs until the first run by hand has passed and the task is enabled.
 - MultipleInstances IgnoreNew and a 15-minute ExecutionTimeLimit. The script has a lock too, which a run by hand
@@ -108,7 +108,7 @@ function New-RepeatingTrigger {
 }
 $triggers = @(
     (New-RepeatingTrigger -FromHour 7 -EveryMinutes 5 -For (New-TimeSpan -Hours 15 -Minutes 55)),
-    (New-RepeatingTrigger -FromHour 23 -EveryMinutes 60 -For (New-TimeSpan -Hours 7 -Minutes 30))
+    (New-RepeatingTrigger -FromHour 23 -EveryMinutes 15 -For (New-TimeSpan -Hours 7 -Minutes 50))
 )
 $actionArgs = "`"$scriptPath`" run --settings `"$ConfigPath`""
 $action = New-ScheduledTaskAction -Execute $windowless -Argument $actionArgs -WorkingDirectory $RepoRoot
@@ -154,5 +154,5 @@ if ($registered.Settings.Enabled) {
     Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath | Out-Null
 }
 Write-Host "Registered scheduled task: $TaskPath$TaskName (disabled)"
-Write-Host "Runs every 5 minutes by day and every hour at night, once enabled. Runs only when the named user is logged on."
+Write-Host "Runs every 5 minutes by day and every 15 minutes at night, once enabled. Runs only when the named user is logged on."
 Write-Host "Next (docs/marketplace_month_files.md): the first run by hand, then enable the task."

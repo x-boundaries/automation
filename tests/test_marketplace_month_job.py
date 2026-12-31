@@ -117,8 +117,9 @@ class ByItselfTest(JobCase):
 
     def test_whatever_goes_wrong_the_status_says_so(self):
         self.job()
+        broken = mock.patch.object(desk, "Desk", side_effect=RuntimeError("a word of a file"))
         cases = {"stopped": (lambda: os.rename(self.upload, self.dir / "away"), lambda: os.rename(self.dir / "away", self.upload)),
-                 "internal_error": (mock.patch.object(desk, "Desk", side_effect=RuntimeError("a word of a file")).start, mock.patch.stopall)}
+                 "internal_error": (broken.start, broken.stop)}
         for code, (breaks, mends) in cases.items():
             with self.subTest(code):
                 breaks()
@@ -421,7 +422,7 @@ class InstallerTest(JobCase):
             return done.returncode, done.stdout + done.stderr
         code, out = run(python)
         self.assertEqual(code, 0, out)
-        for line in (f"Dry run: would register \\XB\\{self.TASK} (disabled)", "from 07:00, every PT5M for PT15H55M", "from 23:00, every PT1H for PT7H30M", f"Program: {python.with_name('pythonw.exe')}",
+        for line in (f"Dry run: would register \\XB\\{self.TASK} (disabled)", "from 07:00, every PT5M for PT15H55M", "from 23:00, every PT15M for PT7H50M", f"Program: {python.with_name('pythonw.exe')}",
                      'marketplace_month_job.py" run --settings "', "The reminder is on", "Pinned clone: NO", "Nothing was registered."):
             self.assertIn(line, out)
         alone = self.dir / "python.exe"
@@ -441,7 +442,7 @@ class RunbookTest(unittest.TestCase):
 
     def test_it_names_what_the_job_uses(self):
         for word in ("XB-MonthlyFiles", INSTALLER.name, "marketplace_month_job.py", job.STATUS_FILE, job.STATE_FILE, job.SCREEN_FILE, "run.lock", *(f"`run_failed` (`{code}`)" for code in (job.STOPPED, job.PC_PROBLEM, job.INTERNAL_ERROR)),
-                     "from 07:00 to 22:55", f"after {job.REMIND_FROM:%H:%M}", f"until {job.NO_LONGER_WAIT:%H:%M} at most", f"from the {desk.MISSING_FROM}rd of the next month"):
+                     "from 07:00 to 22:55", "every 15 minutes at night", f"after {job.REMIND_FROM:%H:%M}", f"until {job.NO_LONGER_WAIT:%H:%M} at most", f"from the {desk.MISSING_FROM}rd of the next month"):
             self.assertIn(word, self.TEXT)
 
     def test_the_live_steps_are_in_the_order_that_is_safe(self):

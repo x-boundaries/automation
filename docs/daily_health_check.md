@@ -740,7 +740,7 @@ The job starts as `not_installed`: the email then only counts it among the jobs 
 
 ### Monthly files
 
-The [month job](marketplace_month_files.md#the-month-job) files what people send from Shopee and Lazada, every 5 minutes by day and every hour at night. Its own email asks for the missing files, so a missing file is no problem here. This row says what that email cannot say itself:
+The [month job](marketplace_month_files.md#the-month-job) files what people send from Shopee and Lazada, every 5 minutes by day and every 15 minutes at night. Its own email asks for the missing files, so a missing file is no problem here. This row says what that email cannot say itself:
 
 | What | In the email |
 | --- | --- |
