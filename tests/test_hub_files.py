@@ -1,5 +1,5 @@
 """Offline tests for the Hub's menu entry "Inputs" and its page "Monthly files" (dashboards/hub/hub_inputs.js, #292 and #520): the strict
-reader and the line on Home with Node, and the page itself with headless Chrome at 1280 and 375 px. Made-up files only; no network, no
+reader and the line on Home with Node, and the page itself with headless Chrome at 1280 and 375 px. How files are sent is tested in test_hub_import.py. Made-up files only; no network, no
 Google Drive. A missing Node or Chrome fails the tests."""
 
 import copy
@@ -27,10 +27,10 @@ UNREAD = ("Cannot be told", "The upload folder has not been read yet, so keep th
 WRONG = "export (2).csv has days of December and January. You can delete it."
 TODO = ("missing", "wrong_file", "days_missing", "cannot_read", "does_not_add_up")
 WORDS = {"not_yet": "Not yet, from 3 Mar", "missing": "Missing", "left_out": "Left out on purpose", "wrong_file": "Wrong file", "days_missing": "Days missing: 30 and 31 Jan",
-         "waits": "In, waits for the Shopee income statement", "new_line": "In, not checked: new kind of line", "cannot_read": "In, cannot be read", "does_not_add_up": "Does not add up: 12 Jan", "checked": "In, checked"}
+         "waits": "In, waits for the Shopee income statement", "new_line": "In, not checked: new kind of line", "cannot_read": "In, cannot be read", "does_not_add_up": "Does not add up: 12 Jan", "checked": "In, checked", "not_checked": "In, not checked"}
 SAYS = {"not_yet": "Nothing to do yet", "missing": "Choose 1 to 31 Jan 2027", "left_out": "Nothing to do", "wrong_file": "Choose 1 to 31 Jan 2027", "days_missing": "Download the whole month again. Choose 1 to 31 Jan 2027",
         "waits": "Nothing to do here", "new_line": "Nothing to do for you. It is looked into", "cannot_read": "Download it again. Choose 1 to 31 Jan 2027",
-        "does_not_add_up": "Download it again. Choose 1 to 31 Jan 2027", "checked": "Nothing to do"}
+        "does_not_add_up": "Download it again. Choose 1 to 31 Jan 2027", "checked": "Nothing to do", "not_checked": "Nothing to do. The next look tries again. If this stays, tell the owner."}
 
 
 def js(code, x=None):
@@ -46,9 +46,9 @@ def drive(title, no="", created=BEFORE, changed=BEFORE):
     return {"id": "MADE-UP-" + (no or "NEW-" + title), "title": title, "createdTime": created, "modifiedTime": changed}
 
 
-def loose(name, no, code, words, changed=SEEN):
+def loose(name, no, code, words, changed=SEEN, reason="made_up"):
     """A file as the server PC saw it. no "": the PC has no id of it yet."""
-    return {"name": name, "code": code, "words": words, "id": no and "MADE-UP-" + no, "changed": no and changed}
+    return {"name": name, "code": code, "reason": reason, "words": words, "id": no and "MADE-UP-" + no, "changed": no and changed}
 
 
 def changed(change):
@@ -156,7 +156,7 @@ class TheReader(unittest.TestCase):
         wrong = [None, [], {}, "x", 5]
         def spoil(change):
             wrong.append(changed(change))
-        for key in ("schema", "looked_at", "folder", "months", "loose"):
+        for key in ("schema", "looked_at", "folder", "months", "loose", "takes", "not_readable"):
             spoil(lambda d: d.pop(key))
         for bad in ("xb.marketplace_files", "xb.marketplace_files.v", "xb.marketplace_files.v0", "other.v1", 1):
             spoil(lambda d: d.update(schema=bad))
@@ -170,7 +170,7 @@ class TheReader(unittest.TestCase):
         spoil(lambda d: d["months"][0].update(files=[]))
         spoil(lambda d: d["months"][0]["files"][1].update(kind="shopee_statement"))   # the same kind twice
         spoil(lambda d: d["months"][0]["files"][0].update(platform="Other shop"))
-        for key in ("kind", "name", "platform", "status", "words", "why", "choose", "address", "path", "waits", "file"):
+        for key in ("kind", "name", "platform", "status", "words", "why", "choose", "address", "path", "waits", "file", "sha256"):
             spoil(lambda d: d["months"][4]["files"][0].pop(key))
         for key in ("words", "choose", "path", "waits"):              # a file to download needs its days and its menu path
             spoil(lambda d: d["months"][4]["files"][0].update({key: " "}))
@@ -181,6 +181,17 @@ class TheReader(unittest.TestCase):
                 spoil(lambda d: line(d).pop(key))
             for bad in ("", "2027-02-05T09:00+08:00", "2027-02-05T01:00:00Z", "2027-02-30T09:00:00+08:00", 5):
                 spoil(lambda d: line(d).update(changed=bad))
+        for bad in ([""], ["AB" * 32], ["ab"], "ab" * 32, [5]):
+            spoil(lambda d: d["months"][0]["files"][0].update(sha256=bad))
+        for bad in ({"endings": []}, {"endings": [".csv"]}, {"most_bytes": 0}, {"most_bytes": "25"}):
+            spoil(lambda d: d["takes"].update(bad))
+        good = {"have": 1, "of": 2, "sha256": "ab" * 32}
+        for bad in (None, {**good, "have": 3}, {**good, "have": 0}, {**good, "of": "2"}, {**good, "sha256": "ab"}):
+            spoil(lambda d: d["loose"][0].update(parts=bad))
+        self.assertEqual(self.codes([changed(lambda d: d["loose"][0].update(parts=good))]), ["read"])
+        for key in ("platform", "name", "code", "reason", "words"):
+            spoil(lambda d: d.update(not_readable=[{k: "x" for k in ("platform", "name", "code", "reason", "words") if k != key}]))
+        spoil(lambda d: d["loose"][0].pop("reason"))
         spoil(lambda d: d["loose"][0].pop("words"))
         spoil(lambda d: d["loose"][0].update(name=7))
         self.assertEqual(self.codes(wrong), ["files_shape"] * len(wrong))
@@ -207,7 +218,7 @@ const I = window.XBHubInputs, x = %(x)s;
   const out = window.__xbt_result = {}, view = document.getElementById("view"), tick = () => new Promise((r) => setTimeout(r, 5)), errors = [];
   while (innerWidth + "px" !== frameElement.style.width) await tick();
   addEventListener("error", (e) => errors.push(e.message)); addEventListener("unhandledrejection", (e) => errors.push(String(e.reason && e.reason.stack || JSON.stringify(e.reason))));
-  const world = { list: x.list, files: x.files || [], now: x.now, link: x.link || "", wrong: x.wrong || {}, asked: [], on: "page", drawn: 0, changed: 0, limits: [], hold: (f) => f() }, never = () => new Promise(() => {});
+  const world = { list: x.list, files: x.files || [], now: x.now, link: x.link || "", wrong: x.wrong || {}, asked: [], sent: [], on: "page", drawn: 0, changed: 0, limits: [], hold: (f) => f() }, never = () => new Promise(() => {});
   const read = () => { if (world.wrong.status) return { status: world.wrong.status, text: "Made-up reason.", ref: "HUB-MADE-UP", link: world.link }; if (!world.list) return { status: "absent", link: world.link };
     try { return { status: "ready", list: I.read(world.list), link: world.link }; } catch (e) { return e.code === "files_newer" ? { status: "newer", link: world.link } : { status: "failed", text: "Made-up reason.", ref: "HUB-MADE-UP", link: world.link }; } };
   let source = { ...read(), at: x.at || x.now }, drawn = () => {}, minute = () => {};
@@ -217,19 +228,22 @@ const I = window.XBHubInputs, x = %(x)s;
   const page = I.make({ esc: (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), now: () => world.now, draw: () => world.hold(draw), how: (n) => '<details class="how"><summary>How</summary>' + n.length + "</details>", source: () => source, onScreen: () => world.on,
     again: async (still) => { world.asked.push("list"); await tick(); if (world.wrong.hang === "list") await never(); if (world.wrong.late) { await world.wrong.late; if (!still()) return; } if (world.wrong.again) throw { code: "network" }; source = { ...read(), at: world.now }; }, changed: () => { world.changed += 1; },
     folders: async (name) => { world.asked.push("folder " + name); await tick(); if (world.wrong.hang === "folder") await never(); if (world.wrong.folder) throw { code: world.wrong.folder }; return world.wrong.unseen ? [{ id: "ANOTHER" }] : [{ id: "ANOTHER" }, { id: "FOLDER-MADE-UP" }]; },
-    files: async (id) => { world.asked.push("files " + id); await tick(); if (world.wrong.hang === "files") await never(); if (world.wrong.files) throw { code: world.wrong.files }; return world.files; }, cause: (e) => e.code === "folder_missing" ? "access" : "other" });
+    files: async (id, token) => { world.asked.push("files " + id); await tick(); if (world.wrong.hang === "files") await never(); if (world.wrong.files) throw { code: world.wrong.files }; const l = await world.files; return x.pages ? x.pages[+token || 0] : { files: l, next: "" }; },
+    create: async (input) => { world.sent.push(input); await tick(); if (world.wrong.create) throw { code: world.wrong.create }; if (world.wrong.slow) await world.wrong.slow; const at = new Date(world.now).toISOString(), id = "MADE-UP-SENT-" + world.sent.length; world.files = world.files.concat({ id, title: input.title, createdTime: at, modifiedTime: at }); return { id, title: input.title }; }, cause: (e) => e.code === "folder_missing" ? "access" : "other" });
   const words = (e) => (e ? e.innerText : "").replace(/\\s+/g, " ").trim(), all = (q, e) => [...(e || view).querySelectorAll(q)], settle = async () => { for (let i = 0; i < 12; i++) await tick(); };
   const press = async (act, i) => { const b = all('[data-in="' + act + '"]')[i || 0]; if (!b) throw new Error("no button " + act); b.click(); await settle(); };
   addEventListener("focusin", (e) => { world.focus = words(e.target) + "|" + (e.target.getAttribute("data-inmonth") || ""); });     // the two frames take the focus from each other
   const pointer = (type, e, buttons) => e.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, buttons, pointerId: 1 }));
   const click = async (b) => { pointer("pointerup", b, 0); if (b.isConnected) b.click(); await settle(); }, find = (t) => all("button, a.in-btn").find((b) => words(b) === t);
   const pause = (ms) => new Promise((r) => setTimeout(r, ms)), comeBack = async () => { dispatchEvent(new Event("focus")); await pause(150); await settle(); }, tapped = async (b) => { pointer("pointerup", b, 0); await settle(); const same = b.isConnected; if (same) b.click(); await settle(); return same; }, later = async (now) => { world.now = now; minute(); await settle(); };
-  const look = () => ({ home: page.home(), drawn: world.drawn, focus: world.focus, text: words(view), wide: document.documentElement.scrollWidth - innerWidth, green: all(".pill.ok").length, busy: all('[data-in="look"][aria-disabled]').length,
-    banners: all(".banner").map((b) => [b.className.replace("banner ", ""), b.getAttribute("role"), words(b)]), cards: all("[data-incard]").map((c) => c.getAttribute("data-incard")), low: all("button, a.in-btn").filter((b) => b.getBoundingClientRect().height < 43.9).map(words),
+  const pick = async (...files) => { const box = document.querySelector("body > input[type=file]"), t = new DataTransfer(); files.forEach(([name, text, saved]) => t.items.add(new File([text], name, { lastModified: Date.parse(saved || x.now) }))); box.files = t.files; box.dispatchEvent(new Event("change")); for (let i = 0; i < 4; i++) await settle(); };
+  const mine = () => all("[data-insent] li").map((l) => [words(l.querySelector(".pill")), l.querySelector(".pill").className.replace("pill ", ""), words(l.querySelector("b")), words(l.querySelector(".in-small"))]);
+  const look = () => ({ mine: mine(), told: words(view.querySelector("[data-insaid]")), home: page.home(), drawn: world.drawn, focus: world.focus, text: words(view), wide: document.documentElement.scrollWidth - innerWidth, green: all(".pill.ok").length, busy: all('[data-in="look"][aria-disabled]').length,
+    banners: all(".banner").map((b) => [b.className.replace("banner ", ""), b.getAttribute("role"), words(b)]), cards: all("[data-incard]").map((c) => c.getAttribute("data-incard")), low: all("button, a.in-btn").filter((b) => !b.closest("details:not([open])") && b.getBoundingClientRect().height < 43.9).map(words),
     cut: all("td, li, button, a").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "inline").map(words),
     rows: all("tr[data-file]").map((r) => ({ file: r.dataset.file, status: r.dataset.status, pill: words(r.querySelector(".pill")), tone: r.querySelector(".pill").className.replace("pill ", ""), why: words(r.querySelector(".in-status .in-small")), notes: all(".in-status .in-small", r).map(words), say: words(r.querySelector(".in-do > span")), do: words(r.querySelector(".in-do")),
       wait: words(r.querySelector(".in-wait")), links: all("a", r).map((a) => [words(a), a.getAttribute("href"), a.target, a.rel]) })),
-    months: all(".in-line").map(words), folder: all(".in-files li").map((l) => [words(l.querySelector(".pill")), l.querySelector(".pill").className.replace("pill ", ""), words(l.querySelector("b")), words(l.querySelector(".in-small"))]), code: all("script, img, i", view).length });
+    months: all(".in-line").map(words), folder: all('[data-incard="folder"] .in-files li').map((l) => [words(l.querySelector(".pill")), l.querySelector(".pill").className.replace("pill ", ""), words(l.querySelector("b")), words(l.querySelector(".in-small"))]), code: all("script, img, i", view).length });
   drawn = page.mount(view);
   try {
     draw(); out.start = look(); await settle(); out.first = look();
@@ -248,7 +262,7 @@ def on_the_page(steps="", screens=SCREENS, **x):
     x.setdefault("list", LIST)
     css = "".join((HUB / n).read_text(encoding="utf-8") for n in ("hub_look.css", "hub_inputs.css"))
     js_of = lambda n: (HUB / n).read_text(encoding="utf-8")
-    page = PAGE % {"steps": steps, "x": json.dumps(x).replace("</", "<\\/"), "css": css, "js": js_of("hub_place.js") + "</script><script>" + js_of("hub_inputs.js")}
+    page = PAGE % {"steps": steps, "x": json.dumps(x).replace("</", "<\\/"), "css": css, "js": "</script><script>".join(map(js_of, ("hub_place.js", "hub_import.js", "hub_inputs.js")))}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         r = {f["width"]: f["result"] for f in run_chrome(page, tmp, screens)}
     for where, got in r.items():
@@ -264,14 +278,14 @@ class ThePage(unittest.TestCase):
         for width, got in r.items():
             with self.subTest(width=width):
                 f = got["first"]
-                self.assertEqual(f["cards"], ["head", "folder", "2027-01", "2027-02", "finished"])
-                self.assertIn("3 files to do for January 2027. Download a file, then upload it.", f["text"])
+                self.assertEqual(f["cards"], ["head", "import", "folder", "2027-01", "2027-02", "finished"])
+                self.assertIn("3 files to do for January 2027. Download each file, then import it here.", f["text"])
                 self.assertIn("Checked by the server PC today at 10:20 am. A new file is checked within about 15 minutes.", f["text"])
                 self.assertEqual([(x["file"], x["status"]) for x in f["rows"][:5]], [("shopee_statement", "missing"), ("lazada_income", "wrong_file"), ("lazada_balance", "missing"), ("shopee_income", "waits"), ("shopee_balance", "new_line")])
                 self.assertEqual(f["months"], ["January 2027 2 of 5 files in", "February 2027 Not yet, from 3 Mar Show", "December 2026 All 5 files in, checked Show", "November 2026 All 5 files in, checked Show", "October 2026 All 4 files in, checked, 1 left out on purpose Show"])
                 self.assertIn("Show 1 older month", f["text"])
                 self.assertEqual(f["rows"][1]["why"], WRONG)
-                self.assertEqual(f["rows"][1]["links"], [["Download from Lazada", "https://sellercenter.lazada.sg/", "_blank", "noopener noreferrer"], ["Upload the file", "https://drive.google.com/drive/folders/FOLDER-MADE-UP", "_blank", "noopener noreferrer"]])
+                self.assertEqual(f["rows"][1]["links"], [["Download from Lazada", "https://sellercenter.lazada.sg/", "_blank", "noopener noreferrer"]])
                 self.assertIn("Choose 25 Dec 2026 to 2 Feb 2027 My Balance, Export, Transactions details", f["rows"][2]["do"])
                 self.assertIn("Lazada's payouts to the bank", f["rows"][2]["wait"])
                 self.assertEqual(f["folder"], [["Not used", "warn", "scan 0004.pdf", "Not a file from this list. Move it to where it belongs, or delete it."], ["You have this one", "idle", "copy of income.xlsx", "You already have this one. You can delete it."],
@@ -284,16 +298,16 @@ class ThePage(unittest.TestCase):
                     self.assertEqual((got[at]["wide"], got[at]["low"], got[at]["cut"]), (0, [], []), at)
 
     def test_every_status_has_its_words_its_colour_and_its_buttons(self):
-        for codes in (("missing", "wrong_file", "days_missing", "cannot_read", "does_not_add_up"), ("not_yet", "left_out", "waits", "new_line", "checked")):
+        for codes in (("missing", "wrong_file", "days_missing", "cannot_read", "does_not_add_up"), ("not_yet", "left_out", "waits", "new_line", "checked"), ("not_checked", "waits", "checked", "missing", "checked")):
             for width, got in on_the_page(list=with_status(*codes)).items():
                 rows = {x["status"]: x for x in got["first"]["rows"]}
-                self.assertEqual(sorted(rows), sorted(codes))
+                self.assertEqual(sorted(rows), sorted(set(codes)))
                 for code in codes:
                     with self.subTest(width=width, status=code):
                         x, todo = rows[code], code in TODO
                         self.assertEqual((x["pill"], x["say"]), (WORDS[code], SAYS[code]))
-                        self.assertEqual(x["tone"], "crit" if todo else {"checked": "ok", "waits": "info", "new_line": "info"}.get(code, "idle"))
-                        self.assertEqual([a[0] for a in x["links"]], [f"Download from {'Shopee' if 'seller.shopee.sg' in x['links'][0][1] else 'Lazada'}", "Upload the file"] if todo else [])
+                        self.assertEqual(x["tone"], "crit" if todo else {"checked": "ok", "waits": "info", "new_line": "info", "not_checked": "info"}.get(code, "idle"))
+                        self.assertEqual([a[0] for a in x["links"]], [f"Download from {'Shopee' if 'seller.shopee.sg' in x['links'][0][1] else 'Lazada'}"] if todo else [])
                         self.assertEqual("Still the same after that? Tell the owner." in x["do"], code == "does_not_add_up")
                 self.assertEqual((got["first"]["wide"], got["first"]["low"], got["first"]["cut"]), (0, [], []))
 
@@ -336,17 +350,17 @@ class ThePage(unittest.TestCase):
         self.assertEqual(r["banners"], [["crit", "alert", "The list of files could not be loaded. Made-up reason. No file is shown as in or missing until it is. Reference: HUB-MADE-UP"]])
         self.assertEqual((r["rows"], r["green"]), ([], 0))
 
-    def test_a_person_without_the_folder_is_told_and_gets_no_upload_button(self):
+    def test_a_person_without_the_folder_is_told_and_gets_no_import_button(self):
         for wrong in ({"unseen": True}, {"folder": "folder_missing"}, {"files": "folder_missing"}):
             for width, got in on_the_page(wrong=wrong, files=[drive("x.csv")]).items():
                 f = got["first"]
                 self.assertEqual(f["banners"], [["crit", "alert", "Your Google account cannot open the upload folder. Ask the owner."]], wrong)
                 self.assertEqual((f["green"], [x[2] for x in f["folder"]], f["wide"]), (0, ["scan 0004.pdf", "copy of income.xlsx", "gone already.pdf"], 0), width)
                 self.assertIn("In the upload folder when the server PC looked", f["text"])
-                self.assertNotIn("Upload the file", f["text"])
+                self.assertNotIn("import", f["cards"])
         r = on_the_page(wrong={"folder": "network"})[1280]["first"]
         self.assertEqual([b[0] for b in r["banners"]], ["warn"], "a dropped connection is not called a missing right")
-        self.assertIn("Upload the file", r["text"])
+        self.assertIn("import", r["cards"])
 
     def test_an_address_outside_the_three_has_no_button_and_a_file_name_is_text(self):
         name = '<img src=x onerror="window.__bad=1"><script>1</script>.csv'
@@ -477,7 +491,7 @@ class ThePage(unittest.TestCase):
         def change(d):
             d["loose"] = entries
             d["months"][4]["files"][3].update(wrong or {})
-        m = js("return I.model(I.read(x.list), { now: x.now, here: x.here });", {"list": changed(change), "now": NOW, "here": files, **more})
+        m = js("return I.model(I.read(x.list), { now: x.now, here: x.here, more: x.more, mine: x.mine });", {"list": changed(change), "now": NOW, "here": files, **more})
         return [(x["pill"], x["name"], x["words"]) for x in m["folder"]], [x["words"] for x in m["rows"]]
 
     def test_a_new_file_does_not_get_the_reason_of_the_deleted_one(self):
@@ -579,12 +593,52 @@ class ThePage(unittest.TestCase):
         self.assertEqual((lines, row), ([(UNSURE[0], "export (2).csv", UNSURE[1])], [UNSURE[1]]))
 
     def test_a_folder_with_more_files_than_the_page_can_see_calls_no_file_gone(self):
-        many = [drive("%d.csv" % i, "", "2027-02-05T02:30:00Z") for i in range(100)]
+        files = [drive("%d.csv" % i, "", "2027-02-05T02:30:00Z") for i in range(12)]
+        pages = lambda n: {"pages": [{"files": files, "next": str(i + 1)} for i in range(n - 1)] + [{"files": files, "next": ""}]}
         entry = [loose("a.csv", "A", "have_it", HAVE)]
         unseen = "The folder holds more files than this page can see, and this one is not among them. Keep it if it is there."
-        self.assertEqual(self.folder(entry, many)[0][0], ("Cannot be told", "a.csv", unseen))
-        self.assertEqual(self.folder(entry, many[1:] + [drive("b.csv")])[0][0], ("Cannot be told", "a.csv", unseen), "and no other file stands for it")
-        self.assertEqual(self.folder(entry, many[1:])[0][0], (GONE[0], "a.csv", GONE[1]))
+        for n, expect in ((11, ["Cannot be told", "idle", "a.csv", unseen]), (10, [GONE[0], "idle", "a.csv", GONE[1]]), (1, [GONE[0], "idle", "a.csv", GONE[1]])):
+            got = on_the_page(screens=SCREENS[:1], list=changed(lambda d: d.update(loose=entry)), **pages(n))[1280]["first"]
+            self.assertEqual((got["folder"][0], len(got["folder"])), (expect, 13), "a file that comes on two pages is one")
+            self.assertEqual("The folder holds more files than fit here." in got["text"], n == 11)
+
+    def test_every_page_of_the_folder_is_read(self):
+        """Google Drive gave 5 of 12 files on its first page, although it was asked for 50. An empty page is the end, whatever it says."""
+        pages = [{"files": [drive("a.csv", "A")], "next": "1"}, {"files": [drive("b.csv", "", "2027-02-05T02:30:00Z")], "next": "2"}, {"files": [], "next": "3"}, {"files": [drive("c.csv", "")], "next": ""}]
+        got = on_the_page(screens=SCREENS[:1], list=changed(lambda d: d.update(loose=[loose("a.csv", "A", "have_it", HAVE)])), pages=pages)[1280]
+        self.assertEqual([x[2] for x in got["first"]["folder"]], ["a.csv", "b.csv"])
+
+    # ---- The parts of one file (hub_import.js), and what else the file desk says
+    def parts(self, sha="ab" * 32, have=(1, 2, 3), said=(1, 2, 3), reason="cut_off", code="changed", words="The file is not whole. Download it again.", name="Order details.csv"):
+        title = lambda n: f"{name}.{sha}.20270204-210507.{n}-of-3.xbpart"
+        return ([{**loose(name, f"{sha[:2]}{n}", code, words, reason=reason), "parts": {"have": len(said), "of": 3, "sha256": sha}} for n in said], [drive(title(n), f"{sha[:2]}{n}") for n in have])
+
+    def test_the_parts_of_one_file_are_one_line_with_its_own_name(self):
+        entries, files = self.parts()
+        others, more = self.parts(sha="cd" * 32, have=(1,), said=(1,), reason="parts_missing", code="unknown", words="Only 1 of 3 parts have arrived. Import the same file again.")
+        lines = self.folder(entries + others, files + more)[0]
+        self.assertEqual(lines, [("Not used", "Order details.csv", "The file is not whole. Download it again."), ("Parts missing", "Order details.csv", "Only 1 of 3 parts have arrived. Import the same file again.")])
+        self.assertEqual(self.folder(entries + others, files + more, mine=["ab" * 32])[0], lines[1:], "one with a line beside the button stands only there")
+
+    def test_parts_that_the_list_does_not_know_yet_or_not_any_more(self):
+        """Somebody imports the file again while the list is still the one from before, or its parts were put away since."""
+        for have, said in (((1, 2, 3), (1, 2)), ((3,), (1, 2, 3))):
+            entries, files = self.parts(have=have, said=said, reason="parts_missing", code="unknown", words="Only 2 of 3 parts have arrived.")
+            self.assertEqual(self.folder(entries, files)[0], [("Arrived, being checked", "Order details.csv", "")])
+        entries, files = self.parts(have=())
+        self.assertEqual(self.folder(entries, files)[0], [(GONE[0], "Order details.csv", GONE[1])])
+        files = [{**f, "createdTime": "2027-02-05T02:30:00Z"} for f in self.parts()[1]]
+        self.assertEqual(self.folder([], files)[0], [("Arrived, being checked", "Order details.csv", "10:30 am")], "nobody has looked at them yet")
+
+    def test_files_that_are_in_and_cannot_be_read_have_their_own_part(self):
+        """Also one that somebody else put there, and that no row of a month names."""
+        own = [{"platform": "Shopee", "name": "", "code": "changed", "reason": "contradicts", "words": "Two of these files say different things about an order."},
+               {"platform": "Lazada", "name": "Lazada_IncomeReport_made-up.csv", "code": "arriving", "reason": "in_use", "words": "Another program has it open. The next look tries again."}]
+        for width, got in on_the_page("""    out.unread = all('[data-incard="unread"]').map(words);""", list=changed(lambda d: d.update(not_readable=own))).items():
+            self.assertEqual(got["unread"], ["In, but cannot be read Cannot be read Shopee\u2019s income files together Two of these files say different things about an order. "
+                                             "Cannot be read Lazada_IncomeReport_made-up.csv Lazada. Another program has it open. The next look tries again."])
+            self.assertEqual((got["first"]["wide"], got["first"]["cut"]), (0, []), width)
+        self.assertNotIn("unread", on_the_page(screens=SCREENS[:1])[1280]["first"]["cards"])
 
     def test_a_file_that_was_there_well_before_the_look_is_not_being_checked(self):
         files = [drive("old.csv", "", "2027-02-05T01:49:00Z"), drive("just before.csv", "", "2027-02-05T01:51:00Z"), drive("no time.csv", "", "", ""), drive("new.csv", "", "2027-02-05T02:21:00Z")]
@@ -812,12 +866,12 @@ class ThePage(unittest.TestCase):
         """Through the Hub's own way of drawing (hub_place.js), which finds a thing again by its data- marks."""
         steps = """    ["band", "tabs", "bar"].forEach((n) => { const e = document.createElement("div"); e.id = n; document.body.insertBefore(e, view); }); const by = (n) => document.getElementById(n);
     world.hold = XBHubPlace.make({ view, band: by("band"), tabs: by("tabs"), bar: by("bar"), root: document.documentElement, pages: () => [], now: () => ({}) }).hold; const at = () => { const e = document.activeElement, r = e.closest("tr"); return words(e) + "|" + (r ? r.dataset.file : ""); };
-    out.at = []; let n = 43; for (const [i, j] of [[0, 0], [1, 1], [2, 0], [2, 1]]) { const e = all("a", all("tr[data-file]")[i])[j]; e.focus(); const was = at(), d = world.drawn; world.now = "2027-02-05T10:" + n + ":00+08:00"; world.files = [{ title: n + ".csv", createdTime: "2027-02-05T02:42:00Z" }]; n += 2; await comeBack(); out.at.push([was, at(), e.isConnected, world.drawn > d]); }
+    out.at = []; let n = 43; for (const [i, j] of [[0, 0], [1, 0], [2, 0]]) { const e = all("a", all("tr[data-file]")[i])[j]; e.focus(); const was = at(), d = world.drawn; world.now = "2027-02-05T10:" + n + ":00+08:00"; world.files = [{ title: n + ".csv", createdTime: "2027-02-05T02:42:00Z" }]; n += 2; await comeBack(); out.at.push([was, at(), e.isConnected, world.drawn > d]); }
     find("Download from Lazada").focus(); world.now = "2027-02-05T10:52:00+08:00"; world.list = JSON.parse(JSON.stringify(world.list)); world.list.looked_at = "2027-02-05T10:51:00+08:00"; Object.assign(world.list.months[4].files[0], { status: "checked", words: "In, checked", file: "a.pdf" });
     out.was = at(); await comeBack(); out.up = [at(), all("tr[data-file]")[0].dataset.file];"""
         for screen in SCREENS:       # one at a time: two frames take the focus from each other
             width, got = on_the_page(steps, [screen]).popitem()
-            self.assertEqual(got["at"], [[t, t, False, True] for t in ("Download from Shopee|shopee_statement", "Upload the file|lazada_income", "Download from Lazada|lazada_balance", "Upload the file|lazada_balance")], width)
+            self.assertEqual(got["at"], [[t, t, False, True] for t in ("Download from Shopee|shopee_statement", "Download from Lazada|lazada_income", "Download from Lazada|lazada_balance")], width)
             self.assertEqual((got["was"], got["up"]), ("Download from Lazada|lazada_income", ["Download from Lazada|lazada_income", "lazada_income"]), "also when a file above it is in now")
 
     def test_show_older_months_moves_on_to_the_first_one_that_it_added(self):
@@ -827,7 +881,7 @@ class ThePage(unittest.TestCase):
     def test_the_words_help_somebody_who_is_here_for_the_first_time(self):
         for width, got in on_the_page().items():
             f = got["first"]
-            self.assertIn("Upload opens our folder in Google Drive. Drag the file into it.", f["text"])
+            self.assertIn("Import files Any name is fine, and several at once. The server PC tells which file it is, checks it and names it. Import files Open the folder How to get the files", f["text"])
             self.assertIn("What waits for it", f["text"])
             self.assertNotRegex(f["text"], r"(?<!What w)(?<!what w)\bWaits for it", width)
 

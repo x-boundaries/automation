@@ -6,6 +6,14 @@
   "name": "Upload here",
   "link": "https://drive.google.com/drive/folders/FOLDER-MADE-UP"
  },
+ "takes": {
+  "endings": [
+   "csv",
+   "pdf",
+   "xlsx"
+  ],
+  "most_bytes": 26214400
+ },
  "months": [
   {
    "month": "2026-09",
@@ -21,7 +29,10 @@
      "address": "",
      "path": "",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": "shopee_statement_2026-09.xlsx"
+     "file": "shopee_statement_2026-09.xlsx",
+     "sha256": [
+      "6583bde4428ab6e37bcf3bc3364b900889a160a0f2d21f55326ed3f1d74f78a6"
+     ]
     },
     {
      "kind": "shopee_income",
@@ -34,7 +45,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": "shopee_income_2026-09.xlsx"
+     "file": "shopee_income_2026-09.xlsx",
+     "sha256": [
+      "7179c0a11bb411fc14fcf09f6f18c4bca3fd43b602a05ac9acf1a98fbef68299"
+     ]
     },
     {
      "kind": "shopee_balance",
@@ -47,7 +61,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": "shopee_balance_2026-09.xlsx"
+     "file": "shopee_balance_2026-09.xlsx",
+     "sha256": [
+      "7db7666d8588737fed3b8240e6b8965e97df99ffddd42590ebfa5b0cc7660b25"
+     ]
     },
     {
      "kind": "lazada_income",
@@ -60,7 +77,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's fees for each order",
-     "file": "lazada_income_2026-09.xlsx"
+     "file": "lazada_income_2026-09.xlsx",
+     "sha256": [
+      "b1d7001ee49c32092db14c4590f5ee985764d126d84b02b518dee92cacf0b474"
+     ]
     },
     {
      "kind": "lazada_balance",
@@ -73,7 +93,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's payouts to the bank",
-     "file": "lazada_balance_2026-09.xlsx"
+     "file": "lazada_balance_2026-09.xlsx",
+     "sha256": [
+      "42a75c17bacb6bafc243f6c429c6dec37ba0b3df7ea81e935eb1fef2dd7d239e"
+     ]
     }
    ]
   },
@@ -91,7 +114,10 @@
      "address": "",
      "path": "",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": "shopee_statement_2026-10.xlsx"
+     "file": "shopee_statement_2026-10.xlsx",
+     "sha256": [
+      "4295a9538147a98e798ed8ec99deb749765736f11a2aca7fcb3abbea2d174ed6"
+     ]
     },
     {
      "kind": "shopee_income",
@@ -104,7 +130,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": "shopee_income_2026-10.xlsx"
+     "file": "shopee_income_2026-10.xlsx",
+     "sha256": [
+      "ec9993207c98ce4d171619e1079d9fa454eb7c26f6d756389dc597224060b37e"
+     ]
     },
     {
      "kind": "shopee_balance",
@@ -117,7 +146,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": "shopee_balance_2026-10.xlsx"
+     "file": "shopee_balance_2026-10.xlsx",
+     "sha256": [
+      "561a84708a363cf55840cb714b3e06072ffaecfc996f39a9ddc823dfab9f0c68"
+     ]
     },
     {
      "kind": "lazada_income",
@@ -130,7 +162,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's fees for each order",
-     "file": "lazada_income_2026-10.xlsx"
+     "file": "lazada_income_2026-10.xlsx",
+     "sha256": [
+      "8959d783e270346748395ef79d222a25db1885f2cb9393aa6fa3b17584d99a5f"
+     ]
     },
     {
      "kind": "lazada_balance",
@@ -143,7 +178,8 @@
      "address": "",
      "path": "",
      "waits": "Lazada's payouts to the bank",
-     "file": ""
+     "file": "",
+     "sha256": []
     }
    ]
   },
@@ -161,7 +197,10 @@
      "address": "",
      "path": "",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": "shopee_statement_2026-11.xlsx"
+     "file": "shopee_statement_2026-11.xlsx",
+     "sha256": [
+      "32b1c3de4d115632e81adf968dd74da1e6a758f1739cb89a8b91e30b98eea159"
+     ]
     },
     {
      "kind": "shopee_income",
@@ -174,7 +213,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": "shopee_income_2026-11.xlsx"
+     "file": "shopee_income_2026-11.xlsx",
+     "sha256": [
+      "5b08cee696582757c4a661b7497e7b2457c9ba64def8b36d88aa4a917eda98cc"
+     ]
     },
     {
      "kind": "shopee_balance",
@@ -187,7 +229,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": "shopee_balance_2026-11.xlsx"
+     "file": "shopee_balance_2026-11.xlsx",
+     "sha256": [
+      "76a0780821bc7d51b7f0466e54a1a0991f044852579e9e66b7f4fb5cdd160bfe"
+     ]
     },
     {
      "kind": "lazada_income",
@@ -200,7 +245,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's fees for each order",
-     "file": "lazada_income_2026-11.xlsx"
+     "file": "lazada_income_2026-11.xlsx",
+     "sha256": [
+      "35d0dab19e8dbd1c1991f9ad651f18a6d90179c0fad68a6911c24e523b185029"
+     ]
     },
     {
      "kind": "lazada_balance",
@@ -213,7 +261,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's payouts to the bank",
-     "file": "lazada_balance_2026-11.xlsx"
+     "file": "lazada_balance_2026-11.xlsx",
+     "sha256": [
+      "a0c2fd340a51fc550206198c9c2f0444792eab6c9eab3d81d689146f158b962f"
+     ]
     }
    ]
   },
@@ -231,7 +282,10 @@
      "address": "",
      "path": "",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": "shopee_statement_2026-12.xlsx"
+     "file": "shopee_statement_2026-12.xlsx",
+     "sha256": [
+      "24c7b90d8b644c6c480b244f1c5a4f9e03c0ab1fd5b963545746843d1902d11b"
+     ]
     },
     {
      "kind": "shopee_income",
@@ -244,7 +298,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": "shopee_income_2026-12.xlsx"
+     "file": "shopee_income_2026-12.xlsx",
+     "sha256": [
+      "7be85356eba7cf59e7c62641e1df363c4c43f92e3435a914e266330df4a01d1b"
+     ]
     },
     {
      "kind": "shopee_balance",
@@ -257,7 +314,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": "shopee_balance_2026-12.xlsx"
+     "file": "shopee_balance_2026-12.xlsx",
+     "sha256": [
+      "c604717abc44043a620b91dfcbf669c795f0ca10874c759de5697337400fa9f3"
+     ]
     },
     {
      "kind": "lazada_income",
@@ -270,7 +330,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's fees for each order",
-     "file": "lazada_income_2026-12.xlsx"
+     "file": "lazada_income_2026-12.xlsx",
+     "sha256": [
+      "d9f025c690a39de1f7433da14ea5f8b505ad17962dbaf681ea61275380e02742"
+     ]
     },
     {
      "kind": "lazada_balance",
@@ -283,7 +346,10 @@
      "address": "",
      "path": "",
      "waits": "Lazada's payouts to the bank",
-     "file": "lazada_balance_2026-12.xlsx"
+     "file": "lazada_balance_2026-12.xlsx",
+     "sha256": [
+      "81c860b5538c29b69e12ae1d14ab1cb2d9b3497d6d928eb55b88448ee9debf38"
+     ]
     }
    ]
   },
@@ -301,7 +367,8 @@
      "address": "https://seller.shopee.sg/portal/finance/income",
      "path": "My Income, Income Statements, Monthly",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": ""
+     "file": "",
+     "sha256": []
     },
     {
      "kind": "shopee_income",
@@ -314,7 +381,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": "shopee_income_2027-01.xlsx"
+     "file": "shopee_income_2027-01.xlsx",
+     "sha256": [
+      "bf847d56c7b61becb4fa61e0b46db820ea18f4d14af12d533aafae125531978d"
+     ]
     },
     {
      "kind": "shopee_balance",
@@ -327,7 +397,10 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": "shopee_balance_2027-01.xlsx"
+     "file": "shopee_balance_2027-01.xlsx",
+     "sha256": [
+      "2572f33145f6014ab03ce1450cc0726ebc999681abc963cff1a92723277dcbb0"
+     ]
     },
     {
      "kind": "lazada_income",
@@ -342,7 +415,8 @@
      "waits": "Lazada's fees for each order",
      "file": "export (2).csv",
      "id": "MADE-UP-WRONG",
-     "changed": "2027-02-05T09:00:00+08:00"
+     "changed": "2027-02-05T09:00:00+08:00",
+     "sha256": []
     },
     {
      "kind": "lazada_balance",
@@ -355,7 +429,8 @@
      "address": "https://sellercenter.lazada.sg/",
      "path": "My Balance, Export, Transactions details",
      "waits": "Lazada's payouts to the bank",
-     "file": ""
+     "file": "",
+     "sha256": []
     }
    ]
   },
@@ -373,7 +448,8 @@
      "address": "",
      "path": "",
      "waits": "The accountant's statement and the check of the month's total",
-     "file": ""
+     "file": "",
+     "sha256": []
     },
     {
      "kind": "shopee_income",
@@ -386,7 +462,8 @@
      "address": "",
      "path": "",
      "waits": "Shopee's fees for each order",
-     "file": ""
+     "file": "",
+     "sha256": []
     },
     {
      "kind": "shopee_balance",
@@ -399,7 +476,8 @@
      "address": "",
      "path": "",
      "waits": "Shopee's payouts to the bank",
-     "file": ""
+     "file": "",
+     "sha256": []
     },
     {
      "kind": "lazada_income",
@@ -412,7 +490,8 @@
      "address": "",
      "path": "",
      "waits": "Lazada's fees for each order",
-     "file": ""
+     "file": "",
+     "sha256": []
     },
     {
      "kind": "lazada_balance",
@@ -425,7 +504,8 @@
      "address": "",
      "path": "",
      "waits": "Lazada's payouts to the bank",
-     "file": ""
+     "file": "",
+     "sha256": []
     }
    ]
   }
@@ -436,21 +516,25 @@
    "code": "unknown",
    "words": "Not a file from this list. Move it to where it belongs, or delete it.",
    "id": "MADE-UP-SCAN",
-   "changed": "2027-02-05T09:00:00+08:00"
+   "changed": "2027-02-05T09:00:00+08:00",
+   "reason": "not_on_the_list"
   },
   {
    "name": "copy of income.xlsx",
    "code": "have_it",
    "words": "You already have this one. You can delete it.",
    "id": "MADE-UP-COPY",
-   "changed": "2027-02-05T09:00:00+08:00"
+   "changed": "2027-02-05T09:00:00+08:00",
+   "reason": "is_in"
   },
   {
    "name": "gone already.pdf",
    "code": "unknown",
    "words": "Not a file from this list.",
    "id": "MADE-UP-GONE",
-   "changed": "2027-02-05T09:00:00+08:00"
+   "changed": "2027-02-05T09:00:00+08:00",
+   "reason": "not_on_the_list"
   }
- ]
+ ],
+ "not_readable": []
 }
