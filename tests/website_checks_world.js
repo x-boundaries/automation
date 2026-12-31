@@ -13,7 +13,7 @@ const fs = require('fs');
 
 const MAX_COST = 1000;
 const RIGHTS = ['read_orders', 'read_products', 'read_inventory', 'read_locations'];
-const NEEDS = { shopifyqlQuery: 'read_reports', risk: 'read_orders', orders: 'read_orders', order: 'read_orders', variant: 'read_products', product: 'read_products', inventoryLevels: 'read_inventory' };
+const NEEDS = { shopifyqlQuery: 'read_reports', risk: 'read_orders', orders: 'read_orders', order: 'read_orders', variant: 'read_products', product: 'read_products', productVariants: 'read_products', productsCount: 'read_products', inventoryLevels: 'read_inventory' };
 const refused = (fields, rights, parent) => fields.flatMap((field) => {
   const needs = parent === 'location' ? (field.name === 'id' ? 'read_inventory' : 'read_locations') : NEEDS[field.name];
   return (needs && !rights.includes(needs) ? [field.name + ' field. Required access: `' + needs + '`'] : []).concat(field.inner ? refused(field.inner, rights, field.name) : []);
@@ -107,9 +107,9 @@ const list = (all) => ({ first, after }) => {
 module.exports = ({ walker, copy, clock, SenderWorld }) => {
   class WebsiteWorld {
     constructor(story) {
-      Object.assign(this, { orders: [], items: {}, tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
+      Object.assign(this, { orders: [], items: {}, products: [], tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
         runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false,
-        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity });
+        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity, lostSizes: [] });
       this.senderFile = JSON.parse(fs.readFileSync(story.sender, 'utf8'));
       this.mail = new SenderWorld({});
       this.mail.fixedClock = true;
@@ -127,6 +127,15 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
               { location: { name, fulfillsOnlineOrders: thing.missing === 'online' ? null : !(thing.offline || []).includes(name) },
                 quantities: ({ names }) => (thing.missing === 'all' ? [] : names.map((one) => ({ name: one, quantity: thing.missing === 'shop' ? null : count }))) }))) } } };
       })) };
+    }
+    // The sizes of the products that a search by status finds, oldest first, each with its product as Shopify hands it out.
+    prices(text) {
+      if (text !== 'product_status:active') throw new Error('search not understood: ' + text);
+      const found = this.products.filter((one) => this.ignoreSearch || one.status === 'ACTIVE');
+      return found.flatMap((one) => one.sizes.map(([title, price, was], at) => ({ id: one.number * 1000 + at, title, price, compareAtPrice: was,
+        product: { id: 'gid://shopify/Product/' + one.number, title: one.title, status: one.status,
+          variantsCount: { count: one.sizes.length, precision: 'EXACT' } } }))).sort((a, b) => a.id - b.id)
+        .filter((one) => !this.lostSizes.includes(one.id)).map((one) => ({ ...one, id: 'gid://shopify/ProductVariant/' + one.id }));
     }
     search(text, warnings) {
       if (this.ignoreSearch) { // `silently`: without the warning that Shopify usually gives
@@ -180,6 +189,11 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
           return list(all.map((one) => this.order(one)))({ first, after });
         },
         shopifyqlQuery: ({ query: question }) => Object.assign(visitorCounts(this.visits, question, this.loseDay), this.countsWith),
+        productVariants: ({ first, after, query: search }) => list(this.prices(search))({ first, after }),
+        productsCount: ({ query: search }) => {
+          if (search !== 'status:active') throw new Error('search not understood: ' + search);
+          return { precision: 'EXACT', ...this.countWith, count: this.products.filter((one) => one.status === 'ACTIVE').length };
+        },
         order: ({ id }) => { const one = this.orders.find((order) => order.id === id); return one ? this.order(one) : null; },
       };
       return { statusCode: 200, body: { data: pick(fields, root, variables), extensions: { cost: { requestedQueryCost: points },
@@ -232,7 +246,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       else if (what === 'item') Object.assign(world.items[given.id] = world.items[given.id] || {}, given);
       else if (what === 'order') {
         world.orders = world.orders.filter((one) => one.id !== given.id).concat({ createdAt: world.now(), updatedAt: world.now(), cancelledAt: null, cancelReason: null, ...given });
-      } else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
+      } else if (what === 'product') world.products = world.products.filter((one) => one.number !== given.number).concat(given);
+      else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
       else if (what === 'sender cannot log') world.mail.logDown = given;
       else if (what === 'gmail') Object.assign(world.mail, { faults: given, tries: 0 });
       else if (what === 'sender does not know WEBSITE') world.senderFile = JSON.parse(JSON.stringify(world.senderFile).replaceAll('WEBSITE', 'WEBSITE-OLD'));

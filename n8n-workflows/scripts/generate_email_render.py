@@ -70,6 +70,9 @@ TARGETS = {
     "xb_website_checks_orders_checkouts.workflow.json": {
         "Decide What To Tell": ["brief"],
     },
+    "xb_website_checks_product_prices.workflow.json": {
+        "Find Small Markdowns": ["brief"],
+    },
     "xb_website_checks_same_day.workflow.json": {
         "Decide What To Do": ["brief"],
     },

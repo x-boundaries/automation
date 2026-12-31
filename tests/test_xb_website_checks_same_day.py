@@ -1,5 +1,5 @@
-"""The hourly website checks, walked as whole workflows (#325 row 49): web orders cancelled without stock, and in a workflow of
-their own high-risk orders and unusual checkouts.
+"""The website checks, walked as whole workflows (#325 row 49): web orders cancelled without stock, and in a workflow of
+their own high-risk orders and unusual checkouts, both hourly; and once a day small markdowns (#268 row 89).
 
 The committed workflows, the committed alert sender and their Code steps run offline the way n8n 3.6.4 runs them
 (tests/intake_whole_run.js), against a made-up shop that answers a query with the fields it names and nothing else
@@ -27,6 +27,7 @@ import n8n_code_runtime as runtime  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_website_checks_same_day.workflow.json"
 SECOND = ROOT / "n8n-workflows" / "xb_website_checks_orders_checkouts.workflow.json"
+THIRD = ROOT / "n8n-workflows" / "xb_website_checks_product_prices.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 WALKER = ROOT / "tests" / "intake_whole_run.js"
 WORLD = ROOT / "tests" / "website_checks_world.js"
@@ -1140,6 +1141,281 @@ class SecondDidNotRunTests(SecondCase):
     def test_a_run_that_cannot_be_written_down_ends_as_failed(self):
         shot, = look([*QUIET, ["set", {"tablesDown": ["runs insert"]}], ["run"]])
         self.assertEqual(shot["stopped_at"], "Save The Runs")
+
+
+# ---- the third workflow: small markdowns ---- #
+PRICES, FIND = "Read Prices Of Active Products", "Find Small Markdowns"
+CLASH, PRICES_FAILED = "Prices that clash with the member discount", "Small markdown check did not run"
+MEMBERS, BIRTHDAYS = "Members pay too much", "Birthday members pay too much"
+LEFT = "An old price is still filled in, so members get nothing off"
+EMPTY_ONLY = 'Empty "Compare-at price" on every size of these products in Shopify. Leave the price as it is.'
+
+
+def product(number, *sizes, title="Fake Rain Jacket", status="ACTIVE"):
+    """A product with its sizes, each (name, price, old price or None)."""
+    return ["product", {"number": number, "title": title, "status": status, "sizes": [list(one) for one in sizes]}]
+
+
+def size(price, was=None, name="M"):
+    return (name, price, was)
+
+
+# A product at its usual price, so that the shop is never empty.
+SHELF = [at("28 07:10"), product(1, size("49.90"), title="Fake Tent")]
+
+
+def prices(events, **settings):
+    return play([*SHELF, *events], settings, THIRD)
+
+
+class PriceCase(RunCase):
+    def rows(self, shot):
+        """The product rows of the one email of this run."""
+        self.assertEqual(subjects(shot), [subject(CLASH)])
+        (sent,) = shot["sent"]
+        return [row["cells"] for row in sent["request"]["report"]["sections"][0]["rows"]]
+
+    def check_row(self, shot, result, code="", found=0, looked_at=0, emailed=False):
+        self.assertIsNone(shot["stopped_at"], shot["message"])
+        row = shot["tables"]["runs"][-1]
+        self.assertEqual({key: row[key] for key in ("check_name", "result", "code", "found", "looked_at", "emailed")},
+                         {"check_name": "small_markdowns", "result": result, "code": code, "found": found, "looked_at": looked_at, "emailed": emailed})
+
+    def check_failed(self, shot, code, **counts):
+        """Never "ok" and never silent: a row that says so, and one email that says so."""
+        self.check_row(shot, "did_not_run", code, emailed=True, **counts)
+        self.assertEqual(subjects(shot), [subject(PRICES_FAILED)])
+        said = " ".join(text_of(emails(shot)[0]).split())
+        self.assertIn("(%s)" % code, said)
+        self.assertIn("It looks again tomorrow morning.", said)
+        self.assertNotIn("every hour", said)
+
+
+class SmallMarkdownTests(PriceCase):
+    def test_which_prices_are_named(self):
+        """The table of the runbook (#268, rows 89 and 172): under 15% members pay too much, under 20% birthday members do, from 20%
+        nobody. An old price that is not higher keeps the product out of the member discount as well, whatever it is."""
+        half = "1 size is at full price, and members get nothing off"
+        cases = {
+            "under 0.1% lower": ([size("999.99", "1000.00")], ("under 0.1%", MEMBERS)),
+            "10% on every size": ([size("90.00", "100.00", "S"), size("45.00", "50.00")], ("10%", MEMBERS)),
+            "14.99%": ([size("850.10", "1000.00")], ("14.9%", MEMBERS)),
+            "15% exactly": ([size("85.00", "100.00")], ("15%", BIRTHDAYS)),
+            "15% rounded up to a cent": ([size("84.92", "99.90")], ("14.9%", BIRTHDAYS)),
+            "a cent more than 15% rounded": ([size("84.93", "99.90")], ("14.9%", MEMBERS)),
+            "19%": ([size("81.00", "100.00")], ("19%", BIRTHDAYS)),
+            "19.99%": ([size("800.10", "1000.00")], ("19.9%", BIRTHDAYS)),
+            "20% exactly": ([size("80.00", "100.00")], None),
+            "20% rounded up to a cent": ([size("39.93", "49.91")], None),
+            "a cent more than 20% rounded": ([size("39.94", "49.91")], ("19.9%", BIRTHDAYS)),
+            "44%": ([size("56.00", "100.00")], None),
+            "no old price": ([size("49.90")], None),
+            "old price the same": ([size("49.90", "49.90")], ("not lowered", LEFT)),
+            "old price lower, a typing error": ([size("49.90", "39.90")], ("not lowered", LEFT)),
+            "old price 0": ([size("49.90", "0.00")], ("not lowered", LEFT)),
+            "old price the same on every size": ([size("49.90", "49.90", "S"), size("59.90", "59.90")], ("not lowered", LEFT)),
+            "old price the same on one size of two": ([size("49.90", "49.90", "S"), size("49.90")], ("not lowered", LEFT)),
+            "40% on one size, old price the same on the other": ([size("60.00", "100.00", "S"), size("100.00", "100.00")], ("40%", half)),
+            "40% on one size of two": ([size("60.00", "100.00", "S"), size("100.00")], ("40%", half)),
+            "19% on one size of two": ([size("81.00", "100.00", "S"), size("100.00")], ("19%", BIRTHDAYS + ". " + half)),
+            "8% on one size of four": ([size("8.90", "9.70", "S"), size("2.90"), size("2.90", None, "L"), size("3.90", "3.90", "XL")],
+                                       ("8.2%", MEMBERS + ". 3 sizes are at full price, and members get nothing off")),
+            "10% and 30%": ([size("90.00", "100.00", "S"), size("70.00", "100.00")], ("10% to 30%", MEMBERS)),
+            "amounts without cents": ([size("90", "100")], ("10%", MEMBERS)),
+        }
+        for name, (sizes, wanted) in cases.items():
+            with self.subTest(case=name):
+                shot, = prices([product(2, *sizes), ["run"]])
+                if wanted is None:
+                    self.assertEqual(shot["sent"], [])
+                    self.check_row(shot, "ok", looked_at=2)
+                else:
+                    told = [was is not None and (float(was) > float(price) or wanted[1] == LEFT) for _, price, was in sizes]
+                    partly = not all(told)
+                    self.assertEqual(self.rows(shot), [["Fake Rain Jacket" + (": S" if partly else ""), "TO DO", *wanted]])
+                    self.check_row(shot, "found", found=1, looked_at=2)
+
+    def test_the_email_says_what_is_wrong_and_what_to_do(self):
+        shot, = prices([product(2, size("92.00", "100.00")), ["run"]])
+        message, = emails(shot)
+        self.assertEqual(str(message["To"]), "REPLACE_WITH_OPERATIONS_INBOX")
+        for part in (text_of(message), re.sub(r"<[^>]+>", " ", html_of(message)).replace("&quot;", '"')):
+            for words in ("Fake Rain Jacket", "8%", MEMBERS, "set each lowered price back to the old one", 'empty "Compare-at price" on every size', "combines with product discounts",
+                          "The sale label comes before the automatic discount"):
+                self.assertIn(words, " ".join(part.split()))
+        said = " ".join(text_of(message).split())
+        self.assertIn("1 product is lowered by less than 20%, or on some sizes only. An old price keeps a product out of the member discount.", said)
+        self.assertNotIn("Not lowered", said)
+
+    def test_an_old_price_that_is_left_behind_is_only_to_be_emptied(self):
+        """Such an old price can be lower than the price: nobody may be told to put the price "back" to it."""
+        shot, = prices([product(2, size("49.90", "39.90")), ["run"]])
+        self.assertEqual(subjects(shot), [subject(CLASH)])
+        said = " ".join(text_of(emails(shot)[0]).split())
+        self.assertIn("1 product still has an old price but is not lowered. An old price keeps a product out of the member discount.", said)
+        self.assertIn(EMPTY_ONLY, said)
+        for words in ("back to the old one", "automatic discount", "is lowered by"):
+            self.assertNotIn(words, said)
+
+    def test_who_puts_the_price_back_and_forgets_the_old_price_hears_it_the_next_morning(self):
+        """Row 173: the advice says both steps. Who does only the first is told the second one."""
+        shots = prices([product(2, size("92.00", "100.00", "S"), size("100.00")), ["run"],
+                        product(2, size("100.00", "100.00", "S"), size("100.00")), *runs("29 07:10"),
+                        product(2, size("100.00", None, "S"), size("100.00")), *runs("30 07:10")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(CLASH)], [subject(CLASH)], []])
+        first, second = (" ".join(text_of(emails(shot)[0]).split()) for shot in shots[:2])
+        self.assertIn('set each lowered price back to the old one, empty "Compare-at price" on every size', first)
+        self.assertEqual(self.rows(shots[1]), [["Fake Rain Jacket: S", "TO DO", "not lowered", LEFT]])
+        self.assertIn(EMPTY_ONLY, second)
+        self.check_row(shots[2], "ok", looked_at=2)
+
+    def test_a_long_list_of_old_prices_left_behind_stays_readable(self):
+        """The first live run may find dozens. The lowered ones stay on top, both kinds are counted, and the advice tells them apart."""
+        left = [product(100 + number, size("49.90", "49.90"), title="Fake Item %02d" % number) for number in range(1234)]
+        shot, = prices([*left, product(2, size("90.00", "100.00"), title="Fake Zipper Bag"), ["run"]])
+        rows = self.rows(shot)
+        self.assertEqual((rows[0], rows[1], len(rows), rows[-1][0]),
+                         (["Fake Zipper Bag", "TO DO", "10%", MEMBERS], ["Fake Item 00", "TO DO", "not lowered", LEFT], 25, "And 1211 more"))
+        said = " ".join(text_of(emails(shot)[0]).split())
+        self.assertIn("1 product is lowered by less than 20%, or on some sizes only. 1234 products still have an old price but are not lowered.", said)
+        self.assertIn('empty "Compare-at price" on every size, then make it an automatic discount', said)
+        self.assertIn("Not lowered: only empty that box.", said)
+        self.check_row(shot, "found", found=1235, looked_at=1236)
+
+    def test_nothing_wrong_sends_no_email(self):
+        shot, = prices([["run"]])
+        self.assertEqual(shot["sent"], [])
+        self.check_row(shot, "ok", looked_at=1)
+
+    def test_only_active_products_are_named(self):
+        small = size("92.00", "100.00")
+        shot, = prices([product(2, small, status="DRAFT"), product(3, small, status="ARCHIVED"), ["run"]])
+        self.assertEqual(shot["sent"], [])
+        self.check_row(shot, "ok", looked_at=1)
+
+    def test_every_page_is_read_and_a_product_across_two_pages_is_one(self):
+        # 100 sizes a page: the first page ends inside product 3, whose only lowered size is on the last one.
+        many = [size("10.00", None, "Size %d" % number) for number in range(90)]
+        shot, = prices([product(2, *many), product(3, *many, *many, size("5.00", "10.00", "Last")), product(4, size("9.00", "10.00"), title="Fake Stove"), ["run"]])
+        self.assertEqual(self.rows(shot), [["Fake Stove", "TO DO", "10%", MEMBERS],
+                                           ["Fake Rain Jacket: Last", "TO DO", "50%", "180 sizes are at full price, and members get nothing off"]])
+        self.check_row(shot, "found", found=2, looked_at=4)
+        self.assertEqual(len([one for one in shot["requests"] if one["step"] == PRICES]), 3)
+        self.assertLessEqual(shot["cost"], 1000)
+
+    def test_the_worst_come_first_and_a_long_list_is_counted_whole(self):
+        small = [product(100 + number, size("81.00", "100.00"), title="Fake Item %02d" % number) for number in range(30)]
+        shot, = prices([*small, product(2, size("95.00", "100.00"), title="Fake Worst"), ["run"]])
+        rows = self.rows(shot)
+        self.assertEqual((rows[0][0], len(rows), rows[-1][0]), ("Fake Worst", 25, "And 7 more"))
+        self.assertIn("31 products are lowered", " ".join(text_of(emails(shot)[0]).split()))
+        self.check_row(shot, "found", found=31, looked_at=32)
+
+    def test_strange_and_long_names_never_stop_the_email(self):
+        names = [size("90.00", "100.00", "S" * 90 + str(number)) for number in range(9)]
+        shot, = prices([product(2, *names, size("5.00"), title="W" * 300), product(3, size("90.00", "100.00"), title="\u767b\u5c71"),
+                        product(4, size("90.00", "100.00"), title="Fake HEALTH Bar \u2013 60\u00b0"), ["run"]])
+        rows = self.rows(shot)
+        self.assertEqual([row[0] for row in rows[:2]], ["Fake Health Bar - 60", "Product 3"])
+        self.assertRegex(rows[2][0], r"^W{50}\.\.\.: S{20}\.\.\., S{20}\.\.\. and 7 more$")
+
+    def test_it_comes_each_morning_while_it_lasts_and_ends_when_it_is_right(self):
+        small, right = product(2, size("92.00", "100.00")), product(2, size("100.00"))
+        shots = prices([small, ["run"], *runs("29 07:10"), right, *runs("30 07:10")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(CLASH)], [subject(CLASH)], []])
+        self.check_row(shots[-1], "ok", looked_at=2)
+        self.assertEqual([shot["sent"][0]["request"]["key"] for shot in shots[:2]], ["small_markdowns:2026-12-28", "small_markdowns:2026-12-29"])
+        self.assertEqual([row["day"] for row in shots[-1]["tables"]["runs"]], ["2026-12-28", "2026-12-29", "2026-12-30"])
+
+    def test_a_second_run_by_hand_within_the_hour_is_no_fault(self):
+        _, again = prices([product(2, size("92.00", "100.00")), ["run"], *runs("28 07:30")])
+        self.assertEqual(([sent["answer"]["outcome"] for sent in again["sent"]], subjects(again)), (["folded"], []))
+        self.check_row(again, "found", found=1, looked_at=2)
+
+    def test_a_dry_run_shows_what_it_found_and_writes_and_sends_nothing(self):
+        for setting in (True, "false", None):
+            with self.subTest(setting=setting):
+                shot, = prices([product(2, size("92.00", "100.00")), ["run", {"DRY_RUN": setting}]])
+                self.assertEqual((shot["sent"], shot["tables"]["runs"]), ([], []))
+                self.assertEqual(shot["steps"][-1], "Real Run")
+                self.assertEqual(shot["answer"]["run"], {"result": "found", "code": "", "found": 1, "looked_at": 2})
+                self.assertEqual(shot["answer"]["alert"]["report"]["sections"][0]["rows"][0]["cells"], ["Fake Rain Jacket", "TO DO", "8%", MEMBERS])
+
+
+class PricesDidNotRunTests(PriceCase):
+    SMALL = product(2, size("92.00", "100.00"))
+
+    def test_a_refusing_busy_or_broken_shop_is_never_silent(self):
+        for name, (answer, code) in SHOP_ANSWERS.items():
+            with self.subTest(answer=name):
+                shot, = prices([["set", {"fault": {"step": PRICES, "answer": answer}}], ["run"]])
+                self.check_failed(shot, code)
+
+    def test_no_answer_and_a_refused_sign_in_are_never_silent(self):
+        refused = {"statusCode": 401, "body": {"errors": "Invalid"}}
+        for fault, code in (({"step": TOKEN, "lost": True}, "could_not_sign_in"), ({"step": TOKEN, "answer": refused}, "could_not_sign_in"),
+                            ({"step": PRICES, "lost": True}, "no_answer")):
+            with self.subTest(fault=fault):
+                shot, = prices([["set", {"fault": fault}], ["run"]])
+                self.check_failed(shot, code)
+
+    def test_a_later_page_that_cannot_be_read_is_never_silent(self):
+        many = product(3, *[size("10.00", None, "Size %d" % number) for number in range(150)])
+        for name, (answer, code) in SHOP_ANSWERS.items():
+            with self.subTest(answer=name):
+                shot, = prices([self.SMALL, many, ["set", {"fault": {"step": PRICES, "next_page": True, "answer": answer}}], ["run"]])
+                self.check_failed(shot, code)
+
+    def test_a_size_or_a_product_that_is_missing_is_never_silent(self):
+        for name, given in {"a size": {"lostSizes": [3001]}, "a product": {"lostSizes": [1000]}, "count not exact": {"countWith": {"precision": "AT_LEAST"}}}.items():
+            with self.subTest(missing=name):
+                shot, = prices([product(3, size("10.00", None, "S"), size("9.00", "10.00")), ["set", given], ["run"]])
+                self.check_failed(shot, "answer_cut")
+
+    def test_a_shop_without_any_active_product_is_never_silent(self):
+        shot, = prices([product(1, size("49.90"), status="DRAFT"), ["run"]])
+        self.check_failed(shot, "answer_cut")
+
+    def test_a_list_longer_than_the_page_limit_is_never_silent(self):
+        crowd = [product(number, *[size("10.00", None, "Size %d" % one) for one in range(100)]) for number in range(10, 161)]
+        shot, = prices([*crowd, ["run"]])
+        self.check_failed(shot, "answer_cut")
+
+    def test_a_search_that_shopify_ignored_is_never_silent(self):
+        shot, = prices([product(2, size("92.00", "100.00"), status="DRAFT"), ["set", {"ignoreSearch": "silently"}], ["run"]])
+        self.check_failed(shot, "search_ignored")
+
+    def test_a_price_that_is_not_an_amount_is_never_silent(self):
+        for wrong in (size(None), size("free"), size("9.999", "10.00"), size("9.00", "ten")):
+            with self.subTest(price=wrong):
+                shot, = prices([product(2, wrong), ["run"]])
+                self.check_failed(shot, "answer_cut")
+
+    def test_a_code_step_that_n8n_could_not_run_is_never_silent(self):
+        for error in (False, True):
+            with self.subTest(own_error=error):
+                shot, = prices([self.SMALL, ["set", {"runner": {"step": FIND, "error": error}}], ["run"]])
+                self.check_failed(shot, "step_not_run")
+
+    def test_an_email_that_did_not_leave_is_told_and_comes_again_the_next_day(self):
+        first, second = prices([self.SMALL, ["set", {"senderDown": "Send Price Email"}], ["run"], ["set", {"senderDown": False}], *runs("29 07:10")])
+        self.check_failed(first, "email_not_sent", found=1, looked_at=2)
+        self.assertIn(CLASH, " ".join(text_of(emails(first)[0]).split()))
+        self.assertEqual(subjects(second), [subject(CLASH)])
+
+    def test_a_did_not_run_email_that_did_not_leave_is_on_the_row(self):
+        shot, = prices([["set", {"senderDown": True, "fault": {"step": PRICES, "lost": True}}], ["run"]])
+        self.check_row(shot, "did_not_run", "no_answer")
+
+    def test_a_run_that_cannot_be_written_down_still_sends_its_email_and_ends_as_failed(self):
+        shot, = prices([self.SMALL, ["set", {"tablesDown": ["runs insert"]}], ["run"]])
+        self.assertEqual((subjects(shot), shot["stopped_at"]), ([subject(CLASH)], "Save This Run"))
+
+    def test_the_app_needs_only_the_right_to_read_products(self):
+        right, = prices([self.SMALL, ["set", {"rights": ["read_products"]}], ["run"]])
+        self.check_row(right, "found", found=1, looked_at=2)
+        wrong, = prices([self.SMALL, ["set", {"rights": ["read_orders", "read_inventory", "read_locations"]}], ["run"]])
+        self.check_failed(wrong, "shop_refused")
 
 
 if __name__ == "__main__":
