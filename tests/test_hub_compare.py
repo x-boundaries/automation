@@ -76,6 +76,14 @@ class AgainstAutoCount(unittest.TestCase):
         got = self.run_page(None)[0]["2026-10"]
         self.assertEqual([(r["from"], r["diff"]) for r in got["rows"]][:2], [("AutoCount", 0), ("AutoCount", 0)])
 
+    def test_the_difference_stands_beside_the_hubs_figure(self):
+        """On a phone the first two columns are in view."""
+        page = self.got[0]["2026-10"]["html"]
+        self.assertEqual(re.findall(r'<th class="n">([^<]+)', page), ["On the Hub", "Difference", "In AutoCount", "AutoCount's part of the Hub's figure"])
+        r = self.rows("2026-10")[SHOP]
+        cells = re.findall(r'<td class="n[^"]*">([^<]+)', page.split("<tr><td>" + SHOP)[1].split("</tr>")[0])
+        self.assertEqual(cells[:3], [format(r[k] / 100, ",.2f") for k in ("hub", "diff", "books")])
+
     def test_the_table_has_a_row_for_each_platform_and_its_total(self):
         page = self.got[0]["2026-10"]["html"]
         self.assertEqual(re.findall(r"<tr[^>]*><td>([^<]+)", page), [SHOP, LAZ, "Shopify", "Total"])

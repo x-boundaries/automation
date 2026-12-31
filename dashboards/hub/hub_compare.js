@@ -19,7 +19,7 @@
   else root.XBHubCompare = api;
 })(typeof self !== "undefined" ? self : this, function (HM, HN, HS) {
   "use strict";
-  var MARKET = "marketplace", SHOPIFY = "Shopify's own orders", HEADS = ["On the Hub", "In AutoCount", "Difference", "AutoCount's part of the Hub's figure"];
+  var MARKET = "marketplace", SHOPIFY = "Shopify's own orders", HEADS = ["On the Hub", "Difference", "In AutoCount", "AutoCount's part of the Hub's figure"];
 
   function month(feed, ym) { return feed.months.filter(function (m) { return m.month === ym; })[0] || null; }
   function cents(m, p) { var f = m && m.platforms[p]; return f ? Math.round(f.sales * 100) : 0; }
@@ -52,10 +52,10 @@
   function html(v, ui) {
     var esc = ui.esc, td = function (t, c) { return '<td class="n' + (c || "") + '">' + t + "</td>"; };
     var part = function (r) { return r.orders === null ? '<span class="muted">' + (r.from === HN.BOOKS ? "All of it" : "None") + "</span>" : ui.money(r.cents) + '<span class="under" data-xsub="Orders">' + many(r.orders) + "</span>"; };
-    var line = function (r) { return "<tr><td>" + esc(r.label) + '<span class="under" data-xsub="The Hub\'s figure comes from">' + esc("From " + r.from) + "</span></td>" + td(ui.money(r.hub)) + td(ui.money(r.books)) + td(ui.money(r.diff), ui.cls(r.diff)) + td(part(r)) + "</tr>"; };
+    var line = function (r) { return "<tr><td>" + esc(r.label) + '<span class="under" data-xsub="The Hub\'s figure comes from">' + esc("From " + r.from) + "</span></td>" + td(ui.money(r.hub)) + td(ui.money(r.diff), ui.cls(r.diff)) + td(ui.money(r.books)) + td(part(r)) + "</tr>"; };
     var t = v.total;
     return ui.title("Sales on the Hub against AutoCount, " + v.label) + '<div class="scroll"><table id="compare"><thead><tr><th>Platform</th>' + HEADS.map(function (h) { return '<th class="n">' + esc(h) + "</th>"; }).join("") + "</tr></thead><tbody>" +
-      v.rows.map(line).join("") + '<tr class="total"><td>Total</td>' + td(ui.money(t.hub)) + td(ui.money(t.books)) + td(ui.money(t.diff), ui.cls(t.diff)) + td(ui.money(t.cents) + '<span class="under" data-xsub="Orders">' + many(t.orders) + "</span>") + "</tr></tbody></table></div>" +
+      v.rows.map(line).join("") + '<tr class="total"><td>Total</td>' + td(ui.money(t.hub)) + td(ui.money(t.diff), ui.cls(t.diff)) + td(ui.money(t.books)) + td(ui.money(t.cents) + '<span class="under" data-xsub="Orders">' + many(t.orders) + "</span>") + "</tr></tbody></table></div>" +
       ui.how(["Net sales in S$ without GST, after vouchers and returns. Difference = on the Hub - in AutoCount. A plus: AutoCount has less.",
         "The two do not have to be the same. The Hub counts an order on the day it was placed, from the platform's own figures. AutoCount counts a document on its own day, so an order can stand in another month there.",
         "AutoCount's part of the Hub's figure: orders that SiteGiant's weekly file, or the platform's own file, does not have yet. They keep AutoCount's figures until it does. The total adds up those orders only.",

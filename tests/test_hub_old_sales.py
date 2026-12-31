@@ -32,7 +32,7 @@ def table(html, key):
 
 
 def s(c):
-    return "S$%s" % format(c / 100, ",.2f")
+    return format(c / 100, ",.2f")
 
 
 class BeforeAugust(unittest.TestCase):
@@ -59,7 +59,7 @@ class BeforeAugust(unittest.TestCase):
         o25, o26 = cents(MONTHS["2025-10"], 2), cents(MONTHS["2026-10"], 2)
         self.assertEqual(by["Oct 2026"], [s(o26), "6", s(o25), "%.4f" % ((o26 - o25) / o25)])
         self.assertEqual(by["Dec 2025 Gap"], ["No figure", "n/a", "n/a", "n/a"])
-        self.assertEqual(by["Jan 2026 Partial"], ["S$30.00", "1", "n/a", "n/a"])
+        self.assertEqual(by["Jan 2026 Partial"], ["30.00", "1", "n/a", "n/a"])
         self.assertEqual(got[1][0], "Oct 2026", "the newest first")
         rows = [r for v in MONTHS.values() for r in v]
         self.assertEqual(by["All months"][:2], [s(cents(rows, 2)), str(sum(r[1] for r in rows))])
@@ -68,7 +68,7 @@ class BeforeAugust(unittest.TestCase):
         tips = {k: re.findall(r"<(?:b|span)>(.*?)</(?:b|span)>", v) for k, v in re.findall(r'data-xbc-key="old-sales\|([\d-]+)".*?<span class="xbc-said" hidden>(.*?</(?:b|span)>)</span>', self.all, re.S)}
         by = {r[0].split(" Partial")[0].split(" Gap")[0]: r[1:] for r in table(self.all, "old-sales")[1:-1]}
         self.assertEqual(len(tips), len(by))
-        self.assertEqual(tips["2026-10"], [by["Oct 2026"][0], "Oct 2026", "6 units", by["Oct 2026"][2] + " in the same month a year before"])
+        self.assertEqual(tips["2026-10"], ["S$" + by["Oct 2026"][0], "Oct 2026", "6 units", "S$" + by["Oct 2026"][2] + " in the same month a year before"])
         self.assertEqual(tips["2026-01"], ["S$30.00", "Jan 2026, only partly in the old reports", "1 unit"])
         self.assertEqual(tips["2025-12"], ["No figure", "Dec 2025", "The old AutoCount has no report for this month.", "This is not zero."])
         self.assertNotIn("xbc-cols", self.asTable)
@@ -114,6 +114,17 @@ class BeforeAugust(unittest.TestCase):
         html = draw(money, {})[0]
         self.assertEqual((html.count('class="older"'), len(table(html, "old-brands")) - 2), (5, 15))
         self.assertIn("<all>15 brands</all>", html)
+
+    def test_units_are_written_as_on_every_page(self):
+        money = build_money()
+        at = money["months"].index("2026-10")
+        first = next(i for i, m in enumerate(money["columns"]["month"]) if m == at)
+        money["columns"]["sold"][first] += 12000
+        money["month_units"][at] += 12000
+        money["year_totals"][-1]["sold"] += 12000
+        html = draw(money, {})[0]
+        self.assertEqual(table(html, "old-sales")[1][2], "12,006")
+        self.assertIn("<span>12,006 units</span>", html)
 
     def test_without_the_file_it_says_why_and_shows_no_figure(self):
         self.assertIn("Not loaded &#60;yet&#62;.", self.none)
