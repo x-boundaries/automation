@@ -23,7 +23,7 @@ __CSS__</style><p id="far">Far from the top</p><div id="view"></div><p id="end">
   const draw = () => {
     st.drawn++;
     const on = document.activeElement && document.activeElement.id;
-    view.innerHTML = '<details class="how"><summary>How this is worked out</summary><ul><li>Sales less <button id="again" type="button">draw again</button></li></ul><details class="deep"><summary>Each column</summary><p>Units: pieces</p></details></details>' +
+    view.innerHTML = '<details class="how"><summary>How this is worked out</summary><ul><li>Sales less <button id="again" type="button">draw again</button></li></ul><div class="scroll" style="overflow-x: auto"><table style="height: 900px"><tbody><tr><td>An example</td></tr></tbody></table></div><details class="deep"><summary>Each column</summary><p>Units: pieces</p></details></details>' +
       '<button id="oct" type="button" aria-expanded="' + (st.month === "oct") + '">Oct</button><button id="nov" type="button" aria-expanded="' + (st.month === "nov") + '">Nov</button>' +
       (st.month ? '<div class="month sc-month"><h4>Month ' + st.month + '</h4><p>All of ' + st.month + '</p><div class="tall"></div><button id="more" type="button">' + (st.more ? "Less" : "More") + "</button></div>" : "") +
       '<table><tbody><tr id="a1" tabindex="0" aria-expanded="' + (st.order === "a1") + '"><td>A-1</td></tr>' + (st.order ? '<tr class="opened"><td><div class="inrow"><p>Card of ' + st.order + "</p></div></td></tr>" : "") + '<tr id="a2"><td>A-2</td></tr></tbody></table>' +
@@ -46,7 +46,7 @@ __CSS__</style><p id="far">Far from the top</p><div id="view"></div><p id="end">
   const esc = () => { const d = q("dialog"); if (d.dispatchEvent(new Event("cancel", { cancelable: true }))) d.close(); }, close = () => q(".xb-layer-x").click(), back = async () => { history.back(); await tick(); await tick(); };
   try {
     draw(); scrollTo(0, 1300); await tick(); out.shut = now();
-    q("details.how summary").click(); await tick(); out.box = now(); out.boxes = all("details.how").map((d) => d.open); q("details.deep summary").click(); await tick(); out.deep = [q("details.deep").open, all("dialog").length, words(q("details.deep"))];
+    q("details.how summary").click(); await tick(); out.box = now(); out.slide = [q("dialog .scroll").getBoundingClientRect().height, q("dialog .scroll > table").getBoundingClientRect().height]; out.boxes = all("details.how").map((d) => d.open); q("details.deep summary").click(); await tick(); out.deep = [q("details.deep").open, all("dialog").length, words(q("details.deep"))];
     q("#again").focus(); q("#again").click(); await tick(); out.redrawn = now(); close(); await tick(); await tick(); out.closed = now(); out.after = all("details.how").map((d) => [d.open, d.children.length]);
     const second = all("details.how")[1].firstChild; second.click(); await tick(); out.second = now(); draw(); out.secondAgain = now(); esc(); await tick(); await tick(); out.escaped = now(); out.focused = document.activeElement === all("details.how")[1].firstChild;
     q("#nov").focus(); q("#nov").click(); await tick(); await tick(); out.month = now(); q(".xb-layer-body").scrollTop = 200; q(".xb-layer-body").dispatchEvent(new Event("scroll")); q("#more").focus(); q("#more").click(); out.kept = Object.assign(now(), { at: q(".xb-layer-body").scrollTop, still: q("dialog").classList.contains("still"), more: words(q("#more")) }); await back(); out.back = Object.assign(now(), { month: st.month });
@@ -82,6 +82,12 @@ class OnAPage(unittest.TestCase):
             self.assertEqual(r["box"]["focus"], "Close")
             self.assertEqual(r["deep"], [True, 1, "Each column Units: pieces"], "a box in it opens in its own place")
 
+    def test_a_table_keeps_its_height_in_a_pop_up_that_is_higher_than_the_window(self):
+        # The example under "How this is worked out" had no rows on a phone: its box gave up its whole height.
+        for where, r in self.each():
+            self.assertGreaterEqual(r["slide"][1], 900, where)
+            self.assertGreaterEqual(r["slide"][0], r["slide"][1], where)
+
     def test_it_stands_in_the_middle_of_a_wide_window_and_at_the_bottom_of_a_phone(self):
         for where, r in self.each():
             b = r["month"]["box"]
@@ -98,7 +104,7 @@ class OnAPage(unittest.TestCase):
         for _, r in self.each():
             for k in ("closed", "escaped", "back", "orderShut"):
                 self.assertEqual((r[k]["open"], r[k]["entry"], r[k]["y"], r[k]["high"]), (0, False, r["shut"]["y"], r["shut"]["high"]), k)
-            self.assertEqual(r["after"], [[False, 3], [False, 2]], "each box has its words back")
+            self.assertEqual(r["after"], [[False, 4], [False, 2]], "each box has its words back")
             self.assertTrue(r["focused"], "the line of the second box, not of the first of the same name")
             self.assertEqual((r["back"]["month"], r["back"]["focus"]), ("", "nov"), "the page knows that it is shut")
             self.assertEqual((r["orderShut"]["order"], r["orderShut"]["focus"]), ("", "a1"))

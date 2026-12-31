@@ -7,7 +7,8 @@
 .xb-layer-head h2 { margin: 0; font-size: 1.25rem; min-width: 0; overflow-wrap: anywhere; }
 .xb-layer-x { flex: none; min-height: 44px; padding: 0 10px; border: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; cursor: pointer; }
 .xb-layer-x:hover { text-decoration: underline; text-underline-offset: 3px; } .xb-layer-x:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.xb-layer-body { display: grid; gap: 12px; align-content: start; padding: 14px 18px 20px; overflow: auto; overscroll-behavior: contain; container-type: inline-size; } .xb-layer-body > * { min-width: 0; margin-block: 0; }
+/* The rows are as high as what is in them: a table slides in a box of its own, which would else give up its whole height in a low window. */
+.xb-layer-body { display: grid; grid-auto-rows: max-content; gap: 12px; align-content: start; padding: 14px 18px 20px; overflow: auto; overscroll-behavior: contain; container-type: inline-size; } .xb-layer-body > * { min-width: 0; margin-block: 0; }
 /* The part's own box in the page has nothing left in it. A row of a table can not go: it takes no room. */
 .xb-layered:not(details) { display: contents; }
 tr:has(> td > .xb-layered) > td { padding: 0 !important; border: 0 !important; line-height: 0; }

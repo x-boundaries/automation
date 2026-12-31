@@ -44,6 +44,13 @@ WORK = r"""
       const menu = () => box(document.getElementById("ctrls")).bottom; for (let i = 0; i < 2; i++) { scrollTo(0, scrollY + box(e).bottom - menu() + 60); await wait(6); }
       const f = [...document.querySelectorAll(".hub-head")].filter((x) => look(x).visibility !== "hidden"); out.heads = f.length; if (f.length) { out.follow = see(f[0], f[0].querySelector(".hub-head-t b")); out.gap = Math.round(box(f[0]).top - menu()); }
       scrollTo(0, 0); return out; };
+    // A heading without buttons over its table: the colour under it at rest, and in the heading that follows the scroll.
+    window.plain = async (name) => {
+      scrollTo(0, 0); await go(name, "chart"); const out = {}, heads = () => all(".xb-told").filter((h) => h.getClientRects().length && look(h).position !== "absolute" && !h.closest(".xb-title, .xbc-panel, details"));
+      for (let i = 0; i < heads().length; i++) { const h = heads()[i], at = [h, h.closest(".tbar")].filter(Boolean).flatMap((e) => [look(e), getComputedStyle(e, "::before")]).map((c) => c.backgroundColor).find((c) => c !== "rgba(0, 0, 0, 0)");
+        for (let n = 0; n < 2; n++) { scrollTo(0, scrollY + box(h).bottom - box(document.getElementById("ctrls")).bottom + 30); await wait(6); }
+        const f = [...document.querySelectorAll(".hub-head")].filter((x) => look(x).visibility !== "hidden"); out[words(h)] = [at, f.map((x) => [words(x.querySelector("b")), look(x).backgroundColor])]; }
+      scrollTo(0, 0); return out; };
     // Every table and chart of the page, with the inner width of the card it stands in; the picked line's part beside its list has its own.
     window.widths = async (name, v) => {
       scrollTo(0, 0); await go(name, v); const card = (e) => e.closest("section, article") || view, inner = (e) => { const c = look(e), b = box(e); return [b.left + parseFloat(c.paddingLeft) + parseFloat(c.borderLeftWidth), b.right - parseFloat(c.paddingRight) - parseFloat(c.borderRightWidth)]; };
@@ -80,7 +87,7 @@ class OnEveryPage(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        text, cls.seen, cls.wide, cls.opened = steady_page(), {}, {}, {}
+        text, cls.seen, cls.wide, cls.opened, cls.plain = steady_page(), {}, {}, {}, {}
 
         def at_width(w):
             with Hand(text, w, WIDTHS[w]) as hand:
@@ -91,6 +98,8 @@ class OnEveryPage(unittest.TestCase):
                         cls.wide[w, name, view] = hand.js("widths(%s, '%s')" % (json.dumps(name), view))
                     if name.startswith(("Top", "Items")):
                         cls.opened[w, name] = hand.js("opened(%s)" % json.dumps(name))
+                if w == 375:
+                    cls.plain = {name: hand.js("plain(%s)" % json.dumps(name)) for name in names}
                 return names
         with ThreadPoolExecutor(len(WIDTHS)) as pool:          # one browser a width, at the same time
             cls.pages = list(pool.map(at_width, WIDTHS))[0]
@@ -136,6 +145,14 @@ class OnEveryPage(unittest.TestCase):
                     self.assertEqual(r["follow"][k], r["rest"][k], k)
                 self.assertAlmostEqual(r["follow"]["high"], r["rest"]["high"], delta=2)
 
+    def test_on_a_phone_a_heading_over_its_table_keeps_its_band_when_it_follows(self):
+        self.assertIn("By year", self.plain["Before August 2026"])
+        for name, heads in self.plain.items():
+            for title, (rest, follow) in heads.items():
+                with self.subTest(name, heading=title):
+                    self.assertIsNotNone(rest)
+                    self.assertEqual(follow, [[title, rest]])
+
     def test_a_table_and_a_chart_are_as_wide_as_their_card(self):
         some = 0
         for at, all_ in self.wide.items():
@@ -165,13 +182,16 @@ class OnEveryPage(unittest.TestCase):
                     self.assertFalse(a["top"] < b["bottom"] - 1 and b["top"] < a["bottom"] - 1 and (a["to"] <= b["from"] + 1 or b["to"] <= a["from"] + 1), (at, a, b))
 
 
-TABLES = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --bg: #f6f4ee; --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --warn: #8a5300; --font-body: Arial, sans-serif; }
+TABLES = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --bg: #f6f4ee; --surface: #fff; --sunk: #f1eee4; --ink: #1c1d1d; --muted: #6b6661; --line: #e3dfd2; --line-strong: #8c867d; --accent: #0f1e3d; --accent-soft: #edf1f9; --warn: #8a5300; --font-body: Arial, sans-serif; } h1, h2, h3, h4, p { margin: 0; }
 __CSS__ * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 15px/1.5 Arial, sans-serif; } section.card { padding: 16px; background: var(--surface); } .scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; }</style><main id="view">__VIEWS__</main><script>__JS__</script><script>
 (async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
   const out = window.__xbt_result = { wide: document.documentElement.scrollWidth - innerWidth, views: {} };
   XBColumns.make({ common: {}, tables: {}, other: () => "", GUIDES: {} }).dress(document.getElementById("view"));
   for (const v of document.querySelectorAll("section.card")) { v.querySelectorAll("details").forEach((d) => { d.open = true; }); const c = v.getBoundingClientRect();
     out.views[v.dataset.name] = [...v.querySelectorAll(".scroll")].filter((e) => e.getClientRects().length && !e.closest("td, .how-t")).map((e) => { const a = e.getBoundingClientRect(), t = e.querySelector("table").getBoundingClientRect(); return { of: e.querySelector("table").className + " " + (e.querySelector("table").dataset.tkey || ""), left: Math.round(a.left - c.left - 16), right: Math.round(c.right - 16 - a.right), short: Math.round(a.width - t.width), top: a.top, bottom: a.bottom }; }); }
+  // A plain heading over its table: where its band ends, and where the band of the column names starts.
+  out.joined = [...document.querySelectorAll("section.card h3")].filter((h) => h.getClientRects().length && h.nextElementSibling && h.nextElementSibling.matches(".scroll")).map((h) => { const b = getComputedStyle(h, "::before"), own = h.getBoundingClientRect(), t = h.nextElementSibling.getBoundingClientRect(), names = h.nextElementSibling.querySelector("thead").getBoundingClientRect().height > 2;
+    return { of: h.innerText, names, end: Math.round((b.content === "none" ? own.bottom : own.bottom - parseFloat(b.bottom)) - t.top), clear: getComputedStyle(h.nextElementSibling).position }; });
   window.__xbt_done = true; })();
 </script>"""
 
@@ -180,11 +200,13 @@ class PagesOfTables(unittest.TestCase):
     """The pages without a chart: payout to margin, the steps of the platforms' own exports, sizes and colours, and the lines of the report."""
     VIEWS = ("payments, margin off", "steps, a month missing", "Buying, sizes", "Buying", "report")
 
+    PLAIN = '<section class="card" data-name="plain" style="display: grid; gap: 14px"><h3>By year</h3><div class="scroll"><table class="t" data-tkey="years"><thead><tr><th>Year</th><th class="n">Sales</th></tr></thead><tbody><tr><td>2025</td><td class="n">1.00</td></tr></tbody></table></div></section>'
+
     @classmethod
     def setUpClass(cls):
         views = drawn()
         css = "".join((DASH / n).read_text(encoding="utf-8") for n in ("shared/xb_look.css", "shared/xb_headings.css", "shared/xb_charts.css", "hub/hub_report.css", "hub/hub_look.css"))
-        html = TABLES.replace("__CSS__", css).replace("__JS__", (DASH / "shared/xb_columns.js").read_text(encoding="utf-8")).replace("__VIEWS__", "".join('<section class="card" data-name="%s">%s</section>' % (n, views[n]) for n in cls.VIEWS))
+        html = TABLES.replace("__CSS__", css).replace("__JS__", (DASH / "shared/xb_columns.js").read_text(encoding="utf-8")).replace("__VIEWS__", "".join('<section class="card" data-name="%s">%s</section>' % (n, views[n]) for n in cls.VIEWS) + cls.PLAIN)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cls.r = {r["scenario"]: r["result"] for r in run_chrome(html, tmp, [(str(w), w, h) for w, h in WIDTHS.items()], "tables")}
 
@@ -198,6 +220,14 @@ class PagesOfTables(unittest.TestCase):
                     self.assertGreaterEqual(b["top"], a["bottom"], (w, name, a["of"], b["of"]))
                 for t in tables:
                     self.assertLessEqual(max(abs(t["left"]), t["right"], t["short"]), 1, (w, name, t))
+
+    def test_on_a_phone_the_band_of_a_heading_runs_on_to_the_column_names(self):
+        rows = {r["of"]: r for r in self.r["375"]["joined"]}
+        self.assertIn("By year", rows)
+        for name, r in rows.items():
+            if r["names"]:
+                self.assertGreaterEqual(r["end"], 0, "a white line between heading and column names: %s" % name)
+                self.assertEqual(r["clear"], "relative", "the table stands over the end of the band: %s" % name)
 
 
 if __name__ == "__main__":

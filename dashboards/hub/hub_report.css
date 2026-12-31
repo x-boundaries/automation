@@ -40,6 +40,7 @@ table.report .says { display: block; margin-top: 2px; color: var(--muted); font-
   /* A month: its name and status, its bar, then the three figures with their names. The titles stay for a screen reader. */
   table.report.rs-months, .rs-months > :is(thead, tbody) { display: block; } .rs-months > thead > tr { display: block; } .rs-months > thead > tr > th { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .rs-months > tbody > tr { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; border-bottom: 1px solid var(--line); } .rs-months > tbody > tr > td { padding: 0 8px 10px; border: 0; }
+  h3:has(+ .scroll > .rs-months)::before { content: none !important; }      /* no column names under it: the band ends with the heading */
   .rs-m { grid-column: 1 / -1; padding-top: 10px !important; } .rs-m b { display: inline; margin-right: 10px; } .rs-b { grid-column: 1 / -1; } .rs-months > tbody > tr > td.n { display: flex; flex-direction: column; justify-content: end; text-align: left; font-size: 1rem; } .rs-name { display: block; max-width: 6.4rem; white-space: normal; font-size: .8rem; font-weight: 400; color: var(--muted); }
 }
 @media print { .rs-lines > div, .rs-box, .rs-months tr { break-inside: avoid; } }

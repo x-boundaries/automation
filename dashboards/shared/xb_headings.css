@@ -43,6 +43,8 @@ tr.total > *, tfoot > tr > * { background: var(--cream); font-weight: 600; } tr.
   /* The heading joins the band of its table, over the column names. */
   .tbar:has(.xb-told):has(+ .scroll > table) { position: relative; isolation: isolate; padding: 8px 10px 4px 12px; margin: 0; }
   .tbar:has(.xb-told):has(+ .scroll > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
+  :is(h3, h4).xb-told:has(+ .scroll > table) { position: relative; isolation: isolate; } :is(h3, h4).xb-told + .scroll { position: relative; }
+  :is(h3, h4).xb-told:has(+ .scroll > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px -4px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
   /* One that stands in the band itself runs over the column names. */
   th:has(> .xb-head) { vertical-align: top; } .xb-head { width: 0; white-space: nowrap; } th:has(> .xb-head) ~ th { vertical-align: bottom; padding-top: 38px; }
 }
