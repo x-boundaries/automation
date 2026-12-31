@@ -564,6 +564,7 @@ def build_event(run_id, today, plan, source, counts):
         "space_code_more": len(to_correct[MAX_FEW:]),
         **{name: [{"code": text(p["code"]), "name": text(p["name"])} for p in plan[part][:MAX_PLACES]]
            for name, part in (("places_gone", "gone"), ("places_new", "new"))},
+        "places_more": sum(len(plan[part][MAX_PLACES:]) for part in ("gone", "new")),
     }
 
 

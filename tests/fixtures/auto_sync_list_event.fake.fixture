@@ -21,5 +21,6 @@
   "space_code": [{"code": " JKT-1", "name": "Shop  JKT-1", "kit": false, "item": "JKT-1"}],
   "space_code_more": 0,
   "places_gone": [{"code": "THIRD", "name": "THIRD store"}],
-  "places_new": []
+  "places_new": [],
+  "places_more": 0
 }

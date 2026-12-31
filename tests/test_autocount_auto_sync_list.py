@@ -542,6 +542,12 @@ class PlaceTests(JobCase):
         self.book.online["THIRD"] = "F"
         self.assertEqual([self.changes(event) for event in self.emails(6, 7)], [([], gone), None])
 
+    def test_more_changes_than_fit_are_counted(self):
+        self.run_day(1)
+        self.book.online.update({"P%d" % n: "T" for n in range(7)})
+        event = self.emails(2)[0]
+        self.assertEqual(([row["code"] for row in event["places_new"]], event["places_more"]), (["P0", "P1", "P2", "P3", "P4"], 2))
+
     def test_a_run_without_an_email_does_not_count_as_told(self):
         self.run_day(1)
         del self.book.online["SHOP"]

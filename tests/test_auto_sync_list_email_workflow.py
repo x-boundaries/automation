@@ -242,16 +242,17 @@ class EmailTests(unittest.TestCase):
         body = event(in_stock=[full] * 20, in_stock_waiting=5, in_stock_told=75, switched_off=[{**full, "consigned": 9999999.5}] * 10, switched_off_waiting=80,
                      no_stock=[{"code": code, "name": name}] * 20, no_stock_more=80, no_item=[{"code": code, "name": name, "kit": True}] * 20, no_item_more=30,
                      space_code=[{"code": " " + code[1:], "name": name, "kit": True, "item": code}] * 10, space_code_more=30,
-                     places_gone=[{"code": code, "name": name}] * 5, places_new=[{"code": code, "name": name}] * 5,
+                     places_gone=[{"code": code, "name": name}] * 5, places_new=[{"code": code, "name": name}] * 5, places_more=30,
                      source={"state": "unknown", "reasons": ["no_write_time", "list_fell", "products_missing"], "written_at": None, "linked": 900000,
                              "fell": 1000000, "without_product": 1000000, "rose": 1000000},
                      counts={"in_stock": 100, "no_stock": 100, "no_item": 100, "switched_off": 100, "pieces": 900})
         report, lines, _ = self.mail(body, "100 items in stock not on auto-sync")
-        self.assertEqual([len(section["rows"]) for section in report["sections"]], [22, 11, 21, 21, 11, 13])
+        self.assertEqual([len(section["rows"]) for section in report["sections"]], [22, 11, 21, 21, 11, 14])
         self.assertEqual(len(lines), 30)
         # What a full table leaves out is still said.
         self.assertEqual([section["rows"][-1]["cells"][0] for section in report["sections"][:5]],
                          ["+75 told in the last days, still open", "+80 more, in the next email", "+80 more", "+30 more", "+30 more"])
+        self.assertEqual(report["sections"][5]["rows"][-1]["cells"][0], "30 more places changed")
 
     def test_names_from_autocount_cannot_stop_the_email(self):
         names = ["Caf\u00e9 \u201cJacket\u201d \u2013 \u96e8\u8863", "HEALTH Bar ENERGYGRID", "<b>Bold</b> & co", "\u96e8\u8863"]
@@ -279,7 +280,7 @@ class EmailTests(unittest.TestCase):
             "AUTO_SYNC_DAY": [event(list_of="8 Dec"), event(list_of="2026-13-01"), event(list_of=20261208)],
             "AUTO_SYNC_COUNTS": [event(counts={**counts, "in_stock": -1}), event(counts={**counts, "in_stock": "1"}), event(counts={"in_stock": 1}),
                                  event(in_stock_told=1), event(in_stock_waiting=None), event(no_stock_more=5), event(no_item_more=5),
-                                 event(switched_off_waiting=1), event(space_code_more=1), event(counts={**counts, "switched_off": None}),
+                                 event(switched_off_waiting=1), event(space_code_more=1), event(places_more=1), event(places_more=-1), event(counts={**counts, "switched_off": None}),
                                  event(counts={k: v for k, v in counts.items() if k != "switched_off"}),
                                  event(counts={**counts, "pieces": "7"})],
             "AUTO_SYNC_SOURCE": [event(source={**source, "state": "fresh"}), event(source={**source, "reasons": []}), event(source={**source, "reasons": ["x"]}),
