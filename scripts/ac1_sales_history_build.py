@@ -633,8 +633,9 @@ def build_money(ac1_dir, item_index_path, last_month=DEFAULT_LAST_MONTH,
                       "(subtotal - cost) / subtotal; profit is not stored",
         "brand_rule": "type = the AC1 Item Type (brand); group = the AC1 Item Group (category); "
                       "each item keeps its latest month's value; blank = null",
-        "use": "sales, cost and margin history by month, item, brand and category; its own "
-               "series, never added into AC2 channel totals; finance folder only",
+        "use": "sales and units by month and brand, with no cost or margin to be given from it "
+               "(INT-AUT292-072); its own series, never added into AC2 channel totals; finance "
+               "folder only",
         "first_month": months[0],
         "last_month": months[-1],
         "ac2_from_month": _next_month(last_month),

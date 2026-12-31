@@ -250,7 +250,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 ## 5. AC1 sales history (one-off, #292)
 
-**Answers:** units sold per item per month **before** AC2 go-live. No page of the Hub reads this file (built 31 Dec 2026, live once published); it is for questions only.
+**Answers:** units sold per item per month **before** AC2 go-live. No page of the Hub reads this file (live since 31 Dec 2026); it is for questions only.
 
 **Where:** `ac1_sales_monthly.json.gz` and `ac1_sales_monthly_manifest.json` at the top level of `AC2 Stock Balance (daily)`.
 
@@ -285,7 +285,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Traps:**
 
-- **On the Hub** it stands in one view of its own, Summary > Before August 2026: sales and units per month and year, and sales per brand. Its cost and margin are on no page, and no other view, chart or file has any of it (built 31 Dec 2026, live once published).
+- **On the Hub** it stands in one view of its own, Summary > Before August 2026: sales and units per month and year, and sales per brand. Its cost and margin are on no page, and no other view, chart or file has any of it (live since 31 Dec 2026).
 - **The same name and the same rule as the units file:** "Old AutoCount, all sales in the report", its own series, never beside a shop or a channel, never added to AC2 or compared with it. One source per month (AC1 to Jul 2026, AC2 from Aug 2026); gaps are gaps.
 - **Without GST.** The export does not say so itself; most lines of one unit come to a round shop price once GST is added (checked Dec 2026).
 - **AC1 brand is not AC2's brand rule.** AC1's Item Type can differ from AC2's item brand: say which you used.

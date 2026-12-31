@@ -102,20 +102,21 @@ button.xbc-m { cursor: pointer; }
 
 /* Side by side: the lines on the left stay in view while the page scrolls, the picked one's part stands on the right. The lines have one
  * height (--row), so each can hold its own place under the others: --n is its place, --of how many there are, --xbc-top what stands
- * at the top of the window. The part comes right after its line in the page, so a phone shows it there.
+ * at the top of the window. The part comes right after its line in the page, so a phone shows it there. Another chart of lines that
+ * stands in that part, or in a pop-up that opens from it, is a plain one: none of this is for it.
  * In a low window the lines get lower, down to what their words need (--least), so that all of them stay in view. Where even that does
  * not fit, --short takes their place far over the window: they go with the page, and each can be reached. */
 .xbc-beside { --row: 3.1rem; margin: 6px 0 10px; } .xbc-beside.stack { --row: 3rem; }
-.xbc-beside .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--of), var(--row)) 1fr; gap: 0 18px; }
+.xbc-beside > .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--of), var(--row)) 1fr; gap: 0 18px; }
 .xbc-beside .xbc-row { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); } .xbc-beside { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); }
-.xbc-beside .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--of) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
-.xbc-beside .xbc-rows > .xbc-row[aria-expanded="true"] { border-left-color: var(--accent); }
-.xbc-beside.stack .xbc-rows > .xbc-row { grid-template-columns: minmax(0, 1fr) max-content; align-content: center; }
-.xbc-beside .xbc-name > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .xbc-beside .xbc-row small { margin-top: 0; }
-.xbc-beside .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 1; }
-.xbc-beside .xbc-val { white-space: nowrap; }
-.xbc-beside .xbc-track { display: block; border-left: 1px solid var(--line-strong); } .xbc-beside .xbc-track .xbc-bar { display: block; height: 100%; min-width: 3px; border-radius: 0 4px 4px 0; }
-.xbc-beside.stack .xbc-rows > .xbc-row .xbc-track, .xbc-best .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 8px; }
+.xbc-beside > .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--of) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
+.xbc-beside > .xbc-rows > .xbc-row[aria-expanded="true"] { border-left-color: var(--accent); }
+.xbc-beside.stack > .xbc-rows > .xbc-row { grid-template-columns: minmax(0, 1fr) max-content; align-content: center; }
+.xbc-beside .xbc-name:where(:not(.xbc-panel .xbc-rows *)) > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .xbc-beside .xbc-row:where(:not(.xbc-panel .xbc-rows *)) small { margin-top: 0; }
+.xbc-beside > .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 1; }
+.xbc-beside .xbc-val:where(:not(.xbc-panel .xbc-rows *)) { white-space: nowrap; }
+.xbc-beside .xbc-track:where(:not(.xbc-panel .xbc-rows *)) { display: block; border-left: 1px solid var(--line-strong); } .xbc-beside .xbc-track:where(:not(.xbc-panel .xbc-rows *)) .xbc-bar { display: block; height: 100%; min-width: 3px; border-radius: 0 4px 4px 0; }
+.xbc-beside.stack > .xbc-rows > .xbc-row .xbc-track, .xbc-best .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 8px; }
 .xbc-panel { grid-column: 2; grid-row: 1 / -1; align-self: start; min-width: 0; border: 1px solid var(--accent); background: var(--surface); }
 .xbc-panel p { margin: 0; } .xbc-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 4px 12px; padding: 10px 14px 8px; background: var(--cream); } .xbc-panel-head p { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
 .xbc-link { border: 0; background: none; padding: 0 14px; min-height: 40px; color: var(--accent); font: inherit; font-weight: 600; text-align: left; cursor: pointer; } .xbc-link:hover { text-decoration: underline; text-underline-offset: 3px; } .xbc-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -125,14 +126,20 @@ button.xbc-m { cursor: pointer; }
 .xbc-turn { width: 9px; height: 9px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); } [aria-expanded="true"] > .xbc-turn { transform: rotate(45deg); border-color: var(--accent); }
 .xbc-extra.bad, .xbc-row .bad small, .xbc-legend .bad { color: var(--crit); }
 .xbc-detail { display: grid; gap: 10px; padding: 12px 14px 14px; background: var(--surface); border-top: 1px solid var(--line); } .xbc-detail > * { min-width: 0; }
-.xbc-split { container-type: inline-size; position: relative; display: grid; gap: 6px; } .xbc-parts { position: relative; display: flex; gap: 2px; height: 22px; }
-.xbc-parts span { display: none; } .xbc-parts i { overflow: hidden; color: var(--surface); font-style: normal; font-size: .82rem; line-height: 1.3; white-space: nowrap; } .xbc-parts i.ink { color: var(--ink); } .xbc-parts b { display: block; font-size: .95rem; font-weight: 700; }
-/* The name and the figure of each part stand in it, where all have room for them (roomy in xb_charts.js); else under the bar. */
-@container (min-width: 640px) { .xbc-split.w > .xbc-parts { height: 48px; } .xbc-split.w > .xbc-parts span { display: block; padding: 6px 8px; } .xbc-split.w > .xbc-legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
-@container (300px <= width < 640px) { .xbc-split.n > .xbc-parts { height: 46px; } .xbc-split.n > .xbc-parts span { display: block; padding: 6px; font-size: .76rem; } .xbc-split.n > .xbc-legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
- .xbc-parts i { flex: 0 1 auto; min-width: 3px; } .xbc-parts .xbc-none { position: static; }
+.xbc-split { container-type: inline-size; position: relative; overflow-x: clip; } .xbc-parts { position: relative; display: flex; gap: 2px; height: 46px; }
+.xbc-parts i { overflow: hidden; color: var(--surface); font-style: normal; font-size: .78rem; line-height: 1.3; white-space: nowrap; } .xbc-parts i.ink { color: var(--ink); } .xbc-parts b { display: block; font-size: .95rem; font-weight: 700; }
+/* One height, always. The name and the figure of a part stand in it where it has room for them (--s: its share of the bar, --need: the
+ * width of its words, xb_charts.js), and under the bar where it has none: --in is 1000 times the room, so more than enough or below 0.
+ * A name that stands in the bar takes no room under it, and a screen reader still reads it there. */
+.xbc-parts > i, .xbc-out { --in: calc((var(--s) * 100cqw - 2px - var(--need)) * 1000); }
+.xbc-parts span { display: block; box-sizing: border-box; max-height: clamp(0px, var(--in), 46px); overflow: hidden; padding: 5px 6px 0; }
+.xbc-split > .xbc-legend { gap: 0; margin-right: -16px; } .xbc-split > .xbc-legend > span { margin: 6px 16px 0 0; }
+.xbc-split > .xbc-legend > .xbc-out { max-width: clamp(0px, -1 * var(--in), 100%); max-height: clamp(0px, -1 * var(--in), 3rem); margin: clamp(0px, -1 * var(--in), 6px) clamp(0px, -1 * var(--in), 16px) 0 0; overflow: hidden; }
+.xbc-parts .xbc-none { color: var(--ink); } .xbc-parts i { flex: 0 1 auto; min-width: 3px; } .xbc-parts .xbc-none { position: static; }
 .xbc-parts .xbc-mark { position: absolute; min-width: 0; } .xbc-split b { font-weight: 600; }
 .xbc-panel > .xbc-folds { padding: 0 14px 6px; } .xbc-folds { display: flex; flex-wrap: wrap; gap: 0 22px; } .xbc-folds > .xbc-link { padding: 0; } .xbc-fold > .xbc-link { padding: 0; } .xbc-more { display: grid; gap: 10px; }
+/* An opened one is as wide as the part it stands in, with a short table too. */
+.xbc-fold:has(> .xbc-more) { flex: 0 0 100%; min-width: 0; } .xbc-more > * { min-width: 0; }
 .xbc-big { flex: none; text-align: right; } .xbc-big b { display: block; font-size: 1.15rem; } .xbc-big span { font-size: .85rem; color: var(--muted); } .xbc-big .bad { color: var(--crit); } .xbc-fold > .xbc-link::before { content: "+ "; } .xbc-fold > .xbc-link[aria-expanded="true"]::before { content: "\2212  "; }
 .xbc-sizes { overflow-x: auto; } .xbc-sizes table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 .xbc-sizes :is(th, td) { min-width: 46px; padding: 4px 6px; text-align: center; vertical-align: middle; line-height: 1.25; } .xbc-sizes tbody > tr > * { border-bottom: 1px solid var(--line); } .xbc-sizes :is(b, small) { display: block; } .xbc-sizes small { font-size: .8rem; color: var(--muted); white-space: nowrap; }
@@ -142,14 +149,14 @@ button.xbc-m { cursor: pointer; }
 @media (min-width: 821px) and (min-height: 600px) {
   .xbc-beside { --least: 2.45rem; --room: calc(100vh - var(--xbc-top, 0px) - 16px); --row: max(var(--least), min(3.1rem, var(--room) / var(--of))); --short: calc(min(0px, var(--room) - var(--of) * var(--row)) * 1000); }
   .xbc-beside.stack { --least: 2.1rem; --row: max(var(--least), min(3rem, var(--room) / var(--of))); }
-  .xbc-beside .xbc-rows > .xbc-row { position: sticky; top: calc(var(--xbc-top, 0px) + 8px + var(--n) * var(--row) + var(--short)); container-type: size; }
-  @container (height < 3.2rem) { .xbc-beside.stack .xbc-rows > .xbc-row .xbc-name > span { -webkit-line-clamp: 1; } }
+  .xbc-beside > .xbc-rows > .xbc-row { position: sticky; top: calc(var(--xbc-top, 0px) + 8px + var(--n) * var(--row) + var(--short)); container-type: size; }
+  @container (height < 3.2rem) { .xbc-beside.stack > .xbc-rows > .xbc-row .xbc-name > span { -webkit-line-clamp: 1; } }
 }
 @media (min-width: 821px) and (min-height: 600px) and (pointer: coarse) { .xbc-beside, .xbc-beside.stack { --least: 44px; } }
 @media (max-width: 820px) {
-  .xbc-beside .xbc-rows { display: block; } .xbc-beside .xbc-rows > .xbc-row { height: auto; min-height: 52px; margin: 0; grid-template-columns: minmax(0, 1fr) max-content; }
-  .xbc-beside .xbc-rows > .xbc-row .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 12px; }
-  .xbc-link { min-height: 44px; } .xbc-panel-head, .xbc-detail { padding-inline: 8px; } .xbc-panel > :is(.xbc-link, .xbc-folds) { padding: 0 8px; } .xbc-beside .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 2; }
+  .xbc-beside > .xbc-rows { display: block; } .xbc-beside > .xbc-rows > .xbc-row { height: auto; min-height: 52px; margin: 0; grid-template-columns: minmax(0, 1fr) max-content; }
+  .xbc-beside > .xbc-rows > .xbc-row .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 12px; }
+  .xbc-link { min-height: 44px; } .xbc-panel-head, .xbc-detail { padding-inline: 8px; } .xbc-panel > :is(.xbc-link, .xbc-folds) { padding: 0 8px; } .xbc-beside > .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 2; }
   .xbc-best .xbc-row { grid-template-columns: 14px minmax(0, 1fr) 3.9rem minmax(6.4rem, max-content); gap: 3px 8px; padding-inline: 8px; }
 }
 @media (pointer: coarse) { .xbc-link { min-height: 44px; } }
