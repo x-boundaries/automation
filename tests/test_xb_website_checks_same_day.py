@@ -1145,8 +1145,10 @@ class SecondDidNotRunTests(SecondCase):
 
 # ---- the third workflow: small markdowns ---- #
 PRICES, FIND = "Read Prices Of Active Products", "Find Small Markdowns"
-CLASH, PRICES_FAILED = "Lowered prices that clash with the member discount", "Small markdown check did not run"
+CLASH, PRICES_FAILED = "Prices that clash with the member discount", "Small markdown check did not run"
 MEMBERS, BIRTHDAYS = "Members pay too much", "Birthday members pay too much"
+LEFT = "An old price is still filled in, so members get nothing off"
+EMPTY_ONLY = 'Empty "Compare-at price" on every size of these products in Shopify. Leave the price as it is.'
 
 
 def product(number, *sizes, title="Fake Rain Jacket", status="ACTIVE"):
@@ -1169,8 +1171,8 @@ def prices(events, **settings):
 class PriceCase(RunCase):
     def rows(self, shot):
         """The product rows of the one email of this run."""
-        (sent,) = shot["sent"]
         self.assertEqual(subjects(shot), [subject(CLASH)])
+        (sent,) = shot["sent"]
         return [row["cells"] for row in sent["request"]["report"]["sections"][0]["rows"]]
 
     def check_row(self, shot, result, code="", found=0, looked_at=0, emailed=False):
@@ -1191,7 +1193,8 @@ class PriceCase(RunCase):
 
 class SmallMarkdownTests(PriceCase):
     def test_which_prices_are_named(self):
-        """The table of the plan (#268, row 89): under 15% members pay too much, under 20% birthday members do, from 20% nobody."""
+        """The table of the runbook (#268, rows 89 and 172): under 15% members pay too much, under 20% birthday members do, from 20%
+        nobody. An old price that is not higher keeps the product out of the member discount as well, whatever it is."""
         half = "1 size is at full price, and members get nothing off"
         cases = {
             "under 0.1% lower": ([size("999.99", "1000.00")], ("under 0.1%", MEMBERS)),
@@ -1207,9 +1210,12 @@ class SmallMarkdownTests(PriceCase):
             "a cent more than 20% rounded": ([size("39.94", "49.91")], ("19.9%", BIRTHDAYS)),
             "44%": ([size("56.00", "100.00")], None),
             "no old price": ([size("49.90")], None),
-            "old price the same": ([size("49.90", "49.90")], None),
-            "old price lower, a typing error": ([size("49.90", "39.90")], None),
-            "old price 0": ([size("49.90", "0.00")], None),
+            "old price the same": ([size("49.90", "49.90")], ("not lowered", LEFT)),
+            "old price lower, a typing error": ([size("49.90", "39.90")], ("not lowered", LEFT)),
+            "old price 0": ([size("49.90", "0.00")], ("not lowered", LEFT)),
+            "old price the same on every size": ([size("49.90", "49.90", "S"), size("59.90", "59.90")], ("not lowered", LEFT)),
+            "old price the same on one size of two": ([size("49.90", "49.90", "S"), size("49.90")], ("not lowered", LEFT)),
+            "40% on one size, old price the same on the other": ([size("60.00", "100.00", "S"), size("100.00", "100.00")], ("40%", half)),
             "40% on one size of two": ([size("60.00", "100.00", "S"), size("100.00")], ("40%", half)),
             "19% on one size of two": ([size("81.00", "100.00", "S"), size("100.00")], ("19%", BIRTHDAYS + ". " + half)),
             "8% on one size of four": ([size("8.90", "9.70", "S"), size("2.90"), size("2.90", None, "L"), size("3.90", "3.90", "XL")],
@@ -1224,7 +1230,8 @@ class SmallMarkdownTests(PriceCase):
                     self.assertEqual(shot["sent"], [])
                     self.check_row(shot, "ok", looked_at=2)
                 else:
-                    partly = any(was is None or float(was) <= float(price) for _, price, was in sizes)
+                    told = [was is not None and (float(was) > float(price) or wanted[1] == LEFT) for _, price, was in sizes]
+                    partly = not all(told)
                     self.assertEqual(self.rows(shot), [["Fake Rain Jacket" + (": S" if partly else ""), "TO DO", *wanted]])
                     self.check_row(shot, "found", found=1, looked_at=2)
 
@@ -1233,9 +1240,47 @@ class SmallMarkdownTests(PriceCase):
         message, = emails(shot)
         self.assertEqual(str(message["To"]), "REPLACE_WITH_OPERATIONS_INBOX")
         for part in (text_of(message), re.sub(r"<[^>]+>", " ", html_of(message)).replace("&quot;", '"')):
-            for words in ("Fake Rain Jacket", "8%", MEMBERS, "Put the old price back in Shopify.", '"combine with product discounts" on.'):
+            for words in ("Fake Rain Jacket", "8%", MEMBERS, "set each lowered price back to the old one", 'empty "Compare-at price" on every size', "combines with product discounts",
+                          "The sale label comes before the automatic discount"):
                 self.assertIn(words, " ".join(part.split()))
-        self.assertIn("1 product is lowered by less than 20%, or on some sizes only.", " ".join(text_of(message).split()))
+        said = " ".join(text_of(message).split())
+        self.assertIn("1 product is lowered by less than 20%, or on some sizes only. An old price keeps a product out of the member discount.", said)
+        self.assertNotIn("Not lowered", said)
+
+    def test_an_old_price_that_is_left_behind_is_only_to_be_emptied(self):
+        """Such an old price can be lower than the price: nobody may be told to put the price "back" to it."""
+        shot, = prices([product(2, size("49.90", "39.90")), ["run"]])
+        self.assertEqual(subjects(shot), [subject(CLASH)])
+        said = " ".join(text_of(emails(shot)[0]).split())
+        self.assertIn("1 product still has an old price but is not lowered. An old price keeps a product out of the member discount.", said)
+        self.assertIn(EMPTY_ONLY, said)
+        for words in ("back to the old one", "automatic discount", "is lowered by"):
+            self.assertNotIn(words, said)
+
+    def test_who_puts_the_price_back_and_forgets_the_old_price_hears_it_the_next_morning(self):
+        """Row 173: the advice says both steps. Who does only the first is told the second one."""
+        shots = prices([product(2, size("92.00", "100.00", "S"), size("100.00")), ["run"],
+                        product(2, size("100.00", "100.00", "S"), size("100.00")), *runs("29 07:10"),
+                        product(2, size("100.00", None, "S"), size("100.00")), *runs("30 07:10")])
+        self.assertEqual([subjects(shot) for shot in shots], [[subject(CLASH)], [subject(CLASH)], []])
+        first, second = (" ".join(text_of(emails(shot)[0]).split()) for shot in shots[:2])
+        self.assertIn('set each lowered price back to the old one, empty "Compare-at price" on every size', first)
+        self.assertEqual(self.rows(shots[1]), [["Fake Rain Jacket: S", "TO DO", "not lowered", LEFT]])
+        self.assertIn(EMPTY_ONLY, second)
+        self.check_row(shots[2], "ok", looked_at=2)
+
+    def test_a_long_list_of_old_prices_left_behind_stays_readable(self):
+        """The first live run may find dozens. The lowered ones stay on top, both kinds are counted, and the advice tells them apart."""
+        left = [product(100 + number, size("49.90", "49.90"), title="Fake Item %02d" % number) for number in range(1234)]
+        shot, = prices([*left, product(2, size("90.00", "100.00"), title="Fake Zipper Bag"), ["run"]])
+        rows = self.rows(shot)
+        self.assertEqual((rows[0], rows[1], len(rows), rows[-1][0]),
+                         (["Fake Zipper Bag", "TO DO", "10%", MEMBERS], ["Fake Item 00", "TO DO", "not lowered", LEFT], 25, "And 1211 more"))
+        said = " ".join(text_of(emails(shot)[0]).split())
+        self.assertIn("1 product is lowered by less than 20%, or on some sizes only. 1234 products still have an old price but are not lowered.", said)
+        self.assertIn('empty "Compare-at price" on every size, then make it an automatic discount', said)
+        self.assertIn("Not lowered: only empty that box.", said)
+        self.check_row(shot, "found", found=1235, looked_at=1236)
 
     def test_nothing_wrong_sends_no_email(self):
         shot, = prices([["run"]])

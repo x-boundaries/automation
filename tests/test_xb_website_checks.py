@@ -328,6 +328,34 @@ class RunbookTests(unittest.TestCase):
         for words in ("Less than 15% lower", "15% to under 20% lower", "20% lower or more", "at 07:10"):
             self.assertIn(words, part)
 
+    def test_the_words_of_the_price_check_are_the_ones_of_the_runbook(self):
+        """Rows 172 and 173: the runbook's table has every wording of the email, and the owner's part has every step."""
+        part = self.text[self.text.index("## Small markdowns"):self.text.index("### The sale label")]
+        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too"):
+            self.assertIn(words, part)
+        owner = self.text[self.text.index("**Prices that clash with the member discount:**"):self.text.index("**All of them:**")]
+        back, empty, discount, left = (owner.index(words) for words in (
+            "set each lowered price back to the old price", 'Empty "Compare-at price" on every size', "an automatic discount", '"not lowered":** only empty'))
+        self.assertLess(back, empty)
+        self.assertLess(empty, discount)
+        self.assertLess(discount, left)
+
+    def test_the_runbook_names_the_sale_label_and_what_staff_do_until_it_is_live(self):
+        label = self.text[self.text.index("### The sale label"):self.text.index("## When a check did not run")]
+        self.assertLess(label.index("Put the sale on the list of the sale label"), label.index("Make the automatic discount"))
+        switch_on = re.search(r"(?m)^\| P4 \| .*$", self.text).group(0)
+        self.assertRegex(switch_on, r"Until \[the sale label\]\(#the-sale-label\) is live,\*\* staff leave out the automatic discount")
+
+    def test_the_code_table_fits_the_daily_check_too(self):
+        """Row 175: a step that is named exists in the workflow it is named for, and nobody waits an hour for a check of tomorrow."""
+        rows = dict(re.findall(r"(?m)^\| `([a-z0-9_]+)` \| (.*) \|$", self.text[self.text.index("## When a check did not run"):self.text.index("## The two tables")]))
+        self.assertIn("for small markdowns in `%s`" % same_day.PRICES, rows["search_ignored"])
+        self.assertIn("product_status:active", json.dumps(next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.PRICES)))
+        self.assertIn("Small markdowns: run it by hand", rows["shop_busy"])
+        paging = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.PRICES)["parameters"]["options"]["pagination"]["pagination"]
+        self.assertIn("more than {:,} sizes".format(paging["maxRequests"] * 100), rows["answer_cut"])
+        self.assertIn("added or archived during the read", rows["answer_cut"])
+
     def test_ci_runs_these_tests_when_a_part_changes(self):
         ci = CI.read_text(encoding="utf-8")
         for path in re.findall(r'(?m)^      - "([^"]+)"$', ci):

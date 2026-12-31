@@ -7,7 +7,7 @@ The website checks look at the web shop by themselves and email our own mailbox 
 | `XB Website Checks - Same Day` | No stock | a web order was cancelled because there was no stock |
 | `XB Website Checks - Orders And Checkouts` | High-risk orders | Shopify marks an order as high risk, at once or up to 14 days later |
 | the same | Checkouts | many visitors go to the checkout and nobody buys, which can be somebody testing stolen cards, or a broken checkout |
-| `XB Website Checks - Product Prices` | Small markdowns | an active product has a lowered price that clashes with the online member discounts |
+| `XB Website Checks - Product Prices` | Small markdowns | an active product has a lowered price that clashes with the online member discounts, or an old price that was left behind |
 
 More checks follow one by one.
 
@@ -29,7 +29,15 @@ More checks follow one by one.
 
 **Two days with checkouts but no order:** try the checkout yourself, up to the payment page. One email each morning while it lasts.
 
-**Lowered prices that clash with the member discount:** put the old price back in Shopify, then make the markdown an automatic discount on those sizes, with "combine with product discounts" on. One email each morning while a product is wrong. See [small markdowns](#small-markdowns).
+**Prices that clash with the member discount:** one email each morning while a product is wrong. The column "Lowered by" says what to do:
+
+- **It shows a percentage:**
+  1. In Shopify, set each lowered price back to the old price.
+  2. Empty "Compare-at price" on every size. An old price that stays there keeps members from their discount, also when it is the same as the price.
+  3. Make the markdown an automatic discount on those sizes, with "combine with product discounts" on. [The sale label](#the-sale-label) comes before this step.
+- **It shows "not lowered":** only empty "Compare-at price" on every size. Leave the price as it is.
+
+See [small markdowns](#small-markdowns).
 
 **All of them:**
 
@@ -98,7 +106,9 @@ The n8n workflow is `XB Website Checks - Product Prices` ([`xb_website_checks_pr
 
 **The rule (owner, 24 Dec 2026):** a markdown under 20% is made as an automatic discount in Shopify, not as a lowered price. A product with one lowered size gets no online member discount at all (15%, and 20% in the birthday month). So a small lowered price makes members pay too much.
 
-The check reads every active product with the price and the old price ("compare-at price") of each size. "Lowered" means that the old price is higher than the price.
+**An old price that was left behind does the same harm:** the shop leaves a product out of the member discounts as soon as one of its sizes has an old price ("compare-at price"), however high that is.
+
+The check reads every active product with the price and the old price of each size. "Lowered" means that the old price is higher than the price.
 
 | A size, or a product | In the email |
 | --- | --- |
@@ -106,15 +116,26 @@ The check reads every active product with the price and the old price ("compare-
 | 15% to under 20% lower | `Birthday members pay too much` |
 | Some sizes lowered, by however much, and others not | `2 sizes are at full price, and members get nothing off` |
 | 20% lower or more, on every size | Not named: the lowered price is at least as good as the member price |
-| No old price, or one that is the same or lower | Not lowered |
+| No size lowered, but one or more with an old price that is the same as the price or lower, 0.00 too | `An old price is still filled in, so members get nothing off` |
+| No old price on any size | Not named |
 
 - **To the cent:** a price that Shopify rounded up to a cent still counts as 15% or 20%. A whole cent more does not.
-- **The email** has one row for each product, those under 15% first. It holds up to 24 products and counts the rest; those are named when the first ones are right.
+- **The email** has one row for each product: those under 15% first, the ones that are not lowered last. It counts both kinds, names up to 24 products, and names the rest when the first ones are right. For a long list at once: a product export from Shopify shows every "Compare-at price".
 - **Nothing is missed in silence:** Shopify's own count of active products, and of the sizes of each, must agree with what was read. If not, the check did not run (`answer_cut`).
 - It changes no price, discount or product, and reads nothing about buyers or orders.
 - **A workflow of its own**, because it runs once a day and needs only the right to read products. So it can start before the trials of the other checks are done.
 - **When the low price comes back after it was put right:** the price sync may have written it again. Put it right where the price comes from too.
 - **Not built yet:** a lowered price under a running sale, and a sale that does not combine. That needs the right to read discounts, and belongs in this workflow.
+
+### The sale label
+
+A Shopify automatic discount shows no crossed-out price on the product page by itself. The sale label does: it shows the normal price crossed out and the sale price, for every sale on one short list in Shopify.
+
+**It is not live yet.** Until it is, step P4 says what to do instead. **From the day it is live,** a small markdown takes these steps, after the price is back and "Compare-at price" is empty:
+
+1. Put the sale on the list of the sale label: which items, the percentage, the start and the end.
+2. Make the automatic discount with the same four, and "combine with product discounts" on. The label only shows a price and the discount charges it, so the two must be the same.
+3. Put one of the items in the cart. The cart must show the price that the product page shows.
 
 ## When a check did not run
 
@@ -124,13 +145,13 @@ Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the
 | --- | --- | --- |
 | `could_not_sign_in` | The sign-in to Shopify failed | The credential in n8n, and whether the app is still installed |
 | `shop_refused` | Shopify refused the read | The rights of the app and its access to customer data (steps W2 and W3, or C5 and C6) |
-| `shop_busy` | Too many requests at once | Nothing if the next hour is fine |
+| `shop_busy` | Too many requests at once | Hourly checks: nothing if the next hour is fine. Small markdowns: run it by hand, because the next look is a day later |
 | `shop_error` | Shopify answered with another error | Shopify's status page; then whether version `2026-10` of its interface still answers |
 | `no_answer` | No usable answer | The server PC's internet; then as `shop_error` |
-| `answer_cut` | A part of the answer was missing or had another shape. When it is about one order, the email names it | Run by hand with `DRY_RUN` on and look at the answers |
+| `answer_cut` | A part of the answer was missing or had another shape. When it is about one order, the email names it. Small markdowns: also when the shop has more than 15,000 sizes, or when a product was added or archived during the read | Run by hand with `DRY_RUN` on and look at the answers. Small markdowns: run it by hand first; a product that changed during the read is no fault the second time |
 | `query_refused` | Shopify did not understand the question about visitors, or warned about it | The two questions in `Work Out Dates` against Shopify's documentation |
 | `no_visitors` | Shopify showed a whole day without a visitor, which cannot be right | Shopify's own visitor report for that day |
-| `search_ignored` | Shopify ignored the search and sent other orders | The search text in `Work Out Dates` against Shopify's documentation |
+| `search_ignored` | Shopify ignored the search and sent other orders, or products that are not active | The search text against Shopify's documentation: in `Work Out Dates`, and for small markdowns in `Read Prices Of Active Products` |
 | `no_orders_14_days` | Shopify showed no order at all for 14 days, which cannot be right | The app's right `read_orders` and the shop name in `Run Settings` |
 | `order_not_read` | Shopify gave no answer that fits an order; the others were handled. The email names it | The order in Shopify |
 | `list_not_read` | The table `xb_orders_no_stock` could not be read | The table and its ID in `Read No-Stock List` |
@@ -244,7 +265,7 @@ Done before the online member discounts are switched on.
 | P1 | **Import, switched off.** Needs W1, W2, W4 and the table `xb_website_check_runs` of W5; not W3, because it reads no order. Bind the credential of W4 on `Get Shopify Access Token` only. Set `SHOP_DOMAIN`, the ID of `xb_website_check_runs` in `Save This Run`, and the ID of `XB Ops Alert Email`. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
 | P2 | **The trial, read only.** `DRY_RUN` `true`, run by hand (it can take some minutes: 100 sizes every four seconds). In the output of `Find Small Markdowns`, `looked_at` must be the number of active products that Shopify's product page shows, and the products named must be exactly those that the rule above gives on a product export from Shopify of the same hour. The names stay private; the public record gets the counts and a yes or no | Nothing was written |
 | P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, and one email when the trial named a product. Run once more within the hour: a second row and no second email | `DRY_RUN` `true`; delete the rows |
-| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. Then a look at the rows every day for the first week | Deactivate the workflow |
+| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision | Deactivate the workflow |
 
 ## What is proven, and what only the trial proves
 
