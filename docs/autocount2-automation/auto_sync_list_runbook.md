@@ -22,7 +22,7 @@ Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGian
 **The rules:**
 
 - **Linked** means that the code is in the plugin's list of SiteGiant products (`TD_SG_ISku`). **On auto-sync** means a row in `TD_SG_AutoSyncItem` with `IsActive` `T`; this is worked out from the data, the vendor has not confirmed it.
-- **Only stock at the places in `TD_SG_OnlineLocation` counts:** those are the ones the plugin sends to the shops. Wholesale, defective and in-transit stock never reaches them. The rule is one line in the class `Book`.
+- **Only stock at the places in `TD_SG_OnlineLocation` counts:** those are the ones the plugin sends to the shops (a row there means online; this too is our reading, not confirmed by the vendor). Wholesale, defective and in-transit stock never reaches them. The rule is one line in the class `Book`.
 - Capitals and spaces at the ends of a code do not matter.
 - Only active stock items count (`IsActive` and `StockControl` both `T`).
 
@@ -136,6 +136,6 @@ Each step needs its own OK. Nothing is written to AutoCount or to a plugin table
 - **Which Unicart+ screen refreshes the list of SiteGiant products is not proven yet,** nor what else writes it. Step 3 shows it. Write its name into the email's words then.
 - **A write that changes nothing still counts as a write** in SQL Server's figure, and it says nothing about what was written. The count of products catches a list that got shorter.
 - **A product taken out of SiteGiant for good** stays on the list while its item has stock, is active and is not on auto-sync. Its mark says so.
-- **Consignment stock is not counted,** as in the hourly stock export. An item with only consignment stock stands under "no stock".
+- **Consignment stock is not counted,** as in the hourly stock export. The plugin may send it to the shops as well (`IncludeConsignmentQty` in `TD_SG_OnlineLocation`), so an item with only consignment stock stands under "no stock" although the shops may sell it.
 - **A list that cannot know hides only what is missing.** What stands on the list is true either way; `complete` says whether it is all.
 - **Rows 83 and 84 are not built.** The item import's email does not mark new items yet, and nobody but a person ticks auto-sync.
