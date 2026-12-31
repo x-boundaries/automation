@@ -220,6 +220,8 @@ CONFIGURED = {
 }
 
 
+BLANK_ID = "not watched, its workflow ID is blank: orders without stock"
+
 _CONFIGURED_PATH = []
 
 
@@ -1404,7 +1406,8 @@ class JudgeTests(unittest.TestCase):
 
     def test_a_website_check_that_runs_once_a_day_is_judged_by_its_last_start(self):
         """#268 row 171: the price check starts at 07:10. One morning without a run shows the same day at 07:30, and a check that is
-        switched off shows too. Its workflow goes live on its own day, also before the check for orders without stock."""
+        switched off shows too. Its workflow goes live on its own day, also before the check for orders without stock: that one's ID is then
+        blank, and the row says so each morning (row 183)."""
         third = "wfWebsiteChk03"
         expected = dict(settings()["expected"], website_checks="on")
         live = WORKFLOWS_ALL + [{"id": third, "name": "fake", "active": True}]
@@ -1428,6 +1431,7 @@ class JudgeTests(unittest.TestCase):
 
         today, yesterday = "2026-11-18T23:10:00.400Z", "2026-11-17T23:10:00.400Z"
         stale = "- Website checks | WARN | 19 Nov | Small markdowns: no new run for %s (last %s)"
+        fine = "- Website checks | WARN | 19 Nov | " + BLANK_ID.capitalize().replace("workflow id", "workflow ID")  # nothing else is wrong
         for name, website, wrong in [
                 ("this morning", [row(today)], None),
                 ("found something", [row(today, "found")], None),
@@ -1440,21 +1444,55 @@ class JudgeTests(unittest.TestCase):
                  "- Website checks | WARN | 19 Nov | The last run could not check small markdowns (shop_busy)"),
                 ("list unreadable", {"raw": [{"json": {"error": "x"}}]}, "- Website checks | WARN | 19 Nov | The list of its runs in n8n could not be read")]:
             with self.subTest(name):
-                self.assertEqual(line(website), [] if wrong is None else [wrong])
+                self.assertEqual(line(website), [fine if wrong is None else wrong + "; " + BLANK_ID])
         with self.subTest("switched off"):
-            self.assertEqual(line([row(today)], workflows=live[:-1] + [dict(live[-1], active=False)]), ["- Website checks | FAIL | 19 Nov | Inactive: product price check"])
+            self.assertEqual(line([row(today)], workflows=live[:-1] + [dict(live[-1], active=False)]), ["- Website checks | FAIL | 19 Nov | Inactive: product price check; " + BLANK_ID])
         with self.subTest("the health check at another hour"):
             # Until the run of today had time to write its row, the one of yesterday counts.
             for now, ran_at, right in (("07:12", yesterday, True), ("07:24", yesterday, True), ("07:25", yesterday, False), ("06:00", yesterday, True),
                                        ("06:00", "2026-11-16T23:10:00Z", False), ("20:00", today, True), ("20:00", yesterday, False)):
-                self.assertEqual(line([row(ran_at)], now=now) == [], right, (now, ran_at))
+                self.assertEqual(line([row(ran_at)], now=now) == [fine], right, (now, ran_at))
         with self.subTest("an hourly check keeps its three hours"):
             self.assertEqual(line([row(today), row(yesterday, check="no_stock")], workflows=live + [{"id": "wfWebsiteChk01", "name": "fake", "active": True}], workflow=both),
                              ["- Website checks | WARN | 19 Nov | Orders without stock: no new run for 24 h (last 18 Nov 07:10)"])
         with self.subTest("before its live step"):
             self.assertEqual(line([row(today, check="no_stock")], workflows=WORKFLOWS_ALL + [{"id": "wfWebsiteChk01", "name": "fake", "active": True}], workflow=None), [])
         with self.subTest("switched on in the settings, and no workflow named"):
-            self.assertEqual(line([row(today)], workflow=nothing), ["- Website checks | WARN | 19 Nov | Some workflow IDs are not set in XB Daily Health"])
+            self.assertEqual(line([row(today)], workflow=nothing), ["- Website checks | WARN | 19 Nov | Some workflow IDs are not set in XB Daily Health; " + BLANK_ID])
+
+    def test_a_website_check_with_a_blank_id_is_named_and_never_fine(self):
+        """#268 row 183: a blank ID is left out of what is judged, so a forgotten one must be named every morning."""
+        event = checker_event(expected=dict(settings()["expected"], website_checks="on"))
+        names = {"REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID": ("wfWebsiteChk01", ["no_stock"], "orders without stock"),
+                 "REPLACE_WITH_ORDERS_CHECKOUTS_WORKFLOW_ID": ("wfWebsiteChk02", ["high_risk", "checkouts"], "high-risk orders, checkouts"),
+                 "REPLACE_WITH_SITE_UP_WORKFLOW_ID": ("wfWebsiteChk03", ["site_up"], "whether the website is up"),
+                 "REPLACE_WITH_PRODUCT_PRICES_WORKFLOW_ID": ("wfWebsiteChk04", ["small_markdowns"], "small markdowns")}
+        live = WORKFLOWS_ALL + [{"id": one, "name": "fake", "active": True} for one, _, _ in names.values()]
+        fresh = {"id": 9, "ran_at": "2026-11-18T23:20:00.000Z", "day": "2026-11-19", "result": "ok", "found": 0, "looked_at": 3, "code": "", "emailed": False}
+        stopped = {**fresh, "ran_at": "2026-11-16T22:20:00.000Z"}
+
+        def lines(blank, website, workflows=live):
+            path = configured_workflow({**CONFIGURED, **{key: "" if key in blank else one for key, (one, _, _) in names.items()}})
+            self.addCleanup(lambda: Path(path).unlink(missing_ok=True))
+            plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=path)
+            self.assertIs(through_sender(plan)[0]["valid"], True)
+            return plan, job_lines(plan, "Website checks")
+
+        good = [{**fresh, "check_name": check} for _, checks, _ in names.values() for check in checks]
+        plan, said = lines((), good)
+        self.assertEqual((plan["row"]["verdict"], said), ("OK", []))
+        for key, (_, checks, words) in names.items():
+            with self.subTest(blank=words):
+                plan, said = lines((key,), [{**row, **(stopped if row["check_name"] in checks else {}), "check_name": row["check_name"]} for row in good])
+                self.assertEqual((plan["send"], said), (True, ["- Website checks | WARN | 19 Nov | " + BLANK_ID.replace("orders without stock", words).replace("not", "Not", 1)]))
+        three = [key for key in names if "PRICES" not in key]
+        _, said = lines(three, good)
+        self.assertEqual(said, ["- Website checks | WARN | 19 Nov | Not watched, its workflow ID is blank: orders without stock, high-risk orders, checkouts, whether the website is up"])
+        # Beside another fault, and when the list of runs cannot be read.
+        _, said = lines(three[:1], [row for row in good if row["check_name"] != "site_up"])
+        self.assertEqual(said, ["- Website checks | WARN | 19 Nov | Whether the website is up: no run found; " + BLANK_ID])
+        _, said = lines(three[:1], {"raw": [{"json": {"error": "x"}}]})
+        self.assertEqual(said, ["- Website checks | WARN | 19 Nov | The list of its runs in n8n could not be read; " + BLANK_ID])
 
     def test_the_daily_start_is_the_one_of_the_workflow(self):
         """#268 row 171: who moves the start of the price check moves it here too, else a missed morning is seen a day late or never."""

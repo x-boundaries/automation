@@ -39,6 +39,7 @@ class ExportRules:
     """What holds for every export. Each class below says what is its own: PATH, QUERIES, WORDS, NAMED, WHEN, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
 
     SAVE_FAILS = None  # the run ends there
+    SAVE_AGAIN = None
     SHOP = {"API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN"}
     URL = r"^=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SHOP_DOMAIN \}\}/admin/"
 
@@ -103,7 +104,7 @@ class ExportRules:
 
     def test_a_failed_step_goes_on_except_the_one_that_writes_the_run(self):
         for node in self.of_type("httpRequest") + self.of_type("dataTable") + self.of_type("code") + self.of_type("executeWorkflow"):
-            expected = self.SAVE_FAILS if node["name"] == self.SAVE else "continueRegularOutput"
+            expected = self.SAVE_FAILS if node["name"] in (self.SAVE, self.SAVE_AGAIN) else "continueRegularOutput"
             self.assertEqual(node.get("onError"), expected, node["name"])
             outputs = 2 if expected == "continueErrorOutput" else 1
             self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), outputs, node["name"])
@@ -243,7 +244,7 @@ class FourthExportTests(ExportRules, unittest.TestCase):
     QUERIES, WORDS, NAMED = 0, set(), []
     WHEN, SETTINGS, KINDS = {"field": "minutes", "minutesInterval": 10}, {"SITE_DOMAIN": "REPLACE_WITH_WEBSITE_DOMAIN"}, {"wait", "stopAndError"}
     SENDERS, SAVE, CODE = ["Send Site Email", "Send Did-Not-Run Email", "Send Not-Written Email"], "Save This Look", [same_day.JUDGE_SITE]
-    SAVE_FAILS = "continueErrorOutput"
+    SAVE_FAILS, SAVE_AGAIN = "continueErrorOutput", same_day.SAVE_AGAIN
 
     def test_it_looks_as_politely_as_a_visitor(self):
         """Only GET, no key, a plain client name, no second try within a look, and a pause between the two pages of the shop."""
@@ -256,14 +257,22 @@ class FourthExportTests(ExportRules, unittest.TestCase):
         self.assertEqual((pause["unit"], pause["amount"] >= 10), ("seconds", True))
 
     def test_a_look_is_over_before_the_next_one_starts(self):
-        waits = sum(node["parameters"]["options"]["timeout"] for node in self.of_type("httpRequest")) / 1000 + self.nodes["Pause Between The Pages"]["parameters"]["amount"]
+        waits = sum(node["parameters"]["options"]["timeout"] for node in self.of_type("httpRequest")) / 1000 + sum(node["parameters"]["amount"] for node in self.of_type("wait"))
         self.assertLess(waits, 120)
 
     def test_a_failed_save_is_tried_again_and_then_ends_the_run_as_failed(self):
-        save = self.nodes["Save This Look"]
-        self.assertEqual((save["retryOnFail"], save["maxTries"], save["waitBetweenTries"]), (True, 3, 5000))
+        """#325 row 72: n8n never repeats a Data Table step that goes on after an error, so the second try is a step of its own."""
+        save, again = self.nodes["Save This Look"], self.nodes[self.SAVE_AGAIN]
+        self.assertEqual(save["parameters"], again["parameters"])
+        self.assertNotIn("$json", json.dumps(again["parameters"]), "what comes in there is the error, not the row")
+        for path in sorted(WF.glob("*.workflow.json")):
+            for node in load(path)["nodes"]:
+                if node["type"] == "n8n-nodes-base.dataTable" and node.get("onError"):
+                    self.assertNotIn("retryOnFail", node, (path.name, node["name"], "it would never try again"))
         ways = self.workflow["connections"]
-        self.assertEqual(ways["Save This Look"]["main"][0], [])
+        self.assertEqual(ways["Save This Look"]["main"], [[], [{"node": "Wait Before Saving Again", "type": "main", "index": 0}]])
+        self.assertEqual(ways["Wait Before Saving Again"]["main"], [[{"node": self.SAVE_AGAIN, "type": "main", "index": 0}]])
+        self.assertEqual(ways[self.SAVE_AGAIN]["main"], [[], [{"node": "Outage Not Told", "type": "main", "index": 0}]])
         for step in ("Outage Not Told", "Send Not-Written Email"):
             self.assertEqual(ways[step]["main"][-1][0]["node"], "End Run As Failed")
 
@@ -325,10 +334,11 @@ class RunbookTests(unittest.TestCase):
         nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
         nodes.update({node["name"]: node for node in load(same_day.SECOND)["nodes"] if node["name"] == "Save The Runs"})
         nodes["Save Of The Prices"] = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == "Save This Run")
-        nodes["Save This Look"] = next(node for node in load(same_day.FOURTH)["nodes"] if node["name"] == "Save This Look")
-        for name, columns in (("Save This Look", same_day.RUNS), ("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+        nodes.update({node["name"]: node for node in load(same_day.FOURTH)["nodes"] if node["name"] in (same_day.SAVE, same_day.SAVE_AGAIN)})
+        for name, columns in ((same_day.SAVE, same_day.RUNS), (same_day.SAVE_AGAIN, same_day.RUNS), ("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
-            not_theirs = ("cause",) if name == "Save Of The Prices" else ("cause", "told")  # only the price check remembers what it told
+            # Only the price check and the site check remember in `told` what they told.
+            not_theirs = ("cause",) if name in ("Save Of The Prices", same_day.SAVE, same_day.SAVE_AGAIN) else ("cause", "told")
             self.assertEqual(schema, {key: kind for key, kind in columns.items() if key not in not_theirs}, name)
             self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
 
@@ -389,7 +399,7 @@ class RunbookTests(unittest.TestCase):
         part = self.text[self.text.index("## Site down"):self.text.index("## When a check did not run")]
         self.assertIn("const GAP = 35 * 60000;", code)
         self.assertIn("const BLOCKED = [403, 429, 430];", code)
-        for words in ("every 10 minutes", "up to 30 minutes apart", "403, 429 or 430", "within about 20 minutes", "one row an hour", "tries three times", "one leaves at once** (`row_not_saved`)",
+        for words in ("every 10 minutes", "up to 30 minutes apart", "403, 429 or 430", "within about 20 minutes", "one row an hour", "waits five seconds and tries once more", "one email about missed looks a day for each code", "all n8n tables are full", "one leaves at once** (`row_not_saved`)",
                       "once a day for each code", "an outage would not be seen"):
             self.assertIn(words, part)
         self.assertIn("about two weeks", part)
@@ -408,8 +418,10 @@ class RunbookTests(unittest.TestCase):
         steps = {name: re.search(r"(?m)^\| %s \| .*website_checks\.md.*$" % name, text).group(0) for name in ("HW2", "HW4", "HW5")}
         for name in ("HW4", "HW5"):
             self.assertIn("**when the no-stock check is not switched on yet,** its ID in the `WATCH` list is `''` in the same copy", steps[name].replace("**When", "**when"))
+            self.assertIn("each morning until step HW2 that orders without stock are not watched", steps[name])
             self.assertNotIn("on the day of HW2 when that comes later", steps[name])
         self.assertIn("unless HW4 or HW5 came first", steps["HW2"])
+        self.assertIn("read the `WATCH` list back: no ID of a check that is switched on is `''`", steps["HW2"])
         self.assertIn("set to `on` at step HW2, HW4 or HW5", text)
 
     def test_the_limits_of_the_price_check_are_the_ones_of_the_runbook(self):
@@ -423,8 +435,14 @@ class RunbookTests(unittest.TestCase):
     def test_the_words_of_the_price_check_are_the_ones_of_the_runbook(self):
         """Rows 172 and 173: the runbook's table has every wording of the email, and the owner's part has every step."""
         part = self.text[self.text.index("## Small markdowns"):self.text.index("### The sale label")]
-        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too", same_day.BIG):
+        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too", same_day.BIG, "`%s" % same_day.BEHIND):
             self.assertIn(words, part)
+        code = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.FIND)["parameters"]["jsCode"]
+        self.assertIn("One email names %s at most" % re.search(r"const BIG_ROWS = (\d+);", code).group(1), part)
+        # Row 184: what putting the small one back costs, and how step P3 proves that the check remembers.
+        self.assertRegex(part, r"\*\*A product with both kinds,\*\* .*Until the big one ends, the size that was put back sells at its full price and gets no member discount\.")
+        self.assertIn("When a big markdown was named, both rows hold the same text in `told`, and `xb_alert_email_log` has no `folded` row for it",
+                      re.search(r"(?m)^\| P3 \| .*$", self.text).group(0))
         owner = self.text[self.text.index("**Prices that clash with the member discount:**"):self.text.index("**All of them:**")]
         back, empty, wait, left, big = (owner.index(words) for words in (
             "set each price that is lowered by less than 20% back to the old price", 'Empty "Compare-at price" on every size, except where 20% or more is off',
@@ -444,10 +462,13 @@ class RunbookTests(unittest.TestCase):
             'Make the automatic discount, with "combine with product discounts" on', "Then put the sale on the list of the sale label", "Put one of the items in the cart"])
 
     def test_the_runbook_says_what_staff_do_until_the_sale_label_is_live(self):
-        """Rows 176 and 178: no automatic discount yet, and a big markdown on some sizes only stays."""
+        """Rows 176, 178 and 179: no automatic discount yet, and a big markdown on some sizes only stays, with its product out of the member discount."""
         switch_on = self.step_p4()
         self.assertRegex(switch_on, r"Until \[the sale label\]\(#the-sale-label\) is live,\*\* staff leave out the automatic discount")
-        self.assertIn("**A markdown of 20% or more on some sizes only stays as it is.** The other sizes get no member discount until the label is live", switch_on)
+        self.assertIn("**A markdown of 20% or more on some sizes only stays as it is.** Its product stays out of the member discount as long as one of its sizes has an old price, "
+                      "also after the label is live", switch_on)
+        self.assertIn("**Big markdowns on some sizes only do not change on that day:**", self.label())
+        self.assertNotRegex(self.text, r"until (\[)?the (sale )?label is live, and the check tells|no member discount until the label")
         # The day the label goes live, everything that says "not yet" has to change with it: named once, in the label's own part.
         for place in ("the email", "step P4", "[the part for the owner](#for-the-owner)"):
             self.assertIn(place, self.label())
