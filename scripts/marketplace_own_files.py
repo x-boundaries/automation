@@ -39,6 +39,9 @@ from marketplace_items import BUNDLE_STEPS, MOST_MIXED, NOTHING, SAME_PRICE, Ord
 from marketplace_sitegiant import (
     AFFILIATE, FEES, LAZADA, LAZADA_CO_FUND, REBATES, REFUNDED, SALE, SHIPPING, SHOPEE, SiteGiantOrder, lazada_order)
 
+# Steps of the search for the item that came back (WhichCameBack). An order that needs more is not known: many items at one price
+# can be put together in more ways than a run can wait for.
+MOST_STEPS = 10_000
 SOURCES = {SHOPEE: "Shopee's income file", LAZADA: "Lazada's income report"}
 CO_FUND = "Lazada's part of a discount is not in AutoCount"
 _RETURN_SHIPPING = "return shipping"
@@ -151,13 +154,17 @@ class _ShopeeFile(_File):
             return_day=min(back, default=None))  # of the refund or of the payout that holds it: a fee can be booked weeks later
 
 
+class _TooManyWays(Exception):
+    """The search for the item that came back does not end within MOST_STEPS."""
+
+
 class WhichCameBack:
     """The item that a refund of Shopee is for, told by price and by style number.
 
     Shopee's file has a row for each product with its price, and AutoCount's invoice has the items with theirs. A row's price is
     the invoice's less one of the steps of a Shopee bundle. A row whose name has the style number of items on the invoice is one of
     those. Every way to put the rows on the items is looked at, and an item is named only when all of them give the same one: two
-    sizes or colours of one style at one price stay not known.
+    sizes or colours of one style at one price stay not known. So does an order with more ways than MOST_STEPS.
     """
 
     def __init__(self, order, products, invoice, with_gst, styles):
@@ -165,6 +172,7 @@ class WhichCameBack:
         self._order, self._rows = order, [row for row in products if row.price]
         self._items = {item: (units, cents * with_gst) for item, (units, cents) in invoice.items() if cents > 0}
         self._items_of = {row.name: self._named(row.name, styles) for row in self._rows}
+        self._steps = 0
 
     def units(self):
         """Counter of the units of each item that came back. Empty when that is not known."""
@@ -172,18 +180,25 @@ class WhichCameBack:
         in_payout = any(row.refund for row in self._rows)
         if in_payout == bool(later) or len(later) > 1 or max(len(self._rows), len(self._items)) > MOST_MIXED:
             return Counter()  # no refund, or more than one that would have to be told apart
-        answers, seen = [], set()
+        try:
+            return self._only_answer(later)
+        except _TooManyWays:
+            return Counter()
+
+    def _only_answer(self, later):
+        answers = []
         for way in self._ways(self._rows, list(self._items)):
-            same = frozenset((item, *(sum(getattr(row, what) for row in rows) for what in ("price", "refund", "vouchers"))) for item, rows in way.items())
-            if same in seen:  # rows with the same amounts can change places
-                continue
-            seen.add(same)
-            for units in [self._refunded(way)] if in_payout else self._that_fit(way, *later[0]):
+            for units in self._that_fit(way, *later[0]) if later else [self._refunded(way)]:
                 if units not in answers:
                     answers.append(units)
                 if len(answers) > 1:
                     return Counter()
         return answers[0] if answers else Counter()
+
+    def _step(self):
+        self._steps += 1
+        if self._steps > MOST_STEPS:
+            raise _TooManyWays
 
     def _named(self, name, styles):
         """The items that a row of this name can be: the ones whose style number is in it, or all of them when it has none of the invoice."""
@@ -191,15 +206,21 @@ class WhichCameBack:
         return {item for item in self._items if styles.get(item) in words} or set(self._items)
 
     def _ways(self, rows, items):
-        """Every {item: its rows}."""
+        """Every {item: its rows}. Rows that are the same in all that counts can change places, so only one of those ways is given."""
         if not items:
             if not rows:
                 yield {}
             return
         item, *others = items
         _, price = self._items[item]
+        tried = set()
         for n in range(1, len(rows) - len(others) + 1):
             for chosen in itertools.combinations(range(len(rows)), n):
+                self._step()
+                same = tuple(sorted((rows[i].price, rows[i].refund, rows[i].vouchers, *sorted(self._items_of[rows[i].name])) for i in chosen))
+                if same in tried:
+                    continue
+                tried.add(same)
                 paid = sum(rows[i].price for i in chosen)
                 if all(item in self._items_of[rows[i].name] for i in chosen) and any(abs(price * (1 - step) - paid) <= SAME_PRICE for step in BUNDLE_STEPS):
                     for way in self._ways([row for i, row in enumerate(rows) if i not in chosen], others):
@@ -222,6 +243,7 @@ class WhichCameBack:
         part = what == sf.PART_REFUND
         paid, most = (order.payout + order.other, 1) if part else (order.net_sale - order.fees, msa.KEPT_AT_MOST)
         for chosen in itertools.product(*(range(self._items[item][0] + 1) for item in one)):
+            self._step()
             sale = sum(n * price for n, price in zip(chosen, one.values()))
             if sale and -1 <= -cents - sale * paid / order.net_sale <= most:
                 yield Counter({item: n for item, n in zip(one, chosen) if n})
@@ -364,28 +386,36 @@ class ReturnedItems:
 
     def _read(self, folder, platform):
         """The platform's files, or None when there is none. One that cannot be read is left out."""
-        read, make = (ms.read_shopee, _ShopeeFile) if platform == SHOPEE else (ms.read_lazada, _LazadaFile)
-        paths = sorted({path for name in self.NAMES[platform] for path in folder.glob(name) if not path.name.startswith("~$")})
-        if not paths:
-            self.not_read.append((f"the income files of {platform}", "there is none, or the folder cannot be opened"))
-            return None
+        def read(paths):
+            return _ShopeeFile(ms.read_shopee(paths, [])) if platform == SHOPEE else _LazadaFile(ms.read_lazada(paths, []))
+        all_files = f"the income files of {platform}"
         try:
-            return make(read(paths, []))
-        except ms.StatementError:  # which one is it?
+            paths = sorted({path for name in self.NAMES[platform] for path in folder.glob(name) if not path.name.startswith("~$")})
+        except Exception as error:  # the shared drive went away
+            return self._not_used(all_files, error)
+        if not paths:
+            return self._not_used(all_files, "there is none, or the folder cannot be opened")
+        try:
+            return read(paths)
+        except Exception:  # which one is it?
             good = [path for path in paths if self._is_good(read, path)]
         try:
-            return make(read(good, [])) if good else None
-        except ms.StatementError as error:  # each can be read, but they contradict each other
-            self.not_read.append((f"the income files of {platform}", str(error)))
-            return None
+            return read(good) if good else None
+        except Exception as error:  # each can be read, but they contradict each other
+            return self._not_used(all_files, error)
 
     def _is_good(self, read, path):
         try:
-            read([path], [])
-        except ms.StatementError as error:
-            self.not_read.append((path.name, str(error)))
+            read([path])
+        except Exception as error:
+            self._not_used(path.name, error)
             return False
         return True
+
+    def _not_used(self, name, why):
+        """Keep it for the CHECK line. Whatever is wrong, a damaged file and a fault in this tool alike, no run waits for these files."""
+        known = isinstance(why, (str, ms.StatementError))
+        self.not_read.append((name, str(why) if known else f"it cannot be read: {type(why).__name__}"))
 
     def _of_month(self, key, orders):
         count = self._counts[key] = Counter()
@@ -408,11 +438,16 @@ class ReturnedItems:
 
     def _came_back(self, money, booked):
         """(units of each item, the day of the refund) by the platform's file. No units when it does not say, or has another sale or refund than SiteGiant."""
-        file = self._files[money.platform]
         try:
-            order = file and file.order(money.number)
+            return self._by_file(self._files[money.platform], money, booked)
         except ms.StatementError:  # money in a column that never had any
-            order = None
+            return Counter(), ""
+        except Exception as error:  # amounts that make no sense
+            self._not_used(f"{money.platform} order ..{money.number[-4:]}", error)
+            return Counter(), ""
+
+    def _by_file(self, file, money, booked):
+        order = file and file.order(money.number)
         if not order:
             return Counter(), ""
         c = self._comparer.compare(order, booked, self._rule)

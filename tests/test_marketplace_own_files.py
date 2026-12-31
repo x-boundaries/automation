@@ -7,13 +7,18 @@ Hub's own code (Node) and by the sales emails' reader, so a missing Node fails t
 """
 
 import csv
+import io
 import json
 import subprocess
 import sys
+import time
 import unittest
+import zipfile
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[1]
 for folder in (REPO / "scripts", REPO / "tests"):
@@ -22,6 +27,7 @@ for folder in (REPO / "scripts", REPO / "tests"):
 
 import marketplace_order_sales as mos  # noqa: E402
 import marketplace_own_files as own  # noqa: E402
+import marketplace_shopee_files as sf  # noqa: E402
 import marketplace_statements as ms  # noqa: E402
 import marketplace_weekly as mw  # noqa: E402
 import test_marketplace_items as items_tests  # noqa: E402
@@ -476,6 +482,48 @@ class InSiteGiantsMonths(OwnFilesCase):
             self.assertIn(f"CHECK: not used: {name} (", self.stdout)
         self.assertEqual(self.stdout.count("CHECK: not used"), 3)
 
+    def goes_on_without(self, name):
+        """The run ends well, names the file that is left out, and the good files still count."""
+        _, after = self.before_and_after(files=False)
+        self.assertEqual(self.units_back(after[self.LAZADA]), {"SKU-A": 0, "SKU-B": 1})
+        self.assertIn(f"CHECK: not used: {name} (", self.stdout)
+
+    def test_a_csv_with_a_quote_that_never_closes_stops_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.files_there()
+        header, rows = (self.folder / LAZADA / "Fake_IncomeReport_Nov.csv").read_text(encoding="utf-8-sig").split("\n", 1)
+        long_cell = rows * (140000 // len(rows) + 1)      # more than Python's csv module takes in one cell
+        (self.folder / LAZADA / "Second_IncomeReport.csv").write_text(f'{header}\n"{long_cell}', encoding="utf-8")
+        self.goes_on_without("Second_IncomeReport.csv")
+
+    def test_a_workbook_with_damaged_bytes_stops_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.files_there()
+        book, part = io.BytesIO(), "xl/_rels/workbook.xml.rels"
+        with zipfile.ZipFile(book, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name in ("xl/workbook.xml", part):
+                archive.writestr(name, f"<a>{'made up ' * 5000}</a>")
+        data = bytearray(book.getvalue())
+        start = data.index(part.encode()) + len(part)      # the packed bytes follow the name
+        data[start:start + 20] = b"\xff" * 20
+        (self.folder / SHOPEE / "Income.released.sg.damaged.xlsx").write_bytes(data)
+        self.goes_on_without("Income.released.sg.damaged.xlsx")
+
+    def test_a_report_without_a_line_stops_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.lazada = []
+        before, after = self.before_and_after()
+        self.assertEqual(after, before)
+        self.assertIn("CHECK: not used: Fake_IncomeReport_Nov.csv (", self.stdout)
+
+    def test_amounts_that_make_no_sense_in_one_order_stop_nothing(self):
+        """The two rows of SKU-B are nothing together, so there is no price of one unit to divide by."""
+        self.part_of_lazada(["SKU-B"])
+        self.part_of_shopee((10900, 0, 0), (5000, -5000, 0), (-5000, 0, 0), invoice=[("SKU-A", 1, 10900), ("SKU-B", 1, 4)])
+        self.files_there()
+        self.goes_on_without(f"Shopee order ..{self.ORDER[-4:]}")
+        self.assertIn(self.NOT_KNOWN, self.orders()[self.ORDER]["note"])
+
     def test_a_folder_that_is_not_there_stops_nothing(self):
         self.part_of_lazada(["SKU-B"])
         before, after = self.before_and_after(files=False)
@@ -489,6 +537,11 @@ class InSiteGiantsMonths(OwnFilesCase):
                 self.settings["returned_items_folder"] = wrong
                 self.run_items(expect=2)
                 self.assertIn("settings", self.stderr)
+
+    def test_an_item_code_in_small_letters_is_the_same_item(self):
+        self.part_of_lazada(["SKU-B"])
+        self.lazada = [[*row[:12], row[12].lower(), *row[13:]] if row[10] == self.LAZADA else row for row in self.lazada]
+        self.assert_named(self.LAZADA, {"SKU-A": 0, "SKU-B": 1})
 
     # --- row 241
     def styles(self, a, b):
@@ -514,6 +567,16 @@ class InSiteGiantsMonths(OwnFilesCase):
         self.part_of_shopee((10900, 0, 0, "Fake Cap 9100001X"), (10900, -10900, 0, "Fake Vest 9999999"), invoice=self.SAME_PRICE)
         self.assert_not_known(self.ORDER)
 
+    def test_a_word_without_a_digit_is_no_style_number(self):
+        self.styles("FAKE_WARM_CAP_M_L_RED", "FAKE__VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap"), (10900, -10900, 0, "Fake warm Vest"), invoice=self.SAME_PRICE)
+        self.assert_not_known(self.ORDER)
+
+    def test_a_word_of_fewer_than_four_characters_is_no_style_number(self):
+        self.styles("FAKE_M12_CAP_M_L_RED", "FAKE__VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap"), (10900, -10900, 0, "Fake Vest M12"), invoice=self.SAME_PRICE)
+        self.assert_not_known(self.ORDER)
+
     def test_a_style_number_that_the_price_contradicts_stays_not_known(self):
         self.styles("FAKE_9100001_CAP_M_L_RED", "FAKE_9100002_VEST_M_L_RED")
         self.part_of_shopee((10900, 0, 0, "Fake Vest 9100002"), (5450, -5450, 0, "Fake Cap 9100001"))
@@ -524,6 +587,30 @@ class InSiteGiantsMonths(OwnFilesCase):
         self.texts = {item: f"FAKE_910000{n}_CAP_M_L_RED" for n, item in enumerate(items)}
         self.part_of_shopee(*((1090, -1090 if n == 5 else 0, 0, f"Fake Cap 910000{n}") for n in range(8)), invoice=[(item, 1, 1090) for item in items])
         self.assert_named(self.ORDER, {item: int(item == "SKU-5") for item in items})
+
+
+class TheSearchEnds(unittest.TestCase):
+    """Many items at one price can be put together in more ways than anybody can wait for (row 243). Both routes use this search."""
+
+    LATER = next(what for what in sf.OF_THE_SALE if what != sf.PART_REFUND)
+
+    def search(self, items, taken_back, units=1):
+        """Items at 21.80, each with a voucher that differs by a cent, and a refund after the payout."""
+        rows = [ms.Product(2180 * units, 0, -100 - n, "Fake Cap") for n in range(items)]
+        net = sum(row.price + row.vouchers for row in rows)
+        order = SimpleNamespace(after_payout=[(self.LATER, -taken_back)], payout=net, other=0, net_sale=net, fees=0)
+        started = time.process_time()
+        found = own.WhichCameBack(order, rows, {f"SKU-{n}": (units, 2000 * units) for n in range(items)}, Fraction(109, 100), {}).units()
+        self.assertLess(time.process_time() - started, 1)
+        return found
+
+    def test_it_gives_up_and_says_not_known(self):
+        self.assertEqual(self.search(8, taken_back=300), {})
+        self.assertEqual(self.search(8, taken_back=300, units=20), {})
+
+    def test_a_small_order_is_searched_to_the_end(self):
+        """All of it came back, and that is the only answer however the rows are put together."""
+        self.assertEqual(self.search(4, taken_back=4 * 2080 - 6), {f"SKU-{n}": 1 for n in range(4)})
 
 
 class WhatTheListAlsoHas(unittest.TestCase):
