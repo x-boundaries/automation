@@ -28,24 +28,22 @@ from scripts import autocount_stock_analysis as writer  # noqa: E402
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 MODULE = l3.MODULE
-# The old AutoCount holds the two shops together and nothing else, so an order that starts from it (27SS) is worked out for
-# this pick only (#292 row 136). An order that starts from the new book (27FW) is worked out for every pick.
+# An order for 27SS starts from the sales of 26SS. Those are at a shop in these files, so its stock is that of the shops.
 SHOPS = ["mg_pos", "jbm_pos"]
 SHOP_POOLS = ["retail_network", "outlets"]
-SHOPS_ONLY = "This is the shops' order only, from their sales in %s. The online shops sell from the same stock and open orders, so all channels together may need more."
 
 
 NOT_PROVEN = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet."
 
 
 def few_days(items, units, of, season="26FW"):
-    """The line under an order from the new book, when some of its items had few days in stock."""
+    """The line under an order, when some of its items had few days in stock."""
     return NOT_PROVEN + (" %s here %s in stock for 1 to 30 days in %s. %s %s of the %s units this order starts from, and that part can still be too high. Check %s first, in Base by style." %
             (("1 item", "was", season, "It is", units, of, "it") if items == 1 else ("%d items" % items, "were", season, "They are", units, of, "them")))
 
 
 def picked_shops(opts):
-    """The opts of an order, with both shops picked when it starts from the old AutoCount and names no channels."""
+    """The opts of an order, with both shops picked when it starts from 26SS and names no channels."""
     return dict({"channels": SHOPS} if opts.get("target") == "27SS" else {}, **opts)
 
 # Node driver: {raw, calls}; each call parses the files, applies the L8 rule unless told not to, and runs one tool.
@@ -63,15 +61,14 @@ process.stdin.on('end', () => {
       let state = raw.state ? B.parseStockState(raw.state) : null;
       if (state && !c.noRule) state = B.applyAdjustRule(state, model, c.rule || {});
       const po = raw.purchasing && !c.noPo ? B.parsePurchasing(raw.purchasing) : null;
-      const ac1 = raw.ac1 ? B.parseAc1(raw.ac1) : null;
       const o = c.opts || {};
       if (c.fn === 'state') return { trusted: state.trusted, heavy: state.heavyRows, applied: state.adjustRuleApplied,
         rows: Object.keys(state.byItem).map((k) => state.byItem[k].map((r) => ({ item: k, pool: r.pool, heavy: r.adjustHeavy, intervals: r.intervals.map((iv) => iv.map(B.dayIso)) }))).flat() };
       if (c.fn === 'speed') return B.salesClearSpeed(model, index, state, po, o);
-      if (c.fn === 'split') return B.sizeSplit(model, ac1, index, state, o);
+      if (c.fn === 'split') return B.sizeSplit(model, index, state, o);
       if (c.fn === 'stock') return B.stockBySize(model, index, state, po, o);
-      if (c.fn === 'order') return B.orderSuggestion(model, ac1, index, state, po, o);
-      if (c.fn === 'draft') { const r = B.orderSuggestion(model, ac1, index, state, po, o); return { text: B.orderDraftText(r, c.title) }; }
+      if (c.fn === 'order') return B.orderSuggestion(model, index, state, po, o);
+      if (c.fn === 'draft') { const r = B.orderSuggestion(model, index, state, po, o); return { text: B.orderDraftText(r, c.title) }; }
       if (c.fn === 'targets') return B.targetSeasons(model, o);
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e.message) }; }
@@ -251,7 +248,7 @@ class StockAndOrderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.raw = l3.load_fixture()
         cls.raw["state"] = l3.build_state(cls.raw["item_days"], cls.raw["stock_ledger"])
-        cls.shops = cls.in_the_shops(cls.raw)
+        cls.shops = l3.longer(cls.in_the_shops(cls.raw))
 
     @staticmethod
     def in_the_shops(raw, more=()):
@@ -307,16 +304,16 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertEqual(es["totals"]["stock"], sum(self.sizes_now(["esales"])[0].values()))
         self.assertEqual(es["totals"]["open"], out["totals"]["open"])
 
-    def test_ac1_base_size_split_sums_to_100_and_need_per_size(self):
-        # Target 27SS: base 26SS, held by AC1 only (AC2 starts in August 2026). FAKEBRAND sold in AC1
-        # Feb-Jul 2026: S 15 (RED-S), M 15 (RED-M), L 30 + 0 (GRN-L) = 60.
+    def test_the_size_split_of_a_whole_base_season_sums_to_100_with_a_need_per_size(self):
+        # Target 27SS: base 26SS, held whole. FAKEBRAND sold Feb-Jul 2026: S 15 (RED-S), M 15 (RED-M), L 30 (GRN-L) = 60, with
+        # stock on every day, so nothing is added.
         out = self.order({"target": "27SS"})
         self.assertTrue(out["available"])
         self.assertEqual(out["label"], "Suggestion")
-        self.assertEqual((out["base"]["season"], out["base"]["source"], out["base"]["soldUnits"], out["base"]["units"]), ("26SS", "AC1", 60, 60))
+        self.assertEqual((out["base"]["season"], out["base"]["running"], out["base"]["soldUnits"], out["base"]["units"]), ("26SS", False, 60, 60))
         # Colour by colour. Red FKA100 sold 30, shared over S and M as its style sold in its last three seasons with
         # sales (weights 3, 2, 1); green FKC300 sold 30, all L.
-        split = {r["key"]: r["pct"] for r in self.call({"fn": "split", "opts": {"filter": {"brand": "FAKEBRAND", "style": "FKA100"}}})[0]["rows"]}
+        split = {r["key"]: r["pct"] for r in self.call({"fn": "split", "opts": {"filter": {"brand": "FAKEBRAND", "style": "FKA100"}}}, raw=self.shops)[0]["rows"]}
         demand = {"S": 30 * split["S"] / 100, "M": 30 * split["M"] / 100, "L": 30}
         rows = by_key(out["rows"])
         self.assertEqual(round(sum(r["pct"] for r in out["rows"]), 1), 100.0)
@@ -329,7 +326,6 @@ class StockAndOrderTests(unittest.TestCase):
             self.assertEqual((r["stock"], r["open"]), (stock.get(k, 0), po.get(k, 0)), k)
         self.assertEqual(out["totals"]["need"], sum(r["need"] for r in out["rows"]))
         self.assertEqual(out["ageMonths"], 6)    # end of Jul 2026 to the start of Feb 2027
-        self.assertTrue(any("no stock-out correction is possible" in n for n in out["notes"]))
 
     def test_the_suggestion_lists_its_inputs_and_assumptions(self):
         out = self.order({"target": "27SS", "growthPct": 10})
@@ -343,7 +339,7 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertTrue(vals["Size split"].startswith("Suggestion."))
         self.assertTrue(any("18 months" in a for a in out["assumptions"]))
 
-    def test_ac2_base_is_corrected_for_days_out_of_stock(self):
+    def test_a_running_base_is_corrected_for_days_out_of_stock(self):
         # Target 27FW: base 26FW, running (1 Aug - 30 Nov = 122 of 184 days). RED-S: in stock 1-10 Aug,
         # sold 20 then out: 20 / 10 days x 184. RED-M has no stock history: 6 / 122 days held x 184.
         raw = l3.small_raw(self.raw, [("2026-08-01", "FKA100-RED-S", 10), ("2026-08-10", "FKA100-RED-S", 10), ("2026-09-01", "FKA100-RED-M", 6)],
@@ -351,7 +347,7 @@ class StockAndOrderTests(unittest.TestCase):
         raw["index"] = self.raw["index"]
         out = self.order({"target": "27FW", "channels": ["marketplace"]}, raw=raw)
         b = out["base"]
-        self.assertEqual((b["season"], b["source"], b["running"], b["heldDays"], b["seasonDays"]), ("26FW", "AC2", True, 122, 184))
+        self.assertEqual((b["season"], b["running"], b["heldDays"], b["seasonDays"]), ("26FW", True, 122, 184))
         self.assertEqual((b["corrected"], b["scaled"], b["soldUnits"]), (1, 1, 26))
         self.assertAlmostEqual(b["units"], 20 / 10 * 184 + 6 / 122 * 184, places=6)
         self.assertTrue(any("still running" in n for n in out["notes"]))
@@ -364,11 +360,17 @@ class StockAndOrderTests(unittest.TestCase):
         self.assertIsNone(out["totals"]["need"])
         self.assertIn("Open PO units are not available, so the need per size is not worked out.", out["notes"])
 
-    def test_no_base_season_says_so(self):
-        out = self.order({"target": "27SS"}, raw=dict(self.shops, ac1=None))
-        self.assertFalse(out["available"])
-        self.assertIn("No base season with data for 27SS", out["reason"])
-        self.assertEqual(out["rows"], [])
+    NO_BASE = "No order figure for %s. It would start from the sales of %s. The Hub's sales by size start on 1 August 2026."
+
+    def test_no_base_season_says_why_for_every_channel_pick(self):
+        """#292 row 265: 26SS was held by the old AutoCount only, which has no shop and no channel. The page opens on this target."""
+        for channels in (None, ["marketplace"], ["shopify"], SHOPS, ["mg_pos"], ["jbm_pos"], ["other"], ["marketplace"] + SHOPS):
+            out = self.order({"target": "27SS", "channels": channels}, raw=self.raw)
+            self.assertEqual((out["available"], out["reason"]), (False, self.NO_BASE % ("27SS", "26SS (Feb to Jul 2026)")), channels)
+            self.assertEqual((out["rows"], out["styles"], out["inputs"], out["notes"], "totals" in out, "demand" in out), ([], [], [], [], False, False), channels)
+        # A season of autumn runs over the new year; the current season is worked out the same way.
+        self.assertIn("It would start from the sales of 25FW (Aug 2025 to Jan 2026).", self.order({"target": "26FW"}, raw=self.raw)["reason"])
+        self.assertEqual(self.call({"fn": "draft", "opts": {"target": "27SS"}, "title": "x"})[0]["text"], "", "no figure, so no draft")
 
     def test_bad_target_or_growth_is_refused(self):
         out = self.call({"fn": "order", "opts": {"target": "26SS"}, "expectError": True},
@@ -377,111 +379,38 @@ class StockAndOrderTests(unittest.TestCase):
                         {"fn": "order", "opts": {"target": "27SS", "growthPct": -101}, "expectError": True})
         self.assertEqual([o["error"] for o in out], ["target_past", "season", "growth", "growth"])
 
-    # What each pick says when the season it would start from is held for the shops only.
-    NO_CHANNEL = "No order figure for %s with this channel pick. It would start from the sales of 26SS (Feb to Jul 2026), and for those months we hold the shops only. " \
-                 "Shopee, Lazada, Shopify and wholesale are held from August 2026. Pick Both stores to see what the shops need."
-    ONE_SHOP = "No order figure for one shop. The sales of 26SS (Feb to Jul 2026) are held for the two shops together. Pick Both stores."
-    # The page's seven channel picks, and two that only Ask Claude can make.
-    PICKS = [(None, "channel"), (["marketplace"], "channel"), (["shopify"], "channel"), (SHOPS, None), (["mg_pos"], "shop"), (["jbm_pos"], "shop"), (["other"], "channel"),
-             (["marketplace"] + SHOPS, "channel"), (SHOPS[::-1], None)]
-
-    def test_an_order_from_the_old_book_is_for_both_stores_only(self):
-        # #292 row 136: the old AutoCount holds the two shops together. Any other pick got the shops' figure as its own.
-        for channels, why in self.PICKS:
-            out = self.order({"target": "27SS", "channels": channels})
-            self.assertEqual(out["available"], why is None, channels)
-            if why:
-                self.assertEqual(out["reason"], self.ONE_SHOP if why == "shop" else self.NO_CHANNEL % "27SS", channels)
-                self.assertEqual((out["rows"], out["styles"], out["inputs"], out["notes"], "totals" in out, "demand" in out), ([], [], [], [], False, False), channels)
-            else:
-                self.assertEqual((out["base"]["season"], out["base"]["source"], out["baseNote"]), ("26SS", "AC1", SHOPS_ONLY % "26SS"), channels)
-                self.assertEqual(out["notes"].count(SHOPS_ONLY % "26SS"), 1, channels)
-                self.assertEqual({i["name"]: i["value"] for i in out["inputs"]}["Channels"], "both stores together (the old AutoCount holds the shops only)", channels)
-        # A season of autumn runs over the new year; the current season is worked out the same way.
-        now = self.order({"target": "26FW", "channels": None}, raw=self.whole_autumn())
-        self.assertIn("It would start from the sales of 25FW (Aug 2025 to Jan 2026), and", now["reason"])
-
-    def whole_autumn(self):
-        """The old book without its gap in 25FW."""
-        ac1 = copy.deepcopy(self.shops["ac1"])
-        ac1["months"], ac1["gaps"] = ac1["months"] + ac1["gaps"], []
-        return dict(self.shops, ac1=ac1)
-
     def held_to(self, close):
         """The files as they are on a later day: one item sold online every month, and the stock file up to that day."""
         months = ["2026-%02d-05" % m for m in (8, 9, 10, 11, 12)] + ["2027-%02d-05" % m for m in (1, 2, 3, 4, 5)]
         return l3.small_raw(self.raw, [(d, "FKA100-RED-S", 4) for d in months if d <= close], [["2026-07-03", "FKA100-RED-S", "ES1", 500, "OPEN"]], close)
 
-    def test_the_new_book_takes_over_on_the_day_the_page_names(self):
-        # 27SS has 181 days, so the new book holds half of them on 2 May 2027. Nothing has to be switched.
-        ready = " From about 2 May 2027 this page gives 28SS for every channel by itself."
-        today = self.order({"target": "28SS", "channels": None})
-        self.assertEqual(today.get("reason"), self.NO_CHANNEL % "28SS" + ready)
-        self.assertEqual(self.order({"target": "28SS", "channels": ["jbm_pos"]})["reason"], self.ONE_SHOP + ready)
+    def test_the_order_starts_on_the_day_the_page_names(self):
+        # 27SS has 181 days, so half of them are held on 2 May 2027. Nothing has to be switched.
+        ready = " From about 2 May 2027 this page gives %s by itself."
         before, after = self.held_to("2027-05-01"), self.held_to("2027-05-02")
-        for channels in (None, ["marketplace"]):
-            self.assertEqual(self.order({"target": "28SS", "channels": channels}, raw=before)["reason"], self.NO_CHANNEL % "28SS" + ready, channels)
-            out = self.order({"target": "28SS", "channels": channels}, raw=after)
-            self.assertTrue(out["available"], out.get("reason"))
-            self.assertEqual((out["base"]["season"], out["base"]["source"], out["base"]["running"], out["base"]["heldDays"]), ("27SS", "AC2", True, 91), channels)
-        stores = [self.order({"target": "28SS", "channels": SHOPS}, raw=raw)["base"] for raw in (before, after)]
-        self.assertEqual([(b["season"], b["source"]) for b in stores], [("26SS", "AC1"), ("27SS", "AC2")])
-        # 29SS can start from 28SS or from 27SS. The page names the day of 27SS, which comes a year sooner.
-        for raw in (None, before):
-            for channels, why in ((None, self.NO_CHANNEL % "29SS"), (["marketplace"], self.NO_CHANNEL % "29SS"), (["jbm_pos"], self.ONE_SHOP)):
-                self.assertEqual(self.order({"target": "29SS", "channels": channels}, raw=raw)["reason"], why + ready.replace("28SS", "29SS"), channels)
-        base = self.order({"target": "29SS", "channels": None}, raw=after)["base"]
-        self.assertEqual((base["season"], base["source"], base["heldDays"]), ("27SS", "AC2", 91))
-        # The season that 27SS starts from is over, so it never gets a figure for every channel and no day is named.
-        for raw in (None, self.held_to("2026-09-30")):
+        for channels in (None, ["marketplace"], ["jbm_pos"]):
+            for raw in (self.raw, before):
+                self.assertEqual(self.order({"target": "28SS", "channels": channels}, raw=raw)["reason"], self.NO_BASE % ("28SS", "27SS (Feb to Jul 2027)") + ready % "28SS", channels)
+                # 29SS can start from 28SS or from 27SS. The page names the day of 27SS, which comes a year sooner.
+                self.assertEqual(self.order({"target": "29SS", "channels": channels}, raw=raw)["reason"], self.NO_BASE % ("29SS", "28SS (Feb to Jul 2028)") + ready % "29SS", channels)
+            for target in ("28SS", "29SS"):
+                out = self.order({"target": target, "channels": channels}, raw=after)
+                self.assertTrue(out["available"], out.get("reason"))
+                self.assertEqual((out["base"]["season"], out["base"]["running"], out["base"]["heldDays"]), ("27SS", True, 91), channels)
+        # The season that 27SS starts from is over, so no day is named.
+        for raw in (self.raw, self.held_to("2026-09-30")):
             self.assertNotIn("From about", self.order({"target": "27SS", "channels": None}, raw=raw)["reason"])
 
     def test_no_day_is_promised_to_wholesale_while_it_has_no_stock_place(self):
-        # Without a stock place its order stays n/a, also when the new book holds enough. Row 138 of #292 links one.
+        # Without a stock place its order stays n/a, also when enough is held. Row 138 of #292 links one.
         before, after = self.held_to("2027-05-01"), self.held_to("2027-05-02")
         for target in ("28SS", "29SS"):
-            for raw in (None, before):
-                self.assertEqual(self.order({"target": target, "channels": ["other"]}, raw=raw)["reason"], self.NO_CHANNEL % target, target)
+            for raw in (self.raw, before):
+                self.assertNotIn("From about", self.order({"target": target, "channels": ["other"]}, raw=raw)["reason"], target)
             out = self.order({"target": target, "channels": ["other"]}, raw=after)
             self.assertEqual((out["available"], out["stockCounted"], out["totals"]["need"]), (True, False, None), target)
         # Picked with a channel that has a stock place, there will be an order, so the day is named.
         self.assertIn(" From about 2 May 2027 ", self.order({"target": "28SS", "channels": ["marketplace", "other"]}, raw=before)["reason"])
-
-    def test_july_in_the_new_book_does_not_move_an_order_that_starts_from_the_old_one(self):
-        # Both books hold July 2026. A season comes from one book, so those rows are never counted on top.
-        raw = copy.deepcopy(self.shops)
-        d = raw["item_days"]
-        day = d["row_fields"].index("day")
-        d["data_from"] = "2026-07-03"
-        d["rows"] = [[v + 29 if i == day else v for i, v in enumerate(r)] for r in d["rows"]]
-        plain = self.order({"target": "27SS"}, raw=raw)
-        mg = [c["name"] for c in d["channels"]].index("mg_pos")
-        d["rows"] = [[10, mg] + r[2:] for r in d["rows"][:5]] + d["rows"]
-        out = self.order({"target": "27SS"}, raw=raw)
-        self.assertEqual((out["base"], out["totals"], out["rows"]), (plain["base"], plain["totals"], plain["rows"]))
-        self.assertEqual(out["base"]["source"], "AC1")
-
-    def test_nothing_says_that_the_old_book_is_not_understood(self):
-        # It is proven now, so the words claim it: no "looks like", no "unknown", no "cannot be split by channel".
-        said = json.dumps([self.order({"target": "27SS"})] + self.call({"fn": "split"}, {"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS}, "title": "x"}, raw=self.shops))
-        self.assertNotRegex(said, "(?i)looks? like|channel mix|cannot be split")
-        self.assertIn("no stock data before go-live; the shops only", said)
-
-    def test_the_shops_only_line_names_the_season_the_order_starts_from(self):
-        ac1 = json.loads(json.dumps(self.shops["ac1"]))
-        ac1["months"] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1["months"]]
-        for k in ("gaps", "partial_months"):
-            ac1[k] = ["%d%s" % (int(m[:4]) - 1, m[4:]) for m in ac1.get(k, [])]
-        out = self.order({"target": "27SS"}, raw=dict(self.shops, ac1=ac1))
-        self.assertEqual((out["base"]["season"], out["base"]["source"]), ("25SS", "AC1"))
-        self.assertEqual(out["baseNote"], SHOPS_ONLY % "25SS")
-
-    def test_the_copied_draft_says_shops_only_too(self):
-        text = self.call({"fn": "draft", "opts": {"target": "27SS", "channels": SHOPS, "filter": {"brand": "FAKEBRAND"}}, "title": "x"}, raw=self.shops)[0]["text"]
-        self.assertEqual((text.split("\n")[1], text.count(SHOPS_ONLY % "26SS")), (SHOPS_ONLY % "26SS", 1), "before its first figure, once")
-        self.assertIn("- Channels: both stores together (the old AutoCount holds the shops only)", text.split("\n"))
-        self.assertNotIn("- Channels: all channels", text)
-        self.assertEqual(self.call({"fn": "draft", "opts": {"target": "27SS"}, "title": "x"})[0]["text"], "", "no figure, so no draft")
 
     def test_a_channel_pick_says_that_open_orders_are_for_the_whole_company(self):
         # G2 r1 L3: company-wide open POs against one channel's demand may read low; said so.
@@ -493,7 +422,7 @@ class StockAndOrderTests(unittest.TestCase):
     def test_a_channel_with_no_stock_pool_shows_stock_and_need_as_n_a(self):
         # G2 r1 M1: "other" (wholesale and the rest) sells from no pool. Stock now must not read 0 by omission
         # and the suggestion must not ignore the units on hand: both are n/a, with the reason.
-        # The old book holds no sales of such a channel, so this is an order that starts from the new one, where it sold 8 of an item.
+        # It sold 8 of an item.
         raw = copy.deepcopy(self.raw)
         d = raw["item_days"]
         codes, f = [r[d["item_fields"].index("code")] for r in d["items"]], d["row_fields"]
@@ -575,7 +504,7 @@ class StockAndOrderTests(unittest.TestCase):
         at = self.order({"target": "27SS", "growthPct": x})
         self.assertGreater(at["totals"]["need"], 0)
         self.assertEqual(self.why_zero(at), [])
-        # One channel: the same note with that channel's stock. Only the new book holds the sales of one channel.
+        # One channel: the same note with that channel's stock.
         online = l3.small_raw(self.raw, [("2026-08-05", "FKA100-RED-S", 4)], [["2026-07-03", "FKA100-RED-S", "ES1", 500, "OPEN"]])
         es = self.order({"target": "27FW", "channels": ["marketplace"]}, raw=online)
         self.assertEqual(es["totals"]["need"], 0)
@@ -585,7 +514,7 @@ class StockAndOrderTests(unittest.TestCase):
         # Every size holds far more than 11 x its demand (the most growth the page takes is +1000%).
         f = self.raw["index"]["item_fields"]
         codes = [it[f.index("code")] for it in self.raw["index"]["items"] if it[f.index("brand")] == "FAKEBRAND"]
-        raw = self.in_the_shops(self.raw, [["2026-11-01", c, "ES1", 100000, "GR"] for c in codes])
+        raw = l3.longer(self.in_the_shops(self.raw, [["2026-11-01", c, "ES1", 100000, "GR"] for c in codes]))
         out = self.order({"target": "27SS"}, raw=raw)
         self.assertEqual(out["totals"]["need"], 0)
         why = self.why_zero(out)
@@ -613,20 +542,19 @@ class StockAndOrderTests(unittest.TestCase):
 
 def made_up(items):
     """The fake files with only these items. items: {code: dict(brand, category, gender, style, colour, size, sold (in 26SS), sold_fw (in 26FW), stock, open)}.
-    The stock is in a shop. Target 27SS then starts from 26SS, sold in one month of the old AutoCount book; 27FW from 26FW, still running in the new book."""
+    The stock is in a shop. Target 27SS then starts from 26SS, in one month, with its stock there all season or never; 27FW from 26FW, still running."""
     base = l3.load_fixture()
     raw = l3.small_raw(base, [("2026-10-01", c, x["sold_fw"]) for c, x in items.items() if x.get("sold_fw")], [["2026-07-03", c, "RN1", x["stock"], "OPEN"] for c, x in items.items() if x.get("stock", 0) > 0] +
                        [m for c, x in items.items() if x.get("stock", 0) < 0 for m in (["2026-07-03", c, "RN1", 1, "OPEN"], ["2026-08-01", c, "RN1", x["stock"] - 1, "TR"])])
     f, blank = raw["index"]["item_fields"], dict(zip(raw["index"]["item_fields"], raw["index"]["items"][-1]))
     raw["index"]["items"] = [[dict(blank, code=c, description=c, brand=x.get("brand", ""), category=x.get("category", ""), gender=x.get("gender", ""), style_code=x.get("style", ""), style_name=x.get("style", ""),
                                    colour=x.get("colour", ""), size=x.get("size", ""), size_raw=x.get("size", ""), size_order=x.get("order"))[k] for k in f] for c, x in items.items() if not x.get("unlisted")]
-    sold = [(i, x["sold"]) for i, x in enumerate(items.values()) if x.get("sold")]
-    raw["ac1"].update(items=list(items), item_mapped=[True] * len(items), columns={"item": [i for i, _n in sold], "month": [raw["ac1"]["months"].index("2026-03")] * len(sold), "sold": [n for _i, n in sold]})
     raw["purchasing"].update(items=list(items), po_rows=[[i, 0, "2026-10-01", x["open"], 0, x["open"], 1, 1, 0, 60, False, 0] for i, x in enumerate(items.values()) if x.get("open")])
-    return raw
+    sold = [(c, "2026-03-15", x["sold"]) for c, x in items.items() if x.get("sold")]
+    return l3.longer(raw, sales=sold, since="2026-02-01") if sold else raw
 
 
-class NewBookBaseTests(unittest.TestCase):
+class BaseTests(unittest.TestCase):
     """#292 row 175: an item that was in stock for a few days no longer counts as if it sold at that speed all season.
     What it sold stays as sold. The days of the season without stock are added at its own speed, mixed with 60 days at the
     usual speed of its brand and category. Target 27FW, so the base is 26FW: 1 Aug to 30 Nov held, 122 of 184 days."""
@@ -642,7 +570,7 @@ class NewBookBaseTests(unittest.TestCase):
     USUAL = (12 + 61 + 0) / (10 + 122 + 122)     # units per day in stock of brand A, TEES
 
     @staticmethod
-    def new_book(items, close="2026-11-30"):
+    def files(items, close="2026-11-30"):
         """The fake files with only these items, their stock and marketplace sales in the online place. shop_sales: sold at the MG till;
         shop_stock: stock at a shop."""
         raw = made_up({c: {k: v for k, v in x.items() if k not in ("stock", "sales", "shop_sales", "shop_stock")} for c, x in items.items()})
@@ -654,7 +582,7 @@ class NewBookBaseTests(unittest.TestCase):
         return dict(raw, item_days=days, state=book["state"])
 
     def order(self, items=None, close="2026-11-30", fn="order", **opts):
-        out = run_node(self.new_book(items or self.ITEMS, close), [{"fn": fn, "opts": dict({"target": "27FW"}, **opts), "title": "x"}])[0]
+        out = run_node(self.files(items or self.ITEMS, close), [{"fn": fn, "opts": dict({"target": "27FW"}, **opts), "title": "x"}])[0]
         self.assertNotIn("error", out, out)
         return out
 
@@ -972,19 +900,14 @@ class OrderAddsUpTests(unittest.TestCase):
             self.assertEqual((out["totals"]["need"], [n for n in out["notes"] if "suggestion is 0" in n]), (0, [why]))
         self.assertIn("already cover the target demand (4 units) in every size", " ".join(self.order(raw=made_up({"TWO": held}), growthPct=-60)["notes"]))
 
-    def test_no_sale_in_the_shops_is_no_figure_and_not_0(self):
-        # Row 136: an order of 0 reads as "enough", and here it only means that the shops never sold these items.
+    def test_nothing_sold_in_the_base_season_says_so(self):
         a = dict(category="TEES", style="S1", colour="RED", size="M")
         raw = made_up({"SHOP": dict(a, brand="A", sold=10), "ONLINE": dict(a, brand="B", sold_fw=40, stock=3), "BACK": dict(a, brand="C", sold=-2)})
         for brand in ("B", "C"):
-            out, draft = run_node(raw, [{"fn": f, "opts": {"target": "27SS", "channels": SHOPS, "filter": {"brand": brand}}, "title": brand} for f in ("order", "draft")])
-            self.assertEqual((out["available"], out.get("reason")), (False, "No order figure: none of these items sold in the shops in 26SS, so there is nothing to start from."), brand)
-            self.assertEqual((out["rows"], "totals" in out, draft["text"]), ([], False, ""), brand)
+            none = self.order(raw=raw, filter={"brand": brand})
+            self.assertEqual((none["totals"]["need"], none["baseNote"]), (0, None), brand)
+            self.assertIn("Nothing sold in the base season for these items, so the suggestion is 0.", none["notes"], brand)
         self.assertEqual([self.order(raw=raw, **k)["totals"]["need"] for k in ({"filter": {"brand": "A"}}, {})], [10, 10], "all brands is still the brands added up")
-        # The new book holds every channel, so there a 0 is a 0.
-        none = self.order(raw=raw, target="27FW", filter={"brand": "A"})
-        self.assertEqual((none["totals"]["need"], none["baseNote"]), (0, None))
-        self.assertIn("Nothing sold in the base season for these items, so the suggestion is 0.", none["notes"])
 
     # Row 146: four breaks that the review of PR 678 found no test for.
     def zero_reason(self, **k):
@@ -1021,7 +944,7 @@ class OrderAddsUpTests(unittest.TestCase):
         out = self.order(raw=made_up(items), target="27FW")
         self.assertEqual(out["split"]["from"], {"seasons": 2, "base": 1, "none": 3})
         said = {x["name"]: x["value"] for x in out["inputs"]}["Size split"]
-        self.assertTrue(said.endswith("2 colours of a style that way; 1 by the sizes sold in 26FW AC2; 3 with items that have no size."), said)
+        self.assertTrue(said.endswith("2 colours of a style that way; 1 by the sizes sold in 26FW; 3 with items that have no size."), said)
 
     def test_several_brands_are_named_as_a_sum_and_nothing_says_too_low(self):
         everything = self.order()

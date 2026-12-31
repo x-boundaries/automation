@@ -52,14 +52,14 @@ FAKE = {
             "issues": {"label": "Data checks", "source": "fake margin feed", "data": {"period": "2026-11-01 to 2026-11-30", "no_fee_orders": 3}},
         },
         "tools": {
-            "season_history": {"source": "fake AC1 history; fake item days", "data": {"period": "23SS to 26FW so far", "seasons": [
-                {"season": "25FW", "source": "AC1", "rows": [{"size": "S", "units": 140}, {"size": "M", "units": 210}, {"size": "L", "units": 250}]},
-                {"season": "26FW", "source": "AC2", "rows": [{"size": "S", "units": 81}, {"size": "M", "units": 132}, {"size": "L", "units": 158}]}]}},
+            "season_history": {"source": "fake item days", "data": {"period": "23SS to 26FW so far", "seasons": [
+                {"season": "25FW", "complete": True, "rows": [{"size": "S", "units": 140}, {"size": "M", "units": 210}, {"size": "L", "units": 250}]},
+                {"season": "26FW", "complete": False, "rows": [{"size": "S", "units": 81}, {"size": "M", "units": 132}, {"size": "L", "units": 158}]}]}},
             "sales_clear_speed": {"source": "fake item days; fake stock state", "data": {"period": {"from": "2026-08-01", "to": "2026-12-07"}, "rows": [
                 {"style": "FAKE BASE TOP", "units": 5, "days_in_stock": 2, "speed": 2.5, "days_out": 31, "lost_demand": True},
                 {"style": "FAKE TEE", "units": 412, "days_in_stock": 120, "speed": 3.4, "days_out": 0, "lost_demand": False}]}},
             "open_po_by_size": {"source": "fake purchasing", "data": {"as_of": "8 Dec 2026 19:00", "rows": [{"size": "S", "open": 60}, {"size": "M", "open": 90}, {"size": "L", "open": 70}], "open_total": 220}},
-            "size_split": {"source": "fake AC1 history; fake item days", "data": {"period": "last 3 complete seasons", "method": "weighted share, weights 3:2:1", "split": [
+            "size_split": {"source": "fake item days", "data": {"period": "last 3 complete seasons", "method": "weighted share, weights 3:2:1", "split": [
                 {"size": "S", "pct": 22.0}, {"size": "M", "pct": 36.0}, {"size": "L", "pct": 42.0}]}},
             "sales_by_attribute": {"source": "fake item days", "data": {"period": {"from": "2026-08-01", "to": "2026-12-07"}, "rows": [{"brand": "NORTHFAKE", "units": 640}], "totals": {"units": 640}}},
         },
@@ -295,8 +295,8 @@ class TestPlanReplay(T):
     T1_GOOD = (
         "Yes, partly: the open order follows the past size mix, but base layers ran out fast online.\n\n"
         "| Season | Source | S | M | L |\n|---|---|---|---|---|\n"
-        "| {{r0.seasons.0.season}} | {{r0.seasons.0.source}} | {{r0.seasons.0.rows.0.units}} | {{r0.seasons.0.rows.1.units}} | {{r0.seasons.0.rows.2.units}} |\n"
-        "| {{r0.seasons.1.season}} | {{r0.seasons.1.source}} | {{r0.seasons.1.rows.0.units}} | {{r0.seasons.1.rows.1.units}} | {{r0.seasons.1.rows.2.units}} |\n\n"
+        "| {{r0.seasons.0.season}} | {{r0.seasons.0.complete}} | {{r0.seasons.0.rows.0.units}} | {{r0.seasons.0.rows.1.units}} | {{r0.seasons.0.rows.2.units}} |\n"
+        "| {{r0.seasons.1.season}} | {{r0.seasons.1.complete}} | {{r0.seasons.1.rows.0.units}} | {{r0.seasons.1.rows.1.units}} | {{r0.seasons.1.rows.2.units}} |\n\n"
         "Base layers online (sales lines, 1 Aug-7 Dec 2026): {{r1.rows.0.style}} sold {{r1.rows.0.units}} in {{r1.rows.0.days_in_stock}} days, "
         "then was out for {{r1.rows.0.days_out}} days.\n\n"
         "Open POs (purchasing, as of 8 Dec): S {{r2.rows.0.open}}, M {{r2.rows.1.open}}, L {{r2.rows.2.open}}, total {{r2.open_total}}.\n\n"

@@ -31,12 +31,12 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), given = JSON.stringify(job.days), read = typeof job.net === 'string' ? { block: null, why: job.net, detail: '' } : HN.items(job.net, HN.parse(job.net));
   const f = HF.of({ days: job.days, raw: job.feed, model: HM.parseItemDays(job.days), feed: null, read, index: null, shopify: job.shopify, docs: null });
   const m = BV.models(f, job.days), index = BT.parseItemIndex(job.index), state = BT.applyAdjustRule(BT.parseStockState(job.state), m.stock);
-  const d = { btModel: m.demand, btIndex: index, stockState: state, purchasing: null, purchasingNote: 'No purchase orders.', ac1: null };
+  const d = { btModel: m.demand, btIndex: index, stockState: state, purchasing: null, purchasingNote: 'No purchase orders.' };
   const pick = { period: '', size: '', colour: '', hist: 'size', brand: '', gender: '', category: '', style: '', channels: null, channelLabel: 'All channels', level: 'item', sort: 'units', showAll: {} };
   const per = (model) => { const t = {}; model.rows.forEach((r) => { const k = [HM.dayIso(r.day), r.channel, r.item].join('|'); t[k] = (t[k] || 0) + r.demand; }); return t; };
   process.stdout.write(JSON.stringify({ untouched: JSON.stringify(job.days) === given, demand: per(m.demand), stock: per(m.stock), hubUnits: f.ts.rows.reduce((n, r) => n + r.units, 0),
     whose: m.demand.whose, standIn: m.demand.standIn, speed: BT.salesClearSpeed(m.demand, index, state, null, { level: 'item' }), byItem: BT.salesByAttribute(m.demand, index, { by: 'item' }),
-    shops: BT.salesByAttribute(m.demand, index, { by: 'item', channels: ['mg_pos', 'jbm_pos'] }), order: BT.orderSuggestion(m.demand, null, index, state, null, { target: '27FW' }), said: BV.orderWords(BT.orderSuggestion(m.demand, null, index, state, null, { target: '27FW' })),
+    shops: BT.salesByAttribute(m.demand, index, { by: 'item', channels: ['mg_pos', 'jbm_pos'] }), order: BT.orderSuggestion(m.demand, index, state, null, { target: '27FW' }), said: BV.orderWords(BT.orderSuggestion(m.demand, index, state, null, { target: '27FW' })),
     speedPage: BV.make(ui).speedHtml(d, pick), sizesPage: BV.make(ui).sizesHtml(d, pick) }));
 });
 """

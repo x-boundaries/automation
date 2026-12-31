@@ -53,7 +53,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process
       case 'book': return RO.book(RO.layout(c.view, true), { heading: 'x' });
       case 'pdf': return Buffer.from(P.reportPdf(RO.layout(c.view, true), { heading: 'x' }).bytes).toString('latin1');
       case 'sum': { const o = RS.of(c.view || view()); return o && { sum: o, hundred: RS.hundred(o), line: RS.line(o), status: RS.status(o) }; }
-      case 'screen': return screen.html({ view: c.view || view(), old: c.old || null, list: c.old ? [c.old] : [], asOf: '2026-12-29', ready: true, canRead: true, trouble: '', days: c.days, months: c.months_as_given || (c.months ? c.months.map((m) => ({ month: m, view: view(m) })) : null) }).join('\n');
+      case 'screen': return screen.html({ view: c.view || view(), old: c.old || null, list: c.old ? [c.old] : [], asOf: '2026-12-29', ready: true, canRead: true, trouble: '', days: c.days, more: c.more ? c.feed.months.find((m) => m.month === c.month) : null, books: !!c.books, months: c.months_as_given || (c.months ? c.months.map((m) => ({ month: m, view: view(m) })) : null) }).join('\n');
     }
   } catch (e) { return { error: e.code || String(e.stack), message: String(e.message), rows: e.rows }; }
 }))));

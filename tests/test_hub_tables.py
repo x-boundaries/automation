@@ -247,17 +247,17 @@ class SheetTests(unittest.TestCase):
 
 class FileNameTests(unittest.TestCase):
     def test_file_names(self):
-        got = run(("fileName", [["XB Hub", "Trend and fees", "Sales and margin by month", "Nov 2026"]]),
+        got = run(("fileName", [["XB Hub", "Summary", "Sales and margin by month", "Nov 2026"]]),
                   ("fileName", [["XB Hub", "Data issues", 'Lazada: "held" <orders>/?*|\\', ""]]),
                   ("fileName", [["XB Hub", "x" * 300]]),
-                  ("fileName", [["XB Hub", "History (AC1)", "History (AC1)", ""]]),
+                  ("fileName", [["XB Hub", "Stores", "Stores", ""]]),
                   ("fileName", [["XB Hub", "Buying, Clear speed", "Clear speed", ""]]),
                   ("fileName", [["XB Hub", "Items and brands", "Brands, Nov 2026", "Nov 2026"]]))
-        self.assertEqual(got[0], "XB Hub - Trend and fees - Sales and margin by month - Nov 2026.xlsx")
+        self.assertEqual(got[0], "XB Hub - Summary - Sales and margin by month - Nov 2026.xlsx")
         self.assertEqual(got[1], "XB Hub - Data issues - Lazada held orders.xlsx")
         self.assertTrue(got[2].endswith(".xlsx") and len(got[2]) <= 150)
         # A part already said in an earlier one is left out (a table named like its view, a period in the title).
-        self.assertEqual(got[3:], ["XB Hub - History (AC1).xlsx", "XB Hub - Buying, Clear speed.xlsx", "XB Hub - Items and brands - Brands, Nov 2026.xlsx"])
+        self.assertEqual(got[3:], ["XB Hub - Stores.xlsx", "XB Hub - Buying, Clear speed.xlsx", "XB Hub - Items and brands - Brands, Nov 2026.xlsx"])
 
 
 class MarginNoteTests(unittest.TestCase):
@@ -270,7 +270,7 @@ class MarginNoteTests(unittest.TestCase):
             return "sheet", [{"name": "T", "columns": [{"label": c} for c in columns], "rows": list(rows), **more}]
 
         got = run(sheet(["Month", "Margin before fees"], marginNote=note), sheet(["", "Shopee"], ["Sales", "1.00"], ["Profit after fees", "1.00"], marginNote=note),
-                  sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AC1 margin %"], marginNote=note), sheet(["Month", "After fees %"], marginNote=note),
+                  sheet(["", "Shopee"], [{"text": "Margin after fees", "v": None}, "1.0%"], marginNote=note), sheet(["Item", "AutoCount margin %"], marginNote=note), sheet(["Month", "After fees %"], marginNote=note),
                   sheet(["Item", "Units"], ["Marginal gloves", "2"], marginNote=note), sheet(["Item", "Margin %"], marginNote=""), sheet(["Item", "Margin %"]))
         self.assertEqual([g["notes"] for g in got], [[note]] * 5 + [[]] * 3)
         both, own = run(sheet(["Item", "Margin %"], notes=["Under the total."], marginNote=note), sheet(["Item", "Units"], notes=["Under the total."], marginNote=note))

@@ -44,7 +44,7 @@
 
   var SALES = ["Net sales", "Net sale", "Sales", "Price", "Discounts", "Returns", "Share", "Month before", "Change", "Sales vs prev", "Last 6 months", "Same month a year before"];
   var FIGURES = [
-    { id: "shops", name: "Sales in the stores, wholesale and Metro", names: SALES.concat("MG and JBM stores now: net sales", "Number of sales", "Average basket"),
+    { id: "shops", name: "Sales in the stores, wholesale and Metro", names: SALES.concat("Number of sales", "Average basket"),
       what: "What customers paid for the goods, after discounts and returns.", from: "AutoCount: receipts, invoices and credit notes. The number of sales counts AutoCount's receipts and invoices, for Shopify too.", gst: NO_GST, age: "New every night. " + late("nightly"),
       against: "AutoCount's own lines, every night: each month and channel must add up to them, to the cent. A final month is compared with AutoCount as it was when it was last read. It is not read again: the invoices and credit notes that change in it later are counted every night.",
       open: "What changed in a final month since it was last read is not in the figures, and a changed till receipt or a deleted document is not in the count. Nothing is compared with the card machines, the cash count or the bank, nor is the number of sales, so a sale keyed wrongly in AutoCount is wrong here too.",
@@ -83,7 +83,7 @@
       what: "What the goods that were sold cost us.", from: "AutoCount's stock cost. Where a receipt from an overseas supplier was booked too low, the missing part is added.", gst: NO_GST, age: "New every night, and on Shopee and Lazada once a week with the sales. " + late("nightly"),
       against: "The cost AutoCount has now, every night, for each document of a final month: to the cent. A document with goods from overseas suppliers may be off by a cent for each such line, two at least. The other months are read again every night.", open: "The purchase prices keyed into AutoCount are not compared with the suppliers' invoices here. A small part of what is added for overseas suppliers is an estimate.",
       fails: "The month keeps its figures; only Shopee and Lazada take the new cost, with the next weekly file. Data issues, and the notes under the margins, name the month and by how much its cost moved." },
-    { id: "margin", name: "Profit and margin", names: ["Profit", "Margin", "Margin %", "Net margin", "Margin before fees", "Net profit", "Profit before fees", "Profit after fees", "Margin after fees", "After fees %", "Margin before fees vs prev", "AutoCount margin", "MG and JBM stores now: margin %"],
+    { id: "margin", name: "Profit and margin", names: ["Profit", "Margin", "Margin %", "Net margin", "Margin before fees", "Net profit", "Profit before fees", "Profit after fees", "Margin after fees", "After fees %", "Margin before fees vs prev", "AutoCount margin"],
       what: "What is left of the sales after the cost, and after the fees.", from: "Worked out here: sales, less cost, less fees.", gst: NO_GST, age: "As the sales, the cost and the fees.",
       against: "Nothing of its own. It is as good as the sales, the cost and the fees it is made of.", open: "Ads, campaign packages and Lazada's programme fee come off in the Marketplace report only. Card fees, rent and staff come off nowhere.",
       fails: "An item without a cost shows \"No cost\" and no margin, never 0. The lines on the sales and the fees count here too." },
@@ -103,9 +103,9 @@
     { id: "consign", name: "Consignment units", names: ["Sold", "Returns", "Stock issues", "Late units", "Total"],
       what: "How many units of each vendor's items moved in a month.", from: "AutoCount: sales, returns and stock issues.", gst: UNITS, age: "New every night. A month that is final does not change: what is keyed for it later shows as late units in the next one. " + late("nightly"),
       against: "Its own totals: every vendor, item and month must add up. The file of a final month must be the one that was made then.", open: "Not compared with the vendors' own counts. Items without one clear vendor stand apart, under items to fix.", fails: "The month is not shown, and the page says so." },
-    { id: "old", name: "Old AutoCount book", names: ["Old book: sales", "Old book: margin %", "Units, old AutoCount"],
-      what: "Units, sales, cost and margin of the MG and JBM stores before August 2026.", from: "The reports of the old AutoCount book, February 2023 to July 2026.", gst: NO_GST, age: "Read once. The old book does not change.",
-      against: "The reports' own totals: to 1 cent when the file was made, and each month and year again whenever the Hub opens it, to the cent.", open: "Only those two stores are in it. Not compared with anything outside that book.", fails: "History shows no figure and says why." },
+    { id: "old", name: "Sales before August 2026", names: ["Sales", "Units", "Share", "Same month a year before", "Change"],
+      what: "Old AutoCount, all sales in the report: sales and units of each month and year, and sales of each brand.", from: "The reports of the old AutoCount, February 2023 to July 2026.", gst: NO_GST, age: "Read once. The old AutoCount does not change.",
+      against: "The reports' own totals: to 1 cent when the file was made, and each month and year again whenever the Hub opens it, to the cent.", open: "The old AutoCount cannot tell shops and channels apart, so no shop, no channel and no margin is shown. Not compared with anything outside it.", fails: "Before August 2026, on Summary, shows no figure and says why." },
     { id: "marketing", name: "Marketing costs", names: ["Shopee ads", "Shopee campaign packages", "Lazada's programme fee", "Marketing costs together", "Profit after fees and marketing", "Margin after fees and marketing"],
       what: "What we spend on ads and campaigns on Shopee and Lazada.", from: FE.COST_FILE.name.charAt(0).toUpperCase() + FE.COST_FILE.name.slice(1) + ", or the platform's own monthly file. Each cost names its own. They are kept in a Google Sheet.", gst: NO_GST, age: "New once a month, typed in by hand.",
       against: "Nothing here. The person who adds a month compares it with the file.", open: "A figure that is not final says up to which day it goes, and why. Vouchers that we repay to the platforms are in no figure.", fails: "One row that is not right stops all of them: the report shows no marketing cost and names the row." },
@@ -124,7 +124,7 @@
     { from: ["AutoCount", "SiteGiant", "Shopify"], check: "Compared with nothing: it looks ahead", rows: ["suggest"] },
     { from: ["AutoCount"], check: "Compared with nothing", rows: ["po"] },
     { from: ["AutoCount"], check: "Every vendor, item and month must add up, every night", rows: ["consign"] },
-    { from: ["Old AutoCount book"], check: "Every month and year against the old reports' own totals", rows: ["old"] },
+    { from: ["Old AutoCount"], check: "Every month and year against the old reports' own totals", rows: ["old"] },
     { from: ["Monthly cost file", "Platforms' monthly files", "Our own targets"], check: "Compared with nothing", rows: ["marketing", "targets"] }
   ];
   var ALL_SALES = ["shops", "market", "shopify"];
@@ -156,10 +156,11 @@
   };
   var VIEWS = {
     home: ALL_SALES.concat("fees", "cost", "margin", "stock", "orders"), report: ["market", "fees", "cost", "margin", "marketing", "targets"],
-    "sales summary": ALL_SALES.concat("fees", "cost", "margin"), "sales targets": ["targets"].concat(ALL_SALES), "sales trend": ALL_SALES.concat("fees", "cost", "margin"),
+    "sales summary": ALL_SALES.concat("fees", "cost", "margin"), "sales targets": ["targets"].concat(ALL_SALES),
     "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"), "sales net": ["market", "payout", "export", "orders", "cost", "margin"],
-    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ALL_SALES.concat("units", "cost", "margin"), "sales issues": ["market", "shopify", "cost"], "sales history": ["old", "shops"],
-    "buying speed": ["days", "units", "stock", "po"], "buying seasons": ["units", "old"], "buying stock": ["stock", "days", "po"], "buying forecast": ["suggest", "days", "units", "stock", "po", "old"], consign: ["consign"]
+    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ALL_SALES.concat("units", "cost", "margin"), "sales issues": ["market", "shopify", "cost"],
+    "sales compare": ALL_SALES.concat("orders"), "sales books": ["shops", "market", "fees", "cost", "margin"], "sales history": ["old"],
+    "buying speed": ["days", "units", "stock", "po"], "buying seasons": ["units"], "buying stock": ["stock", "days", "po"], "buying forecast": ["suggest", "days", "units", "stock", "po"], consign: ["consign"]
   };
   var PAGES = { home: "Home", report: "Marketplace report", sales: "Sales & margin", buying: "Buying", consign: "Consignment" };
   var BY_ID = {};

@@ -31,7 +31,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.settled = job.picks.map((p) => P.settleBuying(Object.assign(P.start('state'), p), job.items, job.channels));
   out.itemChannels = HB.channels({ groups: [{ key: 'mg', label: 'MG store' }] }, ['Shopee', 'Lazada'])[0];
   const day = (d) => Math.round(Date.parse(d) / 864e5);
-  out.speed = BV.speedPeriods({ btModel: { dataFrom: day('2026-08-01'), dataTo: day('2026-11-30'), channels: [], rows: [], leaveOut: [], leftOut: [] }, btIndex: { byCode: {} }, ac1: null, stockState: { day0: day('2026-08-01'), closeDay: day('2026-11-30') } })[0];
+  out.speed = BV.speedPeriods({ btModel: { dataFrom: day('2026-08-01'), dataTo: day('2026-11-30'), channels: [], rows: [], leaveOut: [], leftOut: [] }, btIndex: { byCode: {} }, stockState: { day0: day('2026-08-01'), closeDay: day('2026-11-30') } })[0];
   process.stdout.write(JSON.stringify(out));
 });
 """
@@ -130,7 +130,7 @@ const hub = root + '/dashboards/hub/', P = require(hub + 'hub_picks.js'), H = re
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), raw = job.raw, model = H.parseItemDays(raw.item_days), bt = B.parseItemDays(raw.item_days), feed = H.parseMarginFeed(job.feed);
   let stock = B.parseStockState(raw.state); if (stock.adjustFields) stock = B.applyAdjustRule(stock, bt);
-  const d = { btModel: bt, btIndex: B.parseItemIndex(raw.index), stockState: stock, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '', ac1: null };
+  const d = { btModel: bt, btIndex: B.parseItemIndex(raw.index), stockState: stock, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '' };
   const ts = T.parseItemDays(raw.item_days), index = T.parseStockIndex(raw.index, null), iso = H.dayIso, p = H.monthPeriod(model, job.month), last = T.presets(ts).last_month;
   const view = BV.make({ esc: String, head: () => '', adjustText: () => '' });
   const alerts = H.homeAlerts({ feed, month: job.month, marketplaceSold: true, targetPace: null, speed: B.salesClearSpeed(bt, d.btIndex, stock, d.purchasing, { channels: null, level: 'style' }),

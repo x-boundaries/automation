@@ -1,5 +1,5 @@
 {
- "_note": "Fake data for tests/test_sales_margin_desk_buying_tools.py. Item stories: FKB200-BLK-M sold 5 in 2 days then out (speed 2.5, lost demand); FKC300-GRN-L sold 200 slowly; FKD400-ADJ-S stock from a manual adjustment only; FKE500-NOS-M sales with no stock history; FKF600-RET-L a return and a giveaway; FKG700-NEG-S negative stock now and one unit sold while out; FKH800-RTN-XL only a return; FK-NOSTYLE-1 no style code; FK-UNKNOWN-9 not in the item index. stock_ledger holds the non-sale stock moves; the test builds the stock state from them and the sales lines with the real writer. Generated once; edit by hand with care.",
+ "_note": "Fake data for tests/test_sales_margin_desk_buying_tools.py. Item stories: FKB200-BLK-M sold 5 in 2 days then out (speed 2.5, lost demand); FKC300-GRN-L sold 200 slowly; FKD400-ADJ-S stock from a manual adjustment only; FKE500-NOS-M sales with no stock history; FKF600-RET-L a return and a giveaway; FKG700-NEG-S negative stock now and one unit sold while out; FKH800-RTN-XL only a return; FK-NOSTYLE-1 no style code; FK-UNKNOWN-9 not in the item index. stock_ledger holds the non-sale stock moves; the test builds the stock state from them and the sales lines with the real writer. earlier_sales holds units sold before the sales file starts; a test that needs whole seasons adds them (longer()). Generated once; edit by hand with care.",
  "item_days": {
   "schema": "xb.ac2.sales_item_days",
   "version": 1,
@@ -1128,101 +1128,18 @@
    ]
   ]
  },
- "ac1": {
-  "schema": "xb.ac1.sales_monthly",
-  "schema_version": 1,
-  "label": "fake",
-  "first_month": "2025-02",
-  "last_month": "2026-07",
-  "ac2_from_month": "2026-08",
-  "months": [
-   "2025-02",
-   "2025-03",
-   "2025-04",
-   "2025-05",
-   "2025-06",
-   "2025-07",
-   "2025-08",
-   "2025-09",
-   "2025-11",
-   "2025-12",
-   "2026-01",
-   "2026-02",
-   "2026-03",
-   "2026-04",
-   "2026-05",
-   "2026-06",
-   "2026-07"
-  ],
-  "gaps": [
-   "2025-10"
-  ],
-  "partial_months": [
-   "2025-11"
-  ],
-  "items": [
-   "FKA100-RED-S",
-   "FKA100-RED-M",
-   "FKC300-GRN-L",
-   "AC1-ONLY-1"
-  ],
-  "item_mapped": [
-   true,
-   true,
-   true,
-   false
-  ],
-  "fields": [
-   "item",
-   "month",
-   "sold"
-  ],
-  "columns": {
-   "item": [
-    0,
-    0,
-    1,
-    2,
-    3,
-    0,
-    1,
-    1,
-    2,
-    0,
-    1,
-    2,
-    2
-   ],
-   "month": [
-    1,
-    4,
-    2,
-    3,
-    5,
-    7,
-    8,
-    10,
-    9,
-    11,
-    12,
-    16,
-    14
-   ],
-   "sold": [
-    6,
-    4,
-    20,
-    10,
-    4,
-    3,
-    6,
-    -1,
-    2,
-    15,
-    15,
-    30,
-    0
-   ]
-  }
- }
+ "earlier_sales": [
+  ["FKA100-RED-S", "2025-03-15", 6],
+  ["FKA100-RED-S", "2025-06-15", 4],
+  ["FKA100-RED-M", "2025-04-15", 20],
+  ["FKC300-GRN-L", "2025-05-15", 10],
+  ["FK-GONE-1", "2025-07-15", 4],
+  ["FKA100-RED-S", "2025-09-15", 3],
+  ["FKA100-RED-M", "2025-11-15", 6],
+  ["FKA100-RED-M", "2026-01-15", -1],
+  ["FKC300-GRN-L", "2025-12-15", 2],
+  ["FKA100-RED-S", "2026-02-15", 15],
+  ["FKA100-RED-M", "2026-03-15", 15],
+  ["FKC300-GRN-L", "2026-07-15", 30]
+ ]
 }
