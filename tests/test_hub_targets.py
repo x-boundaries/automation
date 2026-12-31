@@ -648,13 +648,12 @@ class ChartAndTable(unittest.TestCase):
             self.assertIn("The Hub holds no sales of 2026.", r["old"]["detail"], where)
             self.assertEqual(r["back"], "2027-03", where)
 
-    def test_the_heading_that_stays_in_view_has_the_charts_own_line(self):
+    def test_the_heading_that_stays_in_view_is_its_title_and_its_buttons(self):
         for where, r in self.r.items():
             h = r["heading"]
             self.assertEqual(h["held"], "The Hub holds sales from Feb 2027 on.", where)
             self.assertEqual(len(h["heads"]), 1, where)
-            self.assertNotIn("The Hub holds", h["heads"][0], where)
-        self.assertIn(self.r["computer"]["heading"]["sum"], self.r["computer"]["heading"]["heads"][0])
+            self.assertEqual(h["heads"][0], "Sales against target Chart Table", where + ": its title and its buttons")
 
     def test_the_switch_and_the_boxes(self):
         for where, r in self.r.items():

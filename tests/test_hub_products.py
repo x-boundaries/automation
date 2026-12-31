@@ -226,10 +226,10 @@ class SameTotals(unittest.TestCase):
 
     def test_the_chart_says_no_share_over_the_whole_when_much_came_back(self):
         fx, call = Shop(), dict(TOP, fn="topHtml", groupBy="product", sel={"groupBy": "product"})
-        self.assertRegex(fx.run(call)[0], r"The first 10 of \d+ products by units: \d\d?% of all units here\.")
+        self.assertRegex(fx.run(call)[0], r"first 10 of \d+ products by units, \d\d?% of all units here<")
         back = next(r for r in fx.days["rows"] if r[2] == 7)
         back[3] -= fx.run(dict(TOP, fn="top", groupBy="product"))[0]["total"]["units"] - 1        # one unit is left in all
-        self.assertRegex(fx.run(call)[0], r"The first 10 of \d+ products by units\.<")
+        self.assertRegex(fx.run(call)[0], r"first 10 of \d+ products by units<")
         self.assertNotIn("of all units here", fx.run(call)[0])
 
     def test_an_opened_product_shows_its_styles_sizes_and_orders(self):
@@ -418,7 +418,7 @@ __WORK__  } catch (e) { out.error = String(e.stack || e); }
 
 WORK = """    draw();
     const alpha = () => all('[data-xbc="topLines"] > [data-xbc-key]').find((e) => e.getAttribute("data-xbc-key").includes("ALPHA"));
-    out.top = { bars: bar('[data-xbc="topLines"] > .xbc-row'), says: words(all(".xbc-view .facts")[0]), wide: wide(), hidden: look(all("table.top")[0].closest(".scroll")).visibility, fill: look(all(".xbc-bar")[0]).backgroundColor, sheet: all("table.top:not([data-noexport])").length };
+    out.top = { bars: bar('[data-xbc="topLines"] > .xbc-row'), says: words(all(".panel-head .note")[0]), wide: wide(), hidden: look(all("table.top")[0].closest(".scroll")).visibility, fill: look(all(".xbc-bar")[0]).backgroundColor, sheet: all("table.top:not([data-noexport])").length };
     if (alpha().getAttribute("aria-expanded") !== "true") alpha().click();
     const fold = (text) => all(".xbc-panel .xbc-link").find((b) => b.textContent.startsWith(text)).click(); fold("Every figure"); fold("Each step");
     out.opened = { open: all(".xbc-panel").length, lines: all('tr.prod[aria-expanded="true"]').length, words: words(all(".xbc-panel")[0]), wide: wide(), steps: bar('[data-xbc="itemSteps"] .xbc-row') };
@@ -427,10 +427,10 @@ WORK = """    draw();
     alpha().click(); out.closed = [all(".xbc-panel").length, all('[data-xbc="topLines"] > [aria-expanded=true]').length];
     press("table"); out.topTable = { bars: all('[data-xbc="topLines"]').length, shown: look(all("table.top")[0].closest(".scroll")).visibility, rows: all("table.top tr.prod").map(cells), total: cells(all("table.top tr.total")[0]) }; press("chart");
     show.brands();
-    out.brands = { says: all(".facts").map(words), wide: wide(), dots: all(".xbc-dot").map((e) => { const p = e.querySelector(".xbc-point"); return { name: e.getAttribute("data-xbc-key").split("|").pop(), said: e.getAttribute("aria-label"), point: box(p), hit: box(e), fill: look(p).backgroundColor, edge: look(p).borderTopStyle }; }),
+    out.brands = { says: all(".facts, .say").map(words), wide: wide(), dots: all(".xbc-dot").map((e) => { const p = e.querySelector(".xbc-point"); return { name: e.getAttribute("data-xbc-key").split("|").pop(), said: e.getAttribute("aria-label"), point: box(p), hit: box(e), fill: look(p).backgroundColor, edge: look(p).borderTopStyle }; }),
       tags: seen(".xbc-tag"), lineName: seen(".xbc-linename"), levels: all(".xbc-level").map((e) => [e.textContent, box(e).bottom]), line: [box(all(".xbc-line")[0]).bottom, look(all(".xbc-line")[0]).borderBottomStyle], noroom: seen(".xbc-noroom").map((x) => x.text), stops: all(".xbc-dot").filter((e) => e.tabIndex === 0).length, high: box(all("[data-xbc-view]")[0]).height };
     all(".xbc-dot")[0].focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })); out.next = document.activeElement.getAttribute("data-xbc-key");
-    all(".xbc-dot")[0].click(); out.best = { rows: bar('[data-xbc^="itemLinesBest"] > .xbc-row').map((x) => x.words), head: words(all(".xbc-panel h3")[0]), open: all(".xbc-dot[aria-expanded=true]").length, wide: wide(), see: all("[data-ibrand]").map((e) => e.getAttribute("data-ibrand")) };
+    all(".xbc-dot")[0].click(); out.dotOpens = all(".xbc-panel").length; out.best = { rows: bar('[data-xbc^="itemLinesBest"] > .xbc-row').map((x) => x.words), head: words(all(".xbc-panel h3")[0]), open: all(".xbc-dot[aria-expanded=true]").length, wide: wide(), see: all("[data-ibrand]").map((e) => e.getAttribute("data-ibrand")) };
     press("table"); out.brandTable = { dots: all(".xbc-dot").length, rows: all("#brandsAll tbody tr").map(cells) }; press("chart");
 """
 

@@ -39,7 +39,7 @@ const O = require(process.argv[3]);
 const V = require(process.argv[4]);
 const day = (iso) => iso.slice(0, 10);
 const screen = V.make({ esc: (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
-  howBox: (l) => (l.length ? '<details class="how">' + l.length + '</details>' : ''), dayOf: day, timeOf: (iso) => iso.slice(0, 16).replace('T', ' '), refCode: (c) => 'REF-' + c });
+  howBox: (l) => (l.length ? '<details class="how">' + l.length + '</details>' : ''), dayOf: day, timeOf: (iso) => iso.slice(0, 16).replace('T', ' '), refCode: (c) => 'REF-' + c, split: require(require('path').join(process.argv[3], '../../shared/xb_charts.js')).split });
 let input = '';
 process.stdin.on('data', (c) => { input += c; });
 process.stdin.on('end', () => {
@@ -62,7 +62,7 @@ process.stdin.on('end', () => {
         case 'read': return V.readVersions(c.docs);
         case 'versions': return V.versions(c.list, c.now);
         case 'keep': return V.toKeep(c.list, c.now, c.meta);
-        case 'screen': return screen.html(c.r);
+        case 'screen': return screen.html(c.r).join('\n');
         case 'file': return screen.fileName(c.r, c.ext);
         case 'workbooks': return H.financeWorkbooks(c.manifest, c.feed, c.feed ? H.parseMarginFeed(c.feed) : null, c.month);
         case 'delta': return { money: c.cents.map(H.moneyDeltaText), cost: c.cents.map(H.costDeltaText) };
@@ -503,9 +503,9 @@ class DiffTests(ReportCase):
         ])
         self.assertFalse(d["diff"]["same"])
         # In plain words: the whole month first, the rest as smaller changes; every changed cell is said once.
-        self.assertEqual(d["said"]["main"], ["Total expenses (net) changed from -240.00 to -241.00.", "Expenses as % of sales changed from 16.00% to 16.07%.",
+        self.assertEqual(d["said"]["main"], ["Platform fees together changed from -240.00 to -241.00.", "Platform fees, % of sales changed from 16.00% to 16.07%.",
                                              "Profit after fees changed from 340.00 to 339.00.", "Margin after fees changed from 22.67% to 22.60%."])
-        self.assertIn("Expenses by fee line, Commission fee, Lazada changed from -50.00 to -51.00.", d["said"]["more"])
+        self.assertIn("Platform fees, Commission fee, Lazada changed from -50.00 to -51.00.", d["said"]["more"])
         self.assertEqual(len(d["said"]["main"]) + len(d["said"]["more"]), 12)
 
     def restated_item_days(self):
@@ -715,9 +715,9 @@ class EmailTests(ReportCase):
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; &amp; Co", html)
         # Nothing was supplied for marketing or pace, so a file or an email leaves those two tables out and says why.
-        self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "expenses", "brands", "items"])
+        self.assertEqual([t["key"] for t in laid["tables"]], ["summary", "hundred", "before", "expenses", "brands", "items"])
         self.assertIn("Marketing spend outside AutoCount is not included.", plain)
-        self.assertEqual(html.count("<thead>"), 4)
+        self.assertEqual(html.count("<thead>"), 6)
         # Every figure, in order, in both the HTML and the plain copy.
         pos_h = pos_p = 0
         for s in cells_of(laid):
@@ -725,7 +725,7 @@ class EmailTests(ReportCase):
             at_p = plain.find(s, pos_p)
             self.assertGreaterEqual(min(at_h, at_p), 0, "missing %r" % s)
             pos_h, pos_p = at_h, at_p
-        self.assertIn("Commission fee\t-80.00\t-50.00\t-130.00", plain)
+        self.assertIn("Commission fee\t80.00\t50.00\t130.00", plain)
         self.assertIn("AutoCount sales as of 11 Dec 2026", plain)
         self.assertNotRegex(html, r"<style|class=|<script|https?:", "mail apps drop these on paste")
 
@@ -733,14 +733,14 @@ class EmailTests(ReportCase):
         v = self.view()
         self.assertEqual([s["state"] for s in v["status"]], ["final", "provisional"])
         html = self.call(fn="email", view=v, opts={"heading": "x"})["html"]
-        self.assertEqual(re.findall(r">(FINAL|PROVISIONAL)</span>.*?(Shopee|Lazada)", html), [("FINAL", "Shopee"), ("PROVISIONAL", "Lazada")])
-        self.assertIn("Final: Shopee", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
-        self.assertIn("Provisional: Lazada", self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"][1])
+        self.assertEqual(re.findall(r">(FINAL|PROVISIONAL|NOT IN YET)</span> (Shopee|Lazada|Marketing)", html), [("NOT IN YET", "Marketing"), ("FINAL", "Shopee"), ("PROVISIONAL", "Lazada")])
+        sub = self.call(fn="book", view=v, opts={"heading": "x"})["sheets"][0]["sub"]
+        self.assertEqual([tuple(re.split(r"[:,] ?", s)[:2]) for s in sub[1:4]], [("Not in yet", "Marketing"), ("Final", "Shopee"), ("Provisional", "Lazada")])
 
     def test_the_answer_comes_first_and_the_old_numbers_are_gone(self):
         laid = self.call(fn="layout", view=self.view(), forFile=False)
-        self.assertEqual([t["title"] for t in laid["tables"]], ["Sales, profit and margin", "Expenses by fee line", "Marketing spend", "Top 3 brands by profit after fees",
-                                                                    "Top 3 items by profit after fees", "Sales targets"], "the page keeps every table")
+        self.assertEqual([t["title"] for t in laid["tables"]], ["Profit before fees", "Platform fees", "Marketing", "Top 3 brands by profit after fees",
+                                                                    "Top 3 items by profit after fees", "Sales targets"], "the lines behind the boxes, then the lists")
 
     def test_copy_uses_brand_colours_only(self):
         html = self.call(fn="email", view=self.view(), opts={"heading": "x"})["html"]
@@ -754,28 +754,38 @@ class ExcelTests(ReportCase):
     def test_one_sheet_for_each_table_with_real_numbers_equal_to_the_report(self):
         v = self.view()
         book = self.call(fn="book", view=v, opts={"heading": "x"})
-        self.assertEqual([s["name"] for s in book["sheets"]], ["Sales and margin", "Expenses", "Top brands", "Top items", "How it is worked out"])
+        self.assertEqual([s["name"] for s in book["sheets"]], ["Profit", "S$100 of sales", "Sales and cost", "Platform fees", "Top brands", "Top items", "How it is worked out"])
         laid = self.call(fn="layout", view=v, forFile=True)
         for t, s in zip([t for t in laid["tables"] if t["rows"]], book["sheets"]):
             for row, cells in zip(t["rows"], s["rows"]):
                 self.assertEqual(len(cells), len(s["columns"]))
                 for text, c in zip(row["cells"][::-1], cells[::-1]):
+                    if text == "not in yet":
+                        self.assertEqual((c["t"], c["v"]), ("s", text), "words stay words, never 0")
+                        continue
                     self.assertEqual(c["t"], "n", text)
                     want = float(text.replace(",", "").rstrip("%")) / (100 if text.endswith("%") else 1)
                     self.assertAlmostEqual(c["v"], want, places=9)
             self.assertEqual(s["totals"], [r["total"] for r in t["rows"]], "a total row looks like one")
         self.assertEqual(book["sheets"][0]["totals"].count(True), 2)
-        self.assertEqual(book["sheets"][1]["totals"], [False] * 4 + [True])
-        self.assertEqual([c["v"] for c in book["sheets"][3]["rows"][0][:2]], ["ZZA001", "ZZ Alpha Test Jacket"], "code and name stand apart")
+        self.assertEqual(book["sheets"][3]["totals"], [False] * 4 + [True])
+        self.assertEqual([c["v"] for c in book["sheets"][5]["rows"][0][:2]], ["ZZA001", "ZZ Alpha Test Jacket"], "code and name stand apart")
         self.assertEqual(len(book["sheets"][-1]["rows"]), sum(len(t["how"]) for t in laid["tables"]) + len(laid["notes"]))
 
 
 class PdfTests(ReportCase):
+    """The page hands the PDF the report as it is laid out for a file, never the raw one."""
+
     def pdf(self, view, **opts):
         return self.call(fn="pdf", view=view, opts=opts)
 
+    def laid(self, change=lambda v: None):
+        v = self.view()
+        change(v)
+        return self.call(fn="layout", view=v, forFile=True)
+
     def test_text_and_rules_use_brand_colours_only(self):
-        pdf = self.pdf(self.view(), heading="x")["pdf"]
+        pdf = self.pdf(self.laid(), heading="x")["pdf"]
         used = set(re.findall(r"(\d*\.?\d+) (\d*\.?\d+) (\d*\.?\d+) (?:rg|RG)(?![A-Za-z])", pdf))
         self.assertTrue(used, "no colours found")
         for c in used:
@@ -784,7 +794,7 @@ class PdfTests(ReportCase):
                             "PDF colour %s is not a brand colour" % " ".join(c))
 
     def test_a_valid_file_with_every_figure_in_order(self):
-        v = self.view()
+        v = self.laid()
         out = self.pdf(v, heading="Current figures", made="Made 11 Dec 2026, 10:20 SGT from XB Performance Hub")
         pdf = out["pdf"]
         self.assertTrue(pdf.startswith("%PDF-1.4\n"))
@@ -811,22 +821,23 @@ class PdfTests(ReportCase):
         self.assertEqual(out["replaced"], 0)
 
     def test_numbers_line_up_on_the_right(self):
-        v = self.view()
+        v = self.laid()
         texts = pdf_texts(self.pdf(v)["pdf"])
-        summary = [t for t in v["tables"] if t["key"] == "summary"][0]
-        figs = set(c for r in summary["rows"] for c in r["cells"])
+        summary = v["tables"][0]
+        self.assertEqual(summary["key"], "summary")
+        figs = set(c for r in summary["rows"] for c in r["cells"] if c)
         names = [t[5] for t in texts]
-        a, b = names.index(summary["title"]), names.index("Marketing spend")
+        a, b = names.index(summary["title"]), names.index(v["tables"][1]["title"])
         drawn = [t for t in texts[a:b] if t[5] in figs]
-        self.assertEqual(len(drawn), 21)
+        self.assertEqual(len(drawn), sum(bool(c) for r in summary["rows"] for c in r["cells"]))
+        self.assertGreater(len(drawn), 20)
         widths = self.call(fn="widths", items=[{"text": t[5], "bold": t[1] == "F2", "size": t[2]} for t in drawn])
         rights = sorted(set(round(t[3] + w, 1) for t, w in zip(drawn, widths)))
-        self.assertEqual(len(rights), 3, "three right edges: Shopee, Lazada, Whole month (%s)" % rights)
+        self.assertEqual(len(rights), 3, "three right edges: Shopee, Lazada, Total (%s)" % rights)
 
     def test_a_long_report_runs_onto_more_pages_with_the_header_again(self):
-        v = self.view()
-        items = [t for t in v["tables"] if t["key"] == "items"][0]
-        items["rows"] = [{"id": "ZZ%03d" % i, "label": "ZZ%03d Fake item %d" % (i, i), "cells": [str(i), "1.00", "1.00%"], "total": False} for i in range(120)]
+        items = lambda v: [t for t in v["tables"] if t["key"] == "items"][0]  # noqa: E731
+        v = self.laid(lambda v: items(v).update(rows=[{"id": "ZZ%03d" % i, "label": "ZZ%03d Fake item %d" % (i, i), "cells": [str(i), "1.00", "1.00%"], "total": False} for i in range(120)]))
         out = self.pdf(v)
         self.assertGreaterEqual(out["pages"], 3)
         texts = pdf_texts(out["pdf"])
@@ -835,9 +846,7 @@ class PdfTests(ReportCase):
         self.assertTrue(all(t[4] >= 52 for t in texts if not t[5].startswith("Page ")), "nothing drawn in the bottom margin")
 
     def test_characters_outside_the_pdf_fonts_print_as_a_question_mark_and_say_so(self):
-        v = self.view()
-        [t for t in v["tables"] if t["key"] == "brands"][0]["rows"][0]["label"] = "ZZ 山 Alpha (Café)"
-        out = self.pdf(v)
+        out = self.pdf(self.laid(lambda v: [t for t in v["tables"] if t["key"] == "brands"][0]["rows"][0].update(label="ZZ 山 Alpha (Café)")))
         texts = [t[5] for t in pdf_texts(out["pdf"])]
         self.assertEqual(out["replaced"], 1)
         self.assertIn("ZZ ? Alpha (Café)", texts)

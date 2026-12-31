@@ -48,11 +48,14 @@
     function show(th) {
       var m = th.getAttribute("data-mean");
       if (!m) return;
-      if (!tip) { tip = document.createElement("div"); tip.id = "colTip"; tip.className = "coltip"; tip.setAttribute("role", "tooltip"); document.body.appendChild(tip); }
+      if (!tip) { tip = document.createElement("div"); tip.id = "colTip"; tip.className = "coltip"; tip.setAttribute("role", "tooltip"); }
+      // Over a pop-up only what stands in it can be seen, so there the hint stands in it, at the same place of the window.
+      var over = th.closest("dialog"), sx = over ? 0 : window.scrollX, sy = over ? 0 : window.scrollY;
+      (over || document.body).appendChild(tip); tip.style.position = over ? "fixed" : "";
       tip.textContent = m; tip.hidden = false; tipFor = th;
       var r = th.getBoundingClientRect(), w = tip.offsetWidth, W = document.documentElement.clientWidth;
-      tip.style.left = Math.max(8, Math.min(W - w - 8, th.classList.contains("n") ? r.right - w : r.left)) + window.scrollX + "px";
-      tip.style.top = r.top - tip.offsetHeight - 6 < 0 ? r.bottom + 6 + window.scrollY + "px" : r.top - tip.offsetHeight - 6 + window.scrollY + "px";
+      tip.style.left = Math.max(8, Math.min(W - w - 8, th.classList.contains("n") ? r.right - w : r.left)) + sx + "px";
+      tip.style.top = (r.top - tip.offsetHeight - 6 < 0 ? r.bottom + 6 : r.top - tip.offsetHeight - 6) + sy + "px";
     }
     function hide() { if (tip) tip.hidden = true; tipFor = null; }
     function listen(view) {
@@ -80,8 +83,21 @@
     }
     function esc(v) { return String(v).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
     function meanings(list) { return list.map(function (x) { return "<div><dt>" + esc(x[0]) + "</dt><dd>" + esc(x[1]) + "</dd></div>"; }).join(""); }
-    // The title's own words, without the sort arrow.
+    // The title's own words, without the sort arrow. Read before band() puts a heading in front of them.
     function plainHead(th) { return th.textContent.replace(/\s+/g, " ").replace(/ ?[\u2191\u2193]$/, "").trim(); }
+    // The heading right over a table goes into its band, in front of the first column's own name (xb_headings.css shows one of the two).
+    // What stood between them, a line of text, goes into the box under the table; one that reports something (data-keep, a status) stays open.
+    // null: no such heading, all stays.
+    function band(t, th, wrap) {
+      var lines = [], at = wrap.previousElementSibling, title;
+      if (!wrap.matches(".scroll:not(.xbc-away)") || t.tHead.rows.length > 1 || !th) return null;
+      while (at && at.matches("p.note, p.say, p.facts")) { if (!at.matches("[data-keep], [role=status]")) lines.unshift(at); at = at.previousElementSibling; }
+      title = at && (at.matches("h3, h4") ? at : at.matches(".tbar") ? at.querySelector("h3, h4") : null);
+      if (!title || title.querySelector("button, .pill")) return null;
+      th.innerHTML = '<span class="xb-band" data-xskip aria-hidden="true">' + esc(title.textContent.trim()) + '</span><span class="xb-own">' + th.innerHTML + "</span>";
+      title.classList.add("xb-told");
+      return lines.map(function (p) { p.remove(); return p.outerHTML; });
+    }
     function dress(view, headText) {
       headText = headText || plainHead;
       Array.prototype.forEach.call(view.querySelectorAll("table:not([data-dressed])"), function (t) {
@@ -96,14 +112,18 @@
           if (!th.hasAttribute("tabindex")) th.setAttribute("tabindex", "0");
           list.push([label, m]);
         });
-        var say = info(key).say, bar = wrap.previousElementSibling, named = bar && bar.classList.contains("tbar") && bar.querySelector("h2, h3");
-        if (say && named) {
+        var say = info(key).say, bar = wrap.previousElementSibling, named = bar && bar.classList.contains("tbar") && bar.querySelector("h2, h3"), aside = band(t, head.cells[0], wrap);
+        if (aside) { if (say) aside.push("<p>" + esc(say) + "</p>"); }
+        else if (say && named) {
           if (named.parentNode === bar) { var holder = document.createElement("div"); bar.replaceChild(holder, named); holder.appendChild(named); }
           named.insertAdjacentHTML("afterend", '<p class="say">' + esc(say) + "</p>");
         }
         else if (say) (bar && bar.classList.contains("tbar") ? bar : wrap).insertAdjacentHTML("beforebegin", '<p class="say">' + esc(say) + "</p>");
         var guide = t.getAttribute("data-box") && document.getElementById(t.getAttribute("data-box")), into = guide && guide.querySelector("dl.colmeans");
+        // A table's own lines go into the box that explains it, also when another table has put the column names there.
+        var tell = function (b) { if (aside && aside.length) b.querySelector("summary").insertAdjacentHTML("afterend", aside.join("")); };
         if (into) {
+          tell(guide);
           var have = Array.prototype.map.call(into.querySelectorAll("dt"), function (d) { return d.textContent; });
           into.insertAdjacentHTML("beforeend", meanings(list.filter(function (x) { return have.indexOf(x[0]) < 0; })));
           return;
@@ -111,10 +131,11 @@
         // The box under the table: the same words, then how it is worked out, then the notes that used to stand open.
         // Tables that stand together (Shopee and Lazada) share the one box under the last of them.
         var set = t.closest(".pair"), box = (set || wrap).nextElementSibling;
-        while (box && !(box.classList.contains("how-box"))) { if (/^(TABLE|H2|H3|SECTION)$/.test(box.tagName) || box.classList.contains("scroll") || box.classList.contains("tbar")) { box = null; break; } box = box.nextElementSibling; }
-        if (box && box.querySelector("dl.colmeans")) return;
-        if (list.length && !box) { wrap.insertAdjacentHTML("afterend", '<details class="how-t how-box"><summary>How this is worked out</summary></details>'); box = wrap.nextElementSibling; }
+        while (box && !(box.classList.contains("how-box"))) { if (box.matches(".xb-end")) { box = box.querySelector(":scope > .how-box"); break; } if (/^(TABLE|H2|H3|SECTION)$/.test(box.tagName) || box.classList.contains("scroll") || box.classList.contains("tbar")) { box = null; break; } box = box.nextElementSibling; }
+        if (box && box.querySelector("dl.colmeans")) { tell(box); return; }
+        if ((list.length || (aside && aside.length)) && !box) { wrap.insertAdjacentHTML("afterend", '<details class="how-t how-box"><summary>How this is worked out</summary></details>'); box = wrap.nextElementSibling; }
         if (list.length) box.querySelector("summary").insertAdjacentHTML("afterend", '<dl class="colmeans">' + meanings(list) + "</dl>");
+        if (box) tell(box);
         if (box) while (box.nextElementSibling && box.nextElementSibling.matches("ul.notes")) box.appendChild(box.nextElementSibling);
       });
       plainDates(view);

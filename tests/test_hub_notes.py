@@ -11,10 +11,15 @@ import html
 import json
 import re
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+from tests.test_xb_dash_top import run_chrome  # noqa: E402
+
 MODULE = ROOT / "dashboards" / "hub" / "hub_notes.js"
 CSS = ROOT / "dashboards" / "hub" / "hub_notes.css"
 
@@ -52,6 +57,42 @@ def run(*calls):
     if proc.returncode != 0:
         raise AssertionError("node failed: " + proc.stderr[-2000:])
     return json.loads(proc.stdout)
+
+
+ON_A_PAGE = """<!doctype html><meta charset="utf-8"><style>:root { --ink: #1c1d1d; --muted: #6b6661; --warn: #8a5300; --line: #e3dfd2; } __CSS__</style><div id="views">__VIEWS__</div>
+<script>__JS__</script><script>(() => {
+  const out = window.__xbt_result = { views: {}, errors: [] }, plain = (e) => e.textContent.replace(/\\s+/g, " ").trim();
+  const every = (e) => { const w = document.createTreeWalker(e, 4), t = []; while (w.nextNode()) t.push(w.currentNode.data); return t.join(" ").replace(/\\s+/g, " ").trim(); };
+  try {
+    const COLS = XBColumns.make({ common: {}, tables: {}, other: {}, GUIDES: {} });
+    for (const v of document.querySelectorAll("#views > div")) {
+      const name = v.dataset.name, before = every(v);
+      if (v.dataset.tuck) XBHubNotes.tuck(v);
+      if (v.dataset.dress) COLS.dress(v);
+      const texts = [...v.querySelectorAll("p, li, dd, h3, .xb-band")];
+      out.views[name] = { before, after: every(v), open: texts.filter((e) => e.checkVisibility()).map(plain), box: [...v.querySelectorAll("details.how-box")].map((b) => [...b.querySelectorAll("p, li, dt, dd")].map(plain)),
+        boxes: [...v.querySelectorAll("details.how-box")].map(plain), columns: [...v.querySelectorAll("table")].map((t) => [...t.querySelectorAll("dl.colmeans dt")].map(plain)), heads: [...v.querySelectorAll("dt")].map(plain),
+        own: [...v.querySelectorAll("th")].map((t) => t.getAttribute("data-mean")), high: [...v.querySelectorAll("p[data-keep]")].filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect().height) };
+    }
+  } catch (e) { out.errors.push(String(e.stack || e)); }
+  window.__xbt_done = true;
+})();</script>"""
+
+
+def on_a_page(views, dress=False, meanings=None, tuck=True):
+    """{name: the HTML of a view} -> {name: what can be read without a press (open) and what is in its boxes (box)}, after the page has tidied the view as it does:
+    hub_notes.js puts the text that explains into the box and, with dress, xb_columns.js the headings into the tables (tuck=False: a page that does only that).
+    Headless Chrome, the real modules."""
+    read = lambda *names: "\n".join((ROOT / "dashboards" / n).read_text(encoding="utf-8") for n in names)  # noqa: E731
+    body = "".join('<div data-name="%s"%s%s><section class="panel">%s</section></div>' % (html.escape(n), ' data-tuck="1"' if tuck else "", ' data-dress="1"' if dress else "", h) for n, h in views.items())
+    page = ON_A_PAGE.replace("__CSS__", read("shared/xb_look.css", "hub/hub_look.css")).replace("__VIEWS__", body).replace("__JS__", read("hub/hub_notes.js", "shared/xb_columns.js"))
+    if meanings:
+        page = page.replace("common: {}, tables: {}", "common: %s, tables: %s" % (json.dumps(meanings.get("common", {})), json.dumps(meanings.get("tables", {}))))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        got = run_chrome(page, tmp, [("page", 1280, 900)], "page")[0]["result"]
+    if got["errors"]:
+        raise AssertionError(got["errors"][0])
+    return got["views"]
 
 
 def words(text):
@@ -162,6 +203,47 @@ class BoxTests(unittest.TestCase):
         for note, box in zip(odd, run(*[("box", [[n]]) for n in odd])):
             with self.subTest(note=note):
                 self.assertEqual(tight(box), tight("How this is worked out " + note))
+
+    def test_a_line_that_reports_something_stays_open_and_the_rest_goes_into_the_box(self):
+        """A press may hide what explains a figure, never that one is missing or cannot be trusted."""
+        box = '<details class="how-t how-box"><summary>How this is worked out</summary><p>Its own words.</p></details>'
+        got = on_a_page({
+            "marks": '<p class="note">Explains one.</p><p class="facts" data-keep>Something is missing.</p><p class="note" role="status">Still loading.</p><p class="facts"><strong>Not here:</strong> a month.</p>'
+                     '<p class="facts">Press <button type="button">here</button></p><div class="under-total"><p><strong>Before ads.</strong> Explains two.</p></div><p class="facts" data-basis><strong>Lead.</strong> Explains three.</p>' + box,
+            "no box": '<p class="note">Explains.</p><p class="note" data-keep>Not loaded.</p><p class="facts">Explains more.</p>',
+            "two parts": '<p class="note">Of the page.</p>' + box + '</section><section class="panel"><p class="note">Of the second part.</p>' + box})
+        self.assertEqual(got["marks"]["open"], ["Something is missing.", "Still loading.", "Not here: a month.", "Press here"])
+        self.assertEqual(got["marks"]["box"], [["Explains one.", "Before ads. Explains two.", "Lead. Explains three.", "Its own words."]])
+        self.assertEqual((got["no box"]["open"], got["no box"]["box"]), (["Not loaded."], [["Explains.", "Explains more."]]), "a box is made where there is none, and no line is dropped")
+        self.assertEqual(got["two parts"]["box"], [["Of the page.", "Its own words."], ["Of the second part.", "Its own words."]])
+        for name, v in got.items():
+            self.assertEqual(sorted(v["after"].replace("How this is worked out", "").split()), sorted(v["before"].replace("How this is worked out", "").split()), name)
+        self.assertTrue(all(0 < h < 30 for v in got.values() for h in v["high"]), "one calm line each")
+
+    def test_the_lines_between_a_heading_and_its_table_go_into_the_box_of_that_table(self):
+        """The heading stands in the table's band; what stood between them must be somewhere, also when two tables share one box."""
+        table = lambda key, first="Item": '<div class="scroll"><table data-tkey="%s"><thead><tr><th>%s</th><th>Units</th></tr></thead><tbody><tr><td>Cup</td><td>1</td></tr></tbody></table></div>' % (key, first)  # noqa: E731
+        box, note = '<details class="how-t how-box"><summary>How this is worked out</summary><p>The sum.</p></details>', lambda t, more="": '<p class="note"%s>%s</p>' % (more, t)  # noqa: E731
+        views = {
+            "alone": "<h3>One table</h3>" + note("What it counts.") + table("a") + box,
+            "kept": "<h3>One table</h3>" + note("What it counts.") + note("A file is missing.", " data-keep") + table("a") + box,
+            "shared": '<div class="pair"><div><h3>First</h3>' + note("Of the first.") + table("a") + "</div><div><h3>Second</h3>" + note("Of the second.") + table("b") + "</div></div>" + box,
+            "one after the other": "<h3>First</h3>" + table("a") + "<p>In between.</p><h3>Second</h3>" + note("Of the second.") + table("b") + box,
+            "a guide": "<h3>With a guide</h3>" + note("Of the table.") + table("a").replace("<table", '<table data-box="g1"') + '<details class="how-t how-box guide" id="g1"><summary>How this is worked out</summary><p>The guide.</p><dl class="colmeans"></dl></details>',
+        }
+        for tuck in (True, False):                 # with the notes put into the boxes first, and on a page that has no such step
+            with self.subTest(tuck=tuck):
+                self.check_bands(on_a_page(views, dress=True, tuck=tuck, meanings={"common": {"Units": "Pieces sold.", "Item": "What was sold."}}))
+
+    def check_bands(self, got):
+        say = {k: " ".join(v["boxes"]) for k, v in got.items()}
+        for name, texts in {"alone": ["What it counts."], "kept": ["What it counts."], "shared": ["Of the first.", "Of the second."], "one after the other": ["Of the second."], "a guide": ["Of the table."]}.items():
+            for t in texts:
+                self.assertEqual((say[name].count(t), got[name]["after"].count(t)), (1, 1), (name, t))
+        self.assertIn("A file is missing.", got["kept"]["open"])
+        self.assertNotIn("A file is missing.", say["kept"])
+        for name, v in got.items():
+            self.assertEqual({h for h in v["heads"]}, {"Item", "Units"}, name + ": a column keeps its own name, without the heading over the table")
 
     def test_the_style_uses_the_pages_own_colours(self):
         css = CSS.read_text(encoding="utf-8")

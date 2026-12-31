@@ -550,7 +550,7 @@
       out += '<div class="tg-bar"><label>Year <select data-tyear>' + d.years().map(function (y) { return "<option" + (y === s.year ? " selected" : "") + ">" + y + "</option>"; }).join("") + "</select></label>" + (drawn ? monthPick(ym) : "") +
         (may && !editing ? btn("edit", s.mode === "opening" ? "Opening\u2026" : "Edit", s.mode === "opening" ? " disabled" : "", "primary") + '<span class="small muted">The first time, Claude asks you to allow Google Sheets.</span>' : "") + "</div>" +
         (editing ? '<p class="small muted">' + (env.phone() ? "Tap a month to open its boxes." : "Paste a block from Excel into any box, or type one figure in the first row to fill every empty month.") + " An empty box means no target. Type 0 where a channel has none and the Total should still show. A target that includes GST: divide it by 1.09 first.</p>" : "") +
-        (editing ? "" : '<div class="tbar"><h3>Sales against target</h3><div class="tbar-r">' + XC.viewSwitch(CHART) + "</div></div>") +
+        (editing ? "" : '<div class="tbar xb-title"><h3>Sales against target</h3><div class="tbar-r">' + XC.viewSwitch(CHART) + "</div></div>") +
         (!env.phone() ? table(editing) : drawn ? "" : cards(editing)) + (drawn ? chart(ym) : "") + (editing ? saveBar() : "") +
         env.how(["Total: shown when every channel has a target or is part of a \u201ctogether\u201d target. The \u201ctogether\u201d target counts instead of the two of its own.",
           "Net sales so far: what the Hub holds for that month, every channel, on finished days, in whole dollars. \u201c-\u201d means that the Hub does not hold the month from its first day.",

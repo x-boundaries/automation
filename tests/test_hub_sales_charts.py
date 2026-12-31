@@ -81,7 +81,7 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     localStorage.clear();
     const model = HM.parseItemDays(F.days), feed = HM.parseMarginFeed(F.feed), old = HM.parseAc1Money(F.old), s = { channels: [], platform: "all", compare: true, old, oldState: "in", held: 0 };
     const esc = (t) => String(t).replace(/[&<>"]/g, (c) => "&#" + c.charCodeAt(0) + ";"), money = (c) => (c < 0 ? "-" : "") + "S$" + HM.formatCents(Math.abs(c));
-    const S = window.XBHubSalesCharts.make({ HM, XC: window.XBCharts, esc, money, how: (n) => '<details><summary>How</summary>' + esc(n.join(" ")) + "</details>", arrow: (c) => c === null ? "no %" : (c > 0 ? "up " : "down ") + HM.formatPct(Math.abs(c)),
+    const S = window.XBHubSalesCharts.make({ HM, XC: window.XBCharts, esc, money, how: (n) => '<details><summary>How</summary>' + n.map((t) => '<p class="note">' + esc(t) + "</p>").join("") + "</details>", arrow: (c) => c === null ? "no %" : (c > 0 ? "up " : "down ") + HM.formatPct(Math.abs(c)),
       dates: window.XBColumns.dates, hold: (draw) => { s.held++; draw(); }, storage: () => localStorage, data: () => ({ model, feed, market: F.feed, stores: F.stores, old: s.old, oldState: s.oldState, oldNote: "Reference: MADE-UP." }), channels: () => s.channels, platform: () => s.platform,
       month: () => "2026-11", compare: () => s.compare, notes: () => ["A note of the page."], more: () => ({ button: '<button type="button">More columns</button>', cls: " more-on" }) });
     const show = (...ids) => { view.innerHTML = ids.map((id) => '<section>' + S.html(id) + "</section>").join(""); }, box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -91,7 +91,7 @@ __CSS__</style><div id="view"></div><script>__JS__</script><script>
     const tiles = () => Object.fromEntries(all("[data-sc-tile]").map((t) => [t.getAttribute("data-sc-tile"), [...t.children].map((c) => c.textContent.replace(/\\s+/g, " ").trim())])), tips = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-said > *")].map((e) => e.textContent)]));
     const bars = (id) => Object.fromEntries(all('[data-xbc="' + id + '"] [data-xbc-key]').map((m) => [m.getAttribute("data-xbc-key").split("|")[1], [...m.querySelectorAll(".xbc-bar")].map((b) => [b.style.getPropertyValue("--c").trim(), b.className.includes("part"), Math.round(box(b).height * 10) / 10])]));
     const pick = async (end, ym) => { const l = $('[data-sc-list="' + end + '"]'); l.value = ym; if (l.value !== ym) throw new Error("the list of the " + end + " month does not offer " + ym); l.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
-    const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all(".note").map(text);
+    const lines = () => all(".sc-said").map(text), say = () => text($("[data-sc-words]")) + ", " + text($("[data-sc-count]")), notes = () => all("details .note").map((e) => e.textContent), kept = () => all("p[data-keep]").filter((e) => !e.closest("details")).map((e) => e.textContent);
     S.mount(view);
     const truth = (ym, keys) => { const p = HM.monthPeriod(model, ym); return HM.totals(model, p.from, p.to, keys || HM.groupOptions(model)).sales; };
     out.truth = Object.fromEntries(model.months.map((ym) => [ym, { all: money(truth(ym)), groups: Object.fromEntries(HM.groupOptions(model).map((g) => [g, money(truth(ym, [g]))])), feed: Object.fromEntries(["Shopee", "Lazada"].map((p) => [p, money((feed.months.find((m) => m.month === ym) || { platforms: { [p]: { sales: 0 } } }).platforms[p].sales)])),
@@ -104,21 +104,21 @@ __STEPS__
 </script>"""
 
 
-STEPS = r"""    show("home"); out.first = { lines: lines(), say: say(), table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), notes: notes(), how: text($("details")) + " " + $("details").textContent, own: $("table").hasAttribute("data-own-period"), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
-      line: view.querySelector('[data-xbc-key="sales-home|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
+STEPS = r"""    show("summary"); out.first = { lines: lines(), say: say(), table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), notes: notes(), kept: kept(), how: text($("details")) + " " + $("details").textContent, own: $("table").hasAttribute("data-own-period"), wide: document.documentElement.scrollWidth - innerWidth, cut: all(".xbc-cut").length,
+      line: view.querySelector('[data-xbc-key="sales-summary|2026-08"]').querySelectorAll(".xbc-cut").length, caption: $("table").getAttribute("data-ttitle"), file: $("table").getAttribute("data-xline").split("\n"), pressed: all("[data-sc-last]").map((b) => b.getAttribute("aria-pressed")) };
     out.sizes = { handles: all("[data-sc-end]").map((h) => box(h).height), buttons: all(".sc-chip, [data-sc-last], [data-xbc-view]").map((b) => box(b).height), thumbs: (() => { const l = box($(".sc-line")), h = all("[data-sc-end]"); return h.map((e) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max, l.top + 22); return x && x.getAttribute("data-sc-end"); }); })() };
     // The table and the chart hold the same, and both follow a channel that is pressed.
-    await press('[data-xbc-view="sales-home|table"]'); out.asTable = { table: table("home"), charts: all(".sc-charts").length, seen: getComputedStyle($(".scroll td")).visibility }; await press('[data-xbc-view="sales-home|chart"]');
-    for (const c of ["shopee", "mg", "other"]) { await press('[data-sc-only="home|' + c + '"]'); out["only " + c] = { table: table("home"), tiles: tiles(), tips: tips("sales-home"), bars: bars("sales-home"), pressed: all("[data-sc-only]").filter((b) => b.getAttribute("aria-pressed") === "true").map(text), notes: notes() }; }
-    await press('[data-sc-only="home|other"]'); out.back = { table: table("home"), held: s.held };
+    await press('[data-xbc-view="sales-summary|table"]'); out.asTable = { table: table("summary"), charts: all(".sc-charts").length, seen: getComputedStyle($(".scroll td")).visibility }; await press('[data-xbc-view="sales-summary|chart"]');
+    for (const c of ["shopee", "mg", "other"]) { await press('[data-sc-only="summary|' + c + '"]'); out["only " + c] = { table: table("summary"), tiles: tiles(), tips: tips("sales-summary"), bars: bars("sales-summary"), pressed: all("[data-sc-only]").filter((b) => b.getAttribute("aria-pressed") === "true").map(text), notes: notes(), kept: kept() }; }
+    await press('[data-sc-only="summary|other"]'); out.back = { table: table("summary"), held: s.held };
     // A month opens with its channels; the same press closes it.
-    await press('[data-xbc-key="sales-home|2026-10"]'); out.month = [text($("[data-sc-month] h4")), all("[data-sc-month] .xbc-val").map(text), $('[data-xbc-key="sales-home|2026-10"]').getAttribute("aria-expanded")];
-    await press('[data-xbc-key="sales-home|2026-07"]'); out.oldMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.noMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-home|2026-09"]'); out.closed = all("[data-sc-month]").length;
+    await press('[data-xbc-key="sales-summary|2026-10"]'); out.month = [text($("[data-sc-month] h4")), all("[data-sc-month] .xbc-val").map(text), $('[data-xbc-key="sales-summary|2026-10"]').getAttribute("aria-expanded")];
+    await press('[data-xbc-key="sales-summary|2026-07"]'); out.oldMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-summary|2026-09"]'); out.noMonth = text($("[data-sc-month]")); await press('[data-xbc-key="sales-summary|2026-09"]'); out.closed = all("[data-sc-month]").length;
     // The period: buttons, lists and handles are one thing, on every chart, and it stays.
-    await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("home"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes() };
-    await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-home")["2026-03"]; out.lists = { lines: lines(), say: say(), tiles: tiles(), table: table("home"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
-    const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("home").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
-    out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("home").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
+    await press('[data-sc-last="all"]'); out.all = { say: say(), table: table("summary"), wide: document.documentElement.scrollWidth - innerWidth, tiles: tiles(), notes: notes(), kept: kept() };
+    await pick("to", "2026-04"); await pick("from", "2026-02"); out.gap = tips("sales-summary")["2026-03"]; out.lists = { lines: lines(), say: say(), tiles: tiles(), table: table("summary"), values: all("[data-sc-end]").map((h) => +h.value), kept: JSON.parse(localStorage.getItem("xb-hub-sales-period-v1")), pressed: all('[data-sc-last][aria-pressed="true"]').length, from: [...$('[data-sc-list="from"]').options].map((o) => o.value) };
+    const slide = async (end, v, done) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const now = [say(), +h.value, h.getAttribute("aria-valuetext"), table("summary").length]; if (done) { h.dispatchEvent(new Event("change", { bubbles: true })); await tick(); } return now; };
+    out.slide = [await slide("to", 11), await slide("from", 99, true), say(), table("summary").length]; const grab = () => { const l = box($(".sc-line")); return all("[data-sc-end]").map((e, i) => { const x = document.elementFromPoint(l.left + 22 + (l.width - 44) * e.value / e.max + (i ? 4 : -4), l.top + 22); return x && x.getAttribute("data-sc-end"); }); }; $(".sc-line").scrollIntoView({ block: "center" });
     out.grab = [grab()]; await pick("from", "2026-10"); $(".sc-line").scrollIntoView({ block: "center" }); out.grab.push(grab()); await pick("from", "2026-11");
     show("trend", "market"); out.other = { say: say(), same: text($(".sc-same")), controls: all(".sc-period").length };
     await press('[data-sc-last="6"]'); out.trend = { lines: [...view.querySelectorAll('[data-sales="trend"] .sc-said')].map(text), under: [...view.querySelectorAll('[data-sales="trend"] .sc-said')].map((e) => text(e.previousElementSibling)), table: table("trend"), tips: tips("sales-margin"), bars: bars("sales-margin"), sales: bars("sales-trend"), axes: all('[data-sales="trend"] .xbc-grid').map((g) => [...g.children].map(text)), status: all('[data-tkey="sales-trend"] .pill').map((e) => e.textContent), scroll: $('[data-tkey="sales-trend"]').parentElement.className };
@@ -126,42 +126,42 @@ STEPS = r"""    show("home"); out.first = { lines: lines(), say: say(), table: t
     out.market = { table: table("market"), tiles: [...view.querySelectorAll('[data-sales="market"] [data-sc-tile]')].map(text), tips: tips("sales-market") };
     await press('[data-sc-only="trend|esales"]'); out.trendOne = { table: table("trend"), bars: bars("sales-trend"), other: table("market").length }; await press('[data-sc-only="trend|esales"]');
     s.platform = "Lazada"; show("market"); out.lazada = { table: table("market"), chips: all(".sc-chip").length }; s.platform = "all";
-    s.compare = false; out.alone = ["home", "summary", "trend", "market", "stores", "history"].map((id) => { show(id); return tiles().month.length; }); s.compare = true;
+    s.compare = false; out.alone = ["summary", "trend", "market", "stores", "history"].map((id) => { show(id); return tiles().month.length; }); s.compare = true;
     s.channels = ["mg", "jbm"]; show("summary"); out.shops = { name: text($(".sc-head span")), table: table("summary"), tips: tips("sales-summary") }; s.channels = ["shopify"]; show("summary"); out.shopify = { table: table("summary"), tips: tips("sales-summary"), chips: all(".sc-chip").length }; s.channels = [];
-    s.compare = false; show("trend"); out.noCompare = table("trend")[0]; s.compare = true; s.channels = ["mg"]; show("home"); out.filtered = { name: text($(".sc-head span")), table: table("home") }; s.channels = [];
+    s.compare = false; show("trend"); out.noCompare = table("trend")[0]; s.compare = true; s.channels = ["mg"]; show("home"); out.home = { table: table("home"), controls: all(".sc-period, .sc-chip, [data-sc-tile]").length, last: all("[data-sc-last]").map(text), title: text($("h2")), now: text($(".sc-now")), says: all("p.note").filter((e) => !e.closest("details")).map(text), lines: lines(), tips: tips("sales-home") }; await press('[data-sc-last="3"]'); out.home.three = text($(".sc-now")); await press('[data-sc-last="6"]'); await press('[data-xbc-key="sales-home|2026-10"]'); out.home.month = all("[data-sc-month] .xbc-val").map(text); await press('[data-xbc-key="sales-home|2026-10"]'); s.channels = [];
     show("stores"); out.stores = { table: table("stores"), tiles: tiles(), pressed: all('.sc-chip[aria-pressed="true"]').map(text) }; await press('[data-sc-only="stores|shopify"]'); out.storesTwo = table("stores"); await press('[data-sc-only="stores|marketplace"]'); out.storesOwn = { table: table("stores"), tips: tips("sales-stores"), sub: all('[data-tkey="sales-stores"] [data-xsub="Whose figure"]').map((e) => e.textContent) }; await press('[data-sc-only="stores|shopify"]');
     show("history"); out.history = { table: table("history"), tips: tips("sales-history") };
     // The old book is still on its way, then failed, then in.
-    s.old = null; s.oldState = "loading"; show("home"); out.loading = { tips: tips("sales-home"), notes: notes(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-home"), notes: notes() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("home");
+    s.old = null; s.oldState = "loading"; show("summary"); out.loading = { tips: tips("sales-summary"), notes: notes(), kept: kept(), tiles: tiles() }; s.oldState = "failed"; S.refresh(); out.failed = { tips: tips("sales-summary"), notes: notes(), kept: kept() }; s.old = old; s.oldState = "in"; S.refresh(); out.in = table("summary");
     // Only one month: its bar still stands.
-    await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-home"), tiles: tiles() };
+    await pick("from", "2026-11"); out.one = { lines: lines(), say: say(), bars: bars("sales-summary"), tiles: tiles() };
     await pick("from", "2026-07"); await pick("to", "2026-07"); out.part = lines(); out.partKeys = all(".xbc-legend span").map(text); await pick("to", "2026-08"); out.endOfBook = [all(".xbc-legend span").map(text), all(".xbc-cut").length]; await pick("to", "2026-09"); await pick("from", "2026-08"); out.nothing = lines(); await pick("from", "2025-12"); await pick("to", "2026-01"); out.afterPart = tiles().month;
-    feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("home")[0], chips: all(".sc-chip").map(text) };"""
+    feed.months[0].platforms.Shopee.sales += 1; await press('[data-sc-last="6"]'); out.apart = { head: table("summary")[0], chips: all(".sc-chip").map(text) };"""
 
 # The second book: it starts late, in a month the old book has too, has a month whole and one that runs, large amounts and a loss.
 SECOND = r"""    const keys = () => all(".xbc-legend span").map(text), cuts = () => all(".xbc-cut").map((e) => e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1]);
     const tight = () => all(".calm-kpi .v, .xbc-val, .xbc-cap").filter((e) => e.getClientRects().length).map((e) => { const q = document.createRange(); q.selectNodeContents(e); const t = q.getBoundingClientRect(), k = e.closest(".calm-kpi"), o = k ? box(k) : { left: 0, right: innerWidth }; return [e.textContent, Math.round(t.left - o.left), Math.round(o.right - t.right)]; });
     // Every month there is, with large amounts and a loss.
-    show("home"); await press('[data-sc-last="all"]'); out.all = { say: say(), tiles: tiles(), tight: tight(), wide: document.documentElement.scrollWidth - innerWidth, cuts: cuts(), keys: keys(), row: table("home").find((r) => r[0].includes("Oct 2026")),
+    show("summary"); await press('[data-sc-last="all"]'); out.all = { say: say(), tiles: tiles(), tight: tight(), wide: document.documentElement.scrollWidth - innerWidth, cuts: cuts(), keys: keys(), row: table("summary").find((r) => r[0].includes("Oct 2026")),
       years: all(".xbc-under").filter((e) => e.textContent && getComputedStyle(e).visibility === "visible").map((e) => [e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1], e.textContent]), names: all(".xbc-short").filter((e) => getComputedStyle(e).visibility === "visible").map((e) => e.closest("[data-xbc-key]").getAttribute("data-xbc-key").split("|")[1]) };
     // A reason is the one of the channel that stands alone, whatever has become of the old book.
     out.why = {}; await pick("from", "2024-02");
     for (const state of ["in", "loading", "failed"]) {
       s.old = state === "in" ? old : null; s.oldState = state;
-      for (const c of ["", "mg", "shopify", "shopee", "other"]) { S.refresh(); if (c) await press('[data-sc-only="home|' + c + '"]'); const t = tips("sales-home"); out.why[state + " " + c] = { gap: t["2025-03"], held: t["2025-04"], notes: notes() }; if (c) await press('[data-sc-only="home|' + c + '"]'); }
-      s.channels = ["mg", "shopify"]; show("summary"); out.why[state + " mg+shopify"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() };
-      s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes() }; s.channels = []; show("home");
+      for (const c of ["", "mg", "shopify", "shopee", "other"]) { S.refresh(); if (c) await press('[data-sc-only="summary|' + c + '"]'); const t = tips("sales-summary"); out.why[state + " " + c] = { gap: t["2025-03"], held: t["2025-04"], notes: notes(), kept: kept() }; if (c) await press('[data-sc-only="summary|' + c + '"]'); }
+      s.channels = ["mg", "shopify"]; show("summary"); out.why[state + " mg+shopify"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes(), kept: kept() };
+      s.channels = ["mg", "jbm"]; show("summary"); out.why[state + " mg+jbm"] = { gap: tips("sales-summary")["2025-03"], held: tips("sales-summary")["2025-04"], notes: notes(), kept: kept() }; s.channels = []; show("summary");
     }
     s.old = old; s.oldState = "in"; show("history"); out.history = { row: table("history").find((r) => r[0].includes("Oct 2026")), cuts: cuts() };
     out.both = {}; for (const shop of ["mg", "jbm"]) { show("history"); await press('[data-sc-only="history|' + shop + '"]'); out.both[shop] = tips("sales-history")["2026-10"]; await press('[data-sc-only="history|' + shop + '"]'); }
     // The handles in the middle of the line: one is pushed over the other and stops there; the line between them moves with it.
-    show("home"); await pick("from", "2024-01"); await pick("to", "2025-01"); const move = (end, v) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const l = $(".sc-line").style, on = box($(".sc-ticks .on")), all_ = box($(".sc-ticks")); return [+h.value, say(), Math.round((on.left - all_.left) / all_.width * 46), Math.round((on.right - all_.left) / all_.width * 46)]; };
+    show("summary"); await pick("from", "2024-01"); await pick("to", "2025-01"); const move = (end, v) => { const h = $('[data-sc-end="' + end + '"]'); h.value = v; h.dispatchEvent(new Event("input", { bubbles: true })); const l = $(".sc-line").style, on = box($(".sc-ticks .on")), all_ = box($(".sc-ticks")); return [+h.value, say(), Math.round((on.left - all_.left) / all_.width * 46), Math.round((on.right - all_.left) / all_.width * 46)]; };
     out.push = [move("to", 30), move("from", 40), move("from", 5), move("to", 2)];
     S.refresh(); await pick("to", "2025-03"); await pick("from", "2025-02"); out.inside = { cuts: cuts(), keys: keys() };
     // What a month is compared with.
     show("trend", "market", "stores"); await pick("to", "2026-11"); await pick("from", "2026-11"); const month = (id) => view.querySelector('[data-sales="' + id + '"] [data-sc-tile="month"]').lastElementChild.textContent.replace(/\s+/g, " ").trim();
     out.against = { market: month("market"), stores: month("stores") }; await press('[data-sc-only="trend|jbm"]'); out.noSales = { table: table("trend"), tips: tips("sales-margin")["2026-11"], bars: bars("sales-margin")["2026-11"], keys: [...view.querySelectorAll('[data-sales="trend"] .xbc-legend span')].map(text) }; await press('[data-sc-only="trend|jbm"]');
-    show("home"); await pick("from", "2026-10"); await pick("to", "2026-10"); out.against.first = month("home"); await pick("to", "2026-12"); show("market"); out.market = [tips("sales-market")["2026-12"], month("market")]; s.platform = "Lazada"; show("market"); out.market.push(tips("sales-market")["2026-12"][2]); s.platform = "all";"""
+    show("summary"); await pick("from", "2026-10"); await pick("to", "2026-10"); out.against.first = month("summary"); await pick("to", "2026-12"); show("market"); out.market = [tips("sales-market")["2026-12"], month("market")]; s.platform = "Lazada"; show("market"); out.market.push(tips("sales-market")["2026-12"][2]); s.platform = "all";"""
 HUGE = 1667189611                                         # cents: S$16,671,896.11
 
 
@@ -260,7 +260,9 @@ class OnAPage(unittest.TestCase):
             self.assertEqual(f["tips"][ym][0], row[7])
             self.assertEqual(f["tips"][ym][2:], [n + " " + v for n, v in zip(f["table"][0][1:7], row[1:7])])
         self.assertEqual(f["caption"], "Net sales by month, Jun 26 - Nov 26")
-        self.assertEqual(f["file"], ["All channels, S$ without GST."] + f["notes"])
+        self.assertEqual(f["file"][0], "All channels, S$ without GST.")
+        self.assertEqual(f["file"][1:], f["notes"][:len(f["file"]) - 1], "what the file says stands first under How")
+        self.assertGreater(len(f["file"]), 3)
 
     def test_a_line_under_each_heading_says_what_the_chart_shows(self):
         oct_, nov = (self.c["truth"][m] for m in ("2026-10", "2026-11"))
@@ -364,7 +366,7 @@ class OnAPage(unittest.TestCase):
         self.assertEqual([r[1:] for r in h[1:]], [r[1:] for r in s["table"][1:]])
 
     def test_no_comparison_on_the_pages_with_that_filter(self):
-        self.assertEqual(self.c["alone"], [3, 2, 2, 2, 2, 3], "Home and History have no such filter")
+        self.assertEqual(self.c["alone"], [2, 2, 2, 2, 3], "History has no such filter")
 
     def test_one_store_at_a_time_without_a_new_total(self):
         self.assertEqual(self.c["stores"]["pressed"], ["MG store (till)"])
@@ -380,10 +382,11 @@ class OnAPage(unittest.TestCase):
 
     def test_until_the_old_book_is_in_its_months_say_so(self):
         self.assertEqual(self.c["loading"]["tips"]["2026-06"][2], "The old book is still loading.")
-        self.assertTrue(any("show by themselves" in n for n in self.c["loading"]["notes"]))
+        self.assertEqual(self.c["loading"]["kept"], ["The old book is still loading: its months show by themselves when it is in."], "in plain sight, not behind a press")
         self.assertNotIn("old", self.c["loading"]["tiles"])
         self.assertEqual(self.c["failed"]["tips"]["2026-06"][2], "The old book could not be loaded.")
-        self.assertIn("The old book could not be loaded. Reference: MADE-UP.", self.c["failed"]["notes"])
+        self.assertEqual(self.c["failed"]["kept"], ["The old book could not be loaded. Reference: MADE-UP."], "in plain sight, not behind a press")
+        self.assertEqual(self.c["first"]["kept"], [], "nothing is said when all is in")
         self.assertEqual(self.c["in"], self.c["first"]["table"])
 
     def test_one_month_alone_still_has_its_bar(self):
@@ -409,7 +412,14 @@ class OnAPage(unittest.TestCase):
         self.assertEqual(self.c["stores"]["tiles"]["month"][2].split(" against ")[1], "S$100.00, 1 to 10 Oct 2026")
 
     def test_home_stays_on_all_channels_when_another_page_has_one_picked(self):
-        self.assertEqual(self.c["filtered"], {"name": "All channels \u00b7 S$ without GST", "table": self.c["in"]})
+        self.assertEqual(self.c["home"]["table"], self.c["in"])
+
+    def test_home_has_the_chart_the_last_months_and_one_line_and_leaves_the_rest_to_sales(self):
+        h = self.c["home"]
+        self.assertEqual((h["title"], h["now"], h["three"], h["last"], h["controls"]), ("Net sales by month", "Jun 26 - Nov 26", "Sep 26 - Nov 26", ["3M", "6M", "12M", "All"], 0))
+        self.assertEqual((h["tips"], h["lines"], h["month"]), (self.c["first"]["tips"], self.c["first"]["lines"], self.c["month"][1]), "the same chart as on Sales & margin")
+        self.assertEqual(len(h["says"]), 1)
+        self.assertRegex(h["says"][0], r"^Jun 26 - Nov 26, All channels: S\$[\d,.]+\. 2 of 6 months have a figure\. Shops only, old book: S\$[\d,.]+\. 2 of 6 months, never added to the others\.$")
 
     def test_no_comparison_takes_the_month_before_out_of_the_table_of_trend(self):
         self.assertEqual(self.c["noCompare"], [h for h in self.c["trend"]["table"][0] if h not in ("Month before", "Change")])
@@ -456,11 +466,11 @@ class AnotherBook(unittest.TestCase):
                 got = w[state + " " + channel]
                 self.assertEqual((got["gap"][2], got["held"][2]), (gap if state == "in" else together, together), state + ", " + channel)
             for channel in ("mg", "shopify", "shopee", "other", "mg+shopify"):
-                self.assertFalse(any("old book" in n for n in w[state + " " + channel]["notes"]), state + ", " + channel + ": no note on a book it is never in")
+                self.assertFalse(any("old book" in n for n in w[state + " " + channel]["notes"] + w[state + " " + channel]["kept"]), state + ", " + channel + ": no note on a book it is never in")
             for channel in ("", "mg+jbm"):
                 got = w[state + " " + channel]
                 self.assertEqual(got["gap"][2], gap if state == "in" else states[state], state + ", " + channel)
-                self.assertTrue(any("old book" in n for n in got["notes"]), state + ", " + channel)
+                self.assertTrue(any("old book" in n for n in got["notes" if state == "in" else "kept"]), state + ", " + channel)
 
     def test_the_line_between_the_books_stands_where_the_old_book_ends(self):
         self.assertEqual((self.c["all"]["cuts"], "The old book ends here" in self.c["all"]["keys"]), (["2026-10"], True))

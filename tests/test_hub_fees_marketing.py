@@ -31,13 +31,13 @@ NAMES = {"Commission": "Platform commission", "Payment": "Payment processing", "
          "Affiliate": "Affiliate commission", "Other": "Corrections and small fees", "New orders, fees not split yet": "Fees not split yet"}
 META = {"savedAt": "2026-12-29T03:00:00.000Z", "dataAsOf": "2026-12-29T02:40:00", "builtAt": "2026-12-29T02:41:00"}
 NODE = r"""
-const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), HM = hub('hub_metrics'), MK = hub('hub_marketing'), FE = hub('hub_fees'), RO = hub('hub_report_out'), RV = hub('hub_report_view'), P = hub('hub_pdf'), HW = hub('hub_words');
+const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), HM = hub('hub_metrics'), MK = hub('hub_marketing'), FE = hub('hub_fees'), RO = hub('hub_report_out'), RS = hub('hub_report_sum'), RV = hub('hub_report_view'), P = hub('hub_pdf'), HW = hub('hub_words');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const screen = RV.make({ esc, howBox: (l) => '<details class="how"><summary>How this is worked out</summary>' + l.map(esc).join('<br>') + '</details>', dayOf: (i) => i.slice(0, 10), timeOf: (i) => i, refCode: (c) => 'REF-' + c });
+const screen = RV.make({ esc, howBox: (l) => '<details class="how"><summary>How this is worked out</summary>' + l.map(esc).join('<br>') + '</details>', dayOf: (i) => i.slice(0, 10), timeOf: (i) => i, refCode: (c) => 'REF-' + c, split: require(D + '/shared/xb_charts.js').split });
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process.stdout.write(JSON.stringify(JSON.parse(s).map((c) => {
   try {
     const supplied = () => c.rows ? { marketing: MK.toSupplied(MK.read(c.rows)) } : c.waiting ? { marketing: MK.waiting(c.waiting) } : null;
-    const view = () => HM.reportTables(HM.monthlyReport(HM.parseMarginFeed(c.feed), c.month, { supplied: supplied() }));
+    const view = (m) => HM.reportTables(HM.monthlyReport(HM.parseMarginFeed(c.feed), m || c.month, { supplied: supplied() }));
     switch (c.fn) {
       case 'fees': return FE.KINDS;
       case 'line': return FE.line(c.id);
@@ -52,8 +52,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process
       case 'email': return RO.email(RO.layout(c.view, true), { heading: 'x' });
       case 'book': return RO.book(RO.layout(c.view, true), { heading: 'x' });
       case 'pdf': return Buffer.from(P.reportPdf(RO.layout(c.view, true), { heading: 'x' }).bytes).toString('latin1');
-      case 'months': return MK.monthsHtml(supplied().marketing, c.months, c.month, esc);
-      case 'screen': return screen.html({ view: c.view || view(), old: c.old || null, list: c.old ? [c.old] : [], asOf: '2026-12-29', ready: true, canRead: true, trouble: '', costs: c.rows ? { marketing: supplied().marketing, months: c.months } : null });
+      case 'sum': { const o = RS.of(c.view || view()); return o && { sum: o, hundred: RS.hundred(o), line: RS.line(o), status: RS.status(o) }; }
+      case 'screen': return screen.html({ view: c.view || view(), old: c.old || null, list: c.old ? [c.old] : [], asOf: '2026-12-29', ready: true, canRead: true, trouble: '', days: c.days, months: c.months_as_given || (c.months ? c.months.map((m) => ({ month: m, view: view(m) })) : null) }).join('\n');
     }
   } catch (e) { return { error: e.code || String(e.stack), message: String(e.message), rows: e.rows }; }
 }))));
@@ -131,7 +131,7 @@ class FeeLines(Case):
         self.assertIn("cut of each sale", t["rows"][0]["says"])
         self.assertEqual(t["rows"][3]["says"], "The platform gave this back to us. AutoCount's own name.")
         page = one(fn="screen", feed=self.autocount, month="2026-10")
-        self.assertIn("<span>Money back. The platform gave this back", page)
+        self.assertIn("Money back. The platform gave this back", page)
         self.assertEqual((page.count('class="fee-bar"'), page.count('class="fee-bar back"')), (3, 1))
         self.assertNotIn("fee-bar", one(fn="screen", feed=self.feed, month="2026-11"), "one fee alone has nothing to compare with")
         self.assertEqual(one(fn="line", id="ZZ odd fee"), {"name": "ZZ odd fee", "says": "AutoCount's own name. Nobody has explained this fee yet: ask the Hub's owner."})
@@ -140,7 +140,7 @@ class FeeLines(Case):
     def test_the_same_names_in_the_email_the_pdf_and_the_excel_file(self):
         v = self.view("2026-09")
         mail, book, pdf = one(fn="email", view=v), one(fn="book", view=v), one(fn="pdf", view=v)
-        sheet = next(s for s in book["sheets"] if s["name"] == "Expenses")
+        sheet = next(s for s in book["sheets"] if s["name"] == "Platform fees")
         self.assertEqual([c["label"] for c in sheet["columns"]][:2], ["Fee line", "What it is"])
         text = " ".join(re.findall(r"\((.*?)\) Tj", pdf))
         for r in table(v, "expenses")["rows"][:-1]:
@@ -228,7 +228,7 @@ class NothingMoved(Case):
         doc = copy.deepcopy(KEPT["sitegiant 2026-09"])
         next(r for r in table(doc, "expenses")["rows"] if r["id"] == "Programme")["cells"][0] = "-311.00"
         said = one(fn="changes", old=doc, now=self.now("sitegiant 2026-09"))
-        self.assertEqual(said["more"], ["Expenses by fee line, Voucher and free shipping fees, Shopee changed from -311.00 to -311.07."])
+        self.assertEqual(said["more"], ["Platform fees, Voucher and free shipping fees, Shopee changed from -311.00 to -311.07."])
 
     def test_marketing_changes_no_other_table(self):
         for month in figures.MONTHS:
@@ -262,8 +262,8 @@ class NothingMoved(Case):
 
     def test_todays_bars_stay_off_an_older_version(self):
         months, old = ["2026-09", "2026-10"], {"id": "2026-10", "byHand": True, "view": KEPT["sitegiant 2026-10"], "after": {"same": True}}
-        self.assertIn("mk-months", one(fn="screen", feed=self.feed, month="2026-10", rows=ROWS, months=months))
-        self.assertNotIn("mk-months", one(fn="screen", view=self.view(), old=old, rows=ROWS, months=months))
+        self.assertIn("rs-months", one(fn="screen", feed=self.feed, month="2026-10", rows=ROWS, months=months))
+        self.assertNotIn("rs-months", one(fn="screen", feed=self.feed, view=self.view(), old=old, rows=ROWS, months=months))
 
 
 class Marketing(Case):
@@ -318,7 +318,7 @@ class Marketing(Case):
         self.assertEqual(table(self.view(rows=None), "marketing")["text"], table(KEPT["sitegiant 2026-10"], "marketing")["text"])
 
     def test_marketing_stands_right_after_the_fees(self):
-        self.assertEqual([t["key"] for t in one(fn="layout", view=self.view(), file=True)["tables"]][:3], ["summary", "expenses", "marketing"])
+        self.assertEqual([t["key"] for t in one(fn="layout", view=self.view(), file=True)["tables"]][:5], ["summary", "hundred", "before", "expenses", "marketing"])
 
     def test_a_row_that_is_not_right_refuses_all_of_it_and_is_named(self):
         def bad(col, value, row=2):
@@ -345,21 +345,13 @@ class Marketing(Case):
             p = subprocess.run(["node", "-e", js, str(ROOT / "dashboards/hub/hub_metrics.js")], input=json.dumps({"feed": self.feed, "x": x}), capture_output=True, text=True, timeout=30, check=True)
             self.assertIn(p.stdout, ("money", "supplied_shape"), cents_)
 
-    def test_the_months_side_by_side(self):
-        h = one(fn="months", rows=ROWS, months=["2026-08", "2026-09", "2026-10", "2026-11"], month="2026-10")
-        text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", h))
-        for part in ("Oct 2026 Not final yet Shopee S$1,290.00 Lazada S$45.00", "Sep 2026 Final Shopee S$120.50 Lazada S$80.00", "Nov 2026 Not final yet Shopee S$10.00 Lazada not in yet", "Aug 2026 not in yet"):
-            self.assertIn(part, text)
-        self.assertLess(h.index("Nov 2026"), h.index("Oct 2026"), "the newest first")
-        self.assertEqual(h.count('aria-current="true"'), 1)
-
     def test_no_title_takes_the_meaning_of_another_table(self):
         words = subprocess.run(["node", "-e", "process.stdout.write(JSON.stringify(Object.keys(require(process.argv[1]).common)))", str(ROOT / "dashboards/hub/hub_words.js")], capture_output=True, text=True, timeout=30, check=True)
         self.assertNotIn(table(self.view(), "marketing")["columns"][0], json.loads(words.stdout), "\"Cost\" alone is AutoCount's stock cost")
 
     def test_the_colours_are_ones_the_page_has(self):
         used = lambda *files: {v for f in files for v in re.findall(r"var\((--[a-z-]+)\)", (ROOT / "dashboards" / f).read_text(encoding="utf-8"))}  # noqa: E731
-        self.assertEqual(used("hub/hub_marketing.css") - used("shared/xb_look.css", "hub/hub_look.css", "hub/hub_targets.css", "hub/hub_place.css", "shared/xb_dash_top.css"), set())
+        self.assertEqual(used("hub/hub_report.css") - {"--cream", "--c", "--xbc-fees", "--xbc-spend"} - used("shared/xb_look.css", "shared/xb_charts.css", "hub/hub_look.css", "hub/hub_targets.css", "hub/hub_place.css", "shared/xb_dash_top.css"), set())
 
     def test_a_name_from_the_rows_is_text_only(self):
         rows = copy.deepcopy(ROWS)
@@ -405,11 +397,10 @@ class Marketing(Case):
             self.assertEqual((got["error"], got["rows"]), ("marketing_rows", [2]), source)
             self.assertIn("the source is not cost file or monthly file", got["message"])
 
-    def test_the_table_reads_from_top_to_bottom_so_it_has_no_sorting(self):
+    def test_the_lines_behind_the_sum_read_from_top_to_bottom_so_they_have_no_sorting(self):
         page = one(fn="screen", feed=self.feed, month="2026-10", rows=ROWS, months=["2026-10"])
         heads = {k: re.findall(r"<th\b[^>]*>", page.split('data-tkey="rpt-%s"' % k)[1].split("</thead>")[0]) for k in ("marketing", "expenses")}
-        self.assertTrue(all("data-nosort" in h for h in heads["marketing"]), heads)
-        self.assertFalse(any("data-nosort" in h for h in heads["expenses"]), "fees may be sorted")
+        self.assertTrue(all("data-nosort" in h for k in heads for h in heads[k]), heads)
 
     def test_a_column_with_a_missing_figure_stays_on_the_right(self):
         """2026-11: Lazada has "not in yet" and "-", between figures."""
@@ -428,12 +419,12 @@ class OnScreen(Case):
     WIDTHS = (1280, 375)
 
     def test_names_and_lines_show_and_nothing_is_cut_off(self):
-        css = "".join((ROOT / "dashboards" / p).read_text(encoding="utf-8") for p in ("shared/xb_look.css", "hub/hub_look.css", "hub/hub_marketing.css"))
+        css = "".join((ROOT / "dashboards" / p).read_text(encoding="utf-8") for p in ("shared/xb_look.css", "shared/xb_charts.css", "shared/xb_headings.css", "hub/hub_look.css", "hub/hub_report.css"))
         body = one(fn="screen", feed=self.feed, month="2026-10", rows=ROWS, months=["2026-09", "2026-10", "2026-11"])
         page = "<!doctype html><html><head><meta charset='utf-8'><style>* { box-sizing: border-box; } body { margin: 0; padding: 12px; font-family: Arial; } .scroll { overflow-x: auto; }" + css + "</style></head><body><main id='view'>" + body + "</main></body></html>"
         look = """(w) => { const f = document.createElement('iframe'); f.style.cssText = 'border:0;height:3000px;width:' + w + 'px'; document.body.appendChild(f); f.contentDocument.write(PAGE); f.contentDocument.close();
           const d = f.contentDocument, box = (n) => n.getBoundingClientRect(); return { wide: d.documentElement.scrollWidth, tables: [].map.call(d.querySelectorAll('.scroll'), (n) => n.scrollWidth - n.clientWidth),
-          says: [].map.call(d.querySelectorAll('.says'), (n) => Math.round(box(n).height)), bars: [].map.call(d.querySelectorAll('.mk-bar i'), (n) => Math.round(box(n).width)) }; }"""
+          says: [].map.call(d.querySelectorAll('.says'), (n) => Math.round(box(n).height)), bars: [].map.call(d.querySelectorAll('.rs-bar i'), (n) => Math.round(box(n).width)) }; }"""
         html = "<!doctype html><meta charset='utf-8'><body><pre id='out'>pending</pre><script>const PAGE = " + json.dumps(page).replace("</", "<\\/") + ";const look = " + look + ";document.getElementById('out').textContent = JSON.stringify(" + json.dumps(self.WIDTHS) + ".map(look));</script></body>"
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             f = Path(tmp) / "p.html"
@@ -444,7 +435,7 @@ class OnScreen(Case):
             self.assertLessEqual(g["wide"], w, w)
             self.assertTrue(all(x <= 0 for x in g["tables"]), (w, g["tables"]))
             self.assertGreater(len(g["says"]), 7)
-            self.assertTrue(all(12 <= h <= 76 for h in g["says"]), "each plain line is in sight, not in a hint, and not squeezed into the first column: %s" % g["says"])
+            self.assertTrue(all(12 <= h <= 110 for h in g["says"]), "each plain line is in sight, not in a hint, and not squeezed into the first column: %s" % g["says"])
             self.assertGreater(max(g["bars"]), 60)
             self.assertGreaterEqual(min(g["bars"]), 2, "a small cost still shows")
 

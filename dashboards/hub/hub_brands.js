@@ -318,12 +318,14 @@
 
   // ---- What the page says about the figures, in plain words. How they are worked out is in the guide (hub_words.js).
   /* notes(view, the tab that stands open) -> the lines above the table. */
-  function notes(v, tab) {
-    var top = [], market = v.parts.some(function (p) { return p.marketplace; });
-    if (v.compare && (!tab || tab === "brands") && v.partial) top.push(v.label + " runs to " + v.partial + ", so Change compares it with the same days of the month before: " + v.compare.label + ".");
-    if (market && !v.hasFeed) top.push("Shopee and Lazada have no sales in " + v.label + " yet.");
-    if (v.offItem) top.push("Vouchers on no item, S$" + HM.formatCents(v.offItem) + ", are in the month's net sales but in no " + (tab === "brands" ? "brand." : "item."));
-    if (!market) top.push("AutoCount has no fees for " + v.channelLabel + ", so there is no Margin after fees here.");
+  function notes(v, tab) { return noted(v, tab).map(function (n) { return n.text; }); }
+  // The same with fault: true for what the reader must see: no sales yet, and money that no row holds.
+  function noted(v, tab) {
+    var top = [], say = function (text, fault) { top.push({ text: text, fault: !!fault }); }, market = v.parts.some(function (p) { return p.marketplace; });
+    if (v.compare && (!tab || tab === "brands") && v.partial) say(v.label + " runs to " + v.partial + ", so Change compares it with the same days of the month before: " + v.compare.label + ".");
+    if (market && !v.hasFeed) say("Shopee and Lazada have no sales in " + v.label + " yet.", true);
+    if (v.offItem) say("Vouchers on no item, S$" + HM.formatCents(v.offItem) + ", are in the month's net sales but in no " + (tab === "brands" ? "brand." : "item."), true);
+    if (!market) say("AutoCount has no fees for " + v.channelLabel + ", so there is no Margin after fees here.");
     return top;
   }
   /* facts(rows, shared, { from, to, keep(row), market: true when Shopee or Lazada is in the view, picked: true when a search leaves
@@ -367,13 +369,16 @@
   // How old SiteGiant's figures are, and the list of goods received back that goes with them. When that list is too old, the weekly tool says so.
   function age(f) {
     var site = f.siteOrders || f.newOrders || f.monthOrders;
-    return (site ? "SiteGiant's figures were read on " + dayText(f.readOn) + (f.received ? ", the list of goods received back on " + dayText(f.received) : "") + "." : f.received ? "The list of goods received back was read on " + dayText(f.received) + "." : "") +
-      (f.received === null ? " There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note." : "");
+    return site ? "SiteGiant's figures were read on " + dayText(f.readOn) + (f.received ? ", the list of goods received back on " + dayText(f.received) : "") + "." : f.received ? "The list of goods received back was read on " + dayText(f.received) + "." : "";
   }
   function s(c) { return "S$" + HM.formatCents(c); }
   function many(n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); }
-  function reading(f) {
-    return !f.siteOrders && !f.newOrders && !f.monthOrders && !f.fileOrders ? [] : [age(f).trim()].filter(Boolean).concat(f.warning ? [f.warning + (/[.!?]$/.test(f.warning) ? "" : ".")] : []);
+  function reading(f) { return !read(f) ? [] : [age(f)].filter(Boolean).concat(tooOld(f)); }
+  function read(f) { return !!(f.siteOrders || f.newOrders || f.monthOrders || f.fileOrders); }
+  // What is wrong with that list: it is not there, or it is too old.
+  function tooOld(f) {
+    return !read(f) ? [] : (f.received === null ? ["There is no list of goods received back, so returned goods count as lost until AutoCount has their credit note."] : [])
+      .concat(f.warning ? [f.warning + (/[.!?]$/.test(f.warning) ? "" : ".")] : []);
   }
   // The months that come from the platforms' own files, by the name the weekly file gives them.
   function ownFiles(f) {
@@ -383,17 +388,23 @@
   }
   // The figures that are AutoCount's, and why. of = what a page takes from them: MONEY, or the units of the Buying pages (hub_figures.js, units).
   var MONEY = { all: "vouchers and fees", fresh: "fees" }, UNITS = { all: "units", fresh: "units" };
-  function autocounts(f, of) {
-    var out = [], w = of || MONEY, uses = " AutoCount's " + w.all;
+  function autocounts(f, of) { return standsIn(f, of).concat(waiting(f, of)); }
+  // What stands in for figures that should be SiteGiant's and are not there: a page says these in plain sight.
+  function standsIn(f, of) {
+    var out = [], uses = " AutoCount's " + (of || MONEY).all;
     if (f.market && f.why === "missing") out.push("The weekly file with SiteGiant's figures was not found. Shopee and Lazada use" + uses + " until it is there.");
     if (f.market && f.why === "failed") out.push("The weekly file with SiteGiant's figures could not be loaded. Shopee and Lazada use" + uses + " until it is.");
     if (f.market && f.why === "absent") out.push("Shopee and Lazada use" + uses + ": SiteGiant's figures per item are not in the weekly file yet.");
     if (f.market && f.why === "refused") out.push("SiteGiant's figures per item could not be used, because they do not add up. Shopee and Lazada use" + uses + " until that is fixed." + (f.ref ? " Reference: " + f.ref + "." : ""));
-    if (f.newOrders) out.push(many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's " + w.fresh + ".");
     if (f.monthOrders) out.push(many(f.monthOrders, "order uses", "orders use") + uses + ": SiteGiant's figures do not have " + f.monthsGone.join(", ") + ".");
     if (f.lackOrders) out.push(many(f.lackOrders, "order uses", "orders use") + uses + ": " + f.lacks.join(" and ") + (f.lacks.length === 1 ? " does" : " do") + " not have " + (f.lackOrders === 1 ? "it." : "them."));
-    if (f.oldOrders) out.push(many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + uses + ": SiteGiant's figures start there.");
     return out;
+  }
+  // Orders that SiteGiant cannot have: nothing is wrong, and the new ones come by themselves.
+  function waiting(f, of) {
+    var w = of || MONEY;
+    return (f.newOrders ? [many(f.newOrders, "new order still uses", "new orders still use") + " AutoCount's " + w.fresh + "."] : []).concat(
+      f.oldOrders ? [many(f.oldOrders, "order", "orders") + " from before " + HM.monthLabel(f.first) + (f.oldOrders === 1 ? " uses" : " use") + " AutoCount's " + w.all + ": SiteGiant's figures start there."] : []);
   }
   function withoutCost(f) {
     return !f.noCost.codes.length ? [] : ["No cost in AutoCount for " + many(f.noCost.codes.length, "item", "items") + ", " + s(f.noCost.net) + " of sales: " + f.noCost.codes.slice(0, 5).join(", ") + (f.noCost.codes.length > 5 ? " and more" : "") + ". " + (f.leftOut ? "The margin of all brands leaves out " + f.leftOut.names.join(", ") + (f.leftOut.all ? "." : ", and still reads a little too high.") : "The margin of the total reads a little too high.")];
@@ -410,29 +421,39 @@
     var u = f.unbooked;
     return !u.orders ? [] : [many(u.orders, "order", "orders") + " came back whole and AutoCount never had " + (u.orders === 1 ? "it" : "them") + ": " + (u.units === null ? "" : many(u.units, "unit", "units") + ", ") + s(u.cents) + " sold and the same returned. No item has " + (u.orders === 1 ? "it" : "them") + ", so the units and returns in the rows are without " + (u.orders === 1 ? "it." : "them.")];
   }
-  /* basis(f, compared) -> { line, lead: its first sentence, more } for a page whose total holds every sale (Home, Trend, the Marketplace report). f = the facts of
-   * the days shown, compared = of those days and the ones they are compared with. line = its one line, more = the rest. */
+  /* basis(f, compared) -> { line, lead: its first sentence, faults, rest, more } for a page whose total holds every sale (Home, Trend, the Marketplace report). f = the facts of
+   * the days shown, compared = of those days and the ones they are compared with. line = its one line, more = the rest.
+   * faults = the sentences of line that say what is missing or stands in for it, rest = line without them: a page keeps the first in plain sight. */
   function basis(f, compared) {
-    var shop = f.shop || { line: "", more: [] };
-    if (!f.market) return { line: shop.line, lead: "", more: f.shop ? shop.more.concat(withoutCost(f)) : [] };
-    return { lead: ads(f)[0], line: ads(f).slice(0, 1).concat(ownFiles(compared), autocounts(compared), shop.line || []).join(" "), more: [ads(f).slice(1).join(" ")].concat(compared.siteOrders || compared.fileOrders ? [HM.NOTE_RETURNS] : [], reading(f), shop.more, withoutCost(f),
+    var shop = f.shop || { line: "", more: [] }, off = shop.fault ? [shop.line] : [], on = shop.fault ? [] : shop.line || [];
+    if (!f.market) return { line: shop.line, lead: "", faults: off, rest: off.length ? "" : shop.line, more: f.shop ? shop.more.concat(withoutCost(f)) : [] };
+    var faults = standsIn(compared).concat(off), own = ads(f).slice(0, 1).concat(ownFiles(compared)), wait = waiting(compared);
+    return { lead: ads(f)[0], line: own.concat(standsIn(compared), wait, shop.line || []).join(" "), faults: faults, rest: own.concat(wait, on).join(" "), more: [ads(f).slice(1).join(" ")].concat(compared.siteOrders || compared.fileOrders ? [HM.NOTE_RETURNS] : [], reading(f), shop.more, withoutCost(f),
       f.noItem.net ? [s(f.noItem.net) + " was sold without an item in AutoCount. It is in these figures, and in no row of Items and brands."] : [],
       wasPaid(f, "these figures"), onNoItem(f)) };
   }
-  function lines(f) {
-    var out = (f.market ? [ads(f).join(" ")] : []).concat(reading(f), ownFiles(f), autocounts(f), f.shop ? [f.shop.line].concat(f.shop.more) : [], withoutCost(f), onNoItem(f));
+  /* told(f) -> what the total of these days leaves out or rests on: [{ fault, text, more }]. fault: something is missing, or in no row and not in
+   * the total: under() keeps its text in plain sight, and more (what follows from it) goes with the lines that explain. lines(f) = the same, as whole lines. */
+  function lines(f) { return told(f).map(function (l) { return l.text + (l.more ? " " + l.more : ""); }); }
+  function told(f) {
+    var says = function (list, fault) { return list.map(function (t) { return { fault: !!fault, text: t, more: "" }; }); };
+    var out = says(f.market ? [ads(f).join(" ")] : []).concat(says(read(f) ? [age(f)].filter(Boolean) : []), says(tooOld(f), true), says(ownFiles(f)), says(standsIn(f), true), says(waiting(f)),
+      f.shop ? says([f.shop.line], f.shop.fault).concat(says(f.shop.more)) : [], says(withoutCost(f), true), says(onNoItem(f)));
     var off = (f.noItem.net ? [s(f.noItem.net) + " sold without an item in AutoCount"] : []).concat(noGoods(f).map(function (x) { return x.join(" "); }));
     if (f.whole) {
-      if (off.length) out.push("Not in the total: " + off.join(" and ") + ". With " + (off.length > 1 ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders || f.lackOrders || f.fileOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit." +
-        (f.lost.orders ? " The money paid without goods counts in the profit only." : "") + (f.unbooked.charged.orders ? " What orders that came back whole were charged counts in the profit only." : ""));
+      if (off.length) out.push({ fault: true, text: "Not in the total: " + off.join(" and ") + ".", more: "With " + (off.length > 1 ? "them" : "that") + ", " + (f.newOrders || f.oldOrders || f.monthOrders || f.lackOrders || f.fileOrders ? "the total" : "SiteGiant's total") + " is " + s(f.whole.net) + " net sale and " + s(f.whole.profit) + " profit." +
+        (f.lost.orders ? " The money paid without goods counts in the profit only." : "") + (f.unbooked.charged.orders ? " What orders that came back whole were charged counts in the profit only." : "") });
       return out;
     }
-    if (f.noItem.net) out.push("Sold without an item in AutoCount: " + s(f.noItem.net) + ". It is in no row and not in the total.");
-    return out.concat(wasPaid(f, "the total"));
+    return out.concat(says(f.noItem.net ? ["Sold without an item in AutoCount: " + s(f.noItem.net) + ". It is in no row and not in the total."] : [], true), says(wasPaid(f, "the total"), true));
   }
-  // The lines under the total, the same in both views.
+  // Lines that report something missing or left out: each a short line in plain sight, wherever the page puts what explains (hub_notes.js, tuck).
+  function kept(list, esc) { return list.map(function (t) { return '<p class="facts" data-keep>' + esc(t) + "</p>"; }).join(""); }
+  // The lines under the total, the same in both views: what is missing or left out stays open, what explains goes into the box (hub_notes.js, tuck).
   function under(f, ui) {
-    return '<div class="under-total">' + lines(f).map(function (t, i) { return "<p>" + (i === 0 && f.market ? "<strong>" + ui.esc(ads(f)[0]) + "</strong>" + ui.esc(t.slice(ads(f)[0].length)) : ui.esc(t)) + "</p>"; }).join("") + "</div>";
+    var all = told(f), lead = f.market ? ads(f)[0] : "", rest = all.map(function (l) { return l.fault ? l.more : l.text; }).filter(Boolean);
+    return kept(all.filter(function (l) { return l.fault; }).map(function (l) { return l.text; }), ui.esc) +
+      (rest.length ? '<div class="under-total">' + rest.map(function (t, i) { return "<p>" + (i === 0 && lead ? "<strong>" + ui.esc(lead) + "</strong>" + ui.esc(t.slice(lead.length)) : ui.esc(t)) + "</p>"; }).join("") + "</div>" : "");
   }
 
   /* snapshot(view, itemRows or productRows, cap) -> what Ask Claude gets: the rows on screen, in dollars. At most cap items, and fewer when
@@ -522,7 +543,7 @@
   // A press on a dot -> the list its brand is opened in. A brand after the first TEN gets a line under them.
   function pickBrand(sides, key) {
     var at = key.indexOf("|"), list = brandList(key.slice(0, at));
-    sides[list] = { line: key.slice(at + 1), extra: key.slice(at + 1) };
+    sides[list] = { line: key.slice(at + 1), extra: key.slice(at + 1), over: true };     // a dot was pressed: in a narrow window its brand opens over the page
     return lineId(list);
   }
   function selling(list, k) { k = k || "net"; return list.filter(function (t) { return t[k] > 0; }).sort(function (a, b) { return b[k] - a[k] || b.net - a.net || (nameOf(a) < nameOf(b) ? -1 : 1); }); }
@@ -531,25 +552,26 @@
   function marginOf(t) { return t.without ? "no cost" : pct(t.margin); }
   function stockOf(t) { return t.list ? t.of.productStock : t.of.stock; }
   function inStock(n) { return typeof n === "number" ? n.toLocaleString("en-SG") : null; }
-  function about(t, stock) {
+  function about(t) {
     var market = t.fees === null ? "" : s(-t.fees) + " of Shopee and Lazada fees, " + (t.without ? "" : pct(t.marginAfterFees) + " margin after them");
-    return [[sold(t, "units"), s(t.net), t.without ? "no cost in AutoCount" : pct(t.margin) + " margin before fees"].concat(inStock(stock) === null ? [] : inStock(stock) + " in stock").join(", "), market.replace(/, $/, "")];
+    return [[s(t.net), t.without ? "no cost in AutoCount" : pct(t.margin) + " margin before fees"].join(", "), market.replace(/, $/, "")];
   }
+  function big(t, stock) { return { value: sold(t, "units"), sub: inStock(stock) === null ? "" : inStock(stock) + " in stock", bad: inStock(stock) !== null && stock <= 0 }; }
   // What one amount goes to: cost, fees, and what is left of it. A loss has no part of its own: the mark says where the net sale ends.
   function goes(t, ui) {
     var fees = -(t.fees || 0), left = t.net - t.cost - fees, share = t.fees === null ? t.margin : t.marginAfterFees, says = t.net > 0 ? "" : cameBack(t) ? "No sales are left after returns." : "All of it was given away.";
-    var none = { name: "Shopee and Lazada fees", v: 0, text: "none here" }, fee = t.fees === null ? none : { name: "Shopee and Lazada fees", v: fees, c: "rest", text: s(fees) };
+    var none = { name: "Shopee and Lazada fees", v: 0, text: "none here" }, fee = t.fees === null ? none : { name: "Shopee and Lazada fees", short: "Fees", v: fees, c: "fees", text: s(fees) };
     var parts = t.without ? [fee, { name: "Cost and what is left", v: Math.max(0, t.net - fees), text: "not known: no cost in AutoCount" }]
-      : [{ name: "Cost", v: t.cost, c: "other", text: s(t.cost) }, fee, left < 0 ? { name: "Loss", v: 0, loss: true, text: s(left) + (share === null ? "" : ", " + pct(share)) } : { name: "Left", v: left, c: "one", text: s(left) + (share === null ? "" : ", " + pct(share)) }];
+      : [{ name: "Cost", v: t.cost, c: "cost", text: s(t.cost) }, fee, left < 0 ? { name: "Loss", v: 0, loss: true, text: s(left) + (share === null ? "" : ", " + pct(share)) } : { name: "Left", v: left, c: "left", text: s(left) + (share === null ? "" : ", " + pct(share)) }];
     if (says) parts.forEach(function (p) { p.v = 0; });
-    return "<p><strong>" + s(t.net) + ' net sale</strong> <span class="muted small">' + (says || "where it goes, without GST") + "</span></p>" + ui.charts.split({ items: parts, over: left < 0 && !t.without && !says ? { at: t.net, text: "Net sale" } : null }) + (partCost(t) ? '<p class="small">' + ui.esc("AutoCount has " + partCost(t) + ".") + "</p>" : "");
+    return "<p><strong>" + (says ? s(t.net) + " net sale" : "Where the " + s(t.net) + " goes") + '</strong> <span class="muted small">' + (says || "net sale, without GST") + "</span></p>" + ui.charts.split({ items: parts, over: left < 0 && !t.without && !says ? { at: t.net, text: "Net sale" } : null }) + (partCost(t) ? '<p class="small">' + ui.esc("AutoCount has " + partCost(t) + ".") + "</p>" : "");
   }
   // A product or an item, opened: where its money goes, its colours and sizes, and behind a press each figure, the steps and its orders.
   function detail(v, i, part, sel, list, ui) {
     var XC = ui.charts, id = lineId(list), side = sideOf(sel, list), notes = [i.gift ? "free gift" : "", back(i)].filter(Boolean).join(" \u00b7 "), orders = v.orders(i, sel.order, ui, part);
-    return '<p class="small muted">' + ui.esc((i.list ? numbers(i).concat(many(i.list.length, "size or colour", "sizes and colours")) : [i.description]).concat(notes || []).filter(Boolean).join(" \u00b7 ")) + "</p>" + goes(i, ui) + ui.grids(ui.styles(i.list || [i]), XC) +
+    return '<p class="small muted">' + ui.esc((i.list ? numbers(i).concat(many(i.list.length, "size or colour", "sizes and colours")) : [i.description]).concat(notes || []).filter(Boolean).join(" \u00b7 ")) + "</p>" + goes(i, ui) + ui.grids(ui.styles(i.list || [i]), XC) + '<div class="xbc-folds">' +
       (i.list ? XC.fold(id, side, "figures", "Every figure, by size and colour", function () { return sizeTable(i, ui); }) : "") + XC.fold(id, side, "steps", "Each step from price to margin", function () { return stepsOf(v, i, ui); }) +
-      (orders ? XC.fold(id, side, "orders", "Its orders", function () { return orders; }) : "");
+      (orders ? XC.fold(id, side, "orders", "Its orders", function () { return orders; }) : "") + "</div>";
   }
   // Products or items as lines: { items, says }, by units when the table is sorted by them, else by net sale.
   function itemLines(v, rows, sel, whole) {
@@ -561,7 +583,7 @@
     var list = sel.tab;
     return ui.charts.beside({ id: lineId(list), label: "Best " + (list === "products" ? "products" : "items"), items: lines, side: sideOf(sel, list), stack: true, panel: function (key) {
       var t = rows.filter(function (x) { return (x.key || x.code) === key; })[0];
-      return { title: t.list ? t.code : t.description || t.code, about: [[t.list ? "" : t.code, t.brand, t.of.category].filter(Boolean).join(" \u00b7 ")].concat(about(t, stockOf(t))), html: detail(v, t, null, sel, list, ui) };
+      return { title: t.list ? t.code : t.description || t.code, about: [[t.list ? "" : t.code, t.brand, t.of.category].filter(Boolean).join(" \u00b7 ")].concat(about(t)), big: big(t, stockOf(t)), html: detail(v, t, null, sel, list, ui) };
     } });
   }
   // The items of one brand on one channel (part "": all), as whole products with the figures of that channel only.
@@ -574,9 +596,9 @@
   }
   function brandsBeside(v, all, o, sel, ui) {
     var list = brandList(o.part), part = v.parts.filter(function (p) { return p.key === o.part; })[0] || null, top = all.slice(0, TEN), sum = function (l) { return l.reduce(function (n, b) { return n + b.net; }, 0); };
-    return '<p class="facts">' + (top.length < all.length ? "The first " + top.length + " of " : "") + many(all.length, "brand", "brands") + " by net sale: " + Math.round(sum(top) / sum(all) * 100) + "% of these brands' net sales.</p>" + ui.charts.beside({ id: lineId(list), label: "Best brands, " + o.where, items: brandLines(v, all, o.part, sel), side: sideOf(sel, list), panel: function (key) {
+    return '<p class="say">' + (top.length < all.length ? "The first " + top.length + " of " : "") + many(all.length, "brand", "brands") + " by net sale: " + Math.round(sum(top) / sum(all) * 100) + "% of these brands' net sales.</p>" + ui.charts.beside({ id: lineId(list), label: "Best brands, " + o.where, items: brandLines(v, all, o.part, sel), side: sideOf(sel, list), panel: function (key) {
       var b = all.filter(function (x) { return x.brand === key; })[0], own = brandProducts(v, key, o.part);
-      return { title: key, about: about(b).concat(v.compare && b.prev !== null && b.change !== null ? (b.change >= 0 ? "Up " : "Down ") + pct(Math.abs(b.change)) + " against " + v.compare.label + ", " + s(b.prev) : []),
+      return { title: key, big: big(b), about: about(b).concat(v.compare && b.prev !== null && b.change !== null ? (b.change >= 0 ? "Up " : "Down ") + pct(Math.abs(b.change)) + " against " + v.compare.label + ", " + s(b.prev) : []),
         best: { label: "Best products of " + key, word: "products", items: own.slice().sort(function (x, y) { return y.net - x.net || (x.code < y.code ? -1 : 1); }).map(function (t) {
           var stock = inStock(stockOf(t));
           return { key: t.key, name: t.code, note: t.of.category, v: t.net, value: s(t.net), sub: sold(t, "units") + ", " + marginOf(t), extra: { value: stock === null ? "n/a" : stock, sub: "in stock", bad: stock !== null && stockOf(t) <= 0 } };
@@ -628,8 +650,8 @@
           : '<span data-xsub="Description">' + ui.esc(i.description) + '</span> \u00b7 <span data-xsub="Brand">' + ui.esc(i.brand) + "</span>") + "</div>" +
         (note ? '<div class="small">' + ui.esc(note) + "</div>" : "") + "</td>") + "</tr>" + (on ? wide(cols.length, itemPanel(v, i, sel, ui), n >= LONG ? " older" : "") : "");
     }
-    return '<p class="facts">' + list.length.toLocaleString("en-SG") + " of " + many(all, whole ? "product" : "item", whole ? "products" : "items") + (whole ? ". " + ui.words.whole : ".") + " Press one for its sizes, steps and orders.</p>" + (alone ? '<p class="facts">' + ui.words.alone(alone) + "</p>" : "") +
-      (drawn ? '<p class="facts">' + chart.says + "</p>" + itemsBeside(v, list, chart.items, sel, ui) : "") + ui.tbar("", drawn ? "" : (list.length > LONG ? ui.allBtn("items", list.length, whole ? "products" : "items") : "") + (more ? '<span class="phone">' + ui.moreBtn("itemSteps") + "</span>" : "")) +
+    return '<p class="facts">' + list.length.toLocaleString("en-SG") + " of " + many(all, whole ? "product" : "item", whole ? "products" : "items") + (whole ? ". " + ui.words.whole : ".") + " Press one for its sizes, steps and orders.</p>" + (drawn ? '<p class="facts">' + ui.words.sizes + "</p>" : "") + (alone ? '<p class="facts">' + ui.words.alone(alone) + "</p>" : "") +
+      (drawn ? '<p class="say">' + chart.says + "</p>" + itemsBeside(v, list, chart.items, sel, ui) : "") + ui.tbar("", drawn ? "" : (list.length > LONG ? ui.allBtn("items", list.length, whole ? "products" : "items") : "") + (more ? '<span class="phone">' + ui.moreBtn("itemSteps") + "</span>" : "")) +
       '<div class="scroll cx' + ui.moreCls("itemSteps") + ui.shortCls("items") + (drawn ? ui.charts.away(CHARTS.lines) : "") + '"><table id="items" class="pin1 full"' + BOX + ' data-ttitle="' + (whole ? "Products" : "Items") + " on " + ui.esc(v.channelLabel) + ", " + ui.esc(v.label) + '"><thead><tr>' + cols.map(function (c) {
         var on = key === c[0];
         return '<th class="sort' + (c[2] === "item" ? "" : " n") + (c[3] ? "" : " px") + '" data-key="' + ui.esc(c[0]) + '" tabindex="0" aria-sort="' + (on ? (dir < 0 ? "descending" : "ascending") : "none") + '">' + ui.esc(whole && c[2] === "item" ? "Product" : c[1]) + (on ? (dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
@@ -879,8 +901,8 @@
     }
     if (tab === "brands") facts = Object.assign({}, facts, { leftOut: leftOut(v, null) });
     if (picked) facts = Object.assign({}, facts, { whole: null });
-    return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + '</h2></div><div class="picks">' + ui.seg("data-itab", TABS, tab, "Show") + (tab !== "brands" && itemRows(v, sel).some(function (i) { return i.net > 0; }) ? ui.charts.viewSwitch(CHARTS.lines) : "") + "</div></div>" + ui.guide() +
-      notes(v, tab).map(function (t) { return '<p class="facts">' + ui.esc(t) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(facts, ui) + "</div>";
+    return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + '</h2></div><div class="picks">' + ui.seg("data-itab", TABS, tab, "Show") + (tab !== "brands" && itemRows(v, sel).some(function (i) { return i.net > 0; }) ? ui.charts.viewSwitch(CHARTS.lines) : "") + "</div></div>" +
+      noted(v, tab).map(function (n) { return n.fault ? kept([n.text], ui.esc) : '<p class="facts">' + ui.esc(n.text) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(facts, ui) + "</div>" + ui.guide();
   }
   // The brands without a cost, which the tables of brands leave out of their margins; all: no item of another brand is without one.
   // one = the table of one channel, null for what the page shows.
@@ -891,6 +913,6 @@
     return names.length ? { names: names, all: !Object.keys(no).length } : null;
   }
 
-  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, sideIn: sideIn, pickBrand: pickBrand, brandNames: brandNames, notes: notes, facts: facts, reading: reading, ownFiles: ownFiles, autocounts: autocounts, UNITS: UNITS, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
+  return { ALL: ALL, BOTH: BOTH, NO_BRAND: NO_BRAND, channels: channels, view: view, rows: rows, catalogue: catalogue, itemRows: itemRows, productRows: productRows, TABS: TABS, CHARTS: CHARTS, sideIn: sideIn, pickBrand: pickBrand, brandNames: brandNames, notes: notes, facts: facts, reading: reading, ownFiles: ownFiles, standsIn: standsIn, kept: kept, autocounts: autocounts, UNITS: UNITS, lines: lines, basis: basis, under: under, snapshot: snapshot, html: html,
     join: join, noDocs: noDocs, panel: panel, fileParts: fileParts, ordersOf: ordersOf, order: order, orderCard: orderCard, findOrders: findOrders };
 });

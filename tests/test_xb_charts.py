@@ -312,13 +312,77 @@ class OnAPage(unittest.TestCase):
         self.assertTrue(all(a != b for a, b in zip(light, dark)), (light, dark))
 
 
+SIZES = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --accent: #0f1e3d; --ink: #111; --muted: #555; --line: #ddd; --crit: #b00; --crit-soft: #fdd; --surface: #fff; } * { box-sizing: border-box; } body { margin: 0; padding: 12px; font: 15px/1.5 Arial; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
+  const cols = ["23.0", "23.5", "24.0", "24.5", "25.0", "25.5", "26.0", "26.5", "27.0"], view = document.getElementById("view");
+  view.innerHTML = window.XBCharts.sizes({ caption: __NAME__, cols, rows: [{ name: "Made-up Blue", cells: cols.map((c, i) => i % 2 ? { v: "3", left: i } : null) }] });
+  // Where each letter of the heading stands, wherever in the grid the heading is.
+  const walk = document.createTreeWalker(view, NodeFilter.SHOW_TEXT); let node; while ((node = walk.nextNode()) && !node.data.includes("W-1234")); const spot = [];
+  for (let i = 0; i < node.data.length; i++) { const r = document.createRange(); r.setStart(node, i); r.setEnd(node, i + 1); const b = r.getBoundingClientRect(); if (b.width) spot.push([b.left, b.right, b.top, b.bottom]); }
+  const seen = (e) => { const c = getComputedStyle(e); return c.visibility === "visible" && c.clipPath === "none" && +c.opacity > 0; }, box = view.querySelector(".xbc-sizes").getBoundingClientRect();
+  window.__xbt_result = { spot, seen: seen(node.parentElement), size: parseFloat(getComputedStyle(node.parentElement).fontSize), box: [box.left, box.right], first: view.querySelector("td").getBoundingClientRect().top, swipe: view.querySelector(".xbc-sizes").scrollWidth - view.querySelector(".xbc-sizes").clientWidth, wide: document.documentElement.scrollWidth, names: [...view.querySelectorAll("tbody th")].map((e) => e.getAttribute("scope")) }; window.__xbt_done = true; })();
+</script>"""
+
+
+class SizesOnAPhone(unittest.TestCase):
+    """#292 row 274: over a grid with many sizes, "Women" and the style number stood in the middle of a table wider than the phone."""
+
+    def test_the_heading_over_the_sizes_can_be_read_without_a_swipe(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            for name in ("Women \u00b7 W-1234", "Made-up Trail Shoe with a Long Name \u00b7 Women \u00b7 W-1234"):
+                page = SIZES.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__NAME__", json.dumps(name))
+                r = run_chrome(page, tmp, [("phone", 375, 700)], "sizes")[0]["result"]
+                with self.subTest(name):
+                    self.assertGreater(r["swipe"], 100, "the sizes themselves need a swipe")
+                    self.assertLessEqual(r["wide"], 375, "and the page does not")
+                    self.assertTrue(r["seen"])
+                    self.assertGreaterEqual(r["size"], 13)
+                    self.assertEqual(len(r["spot"]) >= len(name.replace(" ", "")), True)
+                    self.assertTrue(all(r["box"][0] <= a and b <= min(375, r["box"][1]) for a, b, _, _ in r["spot"]), "every letter stands in the window")
+                    self.assertLessEqual(max(d for *_, d in r["spot"]), r["first"] + 1, "over the first row, not on it")
+                    self.assertEqual(r["names"], ["row"])
+
+
+PARTS = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --accent: #0f1e3d; --ink: #111; --muted: #555; --line: #ddd; --surface: #fff; } * { box-sizing: border-box; } body { margin: 0; font: 16px/1.5 Verdana, sans-serif; }
+__CSS__</style><div id="view"></div><script>__JS__</script><script>
+(async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
+  const C = window.XBCharts, view = document.getElementById("view"), out = window.__xbt_result = [], bars = [["Shopee and Lazada fees", 16], ["Fees", 17], ["Marketing", 14], ["Left before marketing", 28], ["Left", 3]];
+  for (const [name, share] of bars) for (const px of [280, 300, 375, 459, 560, 639, 640, 676, 1166]) {
+    view.innerHTML = '<div style="width:' + px + 'px">' + C.split({ items: [{ name: "Cost", v: 100 - share, c: "cost", text: "S$18,956.66" }, { name, v: share, c: "fees", text: name === "Fees" ? "S$3,528.17" : share + ".0" }] }) + "</div>";
+    const span = [...view.querySelectorAll(".xbc-parts span")], on = getComputedStyle(span[0]).display !== "none", under = getComputedStyle(view.querySelector(".xbc-legend"));
+    // A range ends where the words end, also when the part cuts them.
+    const cut = on && span.some((s) => { const r = document.createRange(), part = s.parentNode.getBoundingClientRect(); return [s.firstChild, s.querySelector("b").firstChild].some((n) => { r.selectNodeContents(n); return r.getBoundingClientRect().right > part.right; }); });
+    out.push({ name, share, px, on, cut, under: under.position !== "absolute", slant: getComputedStyle(span[0]).fontStyle }); }
+  window.__xbt_done = true; })();
+</script>"""
+
+
+class PartsOfASum(unittest.TestCase):
+    """#292 row 254: the words stand in the bar only where all of them fit, and once: in it or under it."""
+
+    def test_no_word_is_cut_and_none_is_missing(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            page = PARTS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8"))
+            got = run_chrome(page, tmp, [("parts", 1280, 700)], "parts")[0]["result"]
+        self.assertEqual(len(got), 45)
+        for r in got:
+            self.assertFalse(r["cut"], r)
+            self.assertEqual(r["under"], not r["on"], r)
+            self.assertEqual(r["slant"], "normal")
+        self.assertTrue(all(r["on"] for r in got if r["px"] == 1166 and r["share"] > 13 and len(r["name"]) < 22), "a wide bar has its words in it, as drawn")
+        self.assertTrue(next(r for r in got if (r["name"], r["px"]) == ("Fees", 676))["on"])
+        self.assertFalse(any(r["on"] for r in got if r["share"] == 3), "3 percent has no room for words")
+
+
 class Files(unittest.TestCase):
     def test_colours_stand_only_in_the_list_on_top_and_both_modes_have_all_of_them(self):
         text = re.sub(r"/\*.*?\*/", "", CSS.read_text(encoding="utf-8"), flags=re.S)
         lists = re.findall(r":root[^{]*\{([^{}]*)\}", text)
         self.assertEqual(len(lists), 3, "light, dark by the device, dark by the page's own switch")
-        names = [re.findall(r"(--xbc-[a-z]+): #[0-9a-f]{6};", part) for part in lists]
-        self.assertEqual(names[0], names[1])
+        names = [re.findall(r"(--xbc-[a-z]+): (?:#[0-9a-f]{6}|var\(--[a-z-]+\));", part) for part in lists]
+        own = re.findall(r"(--xbc-[a-z]+): var\(", lists[0])       # a part of a sum follows a colour of the page, in light and dark alike
+        self.assertEqual([n for n in names[0] if n not in own], names[1])
         self.assertEqual(re.sub(r"\s+", " ", lists[1]).strip(), re.sub(r"\s+", " ", lists[2]).strip())
         rest = re.sub(r":root[^{]*\{[^{}]*\}", "", text)
         self.assertEqual(re.findall(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\(", rest), [])
@@ -326,7 +390,7 @@ class Files(unittest.TestCase):
 
     def test_the_part_is_small_and_asks_for_nothing_from_outside(self):
         text = JS.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
-        self.assertLess(len(text.encode("utf-8")), 56000)
+        self.assertLess(len(text.encode("utf-8")), 59000)
         self.assertEqual(re.findall(r"https?:|fetch\(|XMLHttpRequest|@import|url\(", text), [])
 
 

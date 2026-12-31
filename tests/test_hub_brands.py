@@ -88,7 +88,7 @@ class HandSums(unittest.TestCase):
         self.assertEqual([(b["brand"], b["units"], b["net"], b["cost"], b["fees"]) for b in v["parts"][0]["brands"]], [("ZZ ECHO", 2, 10000, 5000, None)])
         self.assertEqual(v["parts"][0]["total"]["margin"], 0.5)
         self.assertIn("AutoCount has no fees for MG store, so there is no Margin after fees here.", v["notes"])
-        h = self.one(fn="html", month="2026-10", channel="mg").split("</details>")[-1]      # past the guide
+        h = self.one(fn="html", month="2026-10", channel="mg").split("<details")[0]      # above the guide
         self.assertNotIn("Margin after fees<", h)
         self.assertIn(">50.0%<", h)
 
@@ -543,8 +543,13 @@ class ExcelFile(unittest.TestCase):
                            ({"fn": "file", "month": "2026-10", "channel": "all", "table": "brandsAll"}, {"fn": "html", "month": "2026-10", "channel": "all", "sel": {"tab": "brands"}}),
                            ({"fn": "topFile", "from": "2026-10-01", "to": "2026-10-31"}, {"fn": "topHtml", "from": "2026-10-01", "to": "2026-10-31"})):
             got, h = self.fx.run(call, page)
-            under = [html.unescape(re.sub(r"<[^>]*>", "", p)) for p in re.findall(r"<p>(.*?)</p>", h.split('<div class="under-total">')[1].split("</div>")[0])]
-            self.assertEqual(got["notes"], under, call["fn"])
+            plain = lambda t: html.unescape(re.sub(r"<[^>]*>", "", t))  # noqa: E731
+            under = [plain(p) for p in re.findall(r"<p>(.*?)</p>", h.split('<div class="under-total">')[1].split("</div>")[0])]
+            faults = [plain(p) for p in re.findall(r'<p class="facts" data-keep>(.*?)</p>', h.split('<div class="under-total">')[0].rsplit("</table>", 1)[1])]
+            self.assertTrue(faults and under, call["fn"])
+            self.assertEqual(sorted(" ".join(got["notes"]).split()), sorted(" ".join(faults + under).split()), call["fn"] + ": the file has every word of the page")
+            for t in faults:
+                self.assertTrue(any(n.startswith(t) for n in got["notes"]), t)
             self.assertTrue(any("SiteGiant's figures were read on 9 Nov 2026" in n for n in got["notes"]))
 
     def test_the_orders_behind_the_items_add_up_to_the_total(self):
@@ -801,7 +806,7 @@ class WhatThePageSays(unittest.TestCase):
                     self.assertEqual("goods received back" in said, any(times))
         self.assertNotIn(tool, self.both(ym="2026-08", net=self.key(**cases["a list with a warning"][0]))[0], "nothing here comes from SiteGiant")
         page, _, claude = self.both(net=self.key(stock_receives_warning="Older than <b>7</b> days."))
-        self.assertIn("<p>Older than &lt;b&gt;7&lt;/b&gt; days.</p>", page, "text on a line of its own, with one full stop")
+        self.assertIn('<p class="facts" data-keep>Older than &lt;b&gt;7&lt;/b&gt; days.</p>', page, "text on a line of its own, in plain sight, with one full stop")
         self.assertIn("Older than <b>7</b> days.", claude)
         for bad in ({"stock_receives_read_on": "last week"}, {"stock_receives_warning": 7}):
             self.assertEqual(self.fx.run({"fn": "state"}, net=self.key(**bad))[0]["why"], "refused", bad)
@@ -992,8 +997,8 @@ class ItemMarginPages(unittest.TestCase):
             self.assertTrue(all(got), key)
             self.assertEqual(got[0].group(0), got[1].group(0))
         self.assertEqual(len(re.findall(r'<tr class="ord"', a)), 10, "the latest ten first")
-        order = b.index('class="prod"'), b.index("itemSteps"), b.index('class="sku"'), b.index("itemOrders")
-        self.assertEqual(list(order), sorted(order), "its steps, its sizes, its orders")
+        order = b.index('class="prod"'), b.index('class="sku"'), b.index("itemSteps"), b.index("itemOrders")
+        self.assertEqual(list(order), sorted(order), "its sizes, its steps, its orders")
 
     def test_the_panel_opens_an_order_card(self):
         orders = self.fx.run({"fn": "orders"})[0]
@@ -1040,8 +1045,8 @@ class ItemMarginPages(unittest.TestCase):
         for h in (page, picked):
             self.assertEqual(h.count(said), 1)
             self.assertNotIn("such as a lost parcel", h)
-        self.assertIn("Not in the total: S$15.00 charged for 1 order that came back whole. With that, the total is S$30.00 net sale and S$2.75 profit. "
-                      "What orders that came back whole were charged counts in the profit only.", page)
+        self.assertIn('<p class="facts" data-keep>Not in the total: S$15.00 charged for 1 order that came back whole.</p>', page)
+        self.assertIn("<p>With that, the total is S$30.00 net sale and S$2.75 profit. What orders that came back whole were charged counts in the profit only.</p>", page)
         self.assertIn("S$15.00 was charged for 1 order that came back whole. It is not in the total.", picked)
         self.assertIn("Sold and came back whole: 3 units, S$109.00 with GST, and the same went back. Lazada charged S$16.35 with GST for it.", card)
         self.assertIn("Sold and came back whole: 1 unit, S$54.50 with GST, and the same went back.", plain)
@@ -1136,10 +1141,12 @@ class ItemMarginPages(unittest.TestCase):
         calls += [dict(self.OCT, fn="topHtml", channels=c, sel={"open": {"g|CAPS": True}, "openP": {"g|CAPS|I|CAP-ONE": True}}) for c in ([], ["marketplace"], ["shopify"])]
         for call, h in zip(calls, self.fx.run(*calls)):
             self.assertNotRegex(h, r"undefined|NaN|>null<|\[object", str(call))
-            flat = h
-            while re.search(r"<td[^>]*>(?:(?!<td|</td>|<table).)*<table", flat, re.S) and '<table class="in' in flat:       # a table inside a row is counted on its own
-                flat = re.sub(r'<table class="in(?:(?!<table).)*?</table>', "", flat, count=1, flags=re.S)
-            for t in re.findall(r"<table.*?</table>", flat, re.S) + re.findall(r'<table class="in.*?</table>', h, re.S):
+            tables, inner = [], re.compile(r"<table(?:(?!<table).)*?</table>", re.S)
+            while inner.search(h):       # a table inside a row is counted on its own
+                tables += inner.findall(h)
+                h = inner.sub("", h)
+            self.assertTrue(tables, call)
+            for t in tables:
                 n = len(re.findall(r"<th[ >]", t.split("</thead>")[0]))
                 for row in re.findall(r"<tr[^>]*>(.*?)</tr>", t.split("<tbody>")[1], re.S):
                     wide = sum(int(x) for x in re.findall(r'colspan="(\d+)"', row))

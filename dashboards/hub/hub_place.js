@@ -25,12 +25,13 @@
  * Only filters that are at the reader already stay when a pick gives them one row more. --bar-h on the root element is the
  * height of what stays.
  *
- * The headings (#292 row 172): while a section is on the screen, its title, the line under it, its buttons and its column
- * titles stand right under the menu; then the next section's take their place. They are a second view of what is on the page,
+ * The headings (#292 row 172): while a section is on the screen, its title, its buttons and its column titles stand right under
+ * the menu; then the next section's take their place. A table with its heading in its band (XBColumns) has only the band there. They are a second view of what is on the page,
  * in a layer of their own: nothing in the view changes, a press there presses the real button, and a screen reader and the
- * keyboard have only the real ones. A button shows there once its own place is under the heading, so it never stands there twice. A phone has no room for the line, and neither has a window where menu, heading and column
- * titles would take more than HEAD of it. When that is not enough, title and buttons share one row; and over HALF only the column
- * titles follow. --head-h on a .scroll box is the height of the heading over it.
+ * keyboard have only the real ones. A button shows there once its own place is under the heading, so it never stands there twice. Where menu, heading and column titles would take more than HEAD
+ * of the window, title and buttons share one row; and over HALF only the column titles follow. --head-h on a .scroll box is the height of the heading over it.
+ *
+ * A pop-up (XBLayer) stands over the page: what is pressed in it keeps its place in it, and the page behind stays where it is.
  *
  * A line that a button writes into its toolbar ("Saved: ..."; a [role=status] put into a .tbar) would move every row below it, and
  * stand where a reader who pressed the button in a heading that follows cannot see it. So it is taken out before it is painted, and
@@ -42,14 +43,14 @@
  */
 (function (root) {
   "use strict";
-  var PHONE = 640, SHARE = 0.25, GAP = 8, ONE_ROW = 60, SAID = 12, HEAD = 0.4, HALF = 0.5;
+  var PHONE = 640, SHARE = 0.25, GAP = 8, ONE_ROW = 60, SAID = 12, HEAD = 0.4, HALF = 0.5, LAYER = ".xb-layer-body";
   // Which menu follows the scroll. rows: the height of the three rows together.
   function menuKind(width, height, rows) { return width <= PHONE || rows > height * SHARE ? "button" : "rows"; }
-  // How much of a section's heading follows. highs: its height with the line under the title, without it, and in one row; titles: the
-  // height of the column titles. -> its class, "" for all of it.
+  // How much of a section's heading follows. highs: its height, and in one row; titles: the height of the column titles. -> its
+  // class, "" for all of it.
   function headKind(height, menu, highs, titles) {
     var rest = height * HEAD - menu - titles;
-    return highs[0] <= rest ? "" : highs[1] <= rest ? "short" : menu + highs[2] + titles <= height * HALF ? "one" : "none";
+    return highs[0] <= rest ? "" : menu + highs[1] + titles <= height * HALF ? "one" : "none";
   }
   /* Where the page scrolls to, and the room its end needs for that. want: the scroll that leaves the pressed thing in its
    * place; max: how far the page scrolls by itself, below 0 when it does not fill the window; start: the scroll with the view right under the menu.
@@ -101,7 +102,8 @@
     }
     // Twice: a table's title that stands at the menu's edge moves only once the table itself has left it.
     function putBack(e, was) {
-      var box = e.closest(".scroll");
+      var box = e.closest(".scroll"), over = e.closest(LAYER);
+      if (over) { e.closest(".xb-layer-body").scrollTop += topOf(e) - was.top; return; }
       for (var i = 0; i < 2; i++) {
         var r = e.getBoundingClientRect();
         if (box) { box.scrollLeft += r.left - was.left; box.scrollTop += r.top - was.top; }
@@ -168,7 +170,7 @@
       if (good) setTimeout(drawLine, SAID * 1000 + 50);
     }
     new MutationObserver(function (changes) { changes.forEach(function (c) { each(c.addedNodes, function (e) {
-      if (e.nodeType !== 1 || !e.matches(".tbar > [role=status]")) return;
+      if (e.nodeType !== 1 || !e.matches(":is(.tbar, .xb-end) > [role=status]") || e.closest(LAYER)) return;    // over a pop-up the line could not be seen
       var text = e.textContent, level = e.getAttribute("data-level") || "";
       e.remove(); sayLine(text, level);
     }); }); clear(); }).observe(o.view, { childList: true, subtree: true });
@@ -184,7 +186,7 @@
       var mine = pressed;
       setTimeout(function () { if (pressed === mine) pressed = null; }, 0);
       // A part that opens or closes by itself draws nothing, but a page that gets shorter would move it.
-      if (mine.tagName === "SUMMARY" && page.contains(mine)) {
+      if (mine.tagName === "SUMMARY" && page.contains(mine) && !mine.closest(LAYER)) {
         var was = topOf(mine);
         requestAnimationFrame(function () { if (!opened && mine.isConnected && Math.abs(topOf(mine) - was) > 0.5) place(win.scrollY + topOf(mine) - was, false); });
       }
@@ -201,7 +203,7 @@
     // that stand under it, or behind an answer at the window's end.
     o.view.addEventListener("focusin", function (ev) {
       var e = ev.target;
-      if (holding || e === o.view || !e.matches(":focus-visible")) return;
+      if (holding || e === o.view || e.closest(LAYER) || !e.matches(":focus-visible")) return;
       var r = e.getBoundingClientRect(), top = barH + heads.over(e), end = line.firstChild ? topOf(line) : win.innerHeight;
       if (r.height >= end - top) return;
       if (r.top < top - 1) win.scrollBy({ top: r.top - top - GAP, behavior: "instant" });
@@ -276,7 +278,7 @@
   // The headings that follow. menu(): the height of what stands at the top of the window; press(e, row, after): see pressReal.
   function headings(view, page, menu, press) {
     var doc = view.ownerDocument, win = doc.defaultView, parts = [], PAD = 8;      // PAD: hub_place.css, over the title
-    var TITLE = "h1, h2, h3, details.more > summary", LINE = "p.say, p.note, p.small, span.small", BUTTON = ".tbar-r button, .seg button";
+    var TITLE = "h1, h2, h3, details.more > summary", BUTTON = ".tbar-r button, .seg button";
     var BOX = "section, article, .split, .rtable, .wb, .sz-two > div, .cols > div, .pay-two > div";
     var layer = doc.createElement("div"), at = doc.createElement("div");
     layer.className = "hub-heads"; layer.setAttribute("aria-hidden", "true"); at.className = "hub-heads-at"; layer.appendChild(at);
@@ -284,31 +286,33 @@
     var list = function (l) { return Array.prototype.slice.call(l); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
-    // Not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
+    // A heading that stands in its table's band is read there (xb_headings.css).
+    function told(e) { var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
+    // Not what a pop-up holds, not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
-      return !e.closest(".inrow, .xbc-panel, .xbc-away") && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
+      return !e.closest(LAYER + ", .inrow, .xbc-panel, .xbc-away") && !told(e) && e.getClientRects().length > 0 && (!shut || (e.tagName === "SUMMARY" && e.parentNode === shut && !shut.parentNode.closest("details:not([open])")));
     }
 
     // The view, read from top to bottom: a part starts at a title, or at the next table (or its row of buttons) under the same title.
     function find() {
       var got = [], last = null;
-      var start = function (title, from, box) { last = { title: title, from: from, box: box, line: null, buttons: [], table: null }; got.push(last); return last; };
+      var start = function (title, from, box) { last = { title: title, from: from, box: box, buttons: [], table: null }; got.push(last); return last; };
       var owner = function (e) {
         if (last && !last.table && last.box.contains(e)) return last;
         for (var i = got.length - 1; i >= 0; i--) if (got[i].box.contains(e)) return start(got[i].title, e, got[i].box);
         return null;
       };
-      list(view.querySelectorAll([TITLE, ".tbar", LINE, BUTTON, ".scroll > table"].join(","))).forEach(function (e) {
+      list(view.querySelectorAll([TITLE, ".tbar", BUTTON, ".scroll > table"].join(","))).forEach(function (e) {
         if (!shown(e)) return;
         if (e.matches(TITLE)) {
           var part = e.tagName === "SUMMARY" ? e.parentNode : null;
           if (part && !part.open) return;
           start(e, e, part || e.closest(BOX) || view);
-        } else if (e.tagName === "TABLE") { (owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
+        } else if (e.tagName === "TABLE") { var own = e.querySelector(".xb-band"); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
         else if (e.matches(".tbar")) owner(e);
         else if (last && !last.table && last.box.contains(e)) {
-          if (e.tagName === "BUTTON") last.buttons.push(e); else if (!last.line) last.line = e;
+          last.buttons.push(e);
         }
       });
       return got;
@@ -324,7 +328,7 @@
         seg = own;
         html += '<button type="button" tabindex="-1" data-n="' + i + '" class="' + esc(b.className) + '"' + ["aria-pressed", "aria-disabled", "disabled"].map(function (n) { return b.hasAttribute(n) ? " " + n + '="' + esc(b.getAttribute(n)) + '"' : ""; }).join("") + ">" + esc(words(b)) + "</button>";
       });
-      return '<div class="hub-head-t"><b' + (/^H[12]$/.test(p.title.tagName) ? ' class="big"' : "") + ">" + esc(name(p)) + "</b>" + (p.line ? "<span>" + esc(words(p.line)) + "</span>" : "") + "</div>" + (html ? '<div class="hub-head-b tbar-r">' + html + (seg ? "</div>" : "") + "</div>" : "");
+      return '<div class="hub-head-t"><b' + (/^H[12]$/.test(p.title.tagName) ? ' class="big"' : "") + ">" + esc(name(p)) + "</b></div>" + (html ? '<div class="hub-head-b tbar-r">' + html + (seg ? "</div>" : "") + "</div>" : "");
     }
     // Column titles that the browser cannot hold there by itself: a table in a box that scrolls sideways, and any table on a narrow window.
     function colsHtml(p) {
@@ -352,7 +356,7 @@
       return e;
     }
     // What a part's table lists: the title of its first column, without the arrow of a sorted one.
-    function listOf(p) { var c = p.table && p.table.tHead && p.table.tHead.querySelector("th"); return c ? words(c).replace(/[^\p{L}\p{N}]+/gu, " ").trim() : ""; }
+    function listOf(p) { var c = p.table && p.table.tHead && (p.table.tHead.querySelector(".xb-own") || p.table.tHead.querySelector("th")); return c ? words(c).replace(/[^\p{L}\p{N}]+/gu, " ").trim() : ""; }
     function strip(p) { return p.head.querySelector(".hub-head-b"); }
     function read() {
       var old = parts, x0 = rect(page).left;
@@ -372,7 +376,7 @@
         if (p.cols) { p.cols.style.left = rect(p.scroll).left - x0 + "px"; p.cols.style.width = p.scroll.clientWidth + "px"; }
       });
       old.slice(parts.length).forEach(function (p) { p.head.remove(); if (p.cols) p.cols.remove(); });
-      var kinds = ["", "short", "one"], highs = kinds.map(function (k) {
+      var kinds = ["", "one"], highs = kinds.map(function (k) {
         parts.forEach(function (p) { kinds.forEach(function (x) { if (x) p.head.classList.toggle(x, x === k); }); });
         return parts.map(function (p) { return p.head.offsetHeight; });
       });

@@ -439,7 +439,9 @@ class WhenTheListCannotBeUsed(Nights):
         shop, every, shops = self.hub({"fn": "line", "month": "2026-11"}, {"fn": "line", "month": "2026-11", "channels": []}, {"fn": "line", "month": "2026-11", "channels": ["mg"]})
         said = "Shopify is checked against Shopify's own sales up to 30 Nov 2026: 4 orders are put right here."
         self.assertEqual(shop, '<p class="facts" data-basis>' + said + "</p>")
-        self.assertTrue(every.startswith('<p class="facts" data-basis><strong>Before ads') and every.endswith(said + "</p>"), every)
+        fault, rest = every.split('<p class="facts" data-basis>')
+        self.assertRegex(fault, '^<p class="facts" data-keep>The weekly file .* was not found[^<]*</p>$')
+        self.assertTrue(rest.startswith('<strong>Before ads') and rest.endswith(said + "</p>"), every)
         self.assertEqual(shops, "")
 
     def test_the_reasons_are_under_how_this_is_worked_out(self):
