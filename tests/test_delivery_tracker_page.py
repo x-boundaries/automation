@@ -674,7 +674,7 @@ class PageInChrome(unittest.TestCase):
                     self.assertLessEqual(snap["scrollWidth"], snap["innerWidth"])
                     self.assertEqual(snap["small"], [], "controls under 44px")
 
-    def test_the_heading_of_every_table_stands_on_the_band_of_its_columns(self):
+    def test_the_heading_of_every_table_has_the_band_over_its_columns(self):
         for width in (1400, 375):
             r = self.one("demo", width)
             self.assertEqual((r["shots"]["vendor"]["bands"], r["bands"]), (2, 1), "a table for each vendor, and the History")

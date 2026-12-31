@@ -1820,29 +1820,13 @@ class TargetColumnsTests(unittest.TestCase):
         # A return in a quiet week: never "-0.0%".
         self.assertEqual(self.target(self.book(Shopee="100000"), date(2026, 12, 20), sales="-1.00")[1], "0.0%")
 
-    def test_two_channels_with_one_target_have_a_row_of_their_own(self):
-        targets = dict(MG_store_plus_Shopify="3100.00", JBM_store="620.00", Shopee="1.00", Lazada="1.00",
-                       Shopee_plus_Lazada="6200.00", Wholesale_and_other="5580.00")
-        last = lambda report: [(r["cells"], r.get("style")) for r in section(report, "By channel")["rows"][-3:]]
-        self.assertEqual(last(self.weekly(self.book(**targets))), [
-            (["MG POS + Shopify", "2,000", "700", "285.7%", "1,000", "+100%"], "muted"),
-            (["Shopee + Lazada", "2,000", "1,400", "142.9%", "1,000", "+100%"], "muted"),
-            (["Total", "6,000", "3,500", "171.4%", "3,000", "+100%"], "total")])   # 15,500 x 7/31: the parts are not added again
-        self.assertEqual(last(self.monthly(self.book(**targets))), [
-            (["MG POS + Shopify", "2,000", "3,100", "64.5%", "1,000", "+100%"], "muted"),
-            (["Shopee + Lazada", "2,000", "6,200", "32.3%", "1,000", "+100%"], "muted"),
-            (["Total", "6,000", "15,500", "38.7%", "3,000", "+100%"], "total")])
-
-    def test_together_in_one_month_and_each_in_the_next(self):
-        rest = dict(JBM_store="0", Shopee="0", Lazada="0", Wholesale_and_other="0")
-        rows = (typed("2026-12", MG_store_plus_Shopify="3100", **rest) + typed("2027-01", MG_store="3100", Shopify="3100", **rest))
-        table = section(self.weekly(self.sheet(rows), date(2027, 1, 3)), "By channel")
-        # 4 days at 100 and 3 at 200. Alone, neither has a target for December.
-        self.assertEqual(row(table, "MG POS")["cells"][2:4], ["-", "-"])
-        self.assertEqual(row(table, "MG POS + Shopify")["cells"][2:4], ["1,000", "200.0%"])
-        self.assertEqual(row(table, "Total")["cells"][2:4], ["1,000", "600.0%"])
-        only_december = section(self.weekly(self.sheet(rows[:1]), date(2027, 1, 3)), "By channel")
-        self.assertEqual(row(only_december, "MG POS + Shopify")["cells"][2:4], ["-", "-"])
+    def test_a_target_for_two_channels_together_is_no_target(self):
+        # Such a row was never used: it is named in the run record, and no channel and no total has a target from it.
+        extras = self.book(MG_store_plus_Shopify="3100", JBM_store="310", Shopee="1550", Lazada="1550", Wholesale_and_other="6200")
+        self.assertEqual(extras.targets.bad_rows, [2])
+        table = section(self.weekly(extras), "By channel")
+        self.assertEqual([r["cells"][0] for r in table["rows"]], AllChannelsLayoutTests.LABELS)
+        self.assertEqual([row(table, n)["cells"][2] for n in ("MG POS", "Shopify", "Shopee", "Total")], ["-", "-", "350", "-"])
 
     def test_the_total_has_a_target_when_every_channel_has_one(self):
         each = dict(MG_store="3100", JBM_store="310", Shopify="3100", Shopee="1550", Lazada="1550", Wholesale_and_other="6200")
@@ -1959,17 +1943,6 @@ class BoardTests(unittest.TestCase):
         report = MonthlyReportTests.made_up(self, "2026-12", {"2026-11": "1000.00", "2026-12": "465.00"}, brands=brands)
         self.assertEqual([r["name"] for r in report["board"]["charts"][-1]["rows"]], ["Brand %d" % n for n in (7, 6, 5, 4, 3)])
 
-    def test_two_channels_with_one_target_are_one_bar_in_two_colours(self):
-        targets = dict(MG_store_plus_Shopify="3100.00", JBM_store="620.00", Shopee="1.00", Lazada="1.00",
-                       Shopee_plus_Lazada="6200.00", Wholesale_and_other="5580.00")
-        drawn = self.targets(self.weekly(self.book(**targets)))
-        self.assertEqual(list(drawn), ["MG POS + Shopify", "JBM POS", "Shopee + Lazada", "Other / wholesale"])
-        self.assertEqual((drawn["Shopee + Lazada"]["parts"], drawn["Shopee + Lazada"]["target"]),
-                         ([{"colour": "shopee", "value": 1000}, {"colour": "lazada", "value": 1000}], {"amount": "S$1,400", "share": "142.9%"}))
-        # Where the sales came from keeps them apart.
-        self.assertEqual([r["name"] for r in self.charts(self.weekly(self.book(**targets)))["split"]["rows"]],
-                         AllChannelsLayoutTests.LABELS[:-1])
-
     def test_a_channel_without_a_target_says_so_and_has_no_share(self):
         report = self.weekly(self.book(**dict(self.EACH, Lazada="none", Shopify="0")))
         drawn = self.targets(report)
@@ -1997,13 +1970,6 @@ class BoardTests(unittest.TestCase):
         self.assertEqual([r["cells"][0] for r in report["sections"][1]["rows"]],
                          [TargetColumnsTests.HOW + "(4 of 31 in Dec, 3 of 31 in Jan).",
                           "No week target where none is typed for Jan 2027: Shopify."])
-
-    def test_together_in_one_month_and_each_in_the_next_is_no_missing_target(self):
-        rest = dict(JBM_store="1", Shopee="1", Lazada="1", Wholesale_and_other="1")
-        rows = typed("2026-12", MG_store_plus_Shopify="3100", **rest) + typed("2027-01", MG_store="3100", Shopify="3100", **rest)
-        report = self.weekly(self.sheet(rows), date(2027, 1, 3))
-        self.assertEqual(self.targets(report)["MG POS + Shopify"]["target"], {"amount": "S$1,000", "share": "200.0%"})
-        self.assertNotIn("none is typed", json.dumps(report))
 
     def test_without_the_targets_setting_the_sales_are_one_chart_and_no_word_on_targets(self):
         report = self.sales(date(2026, 12, 20), mg_pos={date(2026, 12, 20): "10.00", date(2026, 12, 13): "20.00"},

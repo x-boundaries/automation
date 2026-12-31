@@ -37,8 +37,8 @@ AUGUST, SHOPEE, LAZADA = "2026-08", "Shopee", "Lazada"
 SALE_NAMES = {"Item Price Credit", "Reversal Item Price", "Promotional Charges Vouchers", "Reversal Promotional Charges Vouchers",
               "Seller Virtual Credit - Co-fund Voucher", "Seller Virtual Credit-LazCoins Discount Rebate"}
 HUB = r"""
-const M = require(process.argv[1] + '/hub/hub_marketplace.js'), P = require(process.argv[1] + '/hub/hub_payments.js'), E = require(process.argv[1] + '/hub/hub_exports.js');
-const net = JSON.parse(require('fs').readFileSync(0, 'utf8')), data = M.parse(net), read = M.items(net, data), pay = P.read(net, data), out = E.read(net, data);
+const M = require(process.argv[1] + '/hub/hub_marketplace.js'), A = require(process.argv[1] + '/hub/hub_agree.js');
+const net = JSON.parse(require('fs').readFileSync(0, 'utf8')), data = M.parse(net), read = M.items(net, data), pay = A.payments.read(net, data), out = A.exports.read(net, data);
 process.stdout.write(JSON.stringify({ why: read.why, detail: read.detail, months: read.block && read.block.months,
   orders: read.block && read.block.orders.map((o) => ({ number: o.number, platform: o.platform, day: o.day, source: o.source, net: o.lines.reduce((n, l) => n + l.net, 0) })),
   payments: pay.why ? { why: pay.why, detail: pay.detail } : pay.data.missing, exports: out.why ? { why: out.why, detail: out.detail } : out.data.missing }));

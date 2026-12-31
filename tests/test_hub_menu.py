@@ -16,6 +16,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s);
   out.tabs = M.TABS.map((t) => [t.id, t.label, t.views]);
   out.open = Object.fromEntries(job.words.map((w) => [w, [M.view(w), M.tab(M.view(w)).id]]));
+  out.moved = Object.fromEntries(job.words.concat('net').map((w) => [w, M.moved(w)]));
   out.names = Object.fromEntries(job.views.map((v) => [v, [M.name(v), M.dated(v)]]));
   out.row = M.tabsHtml('orders', null, esc); out.rowIssues = M.tabsHtml('summary', { openOn: 'Lazada' }, esc); out.rowIn = M.tabsHtml('orders', { openOn: 'Lazada' }, esc);
   out.inner = M.viewsHtml('orders', { openOn: 'Lazada' }, esc); out.innerCalm = M.viewsHtml('orders', null, esc); out.none = M.viewsHtml('stores', null, esc);
@@ -27,8 +28,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
 });
 """
 # Every address of Sales & margin before this change, and the view it opens now.
-BEFORE = {"summary": "summary", "trend": "summary", "top": "top", "items": "items", "net": "net", "orders": "orders", "stores": "stores", "issues": "issues", "history": "history"}
-VIEWS = ["summary", "history", "top", "items", "net", "stores", "compare", "issues", "orders", "books"]
+BEFORE = {"summary": "summary", "trend": "summary", "top": "top", "items": "items", "orders": "orders", "stores": "stores", "issues": "issues", "history": "history"}
+VIEWS = ["summary", "history", "top", "items", "stores", "compare", "issues", "orders", "books"]
 MTD = {"files": [{"name": "consignment_mtd.json.gz"}], "consignment": {"status": "published", "month_to_date": "2026-11", "closed_months": []}}
 MANIFESTS = [("a month in it", MTD, True), ("no consignment part at all", {"files": []}, False), ("read, and no month in it", {"files": [], "consignment": {"status": "published", "closed_months": []}}, False),
              ("last night's part failed", {"files": [], "consignment": {"status": "failed", "failure_class": "x", "closed_months": []}}, True),
@@ -45,8 +46,8 @@ class Menu(unittest.TestCase):
             raise AssertionError("node failed: " + p.stderr[-2000:])
         cls.got = json.loads(p.stdout)
 
-    def test_sales_and_margin_has_six_tabs(self):
-        self.assertEqual([t[1] for t in self.got["tabs"]], ["Summary", "Top sellers", "Items and brands", "Marketplace net sales", "Stores", "Checks"])
+    def test_sales_and_margin_has_five_tabs(self):
+        self.assertEqual([t[1] for t in self.got["tabs"]], ["Summary", "Top sellers", "Items and brands", "Stores", "Checks"])
         self.assertEqual([v for t in self.got["tabs"] for v, _ in t[2]], VIEWS, "every view stands in one tab only")
 
     def test_every_address_from_before_opens_what_it_had(self):
@@ -54,14 +55,19 @@ class Menu(unittest.TestCase):
             self.assertEqual(self.got["open"][word][0], view, "#sales-" + word)
         self.assertEqual({w: self.got["open"][w][1] for w in ("orders", "issues", "history", "trend")}, {"orders": "checks", "issues": "checks", "history": "summary", "trend": "summary"})
 
+    def test_the_view_that_is_gone_opens_the_marketplace_report(self):
+        # #292 row 312: the page Marketplace net sales left the Hub.
+        self.assertEqual({w: p for w, p in self.got["moved"].items() if p}, {"net": "report"})
+        self.assertNotIn("net", self.got["row"].split('data-sub="'))
+
     def test_a_tab_opens_its_first_view_and_an_unknown_word_the_summary(self):
         self.assertEqual({w: self.got["open"][w][0] for w in ("checks", "compare", "books", "", "zzz", "constructor")},
                          {"checks": "compare", "compare": "compare", "books": "books", "": "summary", "zzz": "summary", "constructor": "summary"})
 
     def test_each_view_has_its_own_name_and_only_those_of_a_month_are_dated(self):
-        self.assertEqual({v: n for v, (n, _) in self.got["names"].items()}, {"summary": "Summary", "history": "Before August 2026", "top": "Top sellers", "items": "Items and brands", "net": "Marketplace net sales", "stores": "Stores",
+        self.assertEqual({v: n for v, (n, _) in self.got["names"].items()}, {"summary": "Summary", "history": "Before August 2026", "top": "Top sellers", "items": "Items and brands", "stores": "Stores",
                                                                             "compare": "Against AutoCount", "issues": "Data issues", "orders": "Order lookup", "books": "Monthly workbooks"})
-        self.assertEqual([v for v, (_, d) in self.got["names"].items() if not d], ["history", "net", "stores", "orders"])
+        self.assertEqual([v for v, (_, d) in self.got["names"].items() if not d], ["history", "stores", "orders"])
 
     def test_the_tab_of_the_view_on_screen_is_the_current_one(self):
         self.assertEqual(self.got["row"].count("aria-current"), 1)

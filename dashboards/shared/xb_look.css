@@ -168,7 +168,7 @@ details.how-t ul.notes { margin-top: 8px; font-size: .84rem; }
 
 /* Status words: colour with a word, in sentence case, quiet */
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; font-size: .8rem; font-weight: 600; text-transform: none; letter-spacing: 0; white-space: nowrap; background: var(--sunk); color: var(--muted); }
-.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .pill.ok { background: var(--ok-soft); color: var(--ok); } .pill.warn { background: var(--warn-soft); color: var(--warn); }
 .pill.crit { background: var(--crit-soft); color: var(--crit); } .pill.info { background: var(--accent-soft); color: var(--accent); }
 .facts { font-size: .85rem; color: var(--muted); }

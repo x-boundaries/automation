@@ -2,9 +2,10 @@
  *
  * Embedded in the private Hub page by scripts/dashboard_embed.py. Pure: no network, no DOM, no clock. Tests: tests/test_hub_menu.py.
  *
- * Sales & margin has six tabs. Two of them hold more than one view, with a row of buttons under the tabs. A view keeps its own id,
+ * Sales & margin has five tabs. Two of them hold more than one view, with a row of buttons under the tabs. A view keeps its own id,
  * so everything that goes by the view on screen (files, filters, Excel names, Ask Claude, the address) goes by that id, whichever tab it stands in.
  *   view(word)            -> the view of the word after "#sales-": a view, a tab, or a view that was taken away (OLD). Another word: Summary.
+ *   moved(word)           -> the page to open for a view that is gone, "" for any other word.
  *   tab(view)             -> the tab a view stands in; name(view) -> its name in words, on the page and in an Excel file.
  *   dated(view)           -> does the picked month of the page belong in the name of its Excel file?
  *   tabsHtml(view, check, esc), viewsHtml(view, check, esc) -> the two rows. check: what to look at this month (HM.dataChecks), or null.
@@ -20,11 +21,12 @@
   // [view, its button where a tab has several, its name where the button is not enough]
   var TABS = [
     { id: "summary", label: "Summary", aria: "Months of the summary", views: [["summary", "From August 2026"], ["history", "Before August 2026"]] },
-    { id: "top", label: "Top sellers" }, { id: "items", label: "Items and brands" }, { id: "net", label: "Marketplace net sales" }, { id: "stores", label: "Stores" },
+    { id: "top", label: "Top sellers" }, { id: "items", label: "Items and brands" }, { id: "stores", label: "Stores" },
     { id: "checks", label: "Checks", aria: "Checks", views: [["compare", "Against AutoCount"], ["issues", "Data issues"], ["orders", "Order lookup"], ["books", "Monthly workbooks"]] }
   ];
   var OLD = { trend: "summary" };                       // "Trend and fees" is part of Summary now
-  var NO_MONTH = ["history", "stores", "net", "orders"];
+  var MOVED = { net: "report" };                        // a view that is gone, and the page that has its figures: "Marketplace net sales"
+  var NO_MONTH = ["history", "stores", "orders"];
 
   TABS.forEach(function (t) { t.views = t.views || [[t.id, t.label]]; });
   function has(t, view) { return t.views.some(function (v) { return v[0] === view; }); }
@@ -34,6 +36,7 @@
     var t = TABS.filter(function (x) { return x.id === word; })[0];
     return t ? t.views[0][0] : TABS[0].views[0][0];
   }
+  function moved(word) { return Object.prototype.hasOwnProperty.call(MOVED, word) ? MOVED[word] : ""; }
   function tab(v) { return TABS.filter(function (t) { return has(t, v); })[0]; }
   function name(v) { return v === "summary" ? "Summary" : tab(v).views.filter(function (x) { return x[0] === v; })[0][1]; }
   function dated(v) { return NO_MONTH.indexOf(v) < 0; }
@@ -59,7 +62,7 @@
   // A line that leads to another view of Sales & margin. It is no warning, so it has no data-keep.
   function otherHtml(v, text, esc) { return '<p class="note other"><button type="button" class="linkbtn" data-sub="' + v + '">' + esc(name(v)) + "</button> " + esc(text) + "</p>"; }
 
-  var api = { PAGES: PAGES, TABS: TABS, view: view, tab: tab, name: name, dated: dated, tabsHtml: tabsHtml, viewsHtml: viewsHtml, otherHtml: otherHtml, pages: pages };
+  var api = { PAGES: PAGES, TABS: TABS, view: view, moved: moved, tab: tab, name: name, dated: dated, tabsHtml: tabsHtml, viewsHtml: viewsHtml, otherHtml: otherHtml, pages: pages };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBHubMenu = api;
 })(typeof self !== "undefined" ? self : this);

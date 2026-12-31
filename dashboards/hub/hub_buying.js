@@ -338,7 +338,7 @@
       if (days.note) head += '<p class="facts" data-dates data-keep>' + esc(days.note) + "</p>";
       head += standInHtml(d);
       if (!days.held) return head + '<p class="empty">Pick dates with sales and stock data.</p>';
-      var r = speedResult(d, s), shown = r.rows.slice(0, MAX_ROWS), lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
+      var r = speedResult(d, s), every = !!s.showAll.bSpeed, shown = every ? r.rows : r.rows.slice(0, MAX_ROWS), all = r.rows.length > MAX_ROWS ? allBtn("bSpeed", nf(r.rows.length), "rows") : "", lv = LEVELS.filter(function (l) { return l[0] === s.level; })[0][1], t = r.totals;
       var th = function (key, text, c) {
         var on = s.col === key;
         return '<th class="sort' + (c ? " " + c : "") + '" data-key="' + key + '" tabindex="0" aria-sort="' + (on ? (s.dir < 0 ? "descending" : "ascending") : "none") + '">' + text + (on ? (s.dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
@@ -352,10 +352,10 @@
       var how = "Speed = units without free gifts, sold " + r.period.from + " to " + r.period.to + " (" + r.period.days + " days, " + s.channelLabel + ") / days in stock in the same days, in the pools " + r.pools.join(", ") +
         ". " + r.counts.ranked + " of " + r.counts.rows + " rows ranked, " + r.counts.lostDemand + " with lost demand, " + r.counts.fewDays + " with too few days in stock. Totals: " + units(t.units) + " units, stock now " + units(t.qtyNow) + (r.places.length ? " at " + r.places.join(", ") + " (each place counted once)" : "") + (t.onOrder == null ? "" : ", on order " + units(t.onOrder)) + ".";
       return head +
-        '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", SORTS, s.col ? "" : s.sort, "Order") + "</div>" + tbar("By " + lv.toLowerCase().replace("whole ", ""), moreBtn("bSpeed")) +
+        '<div class="picks">' + segHtml("data-blevel", LEVELS, s.level, "One row per") + segHtml("data-bsort", SORTS, s.col ? "" : s.sort, "Order") + "</div>" + tbar("By " + lv.toLowerCase().replace("whole ", ""), all + moreBtn("bSpeed")) +
         (r.rows.length ? '<div class="scroll cx' + moreCls("bSpeed") + '"><table id="bSpeed" class="pin2"><thead><tr><th class="n" data-nosort>#</th>' + th("name", esc(lv), "") + th("units", "Units without free gifts", "n") + th("speed", "Sold per day", "n") + th("qtyNow", "Stock now", "n") + th("onOrder", "On order", "n") + '<th data-nosort>Look at</th>' + th("inStockDays", "Days in stock", "n x") + th("outDays", "Days without stock", "n x") + th("soldOutOn", "Sold out on", "x") + th("lostUnits", "Sales missed", "x") + th("sellThrough", "Sell-through", "n x") + '<th class="x" data-nosort>Checks</th></tr></thead><tbody>' +
           body + '<tr class="total"><td></td><td>Total (' + r.rows.length + (r.rows.length === 1 ? " row" : " rows") + ")</td><td class=\"n" + cls(t.units) + "\">" + units(t.units) + '</td><td></td><td class="n' + cls(t.qtyNow) + '">' + units(t.qtyNow) + '</td><td class="n">' + (t.onOrder == null ? "n/a" : units(t.onOrder)) + '</td><td></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="x"></td><td class="n x">' + (t.base > 0 ? pct(t.sold / t.base, 0) : "n/a") + notBackHtml(t.notBack) + '</td><td class="x"></td></tr></tbody></table></div>' +
-          (r.rows.length > MAX_ROWS ? '<p class="note" data-keep>The first ' + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them. Use the filters to see the rest.</p>" : "")
+          (all ? '<p class="note" data-keep>' + (every ? "All " + nf(r.rows.length) + " rows are listed." : "The first " + MAX_ROWS + " of " + nf(r.rows.length) + " rows are listed. The order and the totals cover all of them.") + " " + all + "</p>" : "")
           : (s.show === "soldOut" ? '<p class="empty">No product is sold out by this rule.</p>' : s.sort === "missed" ? '<p class="empty">Nothing sold out fast and is still out.</p>' : '<p class="empty">No sales or stock for these items in the period.</p>')) +
         howBox([how, "Stock now and On order are of the last night in the file, whichever dates you pick.", ui.adjustText()]) + notesBut(r.notes.concat(d.purchasing ? [] : [d.purchasingNote]), [d.btModel.standIn]);
     }

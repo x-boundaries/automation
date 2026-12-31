@@ -1,12 +1,12 @@
 /* XB Performance Hub: the sales targets, typed by a person and kept in one Google Sheet (#292 rows 183 and 184).
  *
  * A target is the net sales of one month and channel, in S$ without GST. Rows are only ever added, one for each saved figure:
- * HEADER says what is in it. The newest row of a month and channel counts; "none" takes a target away. "MG store + Shopify" and
- * "Shopee + Lazada" are one figure for two channels: it goes before the two of its own, which may stand beside it.
+ * HEADER says what is in it. The newest row of a month and channel counts; "none" takes a target away. Each of the six
+ * channels has a target of its own. Where a page shows channels as one line, its target is the sum of theirs (row 313).
  *
  * Rows:   read(rows) -> the book: { now: { "2027-03|Shopee": { cents, by, at } }, history, bad: [row numbers in the Sheet that cannot be
  *         read], gap (XBSheet.gap), clash: { key: the last figure did not know the one before it } }.
- *         monthTotal(book, ym) -> cents, or null unless every channel has a figure or is part of a "together" figure.
+ *         monthTotal(book, ym) -> cents, or null unless every channel has a figure.
  *         toSupplied(book, year, restKeys) -> what hub_metrics.js compares sales with, or null when the year has no target.
  *         block(text, at) -> the figures of a block copied in Excel. askView(...) -> what Ask Claude gets.
  * Sales:  monthSales(XBHubMetrics, model, feed, ym) -> what stands beside a target, or null when the files do not hold the month from its
@@ -28,10 +28,8 @@
 })(typeof self !== "undefined" ? self : this, function (XS, XC) {
   "use strict";
   var TAB = "Targets", HEADER = ["year", "month", "channel", "target", "before", "saved_by", "saved_at", "save_id"];
-  var ONE = ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other"];
-  var MG = "MG store + Shopify", ES = "Shopee + Lazada", TWO = {};
-  TWO[MG] = ["MG store", "Shopify"]; TWO[ES] = ["Shopee", "Lazada"];
-  var COLUMNS = ["MG store", "Shopify", MG, "JBM store", "Shopee", "Lazada", ES, "Wholesale and other"];   // as on the screen
+  var COLUMNS = ["MG store", "Shopify", "JBM store", "Shopee", "Lazada", "Wholesale and other"];   // as on the screen
+  var PLATFORMS = ["Shopee", "Lazada"];   // one channel group of the Hub, "esales"
   // A channel's colour, by its name in xb_charts.css.
   var COLOUR = { "MG store": "mg", Shopify: "shopify", "JBM store": "jbm", Shopee: "shopee", Lazada: "lazada", "Wholesale and other": "other" };
   var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
@@ -49,7 +47,6 @@
   function monthsOf(y) { return MONTHS.map(function (_, i) { return ymOf(y, i + 1); }); }
   function monthName(ym) { return MONTHS[+ym.slice(5, 7) - 1] + " " + ym.slice(0, 4); }
   function nameOf(key) { var p = key.split("|"); return p[1] + ", " + monthName(p[0]); }
-  function label(c) { return c + (TWO[c] ? " together" : ""); }
   function plural(n, one) { return n + " " + one + (n === 1 ? "" : "s"); }
 
   // "250,000.50" -> cents; "none" -> null; anything else that is no figure -> undefined.
@@ -86,13 +83,9 @@
     return { now: now, history: history, bad: bad, gap: XS.gap(rows), clash: clash };
   }
   function val(book, k) { return book && has(book.now, k) ? book.now[k].cents : null; }
-  // The channels that make up the Total. value(channel) -> cents, null, or undefined (a box that holds no figure).
-  function counted(value) {
-    var both = Object.keys(TWO).filter(function (j) { return value(j) !== null; });
-    return COLUMNS.filter(function (c) { return TWO[c] ? both.indexOf(c) >= 0 : !both.some(function (j) { return TWO[j].indexOf(c) >= 0; }); });
-  }
+  // value(channel) -> cents, null, or undefined (a box that holds no figure).
   function totalOf(value) {
-    return counted(value).map(value).reduce(function (sum, v) { return sum === null || v === null || v === undefined ? null : sum + v; }, 0);
+    return COLUMNS.map(value).reduce(function (sum, v) { return sum === null || v === null || v === undefined ? null : sum + v; }, 0);
   }
   function monthTotal(book, ym) { return totalOf(function (c) { return val(book, ym + "|" + c); }); }
 
@@ -102,13 +95,11 @@
     if (p.startsLate) return null;
     var sum = function (k) { return HM.totals(model, p.from, p.to, k).sales; };
     function of(c) {
-      if (c === MG) return of(TWO[MG][0]) + of(TWO[MG][1]);
-      if (c === ES) return sum(["esales"]);
       if (own[c]) return sum([own[c]]);
-      if (TWO[ES].indexOf(c) < 0) return sum(keys.filter(function (k) { return k !== "esales" && k !== "mg" && k !== "shopify" && k !== "jbm"; }));
+      if (PLATFORMS.indexOf(c) < 0) return sum(keys.filter(function (k) { return k !== "esales" && k !== "mg" && k !== "shopify" && k !== "jbm"; }));
       // One platform: the margin feed has it, and counts only while its two add up to the figure for both.
-      var m = feed ? feed.months.filter(function (x) { return x.month === ym; })[0] : null, two = m && TWO[ES].map(function (x) { return m.platforms[x] ? m.platforms[x].sales : NaN; });
-      return two && two[0] + two[1] === of(ES) ? two[TWO[ES].indexOf(c)] : null;
+      var m = feed ? feed.months.filter(function (x) { return x.month === ym; })[0] : null, two = m && PLATFORMS.map(function (x) { return m.platforms[x] ? m.platforms[x].sales : NaN; });
+      return two && two[0] + two[1] === sum(["esales"]) ? two[PLATFORMS.indexOf(c)] : null;
     }
     return { total: sum(keys), day: +HM.dayIso(p.to).slice(8), days: new Date(Date.UTC(+ym.slice(0, 4), +ym.slice(5), 0)).getUTCDate(), part: p.partial, of: of };
   }
@@ -119,22 +110,14 @@
     var ms = monthsOf(year), groups = {}, platforms = {};
     function months(f) { var o = {}; ms.forEach(function (ym) { var v = f(ym); if (v !== null) o[ym] = v; }); return o; }
     function one(c) { return function (ym) { return val(book, ym + "|" + c); }; }
-    function both(j) {
-      return function (ym) {
-        var v = val(book, ym + "|" + j), a = val(book, ym + "|" + TWO[j][0]), b = val(book, ym + "|" + TWO[j][1]);
-        return v !== null ? v : a === null || b === null ? null : a + b;
-      };
-    }
+    function platformsOf(ym) { return PLATFORMS.reduce(function (sum, c) { var v = val(book, ym + "|" + c); return sum === null || v === null ? null : sum + v; }, 0); }
     function put(o, k, m) { if (Object.keys(m).length) o[k] = { months: m }; }
-    var whole = function (m) { return Object.keys(m).length === 12; };
-    put(groups, "esales", months(both(ES)));
-    // hub_metrics.js takes MG store and Shopify together or each on its own, never both.
-    var pair = months(one(MG)), mg = months(one("MG store")), shop = months(one("Shopify"));
-    if (whole(pair) || (Object.keys(pair).length && !(whole(mg) && whole(shop)))) put(groups, "shopify_mg", months(both(MG)));
-    else { put(groups, "mg", mg); put(groups, "shopify", shop); }
+    put(groups, "esales", months(platformsOf));
+    put(groups, "mg", months(one("MG store")));
+    put(groups, "shopify", months(one("Shopify")));
     put(groups, "jbm", months(one("JBM store")));
     if (restKeys.length === 1) put(groups, restKeys[0], months(one("Wholesale and other")));
-    TWO[ES].forEach(function (c) { put(platforms, c, months(one(c))); });
+    PLATFORMS.forEach(function (c) { put(platforms, c, months(one(c))); });
     if (!Object.keys(groups).length && !Object.keys(platforms).length) return null;
     var from = { source: "manual", note: "Sales targets page", year: year };
     return { budget: Object.assign({ groups: groups }, from), targets: Object.assign({ platforms: platforms }, from) };
@@ -148,7 +131,7 @@
     while (rows.length && !filled(rows[rows.length - 1])) rows.pop();
     var wide = Math.max.apply(null, rows.map(filled).concat(0));
     if (rows.length > 13 - m) return { why: "The block has " + plural(rows.length, "row") + ", and from " + monthName(p[0]) + " on there " + (m === 12 ? "is 1 month." : "are " + (13 - m) + " months.") };
-    if (wide > COLUMNS.length - c) return { why: "The block has " + plural(wide, "column") + ", and from " + label(p[1]) + " on there " + (c === 7 ? "is 1." : "are " + (COLUMNS.length - c) + ".") + " Copy it without the Total." };
+    if (wide > COLUMNS.length - c) return { why: "The block has " + plural(wide, "column") + ", and from " + p[1] + " on there " + (c === COLUMNS.length - 1 ? "is 1." : "are " + (COLUMNS.length - c) + ".") + " Copy it without the Total." };
     for (var i = 0; i < rows.length; i++) {
       for (var j = 0; j < rows[i].length; j++) {
         var t = rows[i][j].trim();
@@ -351,7 +334,7 @@
   function askView(book, year, sales, checked) {
     return Object.assign(checked ? { shopify_check: checked(year) } : {}, { year: year, unit: "S$ net sales a month, without GST", sales_from: SALES_FROM, source: "typed by a person on the Sales targets page", months: monthsOf(year).map(function (ym) {
       var o = { month: ym, targets: {}, total_target: null, net_sales_so_far: null }, t = monthTotal(book, ym), n = sales(ym);
-      COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[label(c)] = v / 100; });
+      COLUMNS.forEach(function (c) { var v = val(book, ym + "|" + c); if (v !== null) o.targets[c] = v / 100; });
       if (t !== null) o.total_target = t / 100;
       if (n !== null) o.net_sales_so_far = n.total / 100;
       return o;
@@ -402,15 +385,15 @@
       return { total: t === null ? "-" : show(t), sales: n === null ? "-" : whole(n.total), of: n === null || !t ? "-" : percent(n.total / t) };
     }
     function table(editing) {
-      var th = function (t, two) { return '<th class="n' + (two ? " two" : "") + '" data-nosort scope="col">' + esc(t) + "</th>"; };
+      var th = function (t) { return '<th class="n" data-nosort scope="col">' + esc(t) + "</th>"; };
       return '<div class="scroll' + (editing ? "" : XC.away(CHART)) + '"><table id="targets" class="tg' + (editing ? " edit" : "") + '" data-tkey="targets"' + (editing ? " data-noexport" : "") + ' data-ttitle="Sales targets ' + s.year + '"><thead><tr><th data-nosort scope="col">Month</th>' +
-        COLUMNS.map(function (c) { return th(label(c), TWO[c]); }).join("") + th("Total") + (editing ? "" : th("Net sales so far") + th("Of target")) + "</tr></thead><tbody>" +
-        (editing ? '<tr class="every"><td>Every empty month</td>' + COLUMNS.map(function (c) { return '<td class="n' + (TWO[c] ? " two" : "") + '">' + every(c) + "</td>"; }).join("") + "<td></td></tr>" : "") +
+        COLUMNS.map(th).join("") + th("Total") + (editing ? "" : th("Net sales so far") + th("Of target")) + "</tr></thead><tbody>" +
+        (editing ? '<tr class="every"><td>Every empty month</td>' + COLUMNS.map(function (c) { return '<td class="n">' + every(c) + "</td>"; }).join("") + "<td></td></tr>" : "") +
         monthsOf(s.year).map(function (ym) {
           var m = month(ym);
           return "<tr><td>" + monthName(ym) + (d.over(ym) ? ' <span class="muted">over</span>' : "") + "</td>" + COLUMNS.map(function (c) {
-            var k = ym + "|" + c, two = TWO[c] ? " two" : "";
-            return editing ? '<td class="n' + two + '" data-tcell="' + esc(k) + '" data-tst="' + boxState(k).cls + '">' + input(k) + "</td>" : '<td class="n' + two + '">' + (d.was(k) === null ? '<span class="muted">-</span>' : show(d.was(k))) + "</td>";
+            var k = ym + "|" + c;
+            return editing ? '<td class="n" data-tcell="' + esc(k) + '" data-tst="' + boxState(k).cls + '">' + input(k) + "</td>" : '<td class="n">' + (d.was(k) === null ? '<span class="muted">-</span>' : show(d.was(k))) + "</td>";
           }).join("") + '<td class="n t" data-ttotal="' + ym + '">' + m.total + "</td>" + (editing ? "" : '<td class="n">' + m.sales + '</td><td class="n">' + m.of + "</td>") + "</tr>";
         }).join("") + "</tbody></table></div>";
     }
@@ -419,7 +402,7 @@
       return '<div class="tg-card' + (on ? " on" : "") + '">' + btn("open", "", ' data-tm="' + id + '" aria-expanded="' + on + '"', "tg-top").replace("></button>", "><b>" + esc(title) + "</b><span" + (id === "every" ? "" : ' data-ttotal="' + id + '"') + ">" + esc(right) + "</span></button>") + (on ? body() : "") + "</div>";
     }
     function cards(editing) {
-      var row = function (c, cell, st) { return '<div class="tg-f' + (TWO[c] ? " two" : "") + '"' + (st || "") + "><span>" + esc(label(c)) + "</span><div>" + cell + "</div></div>"; };
+      var row = function (c, cell, st) { return '<div class="tg-f"' + (st || "") + "><span>" + esc(c) + "</span><div>" + cell + "</div></div>"; };
       return '<div class="tg-cards">' + (editing ? card("every", "Every empty month", "Fill", function () { return COLUMNS.map(function (c) { return row(c, every(c)); }).join(""); }) : "") + monthsOf(s.year).map(function (ym) {
         var m = month(ym);
         return card(ym, monthName(ym) + (d.over(ym) ? ", over" : ""), "Total " + m.total, function () {
@@ -447,14 +430,11 @@
     function stand(c, ym) {
       var n = env.sales(ym), v = n ? (c ? n.of(c) : n.total) : null, t = c ? d.was(ym + "|" + c) : d.total(ym), name = c || "All channels", share = v !== null && t ? v / t : null;
       var none = v !== null ? "" : n || ym < thisMonth() ? "No figure" : ym > thisMonth() ? "Not started" : "No finished day yet";
-      var parts = v !== null && TWO[c] && n.of(TWO[c][0]) !== null ? TWO[c] : [];
       var tip = [none || dollars(v), name + ", " + (n && n.part ? (n.day > 1 ? "1 to " : "") + n.day + " " + monthName(ym) + (ym < thisMonth() ? ", later days are not in yet" : ", still running") : monthName(ym))];
       if (none === "No figure") tip.push(n ? "The Hub has no figure for this channel alone. This is not zero." : "The Hub does not hold this month from its first day. This is not zero.");
       if (share === null) tip.push(t === null ? "No target yet" : "The target is S$" + show(t));
       else tip.push(percent(share) + " of the target S$" + show(t), v === t ? "Exactly on target" : v > t ? dollars(v - t) + " over target" : dollars(t - v) + (n.part ? " to go" : " short"));
-      parts.forEach(function (p) { var own = d.was(ym + "|" + p); tip.push(p + " " + dollars(n.of(p)) + (own === null ? "" : ", own target S$" + show(own))); });
-      return { name: name, sales: v, target: t, share: share, none: none, tip: tip, part: !!n && n.part, parts: parts, pace: n && n.part ? n.day / n.days : null,
-        segs: v === null ? [] : parts.length ? parts.map(function (p) { return { v: n.of(p), c: COLOUR[p] }; }) : [{ v: v, c: COLOUR[c] || "rest" }] };
+      return { name: name, sales: v, target: t, share: share, none: none, tip: tip, part: !!n && n.part, pace: n && n.part ? n.day / n.days : null, segs: v === null ? [] : [{ v: v, c: COLOUR[c] || "rest" }] };
     }
     function chartRow(c, ym) {
       var x = stand(c, ym), none = x.none || (x.target === null ? "No target yet" : x.target ? "" : "Target is 0"), good = x.share !== null && x.share >= (x.pace === null ? 1 : x.pace);
@@ -476,23 +456,18 @@
       return said + " of S$" + show(all.target) + ", " + percent(all.share) + " of target" + after + (after ? " (even pace " + percent(all.pace) + ")." : ". " + own.filter(function (r) { return r.stand.share >= 1; }).length + " of " + own.length + " met their target.");
     }
     // What the marks mean, for the legend.
-    function partKeys(parts) { return parts.map(function (p) { return { c: COLOUR[p], text: p }; }); }
     function openKey(ym) { return { c: "rest", look: "part", text: ym < thisMonth() ? "Not every day is in yet" : "Month still running" }; }
     function detail(c) {
       var ms = monthsOf(s.year).filter(function (ym) { return ym <= thisMonth(); }), held = ms.map(function (ym) { return stand(c, ym); }), from = held.findIndex(function (x) { return x.sales !== null; });
       return '<div class="tg-detail"><div class="tg-bar"><h4>' + esc(c) + ", month by month</h4>" + btn("shut", "Close") + "</div>" + (from < 0 ? "<p>The Hub holds no sales of " + s.year + ".</p>"
         : (from ? '<p class="small muted">The Hub holds sales from ' + monthName(ms[from]) + " on.</p>" : "") + XC.columns({ id: CHART + "-months", label: c + ", net sales by month", axis: XC.money, items: held.slice(from).map(function (x, i) {
           return { key: ms[from + i], name: monthName(ms[from + i]).slice(0, 3), tip: x.tip, none: x.none, part: x.part, segs: x.segs, figure: x.none ? "" : XC.money(x.sales) };
-        }) }) + XC.legend(partKeys((held.filter(function (x) { return x.parts.length; })[0] || { parts: [] }).parts).concat(
-          held.reduce(function (keys, x, i) { return x.part ? [openKey(ms[i])] : keys; }, []), held.slice(from).some(function (x) { return x.none; }) ? { look: "none", text: "No figure" } : []))) + "</div>";
+        }) }) + XC.legend(held.reduce(function (keys, x, i) { return x.part ? [openKey(ms[i])] : keys; }, []).concat(held.slice(from).some(function (x) { return x.none; }) ? { look: "none", text: "No figure" } : []))) + "</div>";
     }
     function chart(ym) {
-      var list = counted(function (c) { return d.was(ym + "|" + c); });
-      if (list.indexOf(channel) < 0) channel = "";
-      var rows = list.map(function (c) { return chartRow(c, ym); }), all = rows.concat(chartRow("", ym)), n = env.sales(ym), some = function (f) { return all.some(f); }, part = !!n && n.part, keys = [];
+      var rows = COLUMNS.map(function (c) { return chartRow(c, ym); }), all = rows.concat(chartRow("", ym)), n = env.sales(ym), some = function (f) { return all.some(f); }, part = !!n && n.part, keys = [];
       if (some(function (r) { return r.marks; })) keys.push({ look: "line", text: "Target" });
       if (keys.length && part) keys.push({ look: "pace", text: "Even pace to " + n.day + " " + monthName(ym).slice(0, 3) });
-      rows.forEach(function (r) { if (!r.none) keys = keys.concat(partKeys(r.stand.parts)); });
       if (part) keys.push(openKey(ym));
       if (some(function (r) { return r.none; })) keys.push({ look: "none", text: "No target or no figure" });
       return '<p class="tg-sum say">' + esc(sumLine(ym, rows)) + "</p>" + XC.rows({ id: CHART, label: "Net sales against target by channel, " + monthName(ym), max: 1.2, items: all, axis: [{ at: 1, text: "Target" }, { at: 0, text: "0%" }, { at: 0.5, text: "50%" }] }) +
@@ -511,7 +486,7 @@
       return '<h3 tabindex="-1" data-tfocus>' + (busy ? "Saving " : "Save ") + plural(list.length, "change") + (busy ? "" : "?") + "</h3>" +
         (over ? banner({ level: "", title: (over === 1 ? "One change is" : over + " changes are") + " for a month that is over.", detail: "Save " + (over === 1 ? "it" : "them") + " anyway? The list of changes will show it." }) : "") +
         '<div class="tg-save top"><span role="status">' + (busy ? "Looking at the Sheet, adding the rows and reading them back." : "") + "</span><div>" + btn("save", busy ? "Saving\u2026" : over ? "Save anyway" : "Save", off, "primary") + btn("back", "Back to the boxes", off) + "</div></div>" +
-        listed(["Month", "Channel", "Before", "After"], list.map(function (c) { return "<tr><td>" + monthName(c.key) + (c.over ? ' <span class="muted">over</span>' : "") + "</td><td>" + esc(label(c.key.split("|")[1])) + '</td><td class="n">' + figure(c.was) + '</td><td class="n"><b>' + figure(c.now) + "</b></td></tr>"; }));
+        listed(["Month", "Channel", "Before", "After"], list.map(function (c) { return "<tr><td>" + monthName(c.key) + (c.over ? ' <span class="muted">over</span>' : "") + "</td><td>" + esc(c.key.split("|")[1]) + '</td><td class="n">' + figure(c.was) + '</td><td class="n"><b>' + figure(c.now) + "</b></td></tr>"; }));
     }
     function conflictHtml() {
       return '<h3 tabindex="-1" data-tfocus>Somebody changed ' + (s.conflicts.length === 1 ? "a box" : s.conflicts.length + " boxes") + " while you were typing</h3><p>Nothing is saved yet. Choose for each one.</p>" + s.conflicts.map(function (c) {
@@ -534,7 +509,7 @@
       return '<div class="tg-log"><h3>Changes</h3><p class="note">Newest first. Nothing is ever lost: a figure that is put back is one more change.</p>' + (env.phone()
         ? "<ul>" + some.map(function (h) { return "<li><b>" + esc(nameOf(h.key)) + "</b><span>" + figure(h.before) + " \u2192 " + figure(h.cents) + '</span><span class="muted">' + by(h) + (h.at ? ", " + esc(env.timeOf(h.at)) : "") + "</span>" + undo(h) + "</li>"; }).join("") + "</ul>"
         : listed(["Month", "Channel", "Before", "After", "Who", "When"].concat(may ? [""] : []), some.map(function (h) {
-          return "<tr><td>" + monthName(h.key) + "</td><td>" + esc(label(h.key.split("|")[1])) + '</td><td class="n">' + figure(h.before) + '</td><td class="n">' + figure(h.cents) + "</td><td>" + by(h) + "</td><td>" + esc(h.at ? env.timeOf(h.at) : "") + "</td>" + (may ? "<td>" + undo(h) + "</td>" : "") + "</tr>";
+          return "<tr><td>" + monthName(h.key) + "</td><td>" + esc(h.key.split("|")[1]) + '</td><td class="n">' + figure(h.before) + '</td><td class="n">' + figure(h.cents) + "</td><td>" + by(h) + "</td><td>" + esc(h.at ? env.timeOf(h.at) : "") + "</td>" + (may ? "<td>" + undo(h) + "</td>" : "") + "</tr>";
         }))) + (list.length > SHORT ? btn("all", all ? "Show fewer" : "Show all " + list.length + " changes", ' aria-pressed="' + all + '"', "linkbtn") : "") + "</div>";
     }
     function html() {
@@ -552,7 +527,7 @@
         (editing ? '<p class="small muted">' + (env.phone() ? "Tap a month to open its boxes." : "Paste a block from Excel into any box, or type one figure in the first row to fill every empty month.") + " An empty box means no target. Type 0 where a channel has none and the Total should still show. A target that includes GST: divide it by 1.09 first.</p>" : "") +
         (editing ? "" : '<div class="tbar xb-title"><h3>Sales against target</h3><div class="tbar-r">' + XC.viewSwitch(CHART) + "</div></div>") +
         (!env.phone() ? table(editing) : drawn ? "" : cards(editing)) + (drawn ? chart(ym) : "") + (editing ? saveBar() : "") +
-        env.how(["Total: shown when every channel has a target or is part of a \u201ctogether\u201d target. The \u201ctogether\u201d target counts instead of the two of its own.",
+        env.how(["Total: shown when every channel has a target. Where a page shows channels as one line, such as Marketplace for Shopee and Lazada, its target is the sum of theirs.",
           "Net sales so far: what the Hub holds for that month, every channel, on finished days, in whole dollars. \u201c-\u201d means that the Hub does not hold the month from its first day.",
           "Of target: net sales so far \u00f7 Total. It is not adjusted for a month that is still running.",
           "Chart: each channel's net sales so far \u00f7 its own target. Even pace: the days sold \u00f7 the days of the month. On pace: at or over it. A whole month met its target or was short."]) + changesHtml();

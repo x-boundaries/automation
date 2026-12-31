@@ -1,6 +1,6 @@
 /* XB Performance Hub: where each figure comes from, and how it is checked (#292 row 217, INT-AUT292-051 and -054).
  *
- * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js, hub_shopify.js, hub_fees.js and hub_payments.js. The page draws it
+ * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_metrics.js, hub_shopify.js, hub_fees.js and hub_agree.js. The page draws it
  * as #how, and every page leads to its own rows there (#how-<row id>).
  *
  * FIGURES  one row per figure: { id, name, names: its titles on the pages, what, from, gst, age, against: what it is compared with,
@@ -24,10 +24,10 @@
 (function (root, factory) {
   "use strict";
   var node = typeof module === "object" && module.exports;
-  var api = node ? factory(require("./hub_metrics.js"), require("./hub_shopify.js"), require("./hub_fees.js"), require("./hub_payments.js")) : factory(root.XBHubMetrics, root.XBHubShopify, root.XBHubFees, root.XBHubPayments);
+  var api = node ? factory(require("./hub_metrics.js"), require("./hub_shopify.js"), require("./hub_fees.js"), require("./hub_agree.js")) : factory(root.XBHubMetrics, root.XBHubShopify, root.XBHubFees, root.XBHubAgree);
   if (node) module.exports = api;
   else root.XBHubSources = api;
-})(typeof self !== "undefined" ? self : this, function (HM, HS, FE, HP) {
+})(typeof self !== "undefined" ? self : this, function (HM, HS, FE, HA) {
   "use strict";
   var MARKET = ["Shopee", "Lazada"], SHOPS = "Stores, wholesale and Metro", SHOWN = 12;
   var NO_GST = "Without GST.", UNITS = "Units, no money.";
@@ -49,7 +49,7 @@
       against: "AutoCount's own lines, every night: each month and channel must add up to them, to the cent. A final month is compared with AutoCount as it was when it was last read. It is not read again: the invoices and credit notes that change in it later are counted every night.",
       open: "What changed in a final month since it was last read is not in the figures, and a changed till receipt or a deleted document is not in the count. Nothing is compared with the card machines, the cash count or the bank, nor is the number of sales, so a sale keyed wrongly in AutoCount is wrong here too.",
       fails: LATE_LINE + " If the files do not fit each other when the Hub opens, it shows no figure at all and says so." },
-    { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("Gross sale", "Voucher share", "Number of sales", "Average basket"),
+    { id: "market", name: "Sales on Shopee and Lazada", names: SALES.concat("When Confirmed", "Changed since", "Gross sale", "Voucher share", "Number of sales", "Average basket"),
       what: "What buyers paid for the goods, and what the platform pays for its own vouchers, after our discounts and returns.",
       from: "SiteGiant: its payment reports and its return list, order by order. A month that SiteGiant does not have comes from Shopee's income file and Lazada's income report. AutoCount for orders without a payout yet, and for a month that none of these has. The number of sales counts orders with goods sold.", gst: "Without GST. SiteGiant's amounts have it, so it comes off here.",
       age: "New once a week. " + late("weekly"),
@@ -61,13 +61,13 @@
       against: "The payout in the same report: the sale of each order, less its fees, must lead to it. Where the two differ, the order says why, such as a refund after the payout.",
       open: "The fees on a refund after the payout are our own working: we take off the same part of the percentage fees. Which item of an order an affiliate commission, a shipping cost or a correction belongs to is our own estimate. AutoCount's fees are compared with nothing.",
       fails: "The fees are AutoCount's, under AutoCount's own names, and the page says so." },
-    { id: "payout", name: "From payout to margin", names: ["Column in the report", "Total", "Shopee", "Lazada"],
-      what: "The way from the platforms' payout to our net sales and margin.", from: "SiteGiant's payment reports. The cost is AutoCount's, and so are the sales and fees of orders without a payout and of orders that only AutoCount has: each has a line of its own.", gst: "With GST down to the line GST, without it below that line.", age: "New once a week. " + late("weekly") + " What is AutoCount's is new every night. " + late("nightly"),
-      against: "The month's net sales, and Home's sales, cost, fees and profit: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "A fee that differs without a known reason stands in a line of its own. A month that the reports do not have is not there.",
-      fails: "Without a margin that agrees with Home, the steps stop at the net sales and a line says why. Steps that do not add up are not shown at all, and a line gives the reference. The other pages are not affected." },
-    { id: "export", name: "From order export to net sales", names: ["Shopee", "Lazada", "Refunds"],
-      what: "Why the total of SiteGiant's order export is not our net sales.", from: "SiteGiant's order export, return list and payment reports.", gst: "With GST. The last line is without it.", age: "New once a week. " + late("weekly"),
-      against: "The month's net sales: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The line GST is what is left.", open: "What no file explains stands in a line of its own, No reason found. A month without an order export starts from the payment report.", fails: "The tab does not show the steps, and a line gives the reference. The other pages are not affected." },
+    { id: "payout", name: "Payout against our net sales", names: [],
+      what: "Whether what Shopee and Lazada pay us leads to our net sales and margin. Checks, Data issues, names what does not.", from: "SiteGiant's payment reports. The cost is AutoCount's, and so are the sales and fees of orders without a payout and of orders that only AutoCount has.", gst: "The payout and its fees have GST. It comes off on the way to our net sales.", age: "New once a week. " + late("weekly") + " What is AutoCount's is new every night. " + late("nightly"),
+      against: "The month's net sales, and Home's sales, cost, fees and profit: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The GST is what is left.", open: "A fee that differs without a known reason is named with its order. A month that the reports do not have is not compared.",
+      fails: "Data issues says for which month and platform, and names the orders. A report that does not add up is not used at all, and a line gives the reference. No figure of the Hub changes." },
+    { id: "export", name: "Order export against our net sales", names: ["Difference"],
+      what: "Whether the total of SiteGiant's order export leads to our net sales. Checks, Data issues, names what does not.", from: "SiteGiant's order export, return list and payment reports.", gst: "The export has GST. It comes off at the end.", age: "New once a week. " + late("weekly"),
+      against: "The month's net sales: the steps must lead to them, to the cent. Each step with GST is the sum of its orders. The GST is what is left.", open: "What no file explains is named with its order. A month without an order export starts from the payment report.", fails: "Data issues says for which month and platform, and names the orders. No figure of the Hub changes." },
     { id: "shopify", name: "Sales on Shopify", names: SALES.concat("Shopify difference", "To add", "Amount"),
       what: "What customers paid in the web shop for the goods, after discounts and returns, without shipping.", from: "AutoCount, put right with what differs from Shopify's own orders.", gst: NO_GST, age: "New every night, and checked every morning. " + late("nightly"),
       against: "Shopify's own orders, one by one, every morning. An order that is less than 10 cents off is left as rounding, at most S$1.00 in a month.",
@@ -157,8 +157,8 @@
   var VIEWS = {
     home: ALL_SALES.concat("fees", "cost", "margin", "stock", "orders"), report: ["market", "fees", "cost", "margin", "marketing", "targets"],
     "sales summary": ALL_SALES.concat("fees", "cost", "margin"), "sales targets": ["targets"].concat(ALL_SALES),
-    "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"), "sales net": ["market", "payout", "export", "orders", "cost", "margin"],
-    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ALL_SALES.concat("units", "cost", "margin"), "sales issues": ["market", "shopify", "cost"],
+    "sales top": ALL_SALES.concat("units", "cost", "margin", "stock", "po"), "sales items": ALL_SALES.concat("units", "fees", "cost", "margin"),
+    "sales orders": ["orders", "market", "shopify", "shops", "fees", "cost"], "sales stores": ALL_SALES.concat("units", "cost", "margin"), "sales issues": ["market", "payout", "export", "shopify", "cost"],
     "sales compare": ALL_SALES.concat("orders"), "sales books": ["shops", "market", "fees", "cost", "margin"], "sales history": ["old"],
     "buying speed": ["days", "units", "stock", "po"], "buying seasons": ["units"], "buying stock": ["stock", "days", "po"], "buying forecast": ["suggest", "days", "units", "stock", "po"], consign: ["consign"]
   };
@@ -251,7 +251,7 @@
       (p.shopeeTo ? "Shopee is checked against its own files up to " + day(p.shopeeTo) + "." : "Shopee is not checked against its own files yet.");
     return trouble(p, "weekly") ? state("warn", "Late", now) : done && done === cells ? state("ok", "Confirmed", now) : done ? state("info", "Partly confirmed", now) : state("info", "Still open", now);
   }
-  // way: the months of the tab From payout to margin, which finds the fees that differ without a reason.
+  // way: payoutWay() of the months, which finds the fees that differ without a reason.
   function feesState(p, sales, way) {
     if (!p.sg.on) return state("warn", "Not compared", "These are AutoCount's fees.");
     var off = p.sg.orders.filter(function (o) { return o.notInPayout; }), why = off.filter(function (o) { return o.note; }).length, not = off.length - why, odd = oddFees(way);
@@ -259,7 +259,7 @@
     return asWeak(state(sales.level, sales.word, "As the sales on Shopee and Lazada." + says(why, why === 1 ? ". The order says why." : ". Each order says why.") + says(not, ", and no reason is given.") + (odd ? " " + odd : "")),
       [not || odd ? state("info", "Not all explained", "") : null]);
   }
-  /* One rule for both tabs of steps: green only when every month is there, nothing is without a reason, and the steps lead to what the
+  /* One rule for both ways: green only when every month is there, nothing is without a reason, and the steps lead to what the
    * other pages show. notes(data) -> what is wrong with the steps, one state each. */
   function steps(p, got, notes) {
     if (p.loads.netSales === "loading") return state("idle", "Loading", "The file is still loading.");
@@ -285,32 +285,35 @@
     }).filter(Boolean);
     return out.length ? state("info", "Months missing", and(out) + (out.length === 1 ? " is" : " are") + " not in the reports.") : null;
   }
-  /* The months of the tab From payout to margin, one by one as a reader opens them: { ym, margin, odd: has it fees without a reason }.
-   * The tab holds a margin back that is not Home's. */
+  // The payout of each month against Home: { ym, whys: the names of MARGIN_OFF that its platforms have, odd: has it fees without a reason }.
   function payoutWay(p) {
     var data = p.payments && p.payments.data;
     return !data || !p.sg.on ? [] : monthsOf(data.months).map(function (ym) {
-      var v = HP.view(data, { month: ym, platform: "all", sg: p.sg, market: p.market });
-      return { ym: ym, margin: v.margin, odd: v.lines.some(function (l) { return (l.lines || []).some(function (x) { return x.key === "hub_fees|none"; }); }) };
+      var all = HA.margin(data, { month: ym, platform: "all", sg: p.sg, market: p.market });
+      return { ym: ym, whys: all.map(function (x) { return x.why; }).filter(Boolean), odd: all.some(function (x) { return x.odd.length; }) };
     });
   }
   function oddFees(way) {
     var odd = way.filter(function (m) { return m.odd; });
-    return odd.length ? "A fee of " + and(odd.map(function (m) { return HM.monthLabel(m.ym); })) + " differs without a reason: the tab From payout to margin names it." : "";
+    return odd.length ? "A fee of " + and(odd.map(function (m) { return HM.monthLabel(m.ym); })) + " differs without a reason: Checks, Data issues, names it." : "";
   }
   function payoutNotes(p, way) {
     // A cost that moved after its month was final, or that nobody compared, is in the margin of that month here too.
     var cost = costOf(p.feed.months.filter(function (m) { return m.kept && way.some(function (w) { return w.ym === m.month; }); }));
-    var off = way.filter(function (m) { return !m.margin.on; }), odd = oddFees(way);
-    return [cost, off.length ? state("warn", "Margin not shown", "The margin of " + and(off.map(function (m) { return HM.monthLabel(m.ym); })) + " is held back: " + HP.MARGIN_OFF[off[off.length - 1].margin.why] + ".") : null,
-      odd ? state("info", "Not all explained", odd) : null];
+    var on = function (why) { return and(way.filter(function (m) { return m.whys.indexOf(why) >= 0; }).map(function (m) { return HM.monthLabel(m.ym); })); }, differs = on("differs"), odd = oddFees(way);
+    // Not compared is no disagreement: it has its own word, and the reason of its own months.
+    var some = way.some(function (m) { return !m.whys.length; });
+    return [cost, differs ? state("warn", "Does not agree", "The payout does not lead to the margin of " + differs + ": " + HA.MARGIN_OFF.differs + ".") : null].concat(["off", "sales", "month"].map(function (why) {
+      return on(why) ? state(some ? "info" : "idle", some ? "Not all compared" : "Not compared", "The payout of " + on(why) + " is not compared with the other pages: " + HA.MARGIN_OFF[why] + ".") : null;
+    }), odd ? state("info", "Not all explained", odd) : null);
   }
+  // Data issues names the orders without a reason, and the steps that are not known of an export that is used.
   function exportNotes(data) {
     var of = function (test) { return and(monthsOf(data.months.filter(test)).map(HM.monthLabel)); };
-    var off = of(function (m) { return m.steps.some(function (x) { return x.unknown || (x.step === "not_explained" && x.orders); }); }), without = of(function (m) { return m.why; });
+    var off = of(function (m) { return m.steps.some(function (x) { return x.unknown && !m.why || x.step === "not_explained" && x.orders; }); }), without = of(function (m) { return m.why; });
     var unread = of(function (m) { return Object.keys(m.list).some(function (k) { return m.list[k].once === null; }); });
-    return [off ? state("info", "Not all explained", "A part of " + off + " is not known or has no reason yet: the tab names it.") : null,
-      unread ? state("info", "Not all explained", "A refund of " + unread + " on the return list cannot be read: the table of refunds says so.") : null,
+    return [off ? state("info", "Not all explained", "A part of " + off + " is not known or has no reason yet: Checks, Data issues, names it.") : null,
+      unread ? state("info", "Not all explained", "A refund of " + unread + " on the return list cannot be read.") : null,
       without ? state("info", "Months missing", "The order export of " + without + " is not in the reports: the steps start from the payment report.") : null];
   }
   function short(n) { return day(HM.dayIso(n)).replace(/ \d{4}$/, ""); }

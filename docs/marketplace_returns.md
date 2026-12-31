@@ -119,7 +119,7 @@ SiteGiant's figures start in September 2026. August 2026 can come from Shopee's 
 - **Which source a reader sees:** the month in `marketplace_net_sales.json` has a `source` with the name of its file. The Hub and the sales emails take the figures and that name from there. Nothing else decides it.
 - **An order that only AutoCount has** counts from AutoCount, is named as not in the file, and keeps the month Provisional.
 - **An item or a cost that is not known** is named as not known, never 0.
-- **From payout to margin and From order export to net sales** are made of SiteGiant's reports. They say that SiteGiant does not have this month.
+- **The checks of the payout and of the order export** are made with SiteGiant's reports. Data issues says that SiteGiant does not have this month.
 - **The month is worked out again in every run** and is not in `reported.json`, so taking the setting away is the whole undo.
 
 **The run stops, and writes nothing,** when a file is not there, does not hold the whole month, has a gap up to its last day (a refund could be missing), or has money in a column that no such month ever had. It also stops when the month is before `created_from`, or when SiteGiant's figures have it.
@@ -241,7 +241,7 @@ An order that still waits for its amounts, or that only AutoCount has, is not in
 
 ### The payment reports line by line
 
-Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** live in the Performance Hub since 26 Dec 2026, page Sales & margin, view [Marketplace net sales](autocount2-automation/sales_margin_runbook.md#from-payout-to-margin).
+Every run adds one more key to `marketplace_net_sales.json`: `payment_reports`. It has every money line of SiteGiant's two payment reports, per month, channel and order, and the steps from SiteGiant's payout to our net sales. It needs no option. The rest of the file stays as it is. **Status:** in the Performance Hub since 26 Dec 2026. Built 31 Dec 2026, live once published: the Hub no longer shows the steps, and Sales & margin, Checks, Data issues says [when the payout does not lead to our net sales](autocount2-automation/sales_margin_runbook.md#from-payout-to-margin).
 
 **SiteGiant's lines are never corrected.** The totals of the columns are the totals of SiteGiant's own report to the cent. What we count in another way is a step of its own, with its reason and its orders.
 
@@ -345,7 +345,7 @@ It refuses a `reported.json` with this key or with `finance_exports`, so it cann
 
 ### From finance's two exports to our net sales
 
-Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** live in the Performance Hub since 26 Dec 2026 (Marketplace net sales, tab From order export to net sales; [what it shows](autocount2-automation/sales_margin_runbook.md#from-order-export-to-net-sales)).
+Finance looks at two exports of SiteGiant: the monthly order export and the marketplace return list. Neither total is our net sales. Every run adds the key `finance_exports` to `marketplace_net_sales.json`: per month and channel the total of the order export, then every step down to our net sales, each with its amount, its orders and a plain reason. The rest of the file stays as it is. **Status:** live in the Performance Hub since 26 Dec 2026 (since the update built on 31 Dec 2026 as a check on Data issues; [what it says](autocount2-automation/sales_margin_runbook.md#from-order-export-to-net-sales)).
 
 **The order export is optional.** Give its slim copy with `--sitegiant-orders`:
 
@@ -445,7 +445,7 @@ All amounts are cents with GST. This example has made-up orders:
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `shopee_own_files.csv` | Every Shopee order for which Shopee's own files show money taken back, or differ from each other: the amount, what it is, and what came off net sales for it |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has [the payment reports line by line](#the-payment-reports-line-by-line), the steps [from finance's two exports](#from-finances-two-exports-to-our-net-sales), and with `--sales-feed` the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub: every page with Shopee and Lazada figures reads it. Copy it into the finance folder that the Hub reads; this tool does not copy it, [the weekly job](#the-weekly-job) does. It also says from and up to which day Shopee's own files were checked. It has [the payment reports line by line](#the-payment-reports-line-by-line), the steps [from finance's two exports](#from-finances-two-exports-to-our-net-sales), and with `--sales-feed` the [margin per item](#margin-per-item) too. It has order numbers and cost, so finance only |
 | `reported.json` | What this run reported, what is Confirmed, the Shopee coins known so far, what Shopee's own files showed, each order's money in SiteGiant, every line of its payment reports, the days and refunds of the return list, what the tool used of the order export, and a checksum of each SiteGiant file that this run and the runs before it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
@@ -748,7 +748,7 @@ The screen has one plain sentence and a code. Exit code 0 is done, 1 not done, 2
 | --- | --- | --- |
 | A1 | Clone the merged commit into a folder of its own. Copy the example settings to a private folder and fill them in. `check-settings` says `settings_ok` | Delete both |
 | A2 | `start-from` the newest run by hand, the one whose file is on the Hub, with its return list. Pull a new set of files: the ones that run read are used up. `check-files`, then `run --no-hub`. Run the match by hand on the same set and the same AutoCount files, with the same `--previous`. Each month's SiteGiant figure and mark must be the same in both | Delete the work folder and the raw folder |
-| A3 | `run` with the same set. Open the Hub, Sales & margin, Marketplace net sales: the AutoCount day and the figures are the new ones | `undo-hub-copy`, then open the Hub again |
+| A3 | `run` with the same set. Open the Hub, Where these figures come from: the row Sales on Shopee and Lazada has the new day, and the figures of the month are the new ones | `undo-hub-copy`, then open the Hub again |
 
 ### The job by itself
 

@@ -166,9 +166,9 @@ class BuyingViews(unittest.TestCase):
         self.assertFalse(none["held"])
         self.assertIn("nothing to show for these dates", none["note"])
 
-    def many(self):
-        """120 made-up items in stock from the first day, each with other sales: more rows than the list shows."""
-        codes = ["ZZ-%03d" % n for n in range(120)]
+    def many(self, n=120):
+        """Made-up items in stock from the first day, each with other sales: more rows than the list shows."""
+        codes = ["ZZ-%03d" % k for k in range(n)]
         return l3.small_raw(self.raw, [("2026-08-05", c, n + 1) for n, c in enumerate(codes)], [("2026-07-03", c, "ES1", 1000 - 3 * n, "OPEN") for n, c in enumerate(codes)])
 
     def listed(self, h):
@@ -187,6 +187,16 @@ class BuyingViews(unittest.TestCase):
         self.assertIn("Slowest first: what is in stock now, then what is gone.", slow)
         self.assertRegex(stock, r'data-key="qtyNow"[^>]*aria-sort="descending"')
         self.assertNotIn("Fastest first.", stock, "a pressed column is the order")
+
+    def test_clear_speed_can_show_every_row_and_go_back(self):
+        s = {"level": "item"}
+        few, every = self.run_(*(dict(fn="speed", s=dict(s, **x)) for x in ({}, {"showAll": {"bSpeed": True}})), raw=self.many())
+        short, = self.run_(dict(fn="speed", s=s))
+        self.assertEqual([len(self.listed(h)[1]) for h in (few, every)], [100, 120])
+        for h in (few, every):
+            self.assertEqual(h.count('data-showall="bSpeed"'), 2, "over the list and under it")
+        self.assertIn("All 120 rows are listed.", words(every))
+        self.assertNotIn("data-showall", short, "a short list has none")
 
     def test_what_has_no_figure_stays_last_in_both_directions(self):
         raw = self.many()

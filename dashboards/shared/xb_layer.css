@@ -21,7 +21,7 @@ tr:has(> td > .xb-layered) > td { padding: 0 !important; border: 0 !important; l
 }
 /* Its title names the part, so the part's own first heading rests; a word about a bar under it does too. A table's titles stop at its top. */
 :is(.sc-month > .xb-layer > .xb-layer-body > h4:first-child, .xb-layer .xbc-panel-head h3) { display: none; } body:has(.xb-layer[open]) .xbc-tip:not(.xb-layer .xbc-tip) { visibility: hidden; }
-.xb-layer .xbc-panel { border: 0; } .xb-layer .xbc-panel-head { margin: -14px -18px 0; padding-inline: 18px; } .xb-layer .xbc-panel > .xbc-detail { padding-inline: 0; }
+.xb-layer .xbc-panel { border: 0; } @media (min-width: 641px) { .xb-layer .xbc-panel-head { margin: -14px -18px 0; padding-inline: 18px; } } .xb-layer .xbc-panel > .xbc-detail { padding-inline: 0; }
 /* It comes in once, not again when the page draws it again. */
 @media (prefers-reduced-motion: no-preference) {
   .xb-layer:not(.still) { transition: transform .18s ease-out, opacity .18s ease-out; }

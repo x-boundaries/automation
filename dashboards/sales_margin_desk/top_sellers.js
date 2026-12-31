@@ -667,7 +667,7 @@
   /* ---- The view as HTML. sel: { groupBy, sort, dir, open, openP, channels: the channels in words, note, reloadFailed }.
    * ui = the page's own small helpers: { esc, tbar, moreBtn, moreCls, allBtn, shortCls, cls, seg, time, charts: XBCharts }, guide() and
    * under(), the words this view shares with Items and brands, and panel(product) -> { goes, steps, orders, wide } (hub_brands.js), the same as
-   * there. CHART: the first TEN lines of the table behind its switch, side by side with the picked one (XBCharts.beside); sel.side is what is open there. */
+   * there. CHART: the first TEN lines of the table behind its switch, or as many as the reader asked for, side by side with the picked one (XBCharts.beside); sel.side is what is open there. */
   var CHART = "topLines", TEN = 10, LONG = 200;      // LONG: lines on screen before "Show all"
   var LINES = { product: ["Product", "product", "products"], category: ["Category", "category", "categories"], brand: ["Brand", "brand", "brands"] };
   function many(n, one, more) { return n.toLocaleString("en-SG") + " " + (n === 1 ? one : more); }
@@ -731,11 +731,11 @@
   }
   // The chart: by sales when the table is sorted by sales, else by units. -> { by, items, says }. When so much came back that these
   // lines sold more than the whole, it says no share.
-  function chartOf(view, sel) {
-    var k = sel.sort === "sales" ? "sales" : "units", w = LINES[view.groupBy], flat = view.groupBy === "product";
-    var lines = biggest(view.groups, k).filter(function (g) { return g[k] > 0; }), top = lines.slice(0, TEN);
+  function chartOf(view, sel, XC) {
+    var k = sel.sort === "sales" ? "sales" : "units", w = LINES[view.groupBy], flat = view.groupBy === "product", side = sel.side || {};
+    var lines = biggest(view.groups, k).filter(function (g) { return g[k] > 0; }), top = lines.slice(0, Math.max(TEN, side.shown || 0));
     var got = top.reduce(function (n, g) { return n + g[k]; }, 0), all = view.total[k];
-    return { by: k, items: top.map(function (g) { return { key: g.key, name: g.label, note: flat ? "" : many(g.products.length, "product", "products"), v: g[k], value: figure(g, k) }; }),
+    return { by: k, more: XC.more(CHART, lines.length, side, TEN, w[2]), items: XC.part(lines, side, TEN).map(function (g) { return { key: g.key, name: g.label, note: flat ? "" : many(g.products.length, "product", "products"), v: g[k], value: figure(g, k) }; }),
       says: top.length ? (top.length < lines.length ? "first " + top.length + " of " + many(lines.length, w[1], w[2]) + " by " + k : many(top.length, w[1], w[2]) + " by " + k) + (got <= all ? ", " + Math.round(got / all * 100) + "% of all " + k + " here" : "") : "" };
   }
   function biggest(list, k) { return list.slice().sort(function (a, b) { return b[k] - a[k] || b.sales - a.sales || (a.label || a.name).localeCompare(b.label || b.name); }); }
@@ -783,7 +783,7 @@
         (on ? sorted(g.products, sel).map(function (p) { return product(p, productId(g, p), p, ""); }).join("") : "");
     }
     // Beside the chart: the picked line, with the same figures as the table. The table behind the chart has none open.
-    var XC = ui.charts, chart = chartOf(view, sel), drawn = chart.items.length > 0 && XC.view(CHART) === "chart", side = sel.side || {};
+    var XC = ui.charts, chart = chartOf(view, sel, XC), drawn = chart.items.length > 0 && XC.view(CHART) === "chart", side = sel.side || {};
     function figures(name, t, level, rows, first) {
       return '<div class="scroll"><table class="top" data-dressed data-noexport>' + head(false, first) + "<tbody><tr><td data-raw>" + esc(name) + "</td>" + cellsOf(t, cols, ui, level) + "</tr>" + rows + "</tbody></table></div>";
     }
@@ -811,8 +811,8 @@
     if (drawn) says.push(WORDS.sizes);
     var issues = iss.splitStyles.length + iss.notInIndex.length, groups = ui.groups || GROUPS;
     return '<div class="panel-head"><div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + (drawn ? " \u00b7 " + esc(chart.says) : "") + (view.provisional.length ? " \u00b7 Marketplace provisional" : "") + '</p></div><div class="picks">' + ui.seg("data-tgroup", groups, view.groupBy, "Group by") + "</div></div>" + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + open.map(function (t) { return '<p class="facts" data-keep>' + esc(t) + "</p>"; }).join("") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
-      ui.tbar(groups.filter(function (g) { return g[0] === view.groupBy; })[0][1], (drawn ? "" : (view.groups.length > LONG ? ui.allBtn("top", view.groups.length, word[2]) : "") + ui.moreBtn("top")) + (chart.items.length ? XC.viewSwitch(CHART) : "")) +
-      (drawn ? '<div class="xbc-view">' + XC.beside({ id: CHART, label: "Best sellers", items: chart.items, side: side, stack: flat, panel: picked }) + "</div>" : "") +
+      ui.tbar(groups.filter(function (g) { return g[0] === view.groupBy; })[0][1], (drawn ? chart.more : (view.groups.length > LONG ? ui.allBtn("top", view.groups.length, word[2]) : "") + ui.moreBtn("top")) + (chart.items.length ? XC.viewSwitch(CHART) : "")) +
+      (drawn ? '<div class="xbc-view">' + XC.beside({ id: CHART, label: "Best sellers", items: chart.items, side: side, stack: flat, more: chart.more, panel: picked }) + "</div>" : "") +
       '<div class="scroll cx' + ui.moreCls("top") + ui.shortCls("top") + (drawn ? XC.away(CHART) : "") + '"><table class="top" data-ttitle="Top sellers" data-box="itemGuide">' + head(true) + "<tbody>" + (body || '<tr><td colspan="' + n + '" class="empty">No sales in this period for these channels' + (view.query ? " and this search" : "") + ".</td></tr>") +
       '<tr class="total"><td>Total</td>' + cellsOf(Object.assign({ prev: view.prevTotal }, view.total), cols, ui) + "</tr></tbody></table></div>" + ui.under() +
       '<p class="facts"' + (view.stockAvailable ? "" : " data-keep") + ">" + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +

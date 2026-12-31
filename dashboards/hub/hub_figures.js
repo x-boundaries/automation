@@ -125,10 +125,10 @@
     }) });
     return off ? out : raw;
   }
-  // Final here is Confirmed in Marketplace net sales, with no order left that only AutoCount has.
+  // Final here is Confirmed in the weekly file (hub_marketplace.js), with no order left that only AutoCount has.
   function status(sh, ym, p, t) {
     var net = sh.months.filter(function (m) { return m.month === ym && m.platform === p; })[0], why = [];
-    // Every order of the month, as in Marketplace net sales; the pages count the orders with goods.
+    // Every order of the month, as in the weekly file; the pages count the orders with goods.
     if (net && net.open) why.push(net.open + " of " + plural(net.orders, "order", "orders") + " can still change, cancelled ones included");
     if (t.site && t.fresh) why.push(plural(t.fresh, "new order still uses", "new orders still use") + " AutoCount's fees");
     if (!t.site) why.push("no sales yet");

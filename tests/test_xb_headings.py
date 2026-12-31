@@ -19,16 +19,17 @@ body { margin: 0; padding: 0 16px; font: 16px/1.5 var(--font-body); background: 
 __CSS__</style><script>if (window.name.includes("dark")) document.documentElement.dataset.theme = "dark";</script><div id="view">
 <h1 id="title">Made-up page</h1><p id="text">Words</p><h2 id="part">Section</h2>
 <h3 id="over">Over a table</h3><div class="scroll"><table class="pin1" id="t"><thead><tr><th id="first">Item</th><th data-mean="words" tabindex="0" id="col">Units</th></tr></thead><tbody><tr><td id="cell">Cup</td><td>1</td></tr><tr class="total"><td id="total">Total</td><td>1</td></tr></tbody></table></div>
-<div class="tbar" id="bar"><h3 id="inbar">With a button</h3><button>Export</button></div><div class="scroll"><table><thead><tr><th>Item</th></tr></thead><tbody><tr><td>Cup</td></tr></tbody></table></div>
+<div class="tbar" id="bar"><h3 id="inbar">With a button</h3><button>Export</button></div><div class="scroll"><table><thead><tr><th id="under">Item</th></tr></thead><tbody><tr><td>Cup</td></tr></tbody></table></div>
 <h3 id="line">With a line of text</h3><p>What it says</p><div class="scroll"><table><thead><tr><th>Item</th></tr></thead></table></div>
 <h3 id="list">Over a list</h3><ul><li>One</li></ul><div class="scroll"><table><thead><tr><th>Item</th></tr></thead></table></div>
-<table><caption id="own">In its table</caption><thead><tr><th>Item</th></tr></thead></table><table class="from"><thead><tr><th><h2 class="xb-head" id="home">Where sales came from</h2></th><th>Net sales</th></tr></thead><tbody><tr><th scope="row">Shop</th><td>1</td></tr></tbody></table>
+<table><caption id="own">In its table</caption><thead><tr><th id="named">Item</th></tr></thead></table>
+<h3 class="xb-told">Joined</h3><div class="scroll"><table><thead><tr><th id="joined"><span class="xb-band" aria-hidden="true">Joined</span><span class="xb-own">Item</span></th><th id="beside">Units</th></tr></thead><tbody><tr class="now"><td id="now">December</td><td id="figure">1</td></tr></tbody></table></div><table class="from"><thead><tr><th><h2 class="xb-head" id="home">Where sales came from</h2></th><th>Net sales</th></tr></thead><tbody><tr><th scope="row">Shop</th><td>1</td></tr><tr class="total"><th scope="row" id="allname">All</th><td id="allsum">1</td></tr></tbody></table>
 <div class="tbar" id="chart"><h3>Over a chart</h3></div><div class="scroll xbc-away"><table><thead><tr><th>Item</th></tr></thead></table></div></div>
 <script>(async () => {
   while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
-  const out = window.__xbt_result = {}, e = (id) => document.getElementById(id), s = (id, p) => { const c = getComputedStyle(e(id), p); return { font: c.fontFamily, weight: +c.fontWeight, size: parseFloat(c.fontSize), color: c.color, back: c.backgroundColor, shadow: c.boxShadow, left: c.borderLeftWidth + " " + c.borderLeftColor }; };
-  for (const id of ["title", "text", "part", "over", "first", "col", "cell", "total", "inbar", "line", "list", "chart", "own", "home"]) out[id] = s(id); out.band = s("bar", "::before");
-  const token = (n) => { const d = document.createElement("i"); d.style.color = "var(" + n + ")"; document.body.append(d); return getComputedStyle(d).color; }; for (const n of ["--accent", "--accent-soft", "--ink", "--cream"]) out[n] = token(n);
+  const out = window.__xbt_result = {}, e = (id) => document.getElementById(id), s = (id, p) => { const c = getComputedStyle(e(id), p); return { top: c.borderTopWidth + " " + c.borderTopColor, line: c.borderBottomWidth + " " + c.borderBottomColor, before: getComputedStyle(e(id), "::before").content, font: c.fontFamily, weight: +c.fontWeight, size: parseFloat(c.fontSize), color: c.color, back: c.backgroundColor, shadow: c.boxShadow, left: c.borderLeftWidth + " " + c.borderLeftColor }; };
+  for (const id of ["title", "text", "part", "over", "first", "col", "cell", "total", "inbar", "line", "list", "chart", "own", "home", "bar", "under", "named", "joined", "beside", "now", "figure", "allname", "allsum"]) out[id] = s(id);
+  const token = (n) => { const d = document.createElement("i"); d.style.color = "var(" + n + ")"; document.body.append(d); return getComputedStyle(d).color; }; for (const n of ["--accent", "--accent-soft", "--ink", "--cream", "--muted", "--surface", "--line-strong"]) out[n] = token(n);
   out.wide = document.documentElement.scrollWidth - innerWidth; window.__xbt_done = true;
 })();</script>"""
 
@@ -61,18 +62,41 @@ class OnAPage(unittest.TestCase):
             self.assertTrue(r["title"]["size"] > r["part"]["size"] or "phone" in where, where)
             self.assertGreater(r["part"]["size"], r["over"]["size"])
 
-    def test_a_tables_heading_and_its_column_names_stand_on_one_light_band_with_an_edge(self):
+    def test_the_light_band_is_behind_the_heading_only(self):
         for where, r in self.r.items():
             with self.subTest(where):
-                for id_ in ("over", "line", "own"):       # own: the table's own caption
+                for id_ in ("over", "line", "own", "bar"):       # own: the table's own caption; bar: a heading with a button
                     self.assertEqual((r[id_]["back"], r[id_]["left"]), (r["--accent-soft"], "4px " + r["--accent"]), id_)
-                self.assertEqual((r["band"]["back"], r["band"]["left"]), (r["--accent-soft"], "4px " + r["--accent"]), "also with a button beside the heading")
-                for id_ in ("first", "col"):
-                    self.assertEqual((r[id_]["back"], r[id_]["color"]), (r["--accent-soft"], r["--ink"]))
+                    self.assertIn(r["--accent"] + " 0px -2px 0px 0px inset", r[id_]["shadow"], "a dark line under it: " + id_)
+                    self.assertEqual(r[id_]["before"], "none", "nothing blue runs on below it: " + id_)
+
+    def test_column_names_under_a_heading_stand_on_white_with_a_thin_line(self):
+        for where, r in self.r.items():
+            for id_ in ("first", "col", "under", "named") + (("joined", "beside") if "phone" in where else ()):
+                with self.subTest(where, id=id_):
+                    self.assertEqual((r[id_]["back"], r[id_]["color"], r[id_]["line"]), (r["--surface"], r["--muted"], "1px " + r["--line-strong"]))
+                    self.assertNotIn(r["--accent"], r[id_]["shadow"])
                     self.assertGreaterEqual(r[id_]["weight"], 600)
-                    self.assertIn(r["--accent"], r[id_]["shadow"])
-                self.assertEqual(r["total"]["back"], r["--cream"])
-                self.assertGreater(r["total"]["weight"], r["cell"]["weight"])
+            self.assertEqual(r["total"]["back"], r["--cream"])
+            self.assertGreater(r["total"]["weight"], r["cell"]["weight"])
+
+    def test_a_heading_in_one_line_with_its_column_names_has_the_band_behind_both(self):
+        for where, r in self.r.items():
+            if "computer" in where:
+                for id_ in ("joined", "beside"):
+                    self.assertEqual((r[id_]["back"], r[id_]["color"]), (r["--accent-soft"], r["--ink"]), (where, id_))
+                    self.assertIn(r["--accent"] + " 0px -2px 0px 0px inset", r[id_]["shadow"])
+                self.assertIn(r["--accent"] + " 4px 0px 0px 0px inset", r["joined"]["shadow"])
+
+    def test_the_line_over_a_total_is_one_line_under_names_and_figures(self):
+        for where, r in self.r.items():
+            for id_ in ("total", "allname", "allsum"):          # a name can be a cell or a heading of its row
+                self.assertEqual(r[id_]["top"], "2px " + r["--line-strong"], (where, id_))
+
+    def test_the_row_of_the_months_page_has_a_bold_name_and_no_colour(self):
+        for where, r in self.r.items():
+            self.assertEqual((r["now"]["weight"], r["now"]["back"], r["now"]["shadow"]), (700, "rgba(0, 0, 0, 0)", "none"), where)
+            self.assertEqual((r["figure"]["weight"], r["figure"]["back"]), (400, "rgba(0, 0, 0, 0)"), where)
 
     def test_a_heading_over_a_list_or_a_chart_has_no_band(self):
         for where, r in self.r.items():

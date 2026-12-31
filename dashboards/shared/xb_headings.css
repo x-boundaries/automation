@@ -1,12 +1,14 @@
 /* XB dashboards: headings that stand out (brand guide section 5.2, #292 row 263). The one place of this rule: the Hub, the AR AP
  * Tracker, AP Approvals and the PO delivery tracker embed it after their own styles and after xb_look.css.
  *
- * Titles and headings: bold, larger than the text, in the accent colour (navy; its light blue in dark mode). A table has one light band
- * with an accent edge: its heading and its column names, in one line where xb_columns.js puts the heading in (.xb-band), and under each
- * other on a phone and on a page without it. Totals and the head of an open part are cream (--cream).
- * No colour, font or radius values: the page defines --accent --accent-soft --ink --bg --surface --line --font-body.
+ * Titles and headings: bold, larger than the text, in the accent colour (navy; its light blue in dark mode). The light band with an
+ * accent edge and an accent line under it is behind a heading and its buttons only, the same over a chart and over a table. The names of
+ * the columns stand under it on white, in grey, over a thin line (#292 row 309). In one case they stand on the band: a table without
+ * buttons has its heading and its column names in one line (.xb-band, put in by xb_columns.js; .xb-head, a heading of the table's own).
+ * Totals and the head of an open part are cream (--cream).
+ * No colour, font or radius values: the page defines --accent --accent-soft --ink --muted --bg --surface --line --line-strong --font-body.
  * On a navy band a title keeps the band's own colour: that rule names its class, so it wins over the plain ones here. */
-:root { --cream: color-mix(in srgb, var(--bg) 60%, var(--surface)); }
+:root { --cream: color-mix(in srgb, var(--bg) 60%, var(--surface)); --under: var(--surface); }   /* --under: what a table stands on */
 h1, h2, h3, h4, .calm-headline, .answer .big { font-family: var(--font-body); font-weight: 700; letter-spacing: 0; color: var(--accent); }
 /* The shell's own titles (xb_dash_top.css): the loading page, a sheet, and Ask Claude's window on its navy head. */
 .xbt-splash-head, .xbt-sheet-title, .xbt-ask-head h2 { font-family: var(--font-body); font-weight: 700; letter-spacing: 0; }
@@ -16,21 +18,24 @@ h3 { font-size: 1.25rem; line-height: 1.3; }
 h4 { font-size: 1rem; line-height: 1.4; }
 @media (max-width: 640px) { h2 { font-size: 1.3rem; } h3 { font-size: 1.15rem; } }
 
-/* A table that has its heading in it (<caption>): the same look, on the band. */
-caption { padding: 7px 10px 7px 8px; text-align: left; font: 700 1.25rem/1.3 var(--font-body); color: var(--accent); background: var(--accent-soft); border-left: 4px solid var(--accent); }
+/* The band: a heading over its table, also with a line of text between them; a row with a heading in it; a table's own <caption>; and a
+ * heading marked .xb-over, whose part has no table yet. */
+.xb-title, .xb-over, caption, :is(h3, h4, .tbar:has(:is(h2, h3, h4))):not(.xb-title):is(:has(+ .scroll:not(.xbc-away) > table), :has(+ p + .scroll:not(.xbc-away) > table), :has(+ p + .tbar + .scroll:not(.xbc-away) > table), :has(+ .tbar + .scroll:not(.xbc-away) > table)) {
+  background: var(--accent-soft); border-left: 4px solid var(--accent); box-shadow: inset 0 -2px 0 var(--accent); padding: 7px 10px 9px 8px; }
+.tbar:not(.xb-title):has(:is(h2, h3, h4)):has(+ .scroll:not(.xbc-away) > table) { margin: 0; }
+caption { text-align: left; font: 700 1.25rem/1.3 var(--font-body); color: var(--accent); }
 @media (max-width: 640px) { caption { font-size: 1.15rem; } }
 
-/* The band of the column names. The edge is a shadow, so it also stays with a title that sticks while the table scrolls. */
-thead { --head-line: inset 0 -2px 0 var(--accent); }
-thead > tr > * { color: var(--ink); background: var(--accent-soft); box-shadow: var(--head-line); }
-thead > tr > :first-child { box-shadow: inset 4px 0 0 var(--accent), var(--head-line); padding-left: 12px; }
-/* The row over a table with its heading joins the band: ::before also fills the room between the two, under the table's own titles.
- * With a line of text between heading and table, the heading has a band of its own. */
-.tbar:not(.xb-title):has(:is(h2, h3, h4):not(.xb-told)):has(+ .scroll:not(.xbc-away) > table) { position: relative; isolation: isolate; padding: 8px 10px 4px 12px; margin: 0; }
-.tbar:not(.xb-title):has(:is(h2, h3, h4):not(.xb-told)):has(+ .scroll:not(.xbc-away) > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
-.tbar:has(:is(h2, h3, h4)) + .scroll { position: relative; }
-:is(h3, h4, .tbar:not(.xb-title):has(:is(h2, h3, h4)):not(:has(+ .scroll))):is(:has(+ .scroll:not(.xbc-away) > table), :has(+ p + .scroll:not(.xbc-away) > table), :has(+ p + .tbar + .scroll:not(.xbc-away) > table), :has(+ .tbar + .scroll:not(.xbc-away) > table)) { background: var(--accent-soft); border-left: 4px solid var(--accent); padding: 7px 10px 7px 8px; }
-tr.total > *, tfoot > tr > * { background: var(--cream); font-weight: 600; } tr.total > * { border-top: 1px solid var(--line-strong); }
+/* The names of the columns. They have a colour behind them, so rows never show through names that stay while the table scrolls. */
+thead { --head-back: var(--under); --head-ink: var(--muted); --head-line: 0 0 transparent; --head-edge: 0 0 transparent; }
+thead > tr > * { color: var(--head-ink); background: var(--head-back); border-bottom: 1px solid var(--line-strong); box-shadow: var(--head-line); }
+thead > tr > :first-child { box-shadow: var(--head-edge), var(--head-line); }
+/* In one line with the heading: on the band. The edge and the line are shadows, so they also stay with names that stick. */
+@media (min-width: 641px) {
+  thead:has(> tr > th > :is(.xb-band, .xb-head)) { --head-back: var(--accent-soft); --head-ink: var(--ink); --head-line: inset 0 -2px 0 var(--accent); --head-edge: inset 4px 0 0 var(--accent); }
+  thead > tr > th:has(> :is(.xb-band, .xb-head)) { padding-left: 12px; }
+}
+tr.total > *, tfoot > tr > * { background: var(--cream); font-weight: 600; } tr.total > * { border-top: 2px solid var(--line-strong); }   /* one line over a name and its figures */
 /* The heading in the band, in its first cell. The heading in the page and the name of the first column stay for a screen reader, the
  * sort and the file; on a phone it is the other way round, because the first column is narrow. */
 .xb-band { font: 700 1.15rem/1.3 var(--font-body); color: var(--accent); white-space: normal; }
@@ -40,27 +45,20 @@ tr.total > *, tfoot > tr > * { background: var(--cream); font-weight: 600; } tr.
 }
 @media (max-width: 640px) {
   .xb-band { display: none; }
-  /* The heading joins the band of its table, over the column names. */
-  .tbar:has(.xb-told):has(+ .scroll > table) { position: relative; isolation: isolate; padding: 8px 10px 4px 12px; margin: 0; }
-  .tbar:has(.xb-told):has(+ .scroll > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
-  :is(h3, h4).xb-told:has(+ .scroll > table) { position: relative; isolation: isolate; } :is(h3, h4).xb-told + .scroll { position: relative; }
-  :is(h3, h4).xb-told:has(+ .scroll > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px -4px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
-  /* One that stands in the band itself runs over the column names. */
-  th:has(> .xb-head) { vertical-align: top; } .xb-head { width: 0; white-space: nowrap; } th:has(> .xb-head) ~ th { vertical-align: bottom; padding-top: 38px; }
+  /* A heading in the table's first cell runs over all of it, in a strip of the band, and the names stand under the strip. */
+  thead > tr:has(> th > .xb-head) > * { --edge: linear-gradient(transparent, transparent); padding-top: calc(2.4rem + 7px); background: var(--edge) 0 0 / 4px 2.4rem no-repeat, linear-gradient(var(--accent), var(--accent)) 0 calc(2.4rem - 2px) / 100% 2px no-repeat, linear-gradient(var(--accent-soft), var(--accent-soft)) 0 0 / 100% 2.4rem no-repeat, var(--under); }
+  thead > tr > th:has(> .xb-head) { --edge: linear-gradient(var(--accent), var(--accent)); vertical-align: top; padding-top: 7px; } .xb-head { width: 0; white-space: nowrap; }
 }
 /* The band of a section with buttons, over its chart as over its table: the heading at the left, the buttons at the right end, Chart and
- * Table last, so they stand in one place in both views and in the heading that follows the scroll (hub_place.css). Over a table it joins
- * the band of the column names. A table without buttons over it keeps its heading in its own band, above.
+ * Table last, so they stand in one place in both views and in the heading that follows the scroll (hub_place.css).
  * .xb-head is a heading that stands in a table's band itself. */
-.xb-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 14px; background: var(--accent-soft); border-left: 4px solid var(--accent); box-shadow: inset 0 -2px 0 var(--accent); padding: 6px 10px 7px 8px; min-height: 44px; }
+.xb-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 14px; padding: 6px 10px 7px 8px; min-height: 44px; }
 .xb-title > :is(h2, h3, h4) { margin-right: auto; min-width: 0; } .xb-title > :is(h2, h3, h4), h3.xb-title, .xb-head { font-size: 1.15rem; line-height: 1.3; margin-block: 0; }
 /* Buttons that need a second row put it under Chart and Table, never over them. */
 .xb-title > .tbar-r { margin-left: auto; justify-content: flex-end; flex-wrap: wrap-reverse; gap: 4px 14px; }
 /* What stands under a band has the same room under it on every page, also in a part that has no layout of its own. */
 :where(div:has(> .xb-title)) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.xb-title.xb-joined, .xb-title:has(+ .scroll:not(.xbc-away) > table) { box-shadow: none; }
-.xb-title:has(+ .scroll:not(.xbc-away) > table) { position: relative; isolation: isolate; margin-bottom: -8px; } .xb-title + .scroll { position: relative; }
-.xb-title:has(+ .scroll:not(.xbc-away) > table)::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -16px -4px; background: var(--accent-soft); border-left: 4px solid var(--accent); }
+.xb-title:has(+ .scroll:not(.xbc-away) > table) { margin-bottom: -8px; }   /* the names of the columns have room of their own over them */
 /* On a phone Chart and Table stand beside the heading, and any other button in a row of its own under them, so the two never move.
  * .one is the heading that follows the scroll where a low window has room for one row only. */
 @media (max-width: 640px) {
@@ -72,7 +70,8 @@ tr.total > *, tfoot > tr > * { background: var(--cream); font-weight: 600; } tr.
 thead > tr > :is([data-mean], .sort):hover { color: var(--accent); }
 /* On a phone the name column stays in view (xb_look.css), with the band behind its own title. */
 @media (max-width: 640px) {
-  table.pin1 > thead > tr > :first-child, table.pin2 > thead > tr > :nth-child(2) { background: var(--accent-soft); box-shadow: 1px 0 0 var(--line), var(--head-line); }
-  table.pin1 > thead > tr > :first-child { box-shadow: inset 4px 0 0 var(--accent), var(--head-line); }
+  table.pin1 > thead > tr > :first-child, table.pin2 > thead > tr > :nth-child(2) { background: var(--head-back); box-shadow: 1px 0 0 var(--line); }
   table:is(.pin1, .pin2) > tbody > tr.total > * { background: var(--cream); }
 }
+/* The row of the month that the page is about: its name is bold, and it has no colour of its own. */
+tr.now > :first-child { font-weight: 700; }

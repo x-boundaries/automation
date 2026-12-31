@@ -154,15 +154,11 @@ class FeeLines(Case):
     def test_every_page_uses_the_same_names(self):
         ask = self.files.get({"fn": "ask", "month": "2026-09"})[0]["marketplace_fees"]
         self.assertLessEqual({r["name"] for r in ask} - {"Total"}, set(NAMES.values()))
-        for f in ("hub_brands.js", "hub_words.js", "hub_figures.js", "hub_payments.js"):
+        for f in ("hub_brands.js", "hub_words.js", "hub_figures.js"):
             src = (ROOT / "dashboards" / "hub" / f).read_text(encoding="utf-8")
             self.assertNotRegex(src, r'"(Programme|Payment|Commission|Affiliate)"', f)
             self.assertNotRegex(src, r"[Pp]rogramme (fees|here)|service and programme", f)
 
-
-    def test_the_fees_of_the_payout_steps_name_lazadas_small_fees_too(self):
-        """Lazada's campaign, coin and co-funded fees are in this one line (marketplace_sitegiant.py), and in the report under small fees."""
-        self.assertIn("and Lazada's small fees", (ROOT / "dashboards/hub/hub_payments.js").read_text(encoding="utf-8"))
 
     def test_fees_not_split_yet_promises_nothing_for_months_without_a_payout_report(self):
         self.assertEqual(one(fn="fees")["fresh"]["says"], "All fees of orders without the platform's payout report. When one comes in, they move into the other lines.")

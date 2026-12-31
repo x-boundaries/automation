@@ -132,7 +132,7 @@ class SideFiles(unittest.TestCase):
 
     def test_only_the_views_that_need_a_file_wait_for_it(self):
         got = node(r"""
-        const views = ['home', 'report', 'sales summary', 'sales compare', 'sales books', 'sales top', 'sales items', 'sales net', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign', 'sales targets'];
+        const views = ['home', 'report', 'sales summary', 'sales compare', 'sales books', 'sales top', 'sales items', 'sales orders', 'sales stores', 'sales issues', 'sales history', 'buying speed', 'buying seasons', 'buying stock', 'buying forecast', 'consign', 'sales targets'];
         out.without = {}; ['state', 'purchasing', 'netSales', 'shopify', 'ac1Money', 'consignment', 'orderLines', 'targets'].forEach((k) => { out.without[k] = views.filter((v) => L.needs(v).indexOf(k) >= 0); });""")
         self.assertEqual(got["without"], {
             "state": ["buying speed", "buying seasons", "buying stock", "buying forecast"], "purchasing": [], "netSales": [], "shopify": [],

@@ -25,6 +25,10 @@
  *   panel(key) -> { title, about: [lines], html }, or with { best: { label, items, word: "products", detail(key) } }: the first FIRST of them as bars, the rest
  *     one press away; a press opens detail(key) in its place. An item of it can have extra: { value, sub, bad }: a second figure. foot: HTML under all of it.
  *   side = what the reader opened, one object for each list, kept by the page: {} to start with. A line that is no longer in the list gives way to the first.
+ * part(lines, side, first)                  the lines of a long list that are on screen: the first ones, or as many as the reader asked for. The picked line stays under the first ones.
+ * more(id, total, side, first, word)        the buttons for it: "Show all" (a long list opens STEP lines at a time) and "First 10 only". They stand in the heading, and beside()
+ *                                           takes the same as more: it stands under the lines too. id and side as for beside().
+ * fewer(id, total, open, first, word)       the same for a dots() chart, all at once: press() keeps it as side.dots.
  *   openLine(items, side)                   the key of the line that is open, "" for none.
  *   narrow()                                whether the window has no room for the two beside each other.
  *   sides(root, id, side(list), draw)       takes the presses of a beside() part, and of its Chart / Table buttons. An id can have the name of its list after a colon ("lines:brands"): side(list) gets it.
@@ -53,7 +57,7 @@
   "use strict";
   var COLOURS = ["mg", "jbm", "shopify", "shopee", "lazada", "other", "rest", "old", "one", "soft", "cost", "fees", "spend", "left"];     // the names in xb_charts.css
   var KEEP = "xb-charts-view-v1", APART = 0.16, EVERY = [1, 2, 4, 12], STEPS = [1, 2, 2.5, 5, 10];
-  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", FIRST = 5, NONE_LEFT = "none left", NARROW = "(max-width: 820px)", views = null, tip = null, held = null;
+  var MARK = "[data-xbc-key]", CHART = "[data-xbc]", FIRST = 5, STEP = 200, NONE_LEFT = "none left", NARROW = "(max-width: 820px)", views = null, tip = null, held = null;
 
   var SAFE = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return SAFE[c]; }); }
@@ -192,10 +196,23 @@
     if (what === "line") { side.line = open ? "" : key; side.over = narrow() && !open; side.inner = ""; side.all = false; side.more = {}; }
     else if (what === "inner") { side.inner = open ? "" : key; }
     else if (what === "all") side.all = !side.all;
+    else if (what === "more") side.shown = (side.shown || 0) + STEP;
+    else if (what === "first") { side.shown = 0; side.extra = side.line; }
+    else if (what === "dots") side.dots = !side.dots;
     else { side.more = side.more || {}; side.more[what] = !side.more[what]; }
   }
   function innerId(id) { return id.replace(/:|$/, "Best$&"); }
   function doing(id, what, text, more) { return '<button type="button" class="xbc-link" data-xbc-do="' + esc(id + "|" + what) + '"' + (more || "") + ">" + esc(text) + "</button>"; }
+  function part(items, side, first) {
+    var n = Math.max(first, side.shown || 0);
+    return items.filter(function (it, i) { return i < n || (it.key === side.line && it.key === side.extra); });
+  }
+  function more(id, total, side, first, word) {
+    if (total <= first) return "";
+    var n = Math.min(total, Math.max(first, side.shown || 0)), left = total - (side.shown || 0), all = "Show all " + total.toLocaleString("en-SG") + " " + word;
+    return (n < total ? doing(id, "more", left <= STEP ? all : side.shown ? "Show " + STEP + " more" : "Show " + STEP + " of " + total.toLocaleString("en-SG") + " " + word) : "") + (n > first ? doing(id, "first", "First " + first + " only") : "");
+  }
+  function fewer(id, total, open, first, word) { return total > first ? doing(id, "dots", open ? "First " + first + " only" : "Show all " + total + " " + word) : ""; }
   // One line: its name, its bar and its figures. most: the amount of the longest bar. A line without an amount over zero has no bar.
   function line(it, most, c) {
     var two = function (cls, big, small) { return '<span class="' + cls + '">' + esc(big) + (small ? "<small>" + esc(small) + "</small>" : "") + "</span>"; };
@@ -210,10 +227,10 @@
   }
   function beside(chart) {
     var open = openLine(chart.items, chart.side), most = Math.max.apply(null, chart.items.map(function (it) { return it.v; }));
-    return '<div class="xbc xbc-beside' + (chart.stack ? " stack" : "") + '" style="--of:' + chart.items.length + '">' + group(chart, "xbc-rows", chart.items.map(function (it, i) {
+    return '<div class="xbc xbc-beside' + (chart.stack ? " stack" : "") + (chart.more && chart.side.shown ? " long" : "") + '" style="--of:' + chart.items.length + ";--all:" + (chart.items.length + (chart.more ? 1 : 0)) + '">' + group(chart, "xbc-rows", chart.items.map(function (it, i) {
       var on = it.key === open;
       return mark(chart, Object.assign({}, it, { open: on }), on || (!open && !i), "xbc-row", line(it, most, "one"), "--n:" + i) + (on ? sideOf(chart, chart.panel(it.key)) : "");
-    }).join("")) + "</div>";
+    }).join("") + (chart.more ? '<div class="xbc-moreof" style="--n:' + chart.items.length + '">' + chart.more + "</div>" : "")) + "</div>";
   }
   function sideOf(chart, p) {
     var best = p.best, many = best && best.items.length > FIRST, all = many && !!chart.side.all;
@@ -262,7 +279,7 @@
     if (typeof matchMedia === "function") matchMedia(NARROW).addEventListener("change", function () { if (root.querySelector('[data-xbc="' + id + '"], [data-xbc^="' + id + ':"]')) draw(); });
   }
   // The open line under what stands at the top of the window (its scroll-margin): with its part beside it the whole list, else the line itself.
-  function toTop(m) { (sideBy(m) ? m.closest(".xbc-beside") : m).scrollIntoView({ block: "start", behavior: "instant" }); }
+  function toTop(m) { (sideBy(m) && !m.closest(".xbc-beside.long") ? m.closest(".xbc-beside") : m).scrollIntoView({ block: "start", behavior: "instant" }); }
   function sideBy(m) { var p = m.nextElementSibling; return !!p && p.matches(".xbc-panel") && p.getBoundingClientRect().left >= m.getBoundingClientRect().right - 1; }
   function bring(root, id) {
     var m = Array.prototype.filter.call(root.querySelectorAll(CHART), function (c) { return c.getAttribute("data-xbc") === id; }).map(function (c) { return c.querySelector(":scope > [aria-expanded=true]"); })[0];
@@ -333,7 +350,16 @@
       var sw = e.target.closest("[data-xbc-view]"), go = e.target.closest("[data-xbc-do]"), m = markOf(e);
       if (go) {
         var said = go.getAttribute("data-xbc-do"), end = said.lastIndexOf("|"), of = said.slice(0, end), same = function () { return root.querySelectorAll('[data-xbc-do="' + CSS.escape(said) + '"]'); }, at0 = Array.prototype.indexOf.call(same(), go);
+        // Under a list: the last line stays where it is and the first of the new ones is next; "First 10 only" goes to the start of them.
+        var linesOf = function () { return Array.prototype.filter.call(root.querySelectorAll(CHART), function (c) { return c.getAttribute("data-xbc") === of; })[0].querySelectorAll(":scope > " + MARK); };
+        var under = go.closest(".xbc-moreof"), n = under && linesOf().length, y = under && linesOf()[n - 1].getBoundingClientRect().top;
         on(of).act(said.slice(end + 1), listOf(of));
+        if (under) {
+          var now = linesOf(), less = now.length < n;
+          (now[less ? 0 : n] || now[n - 1]).focus({ preventScroll: true });
+          if (less) now[0].closest(".xbc-beside").scrollIntoView({ block: "start", behavior: "instant" }); else win.scrollBy(0, now[n - 1].getBoundingClientRect().top - y);
+          return;
+        }
         // "Show all" under the list is gone once all are there: the first of the new ones is next.
         if (!same()[at0]) { var fresh = same()[0] && same()[0].closest(".xbc-panel").querySelectorAll(".xbc-best > .xbc-m")[FIRST]; if (fresh) fresh.focus({ preventScroll: true }); }
       } else if (sw) {
@@ -368,5 +394,5 @@
     win.addEventListener("scroll", function () { if (held && held.isConnected) hold(held); else hide(); }, { passive: true, capture: true });
   }
 
-  return { COLOURS: COLOURS, rows: rows, columns: columns, dots: dots, beside: beside, openLine: openLine, narrow: narrow, sides: sides, bring: bring, fold: fold, split: split, sizes: sizes, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
+  return { COLOURS: COLOURS, rows: rows, columns: columns, dots: dots, beside: beside, part: part, more: more, fewer: fewer, openLine: openLine, narrow: narrow, sides: sides, bring: bring, fold: fold, split: split, sizes: sizes, legend: legend, viewSwitch: viewSwitch, view: view, away: away, listen: listen, ticks: ticks, money: money };
 });

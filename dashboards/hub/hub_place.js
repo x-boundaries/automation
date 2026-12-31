@@ -111,10 +111,26 @@
         place(win.scrollY + topOf(e) - was.top, false);
       }
     }
+    // "Show all" under its list: the last row stays where it is and the first of the new ones is next. "Show fewer" there goes to the
+    // list's start. The charts do the same (xb_charts.js). -> what to do once the page is drawn, or null for any other press.
+    function underList(b) {
+      var id = b && b.getAttribute("data-showall"), find = function () { return id && doc.getElementById(id); }, t = find();
+      if (!t || !(t.compareDocumentPosition(b) & 4)) return null;                  // 4: the button comes after the table
+      var rows = function () { var at = find(); return at ? Array.prototype.filter.call(at.tBodies[0].rows, function (x) { return shown(x) && !x.classList.contains("total"); }) : []; };
+      var n = rows().length, was = n && rows()[n - 1].getBoundingClientRect();
+      return function () {
+        var now = rows(), more = now.length > n, next = now[more ? n : 0];
+        if (!n || !next) return false;
+        if (more) putBack(now[n - 1], was); else { var box = find().closest(".scroll") || find(), over = box.previousElementSibling; show(over && over.matches(".tbar, .xb-title") ? over : box); }
+        if (!next.hasAttribute("tabindex")) { next.tabIndex = -1; next.addEventListener("blur", function () { next.removeAttribute("tabindex"); }, { once: true }); }
+        next.focus({ preventScroll: true });
+        return true;
+      };
+    }
     function hold(draw) {
       if (holding) return draw();
       var focus = doc.activeElement, e = pressed || focus, find = finder(e), findFocus = finder(focus);
-      var was = find && shown(e) ? e.getBoundingClientRect() : null, y = win.scrollY, keep = boxPlaces();
+      var was = find && shown(e) ? e.getBoundingClientRect() : null, y = win.scrollY, keep = boxPlaces(), goOn = underList(e);
       holding = true;
       try {
         draw();
@@ -124,6 +140,7 @@
         if (to && to !== doc.activeElement) to.focus({ preventScroll: true });
         var again = was && find();
         if (again && again !== e && e.tagName === "SUMMARY") again.parentNode.open = e.parentNode.open;   // the part in use stays open, or shut
+        if (goOn && goOn()) return;
         if (again && shown(again)) putBack(again, was); else place(y, true);
       } finally { holding = false; }
     }
@@ -291,7 +308,7 @@
     var IN_BAND = ".xb-band, .xb-head";
     function told(e) { if (e.matches(IN_BAND)) return true; var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
     // A heading over its table that the page draws on the table's band, by itself or with its row (xb_headings.css): it keeps the band when it follows.
-    function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && ["", "::before"].some(function (p) { var s = win.getComputedStyle(e, p); return s.borderLeftStyle === "solid" && (!p || s.content !== "none"); }); }); }
+    function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && win.getComputedStyle(e).borderLeftStyle === "solid"; }); }
     // Not what a pop-up holds, not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
@@ -374,7 +391,7 @@
         var of = th && getComputedStyle(th);
         p.own = !!th && of.position === "sticky" && of.top !== "auto" && !p.scroll.classList.contains("wide");      // the browser holds them
         p.left = b.left + parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft); p.right = b.right - parseFloat(css.borderRightWidth) - parseFloat(css.paddingRight);
-        p.head = put(was.head, "hub-head" + (p.band || p.table && p.title && lit(p.title) ? " xb-title" + (p.table ? " xb-joined" : "") : ""), headHtml(p));
+        p.head = put(was.head, "hub-head" + (p.band || p.table && p.title && lit(p.title) ? " xb-title" : ""), headHtml(p));
         p.head.style.left = p.left - x0 + "px"; p.head.style.width = p.right - p.left + "px";
         p.cols = th && !p.own ? put(was.cols, "hub-cols " + p.scroll.className.replace(/\bscroll\b/, ""), colsHtml(p)) : null;
         if (!p.cols && was.cols) was.cols.remove();

@@ -60,7 +60,7 @@
 .hub-head > .hub-head-b { flex: 0 1 auto; max-width: 100%; flex-wrap: nowrap; margin-left: auto; justify-content: safe flex-end; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; } .hub-head-b > * { flex: none; } .hub-head-b .seg { flex-wrap: nowrap; } .hub-head-b button { white-space: nowrap; }
 @media (max-width: 640px) { .hub-head.xb-title:not(.one) > .hub-head-t > b { white-space: normal; } }
 .hub-head.one { flex-wrap: nowrap; } .hub-head.one .hub-head-t { flex-basis: 0; }
-.hub-cols { overflow: hidden; background: var(--accent-soft); }
+.hub-cols { overflow: hidden; }
 /* The name column stays while the table scrolls sideways, where the table's own does (hub_look.css). */
 @media (max-width: 1080px) { .hub-cols.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { position: sticky; left: 0; z-index: 1; } }
 /* The tables' own titles stop under the heading, and a table that scrolls in its own box leaves it room. */
