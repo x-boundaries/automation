@@ -10,10 +10,11 @@ month) and writes one of two history files the dashboard can show as its own ser
   Group (category). Money is for the finance folder only: the money build refuses an output
   folder that holds stock-folder files, and the units build never reads a money column.
 
-Scope (owner decision, 9 Nov 2026): AC1 history feeds size mix and seasonality only. It is
-labelled "AC1 history (the shops only)": it holds the MG and JBM stores together, and the exports
-have no location, day or channel column to tell them apart. Stock-based views stay AC2-only. Each month comes from one source: AC1 up to ``--last-month`` (default 2026-07),
-AC2 from the month after.
+Scope (owner decisions, 30 Dec 2026): the files are named "Old AutoCount, all sales in the
+report". The exports have no location, day or channel column, so which shop or channel a sale is
+from cannot be confirmed: never say it, and never set these sales beside a shop or a channel. No
+order, season or size split starts from them. Stock-based views stay AC2-only. Each month comes
+from one source: AC1 up to ``--last-month`` (default 2026-07), AC2 from the month after.
 
 Privacy contract: the units build reads only two columns of a data row, A (Item Code) and G
 (Sold Qty). The money build reads A, D (Item Group), E (Item Type), G, H (Subtotal), I (Total
@@ -46,7 +47,7 @@ MANIFEST_NAME = "ac1_sales_monthly_manifest.json"
 DATA_SCHEMA = "xb.ac1.sales_monthly"
 MANIFEST_SCHEMA = "xb.ac1.sales_monthly_manifest"
 SCHEMA_VERSION = 1
-LABEL = "AC1 history (the shops only)"
+LABEL = "Old AutoCount, all sales in the report"  # the Hub and the data guide use this one name
 DEFAULT_LAST_MONTH = "2026-07"
 DEFAULT_PARTIAL_MONTHS = ("2025-01",)
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -499,7 +500,7 @@ def build(ac1_dir, item_index_path, last_month=DEFAULT_LAST_MONTH,
         "scope": "AC1 profit-margin report exports; all AC1 locations and channels the report "
                  "covered, combined; no location, day or channel split",
         "sold_rule": "Sold Qty as exported (treated as units net of returns); negative kept",
-        "use": "size mix and seasonality only; stock-based views are AC2-only",
+        "use": "questions about past sales only; no order, season or size split starts from it",
         "first_month": months[0],
         "last_month": months[-1],
         "ac2_from_month": _next_month(last_month),

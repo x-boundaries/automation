@@ -810,13 +810,28 @@
     return { from: monthStart(m[0]), to: monthEnd(m[5]), first: m[0], last: m[5] };
   }
   function monthsBetween(a, b) { return (+b.slice(0, 4) * 12 + +b.slice(5, 7)) - (+a.slice(0, 4) * 12 + +a.slice(5, 7)); }
-  // The current season (holding the sales file's last day) and the next seasonsAhead after it. The default
-  // target is the next season (the files do not say which seasons are already ordered).
+  /* baseSeason(from, to, ti, minShare) -> { base, readyOn } for the target season number ti: the season it starts from, the same
+   * half one, two, three, four years back and the first held for minShare of its days between the days from and to (else null).
+   * readyOn: without a base, the first day enough of one will be held, or null. */
+  function baseSeason(from, to, ti, minShare) {
+    var readyOn = null;
+    for (var bi = ti - 2; bi >= ti - 8; bi -= 2) {
+      var season = seasonAt(bi), s = seasonSpan(season), span = s.to - s.from + 1;
+      var lo = Math.max(s.from, from), hi = Math.min(s.to, to), held = hi >= lo ? hi - lo + 1 : 0, half = lo + Math.ceil(minShare * span) - 1;
+      if (held > 0 && held >= minShare * span) return { base: { season: season, from: lo, to: hi, span: span, held: held, running: held < span }, readyOn: null };
+      // Not a base yet, but the files will hold enough of it. The seasons go back in time, so the last day found is the first to come.
+      if (half > to && half <= s.to) readyOn = half;
+    }
+    return { base: null, readyOn: readyOn };
+  }
+  // The current season (holding the sales file's last day) and the next seasonsAhead after it. The default target is the
+  // next season the sales can start an order for (#292 row 291); when there is none, the next season, which then says why.
   function targetSeasons(model, opts) {
     opts = opts || {};
     var cur = seasonIdx(seasonOf(monthOf(model.dataTo))), n = opts.seasonsAhead === undefined ? DEFAULTS.seasonsAhead : opts.seasonsAhead, list = [];
     for (var i = cur; i <= cur + n; i++) list.push(seasonAt(i));
-    return { current: list[0], list: list, defaultTarget: list[1] };
+    var ready = list.slice(1).filter(function (s) { return baseSeason(model.dataFrom, model.dataTo, seasonIdx(s), DEFAULTS.baseMinShare).base; });
+    return { current: list[0], list: list, defaultTarget: ready[0] || list[1] };
   }
   // Pools for stock now: every pool when every channel is picked, else the pools those channels sell from.
   // once: the pools to add units up over, so each of those places is counted once.
@@ -1035,8 +1050,7 @@
     if (!model) throw fail("item_days_missing");
     if (!state) throw fail("stock_state_missing");
     ruleReady(state);
-    var target = str(opts.target || targetSeasons(model).defaultTarget), ti = seasonIdx(target);
-    var cur = targetSeasons(model);
+    var cur = targetSeasons(model), target = str(opts.target || cur.defaultTarget), ti = seasonIdx(target);
     if (ti < seasonIdx(cur.current)) throw fail("target_past", target);
     var growth = opts.growthPct === undefined || opts.growthPct === null || opts.growthPct === "" ? 0 : Number(opts.growthPct);
     if (!isFinite(growth) || growth < -100 || growth > GROWTH_MAX) throw fail("growth", str(opts.growthPct));
@@ -1050,19 +1064,11 @@
       salesTo: dayIso(model.dataTo), closeDay: dayIso(state.closeDay), available: false, rows: [], styles: [], inputs: [], assumptions: [], notes: []
     };
 
-    // Base season: the same half one, two, three, four years back; the first with usable data.
-    var base = null, readyOn = null;
-    for (var bi = ti - 2; bi >= ti - 8 && !base; bi -= 2) {
-      var bs = seasonAt(bi), sp2 = seasonSpan(bs), span = sp2.to - sp2.from + 1;
-      var lo = Math.max(sp2.from, model.dataFrom, state.day0), hi = Math.min(sp2.to, model.dataTo, state.closeDay), held = hi >= lo ? hi - lo + 1 : 0;
-      var half = Math.max(sp2.from, model.dataFrom, state.day0) + Math.ceil(minShare * span) - 1;
-      if (held > 0 && held >= minShare * span) base = { season: bs, from: lo, to: hi, span: span, held: held, running: held < span };
-      // Not a base yet, but the files will hold enough of it. The seasons go back in time, so the last day found is the first to come.
-      if (!base && half > Math.min(model.dataTo, state.closeDay) && half <= sp2.to) readyOn = half;
-    }
+    // Base season: over the days that both the sales and the stock file hold.
+    var found = baseSeason(Math.max(model.dataFrom, state.day0), Math.min(model.dataTo, state.closeDay), ti, minShare), base = found.base;
     if (!base) {
       // A pick without a stock place (wholesale, #292 row 138) gets no order on that day either, so no day is named.
-      result.reason = noBaseReason(model, target, seasonAt(ti - 2), sp.counted ? readyOn : null);
+      result.reason = noBaseReason(model, target, seasonAt(ti - 2), sp.counted ? found.readyOn : null);
       return result;
     }
 

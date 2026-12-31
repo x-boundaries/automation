@@ -326,7 +326,7 @@ class BuyingViews(unittest.TestCase):
         self.assertTrue(seasons["size_split"]["sizes_left_out"])
 
     def test_ask_claude_reads_why_there_is_no_order_figure(self):
-        # The page opens on 27SS and all channels. The reading then holds the reason and no number of units to order.
+        # 27SS picked, all channels. The reading then holds the reason and no number of units to order.
         got = self.run_(dict(fn="ask", view="forecast", order={"target": "27SS", "growthPct": 0}), raw=self.full_size())[0]
         o = got["r"]["order_suggestion"]
         self.assertFalse(o["available"])
@@ -343,6 +343,15 @@ class BuyingViews(unittest.TestCase):
         self.assertRegex(o["baseNote"], FEW_DAYS)
         self.assertIn(o["baseNote"], o["notes"])
         self.assertTrue(all("fewDays" in s for s in o["styles"]), "so Claude can name the styles")
+
+    def test_notes_excel_files_and_ask_claude_open_on_the_season_with_a_figure(self):
+        # #292 row 291: 27SS never gets a base, 27FW starts from 26FW. Without a named season all of them take 27FW.
+        words, read = self.run_(dict(fn="order_words", opts={"filter": {"brand": "MADE-UP BRAND 01"}}), dict(fn="ask", view="forecast", order={"growthPct": 0}), raw=self.full_size())
+        self.assertRegex(words["lead"], r"^Order [\d,]+ units for 27FW$")
+        self.assertRegex(words["notes"][0], FEW_DAYS)
+        self.assertEqual((words["sizesFile"]["title"], words["stylesFile"]["title"]), (words["lead"], "Order for 27FW, by style"))
+        o = read["r"]["order_suggestion"]
+        self.assertEqual((o["target"], o["available"], o["base"]["season"]), ("27FW", True, "26FW"))
 
     def test_the_excel_files_of_an_order_say_what_the_card_says(self):
         # The page puts these words on the card, and over the rows of its two Excel files (by size, by style).
