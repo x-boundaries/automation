@@ -161,6 +161,13 @@ class FakeShopify:
             return found, True
         return [c for c in self.customers.values() if "member-mg" in c.tags], True
 
+    def every_registration(self, search, birthday, *, seconds):
+        # #268 row 145: every page, or an error.
+        found, complete = self.registrations(search, None, birthday)
+        if not complete:
+            raise direct.ShopifyDirectError("shopify_transport_failed")
+        return found
+
     def customer(self, customer_gid, birthday):
         return self.customers.get(customer_gid)
 
@@ -6015,6 +6022,44 @@ class CoverageTests(BackfillTestCase):
         self.assertEqual(result["member_core_ledger"], "read")
         self.assert_private(result)
 
+    def test_the_count_names_only_what_somebody_has_to_look_at(self):
+        """#268 row 145: a new sign-up is the live sync's own work, and so is an open write; a person already looked at the
+        customers marked so. A customer whose class changed is told again."""
+
+        claims = self.every_class_world()
+        look = self.report(claims)["to_look_at"]
+        person = {"backfill_no_name": 1, "backfill_no_phone": 1, "backfill_phone_invalid": 1, "backfill_shared_phone": 1, "backfill_signup_time_missing": 1,
+                  "gap": 1, "legacy_not_linked": 1}
+        self.assertEqual(look, {"customers": 7, "classes": person, "looked_at": 0, "linked_twice": 2})
+
+        def look_at(*, apply=True, **which):
+            result = sync.look_at_customers(self.ledger, make_config(), shopify=self.shopify, claims=claims, apply=apply, **which)
+            self.assert_private(result)
+            return result
+        legacy = next(entry["ref"] for entry in self.report(claims)["refs"] if entry["code"] == "legacy_not_linked")
+        self.assertEqual(look_at(customer_ref=legacy, apply=False), {"status": "ok", "mode": "dry_run", "result": "would_leave", "classes": {"legacy_not_linked": 1}})
+        self.assertEqual(self.report(claims)["to_look_at"], look)
+        self.assertEqual(look_at(customer_ref=legacy)["result"], "left")
+        now = self.report(claims)["to_look_at"]
+        self.assertEqual((now["customers"], now["looked_at"], "legacy_not_linked" in now["classes"]), (6, 1, False))
+        with self.assertRaisesRegex(dl.DirectLocalError, "looked_at_customer_not_listed"):
+            look_at(customer_ref=legacy)
+        with self.assertRaisesRegex(dl.DirectLocalError, "linked_pair_ref_invalid"):
+            look_at(customer_ref="x")
+        self.assertEqual(sum(look_at(every=True)["classes"].values()), 6)
+        self.assertEqual(self.report(claims)["to_look_at"], {"customers": 0, "classes": {}, "looked_at": 7, "linked_twice": 2})
+        self.assertEqual(self.report(claims)["shopify"]["needs_person"], 6)  # the count itself hides nothing
+        gone_wrong = next(c for c in self.shopify.customers.values() if self.ledger.ref("c", c.gid) == legacy)
+        self.shopify.add(replace(gone_wrong, tags=("member-mg",), phone=None))
+        self.assertEqual(self.report(claims)["to_look_at"]["classes"], {"backfill_no_phone": 1})
+
+    def test_the_count_reads_every_page_of_each_tag(self):
+        self.shopify.add(old_sign_up(20))
+        with mock.patch.object(self.shopify, "registrations", side_effect=AssertionError("a read with a page limit")), \
+                mock.patch.object(self.shopify, "every_registration", return_value=[]) as read:
+            self.report(None)
+        self.assertEqual([call.args[0] for call in read.call_args_list], ["tag:'member-mg'", "tag:'member-legacy'"])
+
     def test_coverage_writes_nothing_and_needs_no_lock(self):
         claims = self.every_class_world()
         core_file = self.core / sync.MEMBER_CORE_LEDGER_FILE
@@ -6087,7 +6132,7 @@ class CoverageTests(BackfillTestCase):
         self.shopify.incomplete.add("member-legacy")
         with self.assertRaises(dl.DirectLocalError) as caught:
             self.report(None)
-        self.assertEqual(caught.exception.code, "coverage_read_incomplete")
+        self.assertEqual(caught.exception.code, "shopify_transport_failed")
         self.shopify.incomplete.clear()
         with self.assertRaises(dl.DirectLocalError) as caught:
             sync.coverage_report(self.temp, live_config(), shopify=self.shopify, claims=None)
@@ -11401,6 +11446,33 @@ class LinkVoidReadersTests(LinkVoidTestCase):
             conn.close()
         self.assertEqual(facts.known, frozenset({gid(20)}))
 
+    def test_a_lost_void_file_is_refused_everywhere_and_none_is_made(self):
+        """#268 row 164: the ledger notes the file once it was made. Lost, no reader says "no voids", or the link of a
+        deleted import account would count again. Put back, the voids are there."""
+
+        old = self.voided_world()
+        links = self.ledger.reader_links_with_source()
+        self.assertNotIn(old, {row["customer_gid"] for row in links})
+        self.ledger.close()
+        away = self.sidecar().with_name("away.sqlite3")
+        self.sidecar().rename(away)
+        conn = self.ro()
+        try:
+            for name, call in (("links", lambda: sync.read_effective_links(conn, self.temp)), ("voided pairs", lambda: sync.read_voided_pairs(conn, self.temp)),
+                               ("digest", lambda: sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())),
+                               ("count", lambda: sync.coverage_report(self.temp, make_config(), shopify=FakeShopify(), claims=None)),
+                               ("member numbers", lambda: sync.linked_member_keys(self.temp, make_config(), None)),
+                               ("undo report", lambda: self.report(since=self.now - timedelta(hours=1), until=self.now)),
+                               ("the sync", lambda: sync.SyncLedger(self.temp, check_custody=False).close())):
+                with self.subTest(name):
+                    self.assertEqual(self.code(call), "link_voids_missing")
+                    self.assertFalse(self.sidecar().exists())
+        finally:
+            conn.close()
+            away.rename(self.sidecar())
+            self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+        self.assertEqual([tuple(row) for row in self.ledger.reader_links_with_source()], [tuple(row) for row in links])
+
     def test_a_broken_or_foreign_sidecar_is_refused_everywhere(self):
         self.voided_world()
         good = self.sidecar().read_bytes()
@@ -11519,14 +11591,24 @@ class LinkVoidCliTests(GoLiveTestCase):
 
 class LinkVoidUnchangedTests(unittest.TestCase):
     """Readers before writers (design 5): with the sidecar made and no void in it, every live run
-    decides exactly as before (the same golden trace as with no sidecar)."""
+    decides exactly as before (the same golden trace as with no sidecar, but for the note that the
+    file was made, #268 row 164)."""
+
+    def trace(self, settings: dict | None) -> dict:
+        trace = defaults_off_trace(sync, settings, readers_ready=True)
+        for name, scenario in trace.items():
+            marks = scenario["ledger"]["watermarks"]
+            noted = [row for row in marks if row[0] == "link_voids_file_made"]
+            self.assertEqual(len(noted), 1, name)
+            marks.remove(noted[0])
+        return trace
 
     def test_golden_trace_with_an_empty_sidecar(self):
-        trace = defaults_off_trace(sync, None, readers_ready=True)
+        trace = self.trace(None)
         self.assertEqual(trace_digest(trace), GOLDEN_TRACE_SHA256, json.dumps(trace_outline(trace), sort_keys=True))
 
     def test_golden_trace_creates_off_with_an_empty_sidecar(self):
-        trace = defaults_off_trace(sync, {"shopify_create_enabled": False}, readers_ready=True)
+        trace = self.trace({"shopify_create_enabled": False})
         self.assertEqual(trace_digest(trace), GOLDEN_TRACE_SHA256_CREATES_OFF)
 
 
@@ -11642,9 +11724,10 @@ class MissedMatchTests(SyncTestCase):
         reopen()
         self.assertEqual((noted(), self.ledger.answered_pairs(), self.report()["status"]), ({}, {}, "ok"))
         self.ledger.mark_undo_readers_ready()
+        self.ledger.mark_readers_ready()  # #268 row 164: the file with the voids is noted in the same way
         self.ledger.record_missed_match(gid(1), sg(1), "match_same_mobile_other_name", signed_up=T0, member_created=None, names_match=True)
         first = noted()
-        self.assertEqual(set(first), {"link_undos_file_made", "missed_matches_file_made"})
+        self.assertEqual(set(first), {"link_undos_file_made", "link_voids_file_made", "missed_matches_file_made"})
         self.now += timedelta(days=1)
         reopen()
         self.assertEqual(noted(), first)
@@ -13619,19 +13702,15 @@ class ImportSignInTests(Bf2TestCase):
         self.assertEqual(self.link_rows()["BF2P01"][0], gid(50))
         self.assertEqual(wire.queries[-1], sync.CONSENT_QUERY)
 
-    def test_the_sign_in_check_reads_every_sign_up_with_the_examples_setting(self):
-        # Runbook step V1. The live shop has had more than 500 sign-ups since Dec 2026; 2,000 is the tool's own limit.
-        config = self.config(shopify_max_pages=example_config("member_import.live.example.json")["shopify_max_pages"])
+    def test_the_sign_in_check_reads_every_sign_up_also_past_two_thousand(self):
+        # Runbook step V1, and the weekly count (#268 row 145): no setting bounds this read.
+        config = self.config(shopify_max_pages=1)
         wire = self.on(ShopifyOnTheWire())
-        for sign_ups in (501, 2000):
+        for sign_ups in (501, 2001):
             with self.subTest(sign_ups=sign_ups):
                 wire.sign_ups = sign_ups
                 report = sync.coverage_report(self.ledger.root, config, shopify=sync.build_read_only_shopify(config, self.ledger.root, environ=self.ENV), claims=None)
                 self.assertEqual(report["shopify"]["tagged_total"], sign_ups)
-        wire.sign_ups = 2001
-        with self.assertRaises(dl.DirectLocalError) as caught:
-            sync.coverage_report(self.ledger.root, config, shopify=sync.build_read_only_shopify(config, self.ledger.root, environ=self.ENV), claims=None)
-        self.assertEqual(caught.exception.code, "coverage_read_incomplete")
 
     def test_the_write_rights_are_one_shared_rule(self):
         import xb_member_tags as tags

@@ -27,7 +27,7 @@ pair is asked.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Collection, Iterable
 
 LINK, ASK, SEPARATE = "link", "ask", "separate"
@@ -211,6 +211,43 @@ def _doubt(customer: Side, member: Side, cell: str, email: str, mobile: str, ans
             and customer.birthday_month != member.birthday_month:
         return OTHER_BIRTHDAY
     return None
+
+
+# #268 rows 185 and 91 (owner INT-AUT268-059): what no longer fits about two records that are linked already.
+PHONE_DIFFERS, EMAIL_DIFFERS, NAME_DIFFERS, BIRTHDAY_DIFFERS = "phone", "email", "name", "birthday"
+NOTHING_SAME, SECOND_PERSON = "nothing_same", "second_person"
+PAIR_DIFFERS = (PHONE_DIFFERS, EMAIL_DIFFERS, NAME_DIFFERS, BIRTHDAY_DIFFERS, NOTHING_SAME, SECOND_PERSON)
+# Real mail services whose names are one letter apart: two of these are two addresses, not one with a slip.
+MAIL_SERVICES = frozenset({"gmail.com", "ymail.com", "email.com", "mail.com", "yahoo.co.in", "yahoo.co.id"})
+
+
+def misspelt_domain(a: Side, b: Side) -> bool:
+    """The same email but for one slip after the "@"."""
+
+    if not a.email or not b.email or a.email == b.email:
+        return False
+    (name_a, _at, domain_a), (name_b, _at, domain_b) = a.email.rpartition("@"), b.email.rpartition("@")
+    return name_a == name_b and one_slip_or_same(domain_a, domain_b) and not {domain_a, domain_b} <= MAIL_SERVICES
+
+
+def linked_pair_differs(customer: Side, member: Side, *, earlier: bool) -> tuple[str, ...]:
+    """Why a person should look at a pair that is linked, on its own data: the phone or the email is another
+    one, or nothing is the same to go by. What one side leaves blank is no difference, and a misspelt domain is
+    none either. ``earlier``: nobody and nothing decided this link by today's rule, so what that rule asks a
+    person about (another name or birth month beside the one fact that is the same) counts too. Not whether
+    the shop record is active: that is about the record, not about the pair."""
+
+    if misspelt_domain(customer, member):
+        member = replace(member, email=customer.email)
+    cell, email, mobile, _name = compare(customer, member)
+    found = [PHONE_DIFFERS] * (mobile in (NEAR, OTHER)) + [EMAIL_DIFFERS] * (email in (UNCLEAR, OTHER))
+    if (email, mobile) == (EMPTY, EMPTY):
+        found = [NOTHING_SAME]
+    elif earlier and not found:
+        plain = {"active": True, "linkable_type": True, "link": NOT_LINKED, "ours": False}
+        doubt = _doubt(replace(customer, **plain), replace(member, **plain), cell, email, mobile, ())
+        found = [] if doubt is None else [BIRTHDAY_DIFFERS if doubt == OTHER_BIRTHDAY else NAME_DIFFERS]
+    return tuple(found)
 
 
 def _slips(digits: str) -> set[str]:

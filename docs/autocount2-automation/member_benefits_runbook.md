@@ -126,7 +126,7 @@ Refusal codes of slice B1 (exit 2, nothing recorded):
 - Every command that opens the ledger: `benefits_ledger_not_recognised` (a ledger made by older code; section 7, B0).
 - `release-held`: `release_arguments_invalid`, `benefit_uncertain_unresolved`, `writer_may_be_live`, `release_no_held_write` (no unreleased `HELD` write for that ref), `release_member_mismatch`, `release_finding_not_proven` (the AutoCount read does not show what `--finding` says), a `bridge_read_failed:...` code, `ledger_locked_by_another_owner`.
 - Every member tool that reads links: `sync_links_changing`. The sync's links changed five times while they were read, so nothing was decided on half an answer. The next run tries again; nothing to do unless it comes back run after run. The email step reports it as `email_fill_failed`, XT till status as `links_unreadable`.
-- Every member tool that reads links: `missed_matches_missing`, `link_undos_missing`. A file of the sync with staff's answers was there and is gone ([sync runbook](member_sync_phase1.md), "A lost file stops every member tool"). Nothing is decided until it is put back.
+- Every member tool that reads links: `missed_matches_missing`, `link_undos_missing`, `link_voids_missing`. A file of the sync with staff's answers, or with the links that were taken away, was there and is gone ([sync runbook](member_sync_phase1.md), "A lost file stops every member tool"). Nothing is decided until it is put back.
 - `unlink`: `unlink_arguments_invalid` (also both or neither of `--order-ref` and `--customer-ref`, and from slice B2 a malformed ref of either kind), `unlink_not_a_claim_link` (no active claim link for that ref: a well-formed `o-` ref that names no receipt, a receipt with no customer, or a customer with no active claim link; also the answer for a customer linked by #155 only), `unlink_member_mismatch`, `benefit_uncertain_unresolved`, `unlink_member_write_held` (release that write first), `unlink_receipt_needs_repair` (run `observe` once), `unlink_has_applied` (needs `--accept-applied`), `ledger_locked_by_another_owner`.
 - `claim-links` (slice B2), as `digest`: `benefits_ledger_missing`, `benefits_ledger_unreadable`, `benefits_ledger_not_recognised`, `benefits_ledger_not_initialised`, `benefits_ledger_binding_mismatch`.
 
@@ -267,7 +267,7 @@ Before the online discounts start. Owner OK word: "BENEFITS LINKED MEMBERS".
 
 Before the online discounts start and before the email step (section 11) is switched on. Nothing here runs on merge. `STOP` stays in place throughout.
 
-- **The version to move to:** the merge commit of the pull request "Member links: a pair staff took apart stays apart", or a later one. Not the one before it (`6d98a112`), which reads the links the same way but still lacks three things:
+- **The version to move to:** the merge commit of the pull request "Member links: a pair staff took apart stays apart", or a later one. **Best the merge commit of "Weekly check of the members" or later:** from there `link_voids.sqlite3` is watched too, so one move also closes the last part below. Not the one before it (`6d98a112`), which reads the links the same way but still lacks three things:
   - XT till status finds no member by the mobile number that staff took this customer apart from: no receipt of that member counts, its type is not changed and no second record is made (`till_status:pair_taken_apart`, a count and a ref, no email).
   - The morning look decides nothing on a member list that turns out to be short.
   - A lost file with staff's answers stops all the tools (`missed_matches_missing`, `link_undos_missing`).
@@ -301,12 +301,14 @@ Before the online discounts start and before the email step (section 11) is swit
 
 4. Run the two commands of point 2 again, from the new clone. The counts are the same, but for what that run itself did (a new sign-up, link or question). `undos`, `pair_relinks` and `dismissed` are never lower. Otherwise re-point the sync back, move no other tool and tell the Controller.
 
-**Before the S$300 online upgrade is switched on:** look at `voids` and `relinks` under `link_voids` in the sync's `status`. A lost `link_voids.sqlite3` is not noticed yet, and a customer who should be upgraded could then be left out without an alert. So:
+**The third file, `link_voids.sqlite3`.** From the merge commit of "Weekly check of the members" on it is watched like the two others: the sync's first run notes it (`link_voids_file_made`), and when it is gone after that, every member tool stops with `link_voids_missing` and one email. Without it a customer who should be upgraded could be left out without an alert. **All five tools are on that version before the first `void-import-link --apply` on the live sync, and before the S$300 online upgrade is switched on,** whichever comes first ([step W1](member_sync_phase1.md#the-weekly-check-of-the-members)). A tool that is still older reads a lost file as "nothing was taken away".
 
-| `status` prints | Means | Do |
+The note cannot tell of a file that was lost before it, or lost and made again. So look once, before that first run, from the sync's clone of today, at `voids` and `relinks` under `link_voids` in its `digest` (read only):
+
+| `digest` prints | Means | Do |
 |---|---|---|
-| `link_voids`, both 0 | The file is there and holds nothing that could be lost | Go on |
-| `link_voids`, one or both above 0 | It holds links that were taken away or made again | Row 164 of the member task is closed first |
+| `link_voids`, both 0 | The file is there and holds nothing. Right when no `void-import-link --apply` was ever run. When one was, it was lost and made again | The records of the live steps show whether one was run. None: go on. One was: stop, put the file back from a backup, tell the Controller |
+| `link_voids`, one or both above 0 | It holds links that were taken away or made again | The numbers are the ones in the records of the live steps: go on. Lower: stop, as above |
 | No `link_voids` | The file is not there: never made, or lost | Go on only if it was never made, which means that `link-void-readers-ready --apply` was never run on the live sync. The records of the live steps show that, no command does. It was run, or nobody can tell: stop and tell the Controller |
 
 **Going back after step 4:** a version from before this one holds the order of such a pair again (`claim_pair_unlinked`) and upgrades nobody for it. Nothing in the files has to be put back. An older version does not look at the note about the answer files, so it would again read a lost file as "no answers".

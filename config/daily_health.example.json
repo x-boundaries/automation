@@ -19,6 +19,7 @@
   "member_core_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-MEMBER-CORE-STATUS-FOLDER",
   "member_tags_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-MEMBER-TAGS-STATUS-FOLDER",
   "xt_till_status_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-XT-TILL-STATUS-FOLDER",
+  "member_watch_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-MEMBER-WATCH-STATUS-FOLDER",
   "n8n_backup_folder": "C:\\REPLACE-WITH-N8N-BACKUP-FOLDER",
   "task_path": "\\XB\\",
   "tasks": {
@@ -37,6 +38,7 @@
     "member_tags": "not_installed",
     "member_removals": "not_installed",
     "xt_till_status": "not_installed",
+    "member_watch": "not_installed",
     "ac2_stock_export": "on",
     "stock_alert_route": "on",
     "arap_export": "on",
@@ -111,6 +113,8 @@
     "member_tags_fail_age": 1560,
     "xt_till_warn_age": 660,
     "xt_till_fail_age": 1560,
+    "member_watch_warn_age": 10080,
+    "member_watch_fail_age": 20160,
     "n8n_backup_warn_age": 1560
   },
   "pauses": [],

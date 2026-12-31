@@ -544,7 +544,8 @@ Built 29 Dec 2026, live. The menu entry **Inputs** holds everything that people 
   - [x] The file desk runs and writes the list. Without a list the page has no button.
   - [x] The Google Drive tool `create_file` is among what the Hub's page may use: the page can add files to Google Drive in the name of the person who presses the button. Undo: take the tool out again.
   - [x] The page is published with `hub_import.js`, `hub_inputs.js` and `hub_inputs.css`, after that. The other way round, a press would say "This page may not add files to Google Drive for you". Undo: publish the version before.
-  - [ ] Still to do: import one made-up file. Claude asks once per person at the first press: "Allow". The file must stand on the list as "Not used" at the next look. Take its part out of the upload folder by hand.
+  - [x] One made-up file imported (31 Dec 2026): the page said "Not a file from this list", and its part was taken out of the upload folder by hand. Claude asks once per person at the first press: "Allow".
+  - [ ] Still to see: the first real file of the five, in January 2027.
   - [ ] Whoever presses "Decline" can lose the Hub's reading of Google Drive too, until they allow it again in the page's permissions. Nobody has tried that yet, so tell the people before the first press.
 - **Elsewhere on the Hub:** Home has one line while a file is missing, and while the list is old or does not have a finished month. The Marketplace report names what waits for a file of its month, and a missing sales target, each with a button to the place to fill it in.
 

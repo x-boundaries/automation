@@ -1,0 +1,47 @@
+{
+  "schema": "xb.directlocal.member_watch.status.v1",
+  "finished_at": "2027-01-11T06:21:40+08:00",
+  "pairs_code": "ok",
+  "pairs": {
+    "compared_at": "2027-01-11T05:00",
+    "compared": 636,
+    "misspelt_domains": 4,
+    "looked_at": 2,
+    "to_look_at": 3,
+    "listed": [
+      {
+        "customer": "001",
+        "member": "101",
+        "differs": [
+          "phone"
+        ]
+      },
+      {
+        "customer": "002",
+        "member": "102",
+        "differs": [
+          "phone",
+          "email"
+        ]
+      },
+      {
+        "customer": "003",
+        "member": "",
+        "differs": [
+          "second_person"
+        ]
+      }
+    ]
+  },
+  "count_code": "ok",
+  "count": {
+    "customers": 2650,
+    "to_look_at": 4,
+    "classes": {
+      "backfill_no_phone": 3,
+      "gap": 1
+    },
+    "looked_at": 12,
+    "linked_twice": 1
+  }
+}

@@ -211,7 +211,7 @@ In this order. Until step 4 the loop goes on with the file desk of the old clone
 | 5 | **The task:** the installer without `-DryRun`. It registers the task switched off. Add `XB-MonthlyFiles` to `known_tasks` of the daily health check the same day. Then `Enable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`. After 10 minutes `last_run_status.json` is new, no window opened, and the last result is 0 or 1 | **Yes** | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`, then the loop again. To remove it: `Unregister-ScheduledTask` |
 | 6 | **The email in n8n:** step B1 of [marketplace returns](marketplace_returns.md#switching-the-job-on-live-steps), with the export of this version or later. When B1 was done with an older one: backup, drift check, update the workflow, read `Validate Alert Event` back | **Yes**; the owner types the secret | As B1 |
 | 7 | **The reminder:** back up the settings file. Add the block `reminder` of `config/marketplace_file_desk.example.json`, with the webhook address, header name and Credential Manager entry of step 6. `check-settings` says that the reminder is on. Then `send-test`: one test email arrives. From the next look the real one goes when a file is missing | **Yes**: it emails people | Put the backup back. The file desk from before this version refuses the block, so do this too before going back to an old clone |
-| 8 | **The health row:** steps HF1 and HF2 of the [daily health check](daily_health_check.md#monthly-files) | **Yes** | As HF1 and HF2 |
+| 8 | **The health row:** steps HF1 and HF2 of the [daily health check](daily_health_check.md#monthly-files). HF1 goes in one sitting with the weekly member check's HV1 when that is still open | **Yes** | As HF1 and HF2 |
 
 ### Undo
 

@@ -1931,7 +1931,8 @@ _LEDGER_V2_MIGRATION = (
 # status quo). It holds the readers-ready mark (meta), one row per void and
 # the links made again for a voided member (``relinks``: the ledger's
 # ``links`` keeps one row per MemberNo and is never updated or deleted).
-# Nothing in it is ever changed or deleted. Missing file = no voids.
+# Nothing in it is ever changed or deleted. File never made = no voids
+# (``ANSWER_FILES``).
 LINK_VOIDS_FILE = "link_voids.sqlite3"
 LINK_VOIDS_VERSION = 1
 LINK_VOID_READER_VERSION = 1  # the readers this code ships (sync, digest, coverage, report, tags, member core, probe)
@@ -1983,11 +1984,11 @@ def _check_link_voids(conn: sqlite3.Connection) -> None:
 def attach_link_voids_read_only(conn: sqlite3.Connection, root: str | Path) -> bool:
     """For a reader's ``mode=ro`` ledger connection (another tool's, the
     digest's, the report's): attach the sidecar as ``lv``, also ``mode=ro``,
-    and check it. False when there is no sidecar (no voids). Any other
-    problem is a refusal, never "no voids"."""
+    and check it. False when it was never made (no voids). Any other problem
+    is a refusal, never "no voids"."""
 
     path = Path(root) / LINK_VOIDS_FILE
-    if not path.is_file():
+    if not answer_file_there(conn, root, LINK_VOIDS_FILE):
         return False
     try:
         conn.execute("ATTACH DATABASE ? AS lv", (path.resolve().as_uri() + "?mode=ro",))
@@ -2041,11 +2042,13 @@ CREATE TRIGGER pair_relinks_no_delete BEFORE DELETE ON pair_relinks BEGIN SELECT
 """
 MISSED_MATCHES_FILE = "missed_matches.sqlite3"  # its tables: below, at row 23
 
-# #268 row 157: what a person said about a pair is in these two files, and a
-# missing one is no answer only as long as it was never made. So the ledger
+# #268 rows 157 and 164: what a person said about a pair is in two of these
+# files, and the import links of deleted customers in the third. A missing one
+# is no answer, or no void, only as long as it was never made. So the ledger
 # keeps a ``watermarks`` row for each file it has had (the time it was first
 # noted): (that row's name, the refusal when the file is gone).
-ANSWER_FILES = {LINK_UNDOS_FILE: ("link_undos_file_made", "link_undos_missing"),
+ANSWER_FILES = {LINK_VOIDS_FILE: ("link_voids_file_made", "link_voids_missing"),
+                LINK_UNDOS_FILE: ("link_undos_file_made", "link_undos_missing"),
                 MISSED_MATCHES_FILE: ("missed_matches_file_made", "missed_matches_missing")}
 
 
@@ -2424,6 +2427,18 @@ CREATE TABLE IF NOT EXISTS relink_reasons(
 CREATE TRIGGER IF NOT EXISTS relink_reasons_immutable BEFORE UPDATE ON relink_reasons BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS relink_reasons_no_delete BEFORE DELETE ON relink_reasons BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 """
+# #268 rows 185 and 145: what a person looked at and left as it is: a linked
+# pair, with a keyed digest of the details the look compared, or an online
+# customer the weekly count shows (no member, ``details``: its class). Other
+# details are another row, so the pair or the customer is told again.
+LOOKED_AT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS looked_at(
+  customer_gid TEXT NOT NULL, member_no_key TEXT NOT NULL, details TEXT NOT NULL, looked_at TEXT NOT NULL,
+  PRIMARY KEY (customer_gid, member_no_key, details));
+CREATE TRIGGER IF NOT EXISTS looked_at_immutable BEFORE UPDATE ON looked_at BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS looked_at_no_delete BEFORE DELETE ON looked_at BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+"""
+LookedAt = tuple[str, str, str]  # (customer GID, MemberNo key or "", details)
 MISSED_MATCHES_SCHEMA = """
 CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), sync_ledger_id TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE cases(
@@ -2582,6 +2597,29 @@ def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
     }
 
 
+def looked_at_rows(conn: sqlite3.Connection) -> set[LookedAt]:
+    """``conn``: the missed-match file. None before the first one was kept."""
+
+    return {tuple(row) for row in conn.execute("SELECT customer_gid, member_no_key, details FROM looked_at")} if "looked_at" in _table_names(conn) else set()
+
+
+def read_looked_at(conn: sqlite3.Connection, root: str | Path) -> set[LookedAt]:
+    """The same kind of connection as ``read_answered_pairs``; a file that
+    cannot be read is a refusal."""
+
+    if not answer_file_there(conn, root, MISSED_MATCHES_FILE):
+        return set()
+    ledger_id = conn.execute("SELECT ledger_id FROM meta WHERE id = 1").fetchone()[0]
+    answers = _open_read_only(Path(root) / MISSED_MATCHES_FILE, "missed_matches_missing", "missed_matches_unreadable")
+    try:
+        _check_missed_matches(answers, ledger_id)
+        return looked_at_rows(answers)
+    except sqlite3.Error:
+        raise dl.DirectLocalError("missed_matches_unreadable") from None
+    finally:
+        answers.close()
+
+
 def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], dict[Pair, str], bool]:
     """``(meta, links in use, undone pairs, whether there is a missed-match
     file)`` from this config's ledger, read-only as the digest: no lock, no
@@ -2620,6 +2658,90 @@ def list_links(root: Path, config: SyncConfig, *, last3: str | None = None) -> d
          "customer_masked": customer_masked(gid), "member_no_masked": mask_last3(member_no),
          "link_origin": origin, "link_code": code, "linked_day": _sgt_day(created_at)}
         for gid, member_no, key, origin, code, created_at in links[:LINKS_MAX_LISTED]]}
+
+
+# #268 rows 185 and 91: the last complete comparison of the linked pairs, one
+# watermark that the daily look replaces as a whole.
+PAIRS_COMPARED_MARK = "linked_pairs_compared"
+
+
+@dataclass(frozen=True)
+class DifferingPair:
+    """A linked pair whose two records no longer fit. ``details``: a keyed
+    digest of what was compared, as a person's "looked at" names it."""
+
+    customer_gid: str
+    member_no: str
+    differs: tuple[str, ...]
+    details: str
+
+    def __repr__(self) -> str:  # never render customer or member data
+        return "DifferingPair()"
+
+    @property
+    def pair(self) -> Pair:
+        return self.customer_gid, member_no_key(self.member_no)
+
+    def view(self, ref_key: str) -> dict[str, Any]:
+        gid, key = self.pair
+        return {"customer_ref": _keyed_ref(ref_key, "c", gid), "member_ref": _keyed_ref(ref_key, "m", key), "customer_masked": customer_masked(gid),
+                "member_no_masked": member_no_masked(self.member_no), "differs": list(self.differs)}
+
+
+@dataclass(frozen=True)
+class PairComparison:
+    """One comparison of every linked pair: when, how many, and the ones that differ."""
+
+    compared_at: str | None = None
+    compared: int = 0
+    misspelt_domains: int = 0
+    pairs: tuple[DifferingPair, ...] = ()
+
+    def text(self) -> str:
+        return json.dumps({"compared_at": self.compared_at, "compared": self.compared, "misspelt_domains": self.misspelt_domains,
+                           "pairs": [[pair.customer_gid, pair.member_no, list(pair.differs), pair.details] for pair in self.pairs]}, ensure_ascii=True)
+
+    @classmethod
+    def read(cls, conn: sqlite3.Connection) -> "PairComparison":
+        """The last one kept in this sync ledger; an empty one before the first."""
+
+        row = conn.execute("SELECT value FROM main.watermarks WHERE name = ?", (PAIRS_COMPARED_MARK,)).fetchone()
+        if row is None:
+            return cls()
+        value = json.loads(row[0])
+        return cls(value["compared_at"], value["compared"], value["misspelt_domains"],
+                   tuple(DifferingPair(gid, member_no, tuple(differs), details) for gid, member_no, differs, details in value["pairs"]))
+
+    def split(self, looked_at: Collection[LookedAt]) -> tuple[list[DifferingPair], list[DifferingPair]]:
+        """The pairs to look at, and the ones a person looked at and left with these same details."""
+
+        left = [pair for pair in self.pairs if (*pair.pair, pair.details) in looked_at]
+        return [pair for pair in self.pairs if pair not in left], left
+
+
+def linked_pairs_report(root: Path, config: SyncConfig, *, claims: "ClaimLinks | None") -> dict[str, Any]:
+    """Read-only, as ``missed_matches_report``: the linked pairs whose phone
+    or email no longer match, as the last complete look compared them,
+    without the ones a person looked at and left, and without a pair that is
+    no longer linked. ``compared_at``: None before the first comparison."""
+
+    conn = _open_read_only(Path(root) / LEDGER_FILE, "sync_ledger_missing", "sync_ledger_unreadable")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, SCHEMA_VERSION):
+            raise dl.DirectLocalError("sync_ledger_schema_unsupported")
+        meta = conn.execute("SELECT autocount_book, store_gid, shop_domain, ref_key FROM meta WHERE id = 1").fetchone()
+        if meta is None:
+            raise dl.DirectLocalError("sync_ledger_not_initialised")
+        check_binding(meta, config)
+        last, looked_at = PairComparison.read(conn), read_looked_at(conn, root)
+        in_use = {link.pair for link in (claims or ClaimLinks({}, {})).links_in_use(read_sync_links(conn, root))}
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+    finally:
+        conn.close()
+    open_pairs, left = ([pair for pair in part if pair.pair in in_use] for part in last.split(looked_at))
+    return {"status": "ok", "compared_at": last.compared_at, "compared": last.compared, "misspelt_domains": last.misspelt_domains,
+            "to_look_at": len(open_pairs), "looked_at": len(left), "pairs": [pair.view(meta["ref_key"]) for pair in open_pairs[:LINKS_MAX_LISTED]]}
 
 
 def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
@@ -2913,6 +3035,7 @@ class SyncLedger:
             return {"status": "existing"}
         self._build_marked_sidecar(LINK_VOIDS_FILE, LINK_VOIDS_SCHEMA, LINK_VOIDS_VERSION, LINK_VOID_READER_VERSION, "link_voids_unreadable")
         self.voids_attached = self._attach_link_voids()
+        self._note_answer_file(LINK_VOIDS_FILE)
         return {"status": "created"}
 
     def _build_marked_sidecar(self, name: str, schema: str, version: int, reader_version: int, unreadable: str) -> None:
@@ -3370,6 +3493,59 @@ class SyncLedger:
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
         return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] in ("not_same", "done"), **warning}
+
+    # #268 rows 185 and 145: what a person looked at and left as it is.
+    def pair_details(self, customer: member_match.Side, member: member_match.Side) -> str:
+        """Salted digest of what the comparison of a linked pair reads."""
+
+        body = json.dumps([[side.email, sorted(side.emails_in_box), sorted(side.phones), sorted(side.digits), sorted(side.words), side.birthday_month]
+                           for side in (customer, member)], ensure_ascii=True)
+        return "sha256:" + hmac.new(bytes.fromhex(self.meta()["ref_key"]), ("linked_pair:" + body).encode("ascii"), hashlib.sha256).hexdigest()
+
+    def looked_at(self) -> set[LookedAt]:
+        conn = self._missed_matches(create=False)
+        try:
+            return set() if conn is None else looked_at_rows(conn)
+        except sqlite3.Error:
+            raise dl.DirectLocalError("missed_matches_unreadable") from None
+
+    def keep_looked_at(self, rows: Iterable[LookedAt]) -> None:
+        """All of them or none, and read back."""
+
+        rows, conn = list(rows), self._missed_matches(create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in dl._split_sql(LOOKED_AT_SCHEMA):
+                conn.execute(statement)  # made with the first one
+            conn.executemany("INSERT OR IGNORE INTO looked_at(customer_gid, member_no_key, details, looked_at) VALUES (?, ?, ?, ?)",
+                             [(*row, dl.ts(self.now())) for row in rows])
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            raise dl.DirectLocalError("missed_matches_unreadable") from None
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        if not set(rows) <= self.looked_at():
+            raise dl.DirectLocalError("looked_at_not_kept")
+
+    def look_at_pair(self, *, customer_ref: Any, member_ref: Any, apply: bool) -> dict[str, Any]:
+        """A person looked at this linked pair of the last comparison and
+        leaves it as it is: not told again until its details change. No link
+        and no record is changed. Dry run by default."""
+
+        if not isinstance(customer_ref, str) or not _REF_RE["c"].fullmatch(customer_ref) or not isinstance(member_ref, str) or not _REF_RE["m"].fullmatch(member_ref):
+            raise dl.DirectLocalError("linked_pair_ref_invalid")
+        last = PairComparison.read(self.conn)
+        if last.compared_at is None:
+            raise dl.DirectLocalError("linked_pairs_not_compared")
+        found = next((pair for pair in last.pairs if (self.ref("c", pair.pair[0]), self.ref("m", pair.pair[1])) == (customer_ref, member_ref)), None)
+        if found is None:
+            raise dl.DirectLocalError("linked_pair_not_listed")
+        row = (*found.pair, found.details)
+        result = "left_already" if row in self.looked_at() else "left" if apply else "would_leave"
+        if result == "left":
+            self.keep_looked_at([row])
+        return {"status": "ok", "mode": "applied" if apply else "dry_run", "result": result, "pair": found.view(self.meta()["ref_key"])}
 
     def _keyed_after_not_same(self, gid: str) -> bool:
         """#268 row 106: NOT SAME stays with the member number, so no run links
@@ -6143,8 +6319,7 @@ class MatchDesk:
 
         ours = SyncLinks(tuple(MemberLink(row["customer_gid"], row["member_no"], row["origin"], row["code"], row["created_at"])
                                for row in self.ledger.reader_links_with_source()), dict.fromkeys(self.answered, ""))
-        claims = [MemberLink(gid, key, CLAIM_ORIGIN, CLAIM_LINK_CODE, "") for gid, key in self.claims.by_gid.items()]
-        return links_that_count(ours, claims, self.claims.voided)[0]
+        return self.claims.links_in_use(ours)
 
     # -- the records that may fit ---------------------------------------------
     def members_for(self, customer: ShopifyCustomer) -> list[Ac2Member]:
@@ -6228,6 +6403,33 @@ class MatchDesk:
         plain = [match_customer(customer, refused_domains=self.domains)], [match_member(member, refused_domains=self.domains)]
         return next(iter(member_match.decide(*plain)), None)
 
+    def compare_links(self, look: MatchLook) -> tuple[int, int, list[DifferingPair]]:
+        """#268 rows 185 and 91: every pair that is linked and has both
+        records in this look: how many, how many differ by a misspelt email
+        domain only, and the ones a person should look at."""
+
+        online = {gid: match_customer(customer, refused_domains=self.domains) for gid, customer in look.customers.items()}
+        shop = {key: match_member(member, refused_domains=self.domains) for key, member in look.members.items()}
+        links: dict[Pair, list[MemberLink]] = {}
+        for link in self.links_in_use():
+            if link.customer_gid in online and link.pair[1] in shop:
+                links.setdefault(link.pair, []).append(link)
+        # As if nobody was linked: who else fits one of the two.
+        two_fit = {(a.customer, a.member) for a in member_match.every_answer(online.values(), shop.values(), answered=self.answered)
+                   if a.code == member_match.SECOND_CANDIDATE}
+        misspelt, found = 0, []
+        for (gid, key), rows in sorted(links.items()):
+            sides = online[gid], shop[key]
+            earlier = all(row.origin in EARLIER_LINK_ORIGINS and row.code not in LINKED_BY_TODAYS_RULE for row in rows)
+            differs = member_match.linked_pair_differs(*sides, earlier=earlier)
+            if not differs and earlier and (gid, key) in two_fit:
+                differs = (member_match.SECOND_PERSON,)
+            if differs:
+                found.append(DifferingPair(gid, look.members[key].member_no, differs, self.ledger.pair_details(*sides)))
+            elif member_match.misspelt_domain(*sides):
+                misspelt += 1
+        return len(links), misspelt, found
+
     def _customer_side(self, customer: ShopifyCustomer, claimed: Collection[tuple[str, str]] = (), *,
                        members: Collection[str] | None = None) -> member_match.Side:
         """``members``: the keys of every active member, when they are known."""
@@ -6265,7 +6467,7 @@ class MatchDesk:
 LOOK_FROM_HOUR = 5  # Singapore time: the first run from here on, so before the 06:00 creates
 LOOK_MAX_LINKS = 20  # more sure pairs than this on one day: none is linked, and an alert
 LOOK_MAX_GONE = 20  # more linked members gone than this: maybe a short member list, so none is named, and an alert
-LOOK_SECONDS = 300  # both lists read, or the look is not complete; a run has 520 seconds in all
+LOOK_SECONDS = 300  # both lists read and the missing numbers asked, or the look is not complete; a run has 520 seconds in all
 LOOK_REST = timedelta(hours=1)  # after a look that never came back (the run was stopped), so other runs get their turn
 LOOK_FIRST_MARK, LOOK_DONE_MARK = "match_everybody_first_at", "match_everybody_done_at"
 LOOK_STARTED_MARK, LOOK_ALERTS_MARK = "match_everybody_started_at", "match_everybody_alerts"
@@ -6355,6 +6557,7 @@ class EverybodyLook:
                 self._alert("match_everybody_too_many_links")
                 links = []
             self.keep(look, links, self.questions(look, links), started=now)
+            self.keep_comparison(self.compare(look), started=now)
         except (dl.DirectLocalError, OSError, sqlite3.Error) as exc:
             code = exc.code if isinstance(exc, dl.DirectLocalError) else "storage_failed"
             summary.count("match_everybody_stopped_by_" + re.sub(r"[^a-z0-9_]", "_", code)[:36])
@@ -6370,8 +6573,8 @@ class EverybodyLook:
             self.alerts.append(code)
 
     # -- the look ----------------------------------------------------------------
-    def lists(self) -> tuple[dict[str, ShopifyCustomer], list[Ac2Member]]:
-        """Every online customer and every member, or an error: part of a list decides nothing."""
+    def _time_left(self) -> Callable[[], float]:
+        """The seconds that a look which begins now has left, or an error when there are none."""
 
         begun = self.timer()
 
@@ -6380,6 +6583,13 @@ class EverybodyLook:
             if seconds <= 0:
                 raise LookNotComplete("match_everybody_time_limit")
             return seconds
+
+        return left
+
+    def lists(self, left: Callable[[], float] | None = None) -> tuple[dict[str, ShopifyCustomer], list[Ac2Member]]:
+        """Every online customer and every member, or an error: part of a list decides nothing."""
+
+        left = left or self._time_left()
 
         class InTime:
             @staticmethod
@@ -6397,33 +6607,35 @@ class EverybodyLook:
     def read(self) -> tuple[MatchLook, int]:
         """Both whole lists and what the rule says, with the seconds it took."""
 
-        begun, self.alerts = self.timer(), []
-        customers, members = self.lists()
+        begun, left, self.alerts = self.timer(), self._time_left(), []
+        customers, members = self.lists(left)
         look, twice = self.desk.look_everybody(customers, members)
         for member in twice:
             self._alert(MATCH_UNREADABLE_CODE, self.ledger.ref("m", member_no_key(member.member_no)), member_no=member.member_no)
-        self.gone = self._gone(customers, {member_no_key(member.member_no) for member in members})
+        self.gone = self._gone(customers, {member_no_key(member.member_no) for member in members}, left)
         if len(self.gone) > LOOK_MAX_GONE:
             self._alert("match_everybody_too_many_members_gone")
         self.engine.summary.counts.update({"match_everybody_members_read": len(members), "match_everybody_customers_read": len(customers)})
         return look, round(self.timer() - begun)
 
-    def _gone(self, customers: Collection[str], keys: Collection[str]) -> list[MemberLink]:
+    def _gone(self, customers: Collection[str], keys: Collection[str], left: Callable[[], float]) -> list[MemberLink]:
         """The links in use of these customers to a member that is not in the
-        list. A pair is named once only, so AutoCount is first asked for those
-        numbers, in one read (the first ``LOOK_MAX_GONE``: when there are more,
-        none is named). A member that answers proves that the list was short,
-        and part of a list decides nothing (#268 row 161): that stops the look,
-        as a read that fails does."""
+        list. A pair is named once only, so AutoCount is first asked for every
+        one of those numbers, one read for each ``PENDING_LOOKUP_BATCH`` (#268
+        row 163: also when there are too many to name). A member that answers
+        proves that the list was short, and part of a list decides nothing
+        (row 161): that stops the look, as a read that fails does, or one
+        that takes longer than the look has ``left``."""
 
         gone = list({link.pair: link for link in self.desk.links_in_use() if link.customer_gid in customers and link.pair[1] not in keys}.values())
-        if not gone:
-            return gone
-        there = {member_no_key(member.member_no) for member in self.engine.ac2.lookup(None, [link.member_no for link in gone[:LOOK_MAX_GONE]])}
-        answered = sum(link.pair[1] in there for link in gone)
-        if answered:
-            self.engine.summary.counts["linked_member_not_in_list"] = answered
-            raise LookNotComplete("match_everybody_list_short")
+        for start in range(0, len(gone), PENDING_LOOKUP_BATCH):
+            left()
+            asked = gone[start:start + PENDING_LOOKUP_BATCH]
+            there = {member_no_key(member.member_no) for member in self.engine.ac2.lookup(None, [link.member_no for link in asked])}
+            answered = sum(link.pair[1] in there for link in asked)
+            if answered:
+                self.engine.summary.counts["linked_member_not_in_list"] = answered
+                raise LookNotComplete("match_everybody_list_short")
         return gone
 
     def links(self, look: MatchLook) -> list[tuple[str, Ac2Member]]:
@@ -6492,6 +6704,29 @@ class EverybodyLook:
             summary.count(MATCH_RULE_LINK_CODE, self.ledger.ref("m", member_no_key(member.member_no)), "link")
         summary.count("match_everybody_done")
 
+    # -- the pairs that are linked ---------------------------------------------------
+    def compare(self, look: MatchLook) -> PairComparison | None:
+        """#268 rows 185 and 91: the linked pairs, on the records this look
+        has. None when that failed: the look and its links stand without it,
+        and the list that was kept grows old, which the weekly job tells."""
+
+        try:
+            compared, misspelt, pairs = self.desk.compare_links(look)
+        except Exception:  # noqa: BLE001 - whatever is wrong with a comparison must never stop the links of this look or its run
+            self.engine.summary.count("linked_pairs_comparison_failed")
+            return None
+        self.engine.summary.counts.update({"linked_pairs_compared": compared, "linked_pairs_differ": len(pairs)})
+        return PairComparison(compared=compared, misspelt_domains=misspelt, pairs=tuple(pairs))
+
+    def keep_comparison(self, comparison: PairComparison | None, *, started: datetime) -> None:
+        """After ``keep``, whose links stand also when this list cannot be kept."""
+
+        if comparison is not None:
+            try:
+                self._set_mark(PAIRS_COMPARED_MARK, replace(comparison, compared_at=dl.ts(started)).text())
+            except sqlite3.Error:
+                self.engine.summary.count("linked_pairs_comparison_failed")
+
     # -- by hand -------------------------------------------------------------------
     def by_hand(self, *, apply: bool, max_links: int, report: "ImportReport") -> dict[str, Any]:
         """``match-everybody``: counts, the time it took and one private list
@@ -6507,6 +6742,8 @@ class EverybodyLook:
         look, seconds = self.read()
         links = self.links(look)
         questions = self.questions(look, links)
+        comparison = self.compare(look)
+        to_look_at = comparison.split(self.ledger.looked_at())[0] if comparison is not None else []
         name = f"match-everybody-{started.astimezone(SGT).strftime('%Y%m%d-%H%M%S')}-{'apply' if apply else 'dry'}.json"
         report.write_report(report.report_path(None, name), {
             "schema": LOOK_LIST_SCHEMA, "mode": "apply" if apply else "dry_run", "started_at": dl.ts(started),
@@ -6514,16 +6751,19 @@ class EverybodyLook:
             "questions": [self._line(look, a) for a in questions],
             "linked_members_gone": [{"customer_id": link.customer_gid.rsplit("/", 1)[-1], "member_no": link.member_no,
                                      "customer_ref": self.ledger.ref("c", link.customer_gid), "member_ref": self.ledger.ref("m", link.pair[1])}
-                                    for link in self.gone]})
+                                    for link in self.gone],
+            "linked_pairs": [{**pair.view(self.ledger.meta()["ref_key"]), "customer_id": pair.customer_gid.rsplit("/", 1)[-1], "member_no": pair.member_no}
+                             for pair in to_look_at]})
         too_many = len(links) > max_links
         codes = [a.question for a in questions]
         result = {"status": "ok", "mode": "apply" if apply else "dry_run", "result": "too_many_links" if too_many else "done" if apply else "would_do",
                   "members_read": self.engine.summary.counts["match_everybody_members_read"],
                   "customers_read": self.engine.summary.counts["match_everybody_customers_read"], "links": len(links), "max_links": max_links,
                   "questions": len(questions), "questions_by_code": {code: codes.count(code) for code in sorted(set(codes))},
-                  "linked_members_gone": len(self.gone), "first_look": self._mark(LOOK_FIRST_MARK) is None, "seconds": seconds, "alerts": list(self.engine.summary.alerts), "list_file": name}
+                  "linked_members_gone": len(self.gone), "linked_pairs_to_look_at": len(to_look_at) if comparison is not None else None, "first_look": self._mark(LOOK_FIRST_MARK) is None, "seconds": seconds, "alerts": list(self.engine.summary.alerts), "list_file": name}
         if apply and not too_many:
             self.keep(look, links, questions, started=started)
+            self.keep_comparison(comparison, started=started)
         return result
 
     def _line(self, look: MatchLook, answer: member_match.Answer) -> dict[str, Any]:
@@ -6732,14 +6972,22 @@ class SyncShopifyClient(direct.ShopifyDirectClient):
         A list this long has to wait for Shopify's rate limit many times, so
         each page has its own wait budget and ``seconds`` bounds the whole."""
 
+        return self._every_page(CUSTOMERS_QUERY, {"first": CUSTOMERS_PAGE_SIZE}, birthday, seconds)
+
+    def every_registration(self, search: str, birthday: Mapping[str, str], *, seconds: float) -> list[ShopifyCustomer]:
+        """#268 row 145: every customer this search finds, or an error, in the
+        same way: for a count that is only right when it is complete."""
+
+        return self._every_page(REGISTRATIONS_QUERY, {"first": SHOPIFY_PAGE_SIZE, "search": search}, birthday, seconds)
+
+    def _every_page(self, query: str, variables: Mapping[str, Any], birthday: Mapping[str, str], seconds: float) -> list[ShopifyCustomer]:
         customers: list[ShopifyCustomer] = []
         after, waited, deadline = None, self.stats.wait_seconds, self._deadline
         self._deadline = self._monotonic() + seconds
         try:
             while True:
                 self.stats.wait_seconds = 0
-                data = self.execute(CUSTOMERS_QUERY, {"first": CUSTOMERS_PAGE_SIZE, "after": after, "birthdayNamespace": birthday["namespace"],
-                                                      "birthdayKey": birthday["key"]})
+                data = self.execute(query, {**variables, "after": after, "birthdayNamespace": birthday["namespace"], "birthdayKey": birthday["key"]})
                 page = data.get("customers")
                 if not isinstance(page, dict) or not isinstance(page.get("nodes"), list) or not isinstance(page.get("pageInfo"), dict):
                     raise direct.ShopifyDirectError("shopify_response_shape_invalid")
@@ -7078,6 +7326,9 @@ MEMBER_CORE_LEDGER_FILE = "member_benefits.sqlite3"
 MEMBER_CORE_TOOL = "xb268_member_benefits"
 COVERAGE_SCHEMA = "xb.directlocal.member_sync.coverage.v1"
 COVERAGE_MAX_REFS = 200
+COVERAGE_TAG_SECONDS = 600  # one tag's customers read, or the count is not made
+# Nobody has to look: linked, or the live sync's own work, which it reports itself.
+COVERAGE_NOBODY_LOOKS = ("linked", "linked_claim_only", "after_cutover_not_linked", "open_write")
 # Fix round 2 (Controller ruling 2): the one member core ledger version this
 # module reads (xb_member_benefits.SCHEMA_VERSION; a test pins both). Any
 # other version is refused: a later one must be a deliberate change here.
@@ -7097,6 +7348,11 @@ class ClaimLinks:
 
     def __repr__(self) -> str:  # never render customer or member data
         return "ClaimLinks()"
+
+    def links_in_use(self, ours: SyncLinks) -> list[MemberLink]:
+        """The links of both ledgers that count, as every member tool sees them."""
+
+        return links_that_count(ours, [MemberLink(gid, key, CLAIM_ORIGIN, CLAIM_LINK_CODE, "") for gid, key in self.by_gid.items()], self.voided)[0]
 
 
 def _open_read_only(path: Path, missing: str, unreadable: str) -> sqlite3.Connection:
@@ -7194,6 +7450,32 @@ def _keyed_ref(ref_key: str, kind: str, value: str) -> str:
 
 
 def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: ClaimLinks | None) -> dict[str, Any]:
+    """The weekly count (``count_customers``), for the screen and the job."""
+
+    return count_customers(root, config, shopify=shopify, claims=claims)[0]
+
+
+def look_at_customers(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, claims: ClaimLinks | None, apply: bool, customer_ref: Any = None,
+                      every: bool = False) -> dict[str, Any]:
+    """#268 row 145: a person looked at this online customer of the count, or
+    at every one it shows now, and leaves it as it is: ``to_look_at`` leaves
+    it out until its class changes. Counts once more (Shopify reads only);
+    writes this PC's own file only. Dry run by default."""
+
+    if not every and (not isinstance(customer_ref, str) or not _REF_RE["c"].fullmatch(customer_ref)):
+        raise dl.DirectLocalError("linked_pair_ref_invalid")
+    look = count_customers(ledger.root, config, shopify=shopify, claims=claims)[1]
+    rows = [row for row in look if every or ledger.ref("c", row[0]) == customer_ref]
+    if not rows and not every:
+        raise dl.DirectLocalError("looked_at_customer_not_listed")
+    if apply and rows:
+        ledger.keep_looked_at(rows)
+    codes = [code for _gid, _key, code in rows]
+    return {"status": "ok", "mode": "applied" if apply else "dry_run", "result": "left" if apply else "would_leave",
+            "classes": {code: codes.count(code) for code in sorted(set(codes))}}
+
+
+def count_customers(root: Path, config: SyncConfig, *, shopify: Any, claims: ClaimLinks | None) -> tuple[dict[str, Any], list[LookedAt]]:
     """#155 BF1 / G0 section 4: the read-only coverage check. Reads the
     customers tagged ``member-mg`` or ``member-legacy`` (Shopify reads
     only), this sync's ledger read-only (no lock, no migration, no write)
@@ -7201,15 +7483,14 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
     and opens no AutoCount session. Every tagged customer falls in exactly
     one class, and every linked AutoCount member in exactly one class, so
     each side adds up to its total. Counts, codes and keyed refs (with a
-    masked MemberNo) only."""
+    masked MemberNo) only. ``to_look_at`` (#268 row 145): what a person has to
+    look at now, also the second value (as ``looked_at`` keeps it), without
+    what a person looked at and left."""
 
     member_core_ledger = "read" if claims is not None else "not_configured"
     customers: dict[str, ShopifyCustomer] = {}
     for tag in (REGISTRATION_TAG, LEGACY_TAG):
-        found, complete = shopify.registrations(f"tag:'{tag}'", config.shopify_max_pages, config.birthday_month_metafield)
-        if not complete:
-            raise dl.DirectLocalError("coverage_read_incomplete")
-        for item in found:
+        for item in shopify.every_registration(f"tag:'{tag}'", config.birthday_month_metafield, seconds=COVERAGE_TAG_SECONDS):
             if REGISTRATION_TAG in item.tags or has_legacy_tag(item.tags):  # the search is only a candidate list
                 customers[item.gid] = item
     conn = _open_read_only(Path(root) / LEDGER_FILE, "sync_ledger_missing", "sync_ledger_unreadable")
@@ -7222,6 +7503,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
         check_binding(meta, config)
         ref_key = meta["ref_key"]
         sync_links = read_sync_links(conn, root)
+        looked_at = read_looked_at(conn, root)
         open_writes = {row[0] for row in conn.execute(
             "SELECT customer_gid FROM writes WHERE direction = 'shopify_to_ac2' AND state IN ('INTENT', 'UNCERTAIN') AND customer_gid IS NOT NULL")}
         # The latest person code per customer ref from the applied backfill
@@ -7259,6 +7541,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
     classes: dict[str, int] = {}
     refs: list[dict[str, str]] = []
     listed = 0  # customers with a ref-worthy class (refs holds the first COVERAGE_MAX_REFS)
+    look: list[LookedAt] = []
     for gid_value, item in sorted(customers.items()):
         ref = _keyed_ref(ref_key, "c", gid_value)
         if gid_value in links:
@@ -7280,6 +7563,8 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
             else:
                 code = held.get(ref, "gap")
         classes[code] = classes.get(code, 0) + 1
+        if code not in COVERAGE_NOBODY_LOOKS:
+            look.append((gid_value, "", code))
         if code not in ("linked", "linked_claim_only", "gap", "after_cutover_not_linked"):
             listed += 1
             if len(refs) < COVERAGE_MAX_REFS:
@@ -7296,8 +7581,13 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
         member_classes[code] = member_classes.get(code, 0) + 1
     customer_conflicts = sum(1 for gid_value, key in links.items() if gid_value in claim_gids and claim_gids[gid_value] != key)
     person = sum(n for code, n in classes.items() if code not in ("linked", "linked_claim_only", "gap", "after_cutover_not_linked", "open_write"))
+    left = [row for row in look if row in looked_at]
+    look = [row for row in look if row not in looked_at]
+    look_codes = [code for _gid, _key, code in look]
     return {
         "schema": COVERAGE_SCHEMA, "status": "ok", "autocount_book": config.autocount_book,
+        "to_look_at": {"customers": len(look), "classes": {code: look_codes.count(code) for code in sorted(set(look_codes))}, "looked_at": len(left),
+                       "linked_twice": member_classes.get("linked_conflict", 0) + customer_conflicts},
         "member_core_ledger": member_core_ledger,
         "shopify": {"tagged_total": len(customers), "classes": dict(sorted(classes.items())), "gap": classes.get("gap", 0),
                     "after_cutover_not_linked": classes.get("after_cutover_not_linked", 0), "needs_person": person},
@@ -7313,7 +7603,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
         # Fix round 1 (G2 LATER 1): true when more customers have a listed
         # class than refs holds (the person list is then not the whole list).
         "refs_truncated": listed > len(refs),
-    }
+    }, look
 
 
 # #268 row 44: the country codes of ITU-T E.164 (ITU list of 1 Nov 2011, plus
@@ -8046,6 +8336,10 @@ def void_import_link(ledger: SyncLedger, *, shopify: Any, customer_ref: str, app
 # --------------------------------------------------------------------------
 
 LINK_PAIR_CODE = "owner_link_after_skip"
+# #268 row 91: a link that a person or today's rule made, or whose one record a
+# tool made from the other, was never a match that today's rule would ask about.
+LINKED_BY_TODAYS_RULE = frozenset({LINK_PAIR_CODE, MATCH_RULE_LINK_CODE, XT_CREATED_LINK_CODE})
+EARLIER_LINK_ORIGINS = frozenset({"matched", CLAIM_ORIGIN})
 LINK_PAIR_SKIP_CODES = ("memberno_exists_outside_window", "created_time_missing")
 LINK_UNDONE_CODE = "link_undone"
 # #268 row 53: the sync's own link of a sign-up to an older member.
@@ -8611,12 +8905,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
                                             "backfill-registrations", "coverage", "backfill-members", "backfill-members-report",
                                             "link-void-readers-ready", "void-import-link", "missed-matches", "dismiss-missed-match",
-                                            "links", "link-pair", "match-look", "match-everybody", "link-undo-readers-ready", "member-number-count",
+                                            "links", "linked-pairs", "looked-at", "link-pair", "match-look", "match-everybody", "link-undo-readers-ready", "member-number-count",
                                             "import-sitting", "import-sitting-status", "import-sitting-end"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
                         "backfill_registrations_enabled), backfill-members and import-sitting (need backfill_members_enabled and "
-                        "shopify_create_enabled), link-void-readers-ready, void-import-link, dismiss-missed-match, link-pair (also "
+                        "shopify_create_enabled), link-void-readers-ready, void-import-link, dismiss-missed-match, looked-at, link-pair (also "
                         "with --undo; both need link-undo-readers-ready first) or link-undo-readers-ready: write; default is a dry run")
     parser.add_argument("--direction", default="both", choices=("both", "shopify_to_ac2", "ac2_to_shopify"))
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
@@ -8633,7 +8927,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--since", help="backfill-members-report: a sitting's start, YYYY-MM-DDTHH:MM:SSZ (with --until; at most 31 days)")
     parser.add_argument("--until", help="backfill-members-report: a sitting's end, YYYY-MM-DDTHH:MM:SSZ")
     # #268 rows 22 and 23: the keyed member ref (m-...) of link-pair.
-    parser.add_argument("--member-ref", help="link-pair: the AutoCount member's keyed ref (m-..., from the missed-match email or links)")
+    parser.add_argument("--member-ref", help="link-pair: the AutoCount member's keyed ref (m-..., from the missed-match email or links); "
+                        "looked-at: from linked-pairs")
+    parser.add_argument("--every-customer", action="store_true", help="looked-at: every online customer that coverage shows to look at now")
     parser.add_argument("--owner-word", help="link-pair (with match_rule_enabled): the decision record that names this pair, INT-AUT...-...")
     parser.add_argument("--reason", choices=RELINK_REASONS, help="link-pair (with match_rule_enabled): why a pair that was taken apart is linked again; kept")
     parser.add_argument("--last3", help="links: only links whose member number or Shopify customer ID ends in these 3 characters; "
@@ -8644,7 +8940,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
     # #268 PR-B (I3).
     parser.add_argument("--customer-ref", help="void-import-link: the c-... ref of one created customer, from backfill-members-report's screen; "
-                        "dismiss-missed-match and link-pair: the case's ref (c-..., from the missed-match email); link-pair --undo: from links")
+                        "dismiss-missed-match and link-pair: the case's ref (c-..., from the missed-match email); link-pair --undo: from links; "
+                        "looked-at: from linked-pairs, or (without --member-ref) from coverage")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -8694,6 +8991,12 @@ def main(argv: list[str] | None = None) -> int:
             root = dl.validate_state_root(config.state_root)
             dl.verify_private_state(root)
             _emit(list_links(root, config, last3=args.last3))
+            return 0
+        if args.command == "linked-pairs":
+            # #268 row 185: read-only, as missed-matches (no lock, no login).
+            root = dl.validate_state_root(config.state_root)
+            dl.verify_private_state(root)
+            _emit(linked_pairs_report(root, config, claims=load_claim_links(config)))
             return 0
         if args.command == "member-number-count":
             # #268 row 44: the ledgers read-only, one AutoCount read
@@ -8781,6 +9084,15 @@ def main(argv: list[str] | None = None) -> int:
                 # #268 row 23: the owner's "not the same person". No login.
                 check_binding(ledger.meta(), config)
                 _emit(ledger.dismiss_missed_match(args.customer_ref, apply=args.apply))
+            elif args.command == "looked-at":
+                # #268 row 185: this PC's own file only; for a pair no login.
+                check_binding(ledger.meta(), config)
+                if args.member_ref is None and (args.customer_ref is not None or args.every_customer):
+                    # Row 145: a customer of the count, which is made again for it (Shopify reads only).
+                    _emit(look_at_customers(ledger, config, shopify=build_read_only_shopify(config, root, environ=os.environ), claims=load_claim_links(config),
+                                            apply=args.apply, customer_ref=args.customer_ref, every=args.every_customer))
+                else:
+                    _emit(ledger.look_at_pair(customer_ref=args.customer_ref, member_ref=args.member_ref, apply=args.apply))
             elif args.command == "link-undo-readers-ready":
                 # #268 row 22 undo: the VM step once every member tool runs
                 # this code (the sync, its summary, the tags tool, the member
