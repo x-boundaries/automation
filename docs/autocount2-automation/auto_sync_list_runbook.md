@@ -113,7 +113,7 @@ python scripts\autocount_auto_sync_list.py run --config C:\path\to\autocount_aut
 
 ## Login
 
-The same account and login settings as the other extract jobs ([read-only SQL login](readonly_sql_login_runbook.md)); this job needs no new right. The settings checks are the hourly export's: never `sa`, and `identity.allow_privileged_identity` works as there. When the login may not read SQL Server's figures, the list says `no_write_time` and goes on.
+The `source` and `identity` settings follow the same pattern as the other extract jobs ([read-only SQL login](readonly_sql_login_runbook.md)), and so do their checks: never `sa`. When SQL Server gives no write time, for whatever reason, the list says `no_write_time` and goes on.
 
 From the plugin's product column `Value` only the product's name is read. The same column holds a cost price, which is never read, logged or sent.
 
