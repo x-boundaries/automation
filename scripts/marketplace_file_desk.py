@@ -79,7 +79,7 @@ _PRIVATE = re.compile(rf"({_DAY})|[^\s@]+@[^\s@]+|{_SHOPEE_ORDER}|\d(?:[ -]?\d){
 
 
 def part_name(name, sha256, saved, n, of):
-    """The name of part `n` of `of`, as the Hub's page gives it (partName in hub_inputs.js; a test holds the two together).
+    """The name of part `n` of `of`, as the Hub's page gives it (partName in hub_import.js; a test holds the two together).
 
     `sha256` is the one of the whole file, in small letters. `saved` is when that file was saved on the person's computer, in
     Singapore time. Both must be in the name: this PC cannot read anything else that the page could give Google Drive with a file.
