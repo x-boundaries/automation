@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,9 +18,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-for _folder in ("autocount-ap-poster", "autocount-item-probe"):
+for _folder in ("scripts", "autocount-ap-poster", "autocount-item-probe"):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / _folder))
 
+import barcodes  # noqa: E402
 import xb_ap_poster as ap  # noqa: E402
 import xb_item_probe as ip  # noqa: E402
 
@@ -28,6 +30,12 @@ SCOPE_NEW, SCOPE_ALL = SCOPES = ("new", "all")  # rows whose code AutoCount's it
 MAX_ROWS = {SCOPE_NEW: 5000, SCOPE_ALL: 100_000}
 # The sheet's headings, spelled exactly like this: the 18 AutoCount columns, in the sheet's order.
 HEADINGS = tuple(name for name, spec in ip.FIELDS.items() if spec.sheet)
+# What says which item a line is: brand, style number, style name, size, colour and gender.
+ITEM_IS = ("ItemBrand", "ItemClass", "Desc2", "UDF_StockSize", "UDF_StockColour", "UDF_StockGender")
+# With all of these a line says which item it is; only the gender may be empty. Without one of them, or with DEFAULT as its size or
+# colour (the stock export reads that as none, too), its whole description must be the same as well.
+NO_VALUE = {"ItemBrand": ("",), "ItemClass": ("",), "Desc2": ("",), "UDF_StockSize": ("", "default"), "UDF_StockColour": ("", "default")}
+KNOWN_HEADINGS = ("ItemCode", "Description", *ITEM_IS)  # what the file holds of a line whose code AutoCount has: no price, no cost
 KNOWN_IN_BOOK = (*ip.MASTERS, "UOM")  # AutoCount must already know the code
 FLAGS = ("StockControl", "UDF_UOM_AutoSync")
 # What settings.may_be_empty may name. The rest is needed for any item.
@@ -40,6 +48,9 @@ SHEET_ERROR_RE = re.compile(r"\A(?:#(?:REF!|N/A|VALUE!|NAME\?|DIV/0!|NUM!|NULL!|
 MAX_TEXT = 1000
 NEW = "new"  # the only kind of line this version knows: a new item. Another kind refuses the file
 KINDS = (NEW,)
+KNOWN = "known"  # a line that is only there to compare with: AutoCount had its code when the sheet was read
+MANY_ROWS_GONE = 10  # more codes than this gone in one reading, and no other line for their items: rows were deleted or not read
+ON_SHEET = ""  # what is remembered of a code that stands on the sheet, in place of the time it went
 
 # One plain sentence for each reason a row is not created. {field} is the sheet's heading.
 REASONS = {
@@ -48,11 +59,13 @@ REASONS = {
     "sheet_error": "{field} shows an error in the sheet.",
     "code_has_blanks": "The item code has a blank before or after it.",
     "code_is_a_rounded_number": "The sheet turned the item code into a rounded number. Type it again as text.",
+    "wrong_check_digit": "The last digit does not fit, so a digit is wrong.",
     "code_characters": "The item code is longer than 30 characters or has a character AutoCount codes do not use.",
     "example_code": "This is a made-up test code. It never goes into the real book.",
     "hidden_character": "{field} has a hidden character or a line break in it.",
     "duplicate_in_sheet": "The same item code is on more than one row of the sheet.",
     "like_an_older_row": "The code is nearly the same as that of a row from before the start. Correct it, or have that row taken off the list of older rows.",
+    "same_item": "This item is there already, under the code {field}.",  # the run says where, and its stock
     "barcode_clash": "Another item in AutoCount has this code as its barcode, or has nearly the same code.",
     "not_a_number": "{field} is not a plain number.",
     "zero": "{field} is 0.",
@@ -60,6 +73,8 @@ REASONS = {
     "not_t_or_f": "{field} is neither T nor F.",
     "unknown": "AutoCount does not know this {field}. Add it in AutoCount or correct the sheet.",
     "too_long": "{field} is longer than AutoCount allows. It is never cut.",
+    # no reason to hold: the item is made, and its line says so
+    "code_changed": "The sheet had this item as {field} before.",
     # after a try to create it
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
     "save_failed": "The item could not be saved this time. The next run tries again, three times in all.",
@@ -113,6 +128,12 @@ class SheetRow:
 class Reading:
     read_at: datetime
     rows: tuple[SheetRow, ...]
+    known: tuple[SheetRow, ...] = ()  # the sheet's other lines, with KNOWN_HEADINGS only
+
+    @property
+    def sheet(self) -> tuple[SheetRow, ...]:
+        """Every line of the sheet that has a code."""
+        return (*self.rows, *self.known)
 
 
 def read_rows(path: Path, scope: str) -> Reading:
@@ -133,19 +154,22 @@ def read_rows(path: Path, scope: str) -> Reading:
         same = False
     if not same:
         raise ap.PosterError("rows_file_checksum")
-    if not isinstance(payload, dict) or set(payload) != {"read_at", "scope", "headings", "rows"} or payload["scope"] not in SCOPES:
+    if not isinstance(payload, dict) or set(payload) != {"read_at", "scope", "headings", "rows", "known_headings", "known"} or payload["scope"] not in SCOPES:
         raise ap.PosterError("rows_file_schema")
     if payload["scope"] != scope:
         raise ap.PosterError("rows_file_scope")
-    headings = payload["headings"]
-    if not isinstance(headings, list) or not all(isinstance(h, str) for h in headings) or sorted(headings) != sorted(HEADINGS):
-        raise ap.PosterError("rows_file_headings")
-    if not isinstance(payload["rows"], list) or len(payload["rows"]) > MAX_ROWS[scope]:
-        raise ap.PosterError("rows_file_too_many_rows")
-    found = tuple(_row(r, headings) for r in payload["rows"])
-    if len({r.row for r in found}) != len(found):
+    for name, wanted in (("headings", HEADINGS), ("known_headings", KNOWN_HEADINGS)):
+        headings = payload[name]
+        if not isinstance(headings, list) or not all(isinstance(h, str) for h in headings) or sorted(headings) != sorted(wanted):
+            raise ap.PosterError("rows_file_headings")
+    for name, most in (("rows", MAX_ROWS[scope]), ("known", MAX_ROWS[SCOPE_ALL])):
+        if not isinstance(payload[name], list) or len(payload[name]) > most:
+            raise ap.PosterError("rows_file_too_many_rows")
+    reading = Reading(_read_at(payload["read_at"]), tuple(_row(r, payload["headings"]) for r in payload["rows"]),
+                      tuple(_known_row(r, payload["known_headings"]) for r in payload["known"]))
+    if len({r.row for r in reading.sheet}) != len(reading.sheet):
         raise ap.PosterError("rows_file_row")
-    return Reading(_read_at(payload["read_at"]), found)
+    return reading
 
 
 def _read_at(value: Any) -> datetime:
@@ -159,24 +183,37 @@ def _read_at(value: Any) -> datetime:
 
 
 def _row(raw: Any, headings: list[str]) -> SheetRow:
-    ok = (isinstance(raw, dict) and set(raw) == {"row", "kind", "values"} and type(raw["row"]) is int and raw["row"] > 0
-          and isinstance(raw["values"], list) and len(raw["values"]) == len(headings) and all(isinstance(v, str) and len(v) <= MAX_TEXT for v in raw["values"]))
+    if not isinstance(raw, dict) or set(raw) != {"row", "kind", "values"}:
+        raise ap.PosterError("rows_file_row")
+    line = _line_of(raw["row"], raw["values"], headings, raw["kind"])
+    if line.kind not in KINDS:
+        raise ap.PosterError("rows_file_kind")
+    return line
+
+
+def _known_row(raw: Any, headings: list[str]) -> SheetRow:
+    """[row, one text for each heading]"""
+    if not isinstance(raw, list) or not raw:
+        raise ap.PosterError("rows_file_row")
+    return _line_of(raw[0], raw[1:], headings, KNOWN)
+
+
+def _line_of(row: Any, texts: Any, headings: list[str], kind: Any) -> SheetRow:
+    ok = type(row) is int and row > 0 and isinstance(texts, list) and len(texts) == len(headings) and all(isinstance(v, str) and len(v) <= MAX_TEXT for v in texts)
     if not ok:
         raise ap.PosterError("rows_file_row")
-    if raw["kind"] not in KINDS:
-        raise ap.PosterError("rows_file_kind")
     # Blanks around a value mean nothing, except around a code: that is another code to everyone who looks it up.
-    values = {h: v if h == "ItemCode" else v.strip(" ") for h, v in zip(headings, raw["values"])}
+    values = {h: v if h == "ItemCode" else v.strip(" ") for h, v in zip(headings, texts)}
     if not values["ItemCode"].strip():
         raise ap.PosterError("rows_file_row_without_code")
-    return SheetRow(raw["row"], values, raw["kind"])
+    return SheetRow(row, values, kind)
 
 
 def file_bytes(rows: Iterable[tuple[int, Mapping[str, str]]], read_at: datetime, scope: str) -> bytes:
     """A rows file as the sheet reader writes it."""
 
     payload = {"read_at": read_at.isoformat(timespec="seconds"), "scope": scope, "headings": list(HEADINGS),
-               "rows": [{"row": n, "kind": NEW, "values": [values[h] for h in HEADINGS]} for n, values in rows]}
+               "rows": [{"row": n, "kind": NEW, "values": [values[h] for h in HEADINGS]} for n, values in rows], "known_headings": list(KNOWN_HEADINGS), "known": []}
     return json.dumps({"schema": ROWS_SCHEMA, "payload": payload, "payload_sha256": ap.sha256_hex(ap.canonical_bytes(payload))},
                       ensure_ascii=False, indent=1).encode("utf-8")
 
@@ -184,6 +221,20 @@ def file_bytes(rows: Iterable[tuple[int, Mapping[str, str]]], read_at: datetime,
 # --------------------------------------------------------------------------
 # The rules
 # --------------------------------------------------------------------------
+
+
+def mark_of(values: Mapping[str, Any]) -> str:
+    """What a line, or an item of AutoCount, says that it is: a short fingerprint. The same one is the same item. Capitals and extra
+    blanks make no difference; price, group and the like do not count. Empty: it says too little, or shows an error."""
+    text = {h: " ".join(unicodedata.normalize("NFKC", str(values[h] if values[h] is not None else "")).split()).casefold() for h in ("Description", *ITEM_IS)}
+    if any(SHEET_ERROR_RE.match(str(values[h] or "").strip()) for h in text):
+        return ""
+    parts = [text[h] for h in ITEM_IS]
+    if any(text[h] in none for h, none in NO_VALUE.items()):
+        if not text["Description"]:
+            return ""
+        parts.append(text["Description"])
+    return ap.sha256_hex(json.dumps(parts).encode("ascii"))[:20]
 
 
 @dataclass
@@ -194,6 +245,8 @@ class BookFacts:
     barcodes: Iterable[str]
     known: Mapping[str, Mapping[str, str]]  # KNOWN_IN_BOOK name -> database key -> AutoCount's own spelling
     lengths: Mapping[str, int]  # heading -> most characters; no entry: no limit
+    marks: Mapping[str, str] = field(default_factory=dict)  # database key -> what the item is
+    inactive: frozenset[str] = frozenset()  # database keys
     _near: set[str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -238,7 +291,7 @@ class RowRules:
             return ["code_characters"]
         if self.live and ip.ITEM_CODE_RE.match(code):
             return ["example_code"]
-        return ["barcode_clash"] if self.book.clashes(code) else []
+        return [*(["wrong_check_digit"] if barcodes.wrong_check_digit(code) else []), *(["barcode_clash"] if self.book.clashes(code) else [])]
 
     def _value(self, name: str, value: str) -> list[str]:
         if not value.isprintable():
@@ -272,17 +325,114 @@ def twice_in_sheet(rows: Iterable[SheetRow]) -> set[str]:
 
 
 # --------------------------------------------------------------------------
+# The same item under another code (owner decisions INT-AUT546-18 and -20, INT-AUT117-073)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Other:
+    """Another code of the same item."""
+
+    code: str
+    in_book: bool
+    row: int = 0  # its line on the sheet; 0: it has none
+    maybe_before: bool = False  # the line may have had this code before, and that is not certain
+
+
+@dataclass(frozen=True)
+class OldCodes:
+    """The codes under which the sheet had the item of a line before, when that line is the only one of the item now."""
+
+    codes: tuple[str, ...]
+    went: datetime
+
+
+def remember_sheet(sheet: Mapping[str, list[str]], lines: Iterable[SheetRow], read_at: datetime) -> dict[str, list[str]]:
+    """What is known of the sheet after one more reading of it: database key -> [the code, the mark of its line, when it went].
+    ON_SHEET in place of the time: it stands there. Row numbers play no part, so a sorted sheet changes nothing."""
+
+    now: dict[str, SheetRow] = {}
+    for line in lines:
+        now.setdefault(ip._key(line.code), line)
+    after = {key: [code, mark, went or read_at.isoformat()] for key, (code, mark, went) in sheet.items() if key not in now}
+    for key, line in now.items():
+        after[key] = [line.code, mark_of(line.values) or (sheet[key][1] if key in sheet else ""), ON_SHEET]  # a formula that still loads says nothing new
+    return after
+
+
+class SameItems:
+    """Which other codes the item of a line has, and under which one the sheet had it before. One line for an item is the rule
+    (INT-AUT546-20). So with a second line on the sheet nothing is guessed: the lines are named. Without one, the item has a new code."""
+
+    def __init__(self, book: BookFacts, lines: Iterable[SheetRow], sheet: Mapping[str, list[str]]):
+        self.book, self.sheet = book, sheet
+        self.lines: dict[str, SheetRow] = {}
+        for line in lines:
+            self.lines.setdefault(ip._key(line.code), line)
+        self.standing: dict[str, list[str]] = {}  # mark -> the codes on the sheet, by what their lines said last
+        self.gone: dict[str, list[str]] = {}  # mark -> the items whose code is off the sheet
+        for key, (_code, mark, went) in sheet.items():
+            if mark and (went == ON_SHEET or key in book.items):
+                (self.standing if went == ON_SHEET else self.gone).setdefault(mark, []).append(key)
+        self.in_book: dict[str, list[str]] = {}
+        for key, mark in book.marks.items():
+            self.in_book.setdefault(mark, []).append(key)
+        lost = Counter(went for _code, mark, went in sheet.values() if went != ON_SHEET and mark not in self.standing)
+        self.many_lost = {went for went, count in lost.items() if count > MANY_ROWS_GONE}
+
+    def _went_last(self, line: SheetRow) -> tuple[list[str], str]:
+        """The codes of the item that went last, all in one reading, and when. None as long as another line of the item stands."""
+        key = ip._key(line.code)
+        mark = self.sheet[key][1]
+        gone = self.gone.get(mark, [])
+        if not gone or self.standing[mark] != [key]:
+            return [], ""
+        last = max(self.sheet[k][2] for k in gone)
+        return [k for k in gone if self.sheet[k][2] == last], last
+
+    def old_codes(self, line: SheetRow) -> OldCodes | None:
+        """None: there are none, or that is not certain."""
+        keys, went = self._went_last(line)
+        if not keys or went in self.many_lost:
+            return None
+        return OldCodes(tuple(self.book.items[k] for k in keys), datetime.fromisoformat(went))
+
+    def others(self, line: SheetRow) -> list[Other]:
+        """The same item under other codes: lines of the sheet first. Look-alikes of the line's own code have a rule of their own."""
+        key = ip._key(line.code)
+        mark, (before, _went) = self.sheet[key][1], self._went_last(line)
+        same = dict.fromkeys([*self.standing.get(mark, ()), *before, *(self.in_book.get(mark, ()) if mark else ())])
+        found = [Other(self.book.items.get(k) or self.lines[k].code, k in self.book.items, self.lines[k].row if k in self.lines else 0, k in before)
+                 for k in same if k != key]
+        return sorted((o for o in found if match_key(o.code) != match_key(line.code)), key=lambda o: (not o.row, not o.maybe_before))
+
+
+# --------------------------------------------------------------------------
 # Made-up rows for the test book
 # --------------------------------------------------------------------------
 
 
+WRONG_DIGIT_EXAMPLE = "2000000000000"  # a made-up barcode whose last digit does not fit. It is always held, so there is nothing to clean up
+
+
+def is_example_code(code: str) -> bool:
+    return ip.ITEM_CODE_RE.match(code) is not None or code == WRONG_DIGIT_EXAMPLE
+
+
+def changed_example(made: list[tuple[int, dict[str, str]]]) -> list[tuple[int, dict[str, str]]]:
+    """The same rows after somebody wrote another code over that of the first one, whose item is made already."""
+    (number, values), *rest = made
+    code = values["ItemCode"]
+    return [(number, {**values, "ItemCode": f"{code[:-14]}{int(code[-14:]) + 99:014d}"}), *rest]
+
+
 def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[tuple[int, dict[str, str]]]:
-    """Rows for the proof on the test book: `good` rows that become items, then one row for each rule that holds. `known`: one code
+    """Rows for the proof on the test book: `good` rows that become items, then the rows that the rules hold. `known`: one code
     of each list, from the book itself. The codes are the item probe's, so its `cleanup --write` removes the items again."""
 
     def make(n: int, **over: str) -> tuple[int, dict[str, str]]:
         code = f"XBPROBE-{first + n:014d}"
-        return n + 2, {"ItemCode": code, "Description": f"XB EXAMPLE ITEM {n}", "Desc2": "Made by the item poster's test, safe to delete", **known,
+        return n + 2, {"ItemCode": code, "Description": f"XB EXAMPLE ITEM {n}", "Desc2": f"Item poster test {n}, safe to delete", **known,
                        "LeadTime": "EXAMPLE", "StockControl": "T", "Rate": "1", "Price": f"{100 + n}.9", "Cost": f"{40 + n}.25", "UDF_StockColour": "ExampleColour",
                        "UDF_StockSize": "L", "UDF_StockGender": "M", "UDF_UOM_AutoSync": "T", **over}
 
@@ -290,4 +440,6 @@ def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[t
     bad = ({"Price": "0"}, {"Cost": ""}, {"ItemGroup": "NO-SUCH-GROUP"}, {"ItemClass": "NEW-CLASS"}, {"Description": "X" * 101}, {"Rate": "2"})
     rows += [make(good + i, **over) for i, over in enumerate(bad)]
     twice = make(good + len(bad))
-    return rows + [twice, (twice[0] + 1, twice[1])]
+    rows += [twice, (twice[0] + 1, twice[1])]
+    same = [make(n, Desc2="Item poster test, one item on two lines") for n in (len(rows), len(rows) + 1)]
+    return rows + same + [make(len(rows) + 2, ItemCode=WRONG_DIGIT_EXAMPLE)]
