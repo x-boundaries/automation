@@ -285,12 +285,12 @@
     }).filter(Boolean);
     return out.length ? state("info", "Months missing", and(out) + (out.length === 1 ? " is" : " are") + " not in the reports.") : null;
   }
-  // The payout of each month against Home: { ym, why: a name of MARGIN_OFF or "", odd: has it fees without a reason }.
+  // The payout of each month against Home: { ym, whys: the names of MARGIN_OFF that its platforms have, odd: has it fees without a reason }.
   function payoutWay(p) {
     var data = p.payments && p.payments.data;
     return !data || !p.sg.on ? [] : monthsOf(data.months).map(function (ym) {
       var all = HA.margin(data, { month: ym, platform: "all", sg: p.sg, market: p.market });
-      return { ym: ym, why: all.map(function (x) { return x.why; }).filter(Boolean)[0] || "", odd: all.some(function (x) { return x.odd.length; }) };
+      return { ym: ym, whys: all.map(function (x) { return x.why; }).filter(Boolean), odd: all.some(function (x) { return x.odd.length; }) };
     });
   }
   function oddFees(way) {
@@ -300,13 +300,17 @@
   function payoutNotes(p, way) {
     // A cost that moved after its month was final, or that nobody compared, is in the margin of that month here too.
     var cost = costOf(p.feed.months.filter(function (m) { return m.kept && way.some(function (w) { return w.ym === m.month; }); }));
-    var off = way.filter(function (m) { return m.why; }), odd = oddFees(way);
-    return [cost, off.length ? state("warn", "Does not agree", "The payout does not lead to the margin of " + and(off.map(function (m) { return HM.monthLabel(m.ym); })) + ": " + HA.MARGIN_OFF[off[off.length - 1].why] + ".") : null,
-      odd ? state("info", "Not all explained", odd) : null];
+    var on = function (why) { return and(way.filter(function (m) { return m.whys.indexOf(why) >= 0; }).map(function (m) { return HM.monthLabel(m.ym); })); }, differs = on("differs"), odd = oddFees(way);
+    // Not compared is no disagreement: it has its own word, and the reason of its own months.
+    var some = way.some(function (m) { return !m.whys.length; });
+    return [cost, differs ? state("warn", "Does not agree", "The payout does not lead to the margin of " + differs + ": " + HA.MARGIN_OFF.differs + ".") : null].concat(["off", "sales", "month"].map(function (why) {
+      return on(why) ? state(some ? "info" : "idle", some ? "Not all compared" : "Not compared", "The payout of " + on(why) + " is not compared with the other pages: " + HA.MARGIN_OFF[why] + ".") : null;
+    }), odd ? state("info", "Not all explained", odd) : null);
   }
+  // Data issues names the orders without a reason, and the steps that are not known of an export that is used.
   function exportNotes(data) {
     var of = function (test) { return and(monthsOf(data.months.filter(test)).map(HM.monthLabel)); };
-    var off = of(function (m) { return m.steps.some(function (x) { return x.unknown || (x.step === "not_explained" && x.orders); }); }), without = of(function (m) { return m.why; });
+    var off = of(function (m) { return m.steps.some(function (x) { return x.unknown && !m.why || x.step === "not_explained" && x.orders; }); }), without = of(function (m) { return m.why; });
     var unread = of(function (m) { return Object.keys(m.list).some(function (k) { return m.list[k].once === null; }); });
     return [off ? state("info", "Not all explained", "A part of " + off + " is not known or has no reason yet: Checks, Data issues, names it.") : null,
       unread ? state("info", "Not all explained", "A refund of " + unread + " on the return list cannot be read.") : null,

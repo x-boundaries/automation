@@ -14,9 +14,11 @@
  *   answer of shared(), market = the feed with the page's figures. why: "" when the payout, the fees and the cost lead to the figures of
  *   Home to the cent, else a name of MARGIN_OFF. odd: [{ number, day, cents }], orders with other fees here than in the report and no reason.
  * checks({ payments, exports, sg, market, net }, { month, platform }) -> what the Checks page says of a month, one entry for each kind of
- *   trouble: { key, title, level, noun: [one, more], help, cols, rows }. No rows: no trouble of that kind. A kind that nothing was
- *   compared for is left out, and notCompared says why. payments, exports: { data, line },
- *   or null without the file; net = the parsed file. A col is as on that page: [key, title, 1 for money in S$].
+ *   trouble: { key, title, level, noun: [one, more], help, cols, rows }. No rows: "All clear", so a kind is there without rows only when
+ *   each picked platform was compared, and for changes after Confirmed when something is Confirmed. What was not compared is told by the rows of
+ *   notCompared, and by notYet when the weekly file does not have the month or the part: { key, title, level, word, says }, one calm line
+ *   and never trouble. payments, exports: { data, line }, or null without the file; net = the parsed file. A col is as on that page:
+ *   [key, title, 1 for money in S$].
  * mark(check, list) -> the answer of XBHubMetrics.dataChecks with these kinds of trouble counted too, for the mark "To check".
  * told(list) -> the same for Ask Claude: orders are counted, never named.
  */
@@ -32,7 +34,8 @@
   var CHARGES = ["fees", "affiliate", "shipping", "other", "unpaid_shipping"], KINDS = ["fees", "affiliate", "shipping", "other", "sale", "refund", "rebate", "payout", "information"];
   var COLUMNS = ["number", "day", "status", "total", "net_sale", "parts"], ENDS = ["orders", "net_sale", "gst", "net_sales"], RETURNS = ["given_back", "in_part", "not_given_back"];
   var ROUNDING = 5;      // cents that a month's GST may be off, because a month is rounded from its exact amounts
-  var MARGIN_OFF = { off: "SiteGiant's figures per item are not in use", month: "SiteGiant's figures per item do not have this month", differs: "it does not agree with Home to the cent" };
+  var CENT = 1, MARKET = ["Shopee", "Lazada"];      // one cent is rounding
+  var MARGIN_OFF = { off: "SiteGiant's figures per item are not in use", sales: "the sales files do not have this month", month: "SiteGiant's figures per item do not have this month", differs: "it does not agree with Home to the cent" };
 
   function bad(msg) { var e = new Error(msg); e.code = "agree_unreadable"; return e; }
   function need(ok, msg) { if (!ok) throw bad(msg); }
@@ -191,7 +194,7 @@
     var cents = function (n) { return Math.round((n || 0) * 100); }, feesOf = function (l) { return sum(["commission", "payment", "programme", "shipping", "affiliate", "other"], function (f) { return l[f]; }); };
     return data.months.filter(mine(sel)).map(function (p) {
       var f = { net: 0, cost: 0, fees: 0, newNet: 0, newFees: 0, late: 0, gap: 0 }, known = {}, odd = [];
-      if (!sg || !sg.on || !home) return { platform: p.platform, why: "off", odd: odd };
+      if (!sg || !sg.on || !home) return { platform: p.platform, why: sg && sg.on ? "sales" : "off", odd: odd };
       if (!sg.months.some(function (m) { return m.month === sel.month && m.platform === p.platform; })) return { platform: p.platform, why: "month", odd: odd };
       sg.orders.forEach(function (o) {
         if (o.platform !== p.platform || o.day.slice(0, 7) !== sel.month) return;
@@ -224,11 +227,40 @@
   }
 
   // ---- What the Checks page says.
+  /* What changed after it was Confirmed: the month, each order, and each day whose change its orders do not explain. An order that turns up
+   * late in a Confirmed day is all of it a change of the day, and never one of its own. A month can be Provisional and hold such orders and days. */
+  function changesOf(m) {
+    var row = function (what, number, day, f) { return { platform: m.platform, what: what, order_id: number, date: day, was: f.cents / 100, change: f.changed / 100 }; };
+    var real = function (x) { return Math.abs(x.figure.changed) > CENT; }, orders = m.orders.filter(real);
+    var days = m.days.filter(real).filter(function (d) {
+      var own = orders.filter(function (o) { return o.day === d.day; });
+      return Math.abs(d.figure.changed - sum(own, function (o) { return o.figure.changed; })) > Math.max(CENT, (own.length + 1) / 2);      // each is rounded by itself
+    });
+    return (real(m) ? [row("Month", "", "", m.figure)] : []).concat(orders.map(function (o) { return row("Order", o.number, o.day, o.figure); }), days.map(function (d) { return row("Day", "", d.day, d.figure); }));
+  }
+  function anyConfirmed(m) { return [m].concat(m.days, m.orders).some(function (x) { return x.figure.status === "Confirmed"; }); }
+  // What the weekly file does not have, in one calm line: a new month waits for the next weekly run, and that is no trouble.
+  function notYet(p, sel, picked) {
+    if (!p.net) return "Not compared: SiteGiant's weekly file could not be loaded.";
+    var without = picked.filter(function (x) { return !p.net.months.some(function (m) { return m.month === sel.month && m.platform === x; }); }), said = [];
+    if (without.length) {
+      var first = p.net.months.filter(function (m) { return without.indexOf(m.platform) >= 0; }).map(function (m) { return m.month; }).sort()[0], one = without.length < MARKET.length ? without[0] : "";
+      said.push(first && sel.month < first ? "Not compared: SiteGiant's weekly file starts with " + monthLabel(first) + (one ? " for " + one : "") + "." : "Not compared yet: SiteGiant's weekly file does not have " + (one ? one + " for " : "") + "this month.");
+    }
+    if (without.length < picked.length) {
+      if (absent(p.payments)) said.push("The payout is not compared yet: SiteGiant's weekly file does not have the fee lines.");
+      if (absent(p.exports)) said.push("The order export is not compared yet: SiteGiant's weekly file does not have it.");
+    }
+    return said.join(" ");
+  }
+  function refused(part) { return !!part && !part.data && /Reference/.test(part.line); }
+  function absent(part) { return !part || !part.data && !refused(part); }
   function checks(p, sel) {
     var pay = p.payments || {}, ex = p.exports || {}, label = monthLabel(sel.month), here = mine(sel), dollars = function (n) { return n / 100; };
+    var picked = MARKET.filter(function (x) { return !sel.platform || sel.platform === "all" || sel.platform === x; }), held = (p.net ? p.net.months : []).filter(here), yet = notYet(p, sel, picked);
     var no = [], orders = [], steps = [], gone = [], ways = pay.data ? margin(pay.data, Object.assign({ sg: p.sg, market: p.market }, sel)) : [];
-    var asked = !p.net || p.net.months.some(here), of = function (list, platform, what) { list.push({ platform: platform, what: what }); }, both = "Shopee and Lazada";
-    if (asked) [[pay, no, "SiteGiant's weekly file could not be loaded, so its payout is not compared."], [ex, steps, ""]].forEach(function (x) { if (!x[0].data && (x[0].line || x[2])) of(x[0].line && /Reference/.test(x[0].line) ? x[1] : gone, both, x[0].line || x[2]); });
+    var of = function (list, platform, what) { list.push({ platform: platform, what: what }); };
+    if (held.length) [[pay, no], [ex, steps]].forEach(function (x) { if (refused(x[0])) of(x[1], "Shopee and Lazada", x[0].line); });
     ways.forEach(function (w) {
       if (w.why === "differs") of(no, w.platform, "The payout, less fees and cost, does not lead to the margin of " + label + " on Home.");
       else if (w.why) of(gone, w.platform, "The payout is not compared with the other pages: " + MARGIN_OFF[w.why] + ".");
@@ -236,26 +268,31 @@
     });
     if (pay.data) pay.data.missing.filter(here).forEach(function (m) { of(gone, m.platform, m.why ? dot(m.why) : "SiteGiant's payment report of " + label + " is not here yet."); });
     if (ex.data) {
-      ex.data.missing.filter(here).forEach(function (m) { if (!m.source) of(gone, m.platform, "The order export is not compared: " + dot(m.why)); });
+      ex.data.missing.filter(here).forEach(function (m) { if (!m.source || !pay.data) of(gone, m.platform, "The order export is not compared: " + dot(m.why)); });
       ex.data.months.filter(here).forEach(function (m) {
         m.orders.forEach(function (o) { if (has(o.parts, "not_explained")) steps.push({ platform: m.platform, order_id: o.number, date: o.day, amount: dollars(o.parts.not_explained), what: "No reason found" }); });
-        if (!m.why) m.steps.forEach(function (s) { if (s.unknown) of(gone, m.platform, capital(s.says).replace(/[.:]+$/, "") + ": not fully known. " + capital(dot(s.unknown))); });
+        if (!m.why) unknownSteps(m).forEach(function (s) { of(gone, m.platform, capital(s.says).replace(/[.:]+$/, "") + ": not fully known. " + capital(dot(s.unknown))); });
         if (RETURNS.some(function (k) { return m.list[k].once === null; })) of(gone, m.platform, "A refund or a day on SiteGiant's return list cannot be read.");
         if (m.why) of(gone, m.platform, "The order export is not used: " + dot(m.why) + " The steps start from the payment report.");
       });
     }
-    var moved = (p.net ? p.net.months : []).filter(here).filter(function (m) { return m.figure.changed; }).map(function (m) { return { platform: m.platform, was: dollars(m.figure.cents), change: dollars(m.figure.changed) }; });
     var who = ["platform", "Platform"], what = ["what", "What"], order = [who, ["order_id", "Order"], ["date", "Date"]];
-    // A kind that nothing was compared for is not there: it is never clear. notCompared says why.
-    var paid = ways.some(function (w) { return !w.why || w.why === "differs"; }), done = { payout: paid, oddFees: paid, export: !!ex.data && ex.data.months.filter(here).some(function (m) { return !m.why; }), moved: !!p.net, notCompared: true };
+    // Clear is only what was compared for each platform that is picked. What was not has its words in notCompared or in notYet.
+    var each = function (test) { return picked.length > 0 && picked.every(test); }, on = function (list, x) { return list.filter(function (m) { return m.platform === x; })[0]; };
+    var paid = each(function (x) { var w = on(ways, x); return !!w && (!w.why || w.why === "differs"); });
+    var done = { payout: paid, oddFees: paid, export: !!ex.data && each(function (x) { var m = on(ex.data.months.filter(here), x); return !!m && !m.why && !unknownSteps(m).length; }),
+      moved: each(function (x) { return !!on(held, x); }) && held.some(anyConfirmed) };
     return [
       { key: "payout", title: "Payout that does not lead to our net sales and margin", level: "warn", noun: ["platform", "platforms"], help: "SiteGiant's payout, with its fees, must lead to the sales and the margin on Home, to the cent.", cols: [who, what], rows: no },
       { key: "oddFees", title: "Fees that differ from SiteGiant's payment report", level: "warn", noun: ["order", "orders"], help: "The Hub has other fees for these orders than the report, and no reason is given. S$ with GST.", cols: order.concat([["amount", "Difference", 1]]), rows: orders },
       { key: "export", title: "Order export that does not lead to our net sales", level: "warn", noun: ["order", "orders"], help: "The orders of SiteGiant's export, less what was cancelled or given back, must lead to our net sales. These have no reason. S$ with GST.", cols: order.concat([["amount", "Difference", 1], what]), rows: steps },
-      { key: "moved", title: "Net sales that changed after they were Confirmed", level: "crit", noun: ["platform", "platforms"], help: "A Confirmed month had no open order left. What changed later is in the figures of the Hub. S$ without GST.", cols: [who, ["was", "When Confirmed", 1], ["change", "Changed since", 1]], rows: moved },
-      { key: "notCompared", title: "Payout or order export not compared", level: "idle", noun: ["line", "lines"], help: "A report that is not here yet, or a part of it that cannot be read. The figures of the Hub are not affected.", cols: [who, what], rows: gone }
-    ].filter(function (c) { return c.rows.length || done[c.key]; });
+      { key: "moved", title: "Net sales that changed after they were Confirmed", level: "crit", noun: ["change", "changes"], help: "Tell finance: a Confirmed figure may be in use already. An order, a day or the month that was Confirmed is now another amount. The figures of the Hub have the change. S$ without GST.", cols: [who, what, order[1], order[2], ["was", "When Confirmed", 1], ["change", "Changed since", 1]], rows: Array.prototype.concat.apply([], held.map(changesOf)) },
+      { key: "notCompared", title: "Payout or order export not compared", level: "idle", noun: ["line", "lines"], help: "A report that is not here yet, or a part of it that cannot be read. The figures of the Hub are not affected.", cols: [who, what], rows: gone },
+      { key: "notYet", title: "Payout, order export and Confirmed net sales", level: "idle", word: "Not compared", says: yet, cols: [], rows: [] }
+    ].filter(function (c) { return c.rows.length || c.says || done[c.key]; });
   }
+  // Steps of the order export whose amount is not known, or only in part.
+  function unknownSteps(m) { return m.steps.filter(function (s) { return s.unknown; }); }
 
   function trouble(list) { return list.filter(function (c) { return c.level !== "idle" && c.rows.length; }); }
   function mark(check, list) {
@@ -270,6 +307,7 @@
     return list.map(function (c) {
       var by = {}, words = c.rows.filter(function (r) { return !r.order_id; });
       c.rows.forEach(function (r) { if (r.order_id) by[r.platform] = (by[r.platform] || 0) + 1; });
+      if (c.says) return { check: c.title, state: "noted", lines: [{ what: c.says }], orders: [] };
       return { check: c.title, state: !c.rows.length ? "nothing found" : c.level === "idle" ? "noted" : "to check", lines: words, orders: Object.keys(by).map(function (p) { return { platform: p, orders: by[p] }; }) };
     });
   }

@@ -39,6 +39,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process
     const cut = FD.cut(j.feed, j.days), net = j.net ? HN.parse(j.net) : null, model = HM.parseItemDays(cut.days);
     const f = HF.of({ days: cut.days, raw: cut.feed, model, feed: HM.parseMarginFeed(cut.feed), read: j.net ? HN.items(j.net, net) : { block: null, why: 'missing', detail: '' }, index: null, shopify: Object.assign({ raw: null, why: 'missing', today: j.now.slice(0, 10) }, j.shopify), docs: j.docs ? { on: true, orders: j.docs.map((o) => ({ part: 'shopify', number: o.number, docs: o.days.map((d) => ({ day: HM.dayNum(d) })) })), lines: [] } : null });
     if (j.other) f.raw.months.forEach((m) => { m.platforms.Shopee.cost += j.other; });
+    if (j.ahead) f.raw.months = f.raw.months.filter((m) => m.month !== j.ahead);      // the weekly file is ahead of the sales files
     if (j.fn === 'names') {
       const rep = HM.reportTables(HM.monthlyReport(f.feed, '2026-10', { model: f.model, supplied: { marketing: MK.toSupplied(MK.read(j.costs)) } }));
       const W = hub('hub_words'), by = (k) => rep.tables.filter((t) => t.key === k)[0], out = { columns: Object.keys(W.common), report: [], tiles: HM.homeTiles(f.model, f.feed, { month: '2026-10', channels: [] }).tiles.map((t) => t.label) };
@@ -657,9 +658,19 @@ class TheStateFollowsTheFiles(Case):
         def lost(net):
             net["sitegiant"]["months"] = [m for m in net["sitegiant"]["months"] if (m["month"], m["platform"]) != ("2026-10", LAZ)]
         got = self.steps(lost)["states"]["payout"]
-        self.assertEqual((got["level"], got["word"]), ("warn", "Does not agree"))
-        self.assertIn("Oct 2026", got["now"])
+        self.assertEqual((got["level"], got["word"]), ("info", "Not all compared"), "what was not compared did not disagree")
+        self.assertIn("The payout of Oct 2026 is not compared with the other pages: SiteGiant's figures per item do not have this month.", got["now"])
+        self.assertNotIn("does not lead", got["now"])
         self.assertNotIn("Sep 2026", got["now"])
+        got = self.steps(lost, other=.01)["states"]["payout"]
+        self.assertEqual((got["level"], got["word"]), ("warn", "Does not agree"), "Shopee of the same month does not agree, and that comes first")
+        self.assertIn("does not lead to the margin of Sep 2026 and Oct 2026", got["now"])
+        self.assertIn("The payout of Oct 2026 is not compared", got["now"])
+
+    def test_a_month_that_the_sales_files_do_not_have_is_not_compared(self):
+        got = self.steps(ahead="2026-10")["states"]["payout"]
+        self.assertEqual((got["level"], got["word"]), ("info", "Not all compared"))
+        self.assertIn("The payout of Oct 2026 is not compared with the other pages: the sales files do not have this month.", got["now"])
 
     @staticmethod
     def explained(net, known=True, exported=True):
@@ -679,7 +690,10 @@ class TheStateFollowsTheFiles(Case):
         self.assertIn("Oct 2026", got["states"]["export"]["now"])
         self.assertEqual(self.state(self.steps(self.explained), "export"), ("ok", "Adds up"))
         now = self.steps(lambda net: self.explained(net, known=False))["states"]["export"]["now"]
-        self.assertIn("A part of Sep 2026 is not known or has no reason yet", now, "Lazada's cancelled orders are only in the export, which nobody gave")
+        self.assertIn("A part of Sep 2026 is not known or has no reason yet: Checks, Data issues, names it.", now, "a step of an export that is used")
+        now = self.steps(lambda net: self.explained(net, known=False, exported=False))["states"]["export"]["now"]
+        self.assertNotIn("names it", now, "without the export Data issues says that it is not used, and names no part of it")
+        self.assertIn("The order export of Sep 2026 is not in the reports", now)
 
     def test_a_total_that_is_not_the_order_exports_is_not_green(self):
         """Without the export the way starts from the payment report, and says so."""

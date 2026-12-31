@@ -61,6 +61,16 @@ def troubles(checks):
     return {c["key"]: c["rows"] for c in checks if c["rows"]}
 
 
+def clear(checks):
+    """The kinds that the page calls "All clear": compared, and nothing found."""
+    return [c["key"] for c in checks if not c["rows"] and not c.get("says")]
+
+
+def not_yet(checks):
+    """The calm line that says what was not compared, "" without one."""
+    return "".join(c.get("says", "") for c in checks)
+
+
 # ---- The payment reports of the made-up files, worked out here from the same orders.
 SHOPEE_COLUMNS = [["Shopee Shipping Charge (SGD)", "shipping", 1], ["Service Fee (SGD)", "fees", -1], ["Transaction Fee (SGD)", "fees", -1], ["Commission Fee (SGD)", "fees", -1], ["Shopee Voucher (SGD)", "information", 0],
                   ["AMS Commission Fee (SGD)", "affiliate", -1], ["Order Adjustment Amount (SGD)", "other", 1], ["Shopee Payout Amount (SGD)", "payout", 0]]
@@ -379,7 +389,10 @@ class OnTheChecksPage(unittest.TestCase):
         return self.fx.ask({"fn": "checks", "month": month, "platform": platform}, net=net, **how)[0]
 
     def agreed(self):
+        """Every step has its reason, and one order of each month is Confirmed."""
         net = copy.deepcopy(self.fx.net)
+        for m in net["months"]:
+            m["orders"][0][3], m["orders"][0][5], m["open"] = "Confirmed", "", m["open"] - 1
         for m in net["finance_exports"]["months"]:
             for o in m["orders"]:
                 if o[5].pop("not_explained", None):
@@ -395,13 +408,13 @@ class OnTheChecksPage(unittest.TestCase):
     def test_a_month_that_agrees_has_no_trouble_and_names_each_check(self):
         checks = self.checks(net=self.agreed())
         self.assertEqual(troubles(checks), {})
-        self.assertEqual([c["key"] for c in checks], ["payout", "oddFees", "export", "moved", "notCompared"])
+        self.assertEqual(clear(checks), ["payout", "oddFees", "export", "moved"])
         for c in checks:
             self.assertTrue(all(c[k] for k in ("title", "help", "level", "noun", "cols")), c["key"])
 
     def test_every_amount_has_its_words(self):
         code = "const W = require(process.argv[1] + '/hub/hub_words.js'), C = require(process.argv[1] + '/shared/xb_columns.js').make(W); process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map((x) => C.meaning(x[0], x[1]))))"
-        pairs = [["iss-" + c["key"], col[1]] for c in self.checks() for col in c["cols"] if len(col) > 2]
+        pairs = [["iss-" + c["key"], col[1]] for c in self.checks(net=self.agreed()) for col in c["cols"] if len(col) > 2]
         out = subprocess.run(["node", "-e", code, str(ROOT / "dashboards").replace("\\", "/"), json.dumps(pairs)], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual([p for p, words in zip(pairs, json.loads(out.stdout)) if not words], [])
         self.assertEqual(len(pairs), 4)
@@ -431,7 +444,122 @@ class OnTheChecksPage(unittest.TestCase):
             o[3], o[5] = "Confirmed", ""
         m["open"] = 0
         got = troubles(self.checks("2026-09", net=net))
-        self.assertEqual(got["moved"], [{"platform": LAZ, "was": m["figure"][0] / 100, "change": m["figure"][2] / 100}])
+        self.assertEqual(got["moved"], [{"platform": LAZ, "what": "Month", "order_id": "", "date": "", "was": m["figure"][0] / 100, "change": m["figure"][2] / 100}])
+
+    def still_open(self, change):
+        """October on Shopee, Provisional as one order is open. change(orders, days): what moved after it was Confirmed."""
+        net = self.agreed()
+        m = next(x for x in net["months"] if (x["month"], x["platform"]) == ("2026-10", SHOP))
+        for o in m["orders"]:
+            o[3], o[4], o[5] = "Confirmed", 0, ""
+        m["orders"][-1][3], m["orders"][-1][5] = "Provisional", "no payout yet"
+        m["days"] = [[day, sum(o[2] for o in m["orders"] if o[1] == day), "Confirmed", 0] for day in sorted({o[1] for o in m["orders"]})]
+        m["days"][-1][1] += m["figure"][0] - sum(d[1] for d in m["days"])
+        m["figure"], m["open"] = [m["figure"][0] + m["figure"][2], "Provisional", 0], 1
+        change(m["orders"], m["days"])
+        return net, m
+
+    @staticmethod
+    def moved(figure, cents):
+        """figure: [.., cents, status, changed]. Today's amount stays, so every total still adds up."""
+        at = -3 if isinstance(figure[-1], int) else -4
+        figure[at], figure[at + 2] = figure[at] - cents, cents
+
+    def test_an_order_that_changed_after_it_was_confirmed_is_named_in_a_month_that_is_still_open(self):
+        def change(orders, days):
+            self.moved(orders[0], -250)
+            self.moved(next(d for d in days if d[0] == orders[0][1]), -250)
+        net, m = self.still_open(change)
+        checks, o = self.checks(net=net), m["orders"][0]
+        self.assertEqual(troubles(checks), {"moved": [{"platform": SHOP, "what": "Order", "order_id": o[0], "date": o[1], "was": o[2] / 100, "change": -2.5}]}, "its day changed with it and is not said again")
+        self.assertEqual(next(c for c in checks if c["key"] == "moved")["level"], "crit")
+        self.assertEqual(troubles(self.checks(net=net, platform=LAZ)), {}, "only of the platform that is picked")
+        one = {"toCheck": 0, "openOn": "all", "noFee": 0}
+        self.assertEqual(self.fx.ask({"fn": "mark", "check": one, **OCT}, net=net)[0], dict(one, toCheck=1, openOn=SHOP))
+        told = next(c for c in self.fx.ask({"fn": "told", **OCT}, net=net)[0] if c["check"].startswith("Net sales that changed"))
+        self.assertEqual((told["state"], told["lines"], told["orders"]), ("to check", [], [{"platform": SHOP, "orders": 1}]))
+
+    def test_a_day_that_changed_without_such_an_order_is_named(self):
+        net, m = self.still_open(lambda orders, days: self.moved(days[1], 700))
+        day = m["days"][1]
+        self.assertEqual(troubles(self.checks(net=net)), {"moved": [{"platform": SHOP, "what": "Day", "order_id": "", "date": day[0], "was": day[1] / 100, "change": 7}]})
+
+    def test_a_day_that_changed_by_more_than_its_order_is_named_too(self):
+        """An order that turns up late in a Confirmed day is all of it a change of the day, and never one of its own."""
+        def change(orders, days):
+            self.moved(orders[0], -250)
+            self.moved(next(d for d in days if d[0] == orders[0][1]), 5000)
+        net, m = self.still_open(change)
+        self.assertEqual([(r["what"], r["change"]) for r in troubles(self.checks(net=net))["moved"]], [("Order", -2.5), ("Day", 50)])
+
+    def test_one_cent_is_rounding_and_no_change(self):
+        def change(orders, days):
+            self.moved(orders[0], 1)
+            self.moved(days[1], -1)
+        checks = self.checks(net=self.still_open(change)[0])
+        self.assertEqual(troubles(checks), {})
+        self.assertIn("moved", clear(checks))
+        checks = self.checks(net=self.still_open(lambda orders, days: self.moved(days[1], 2))[0])
+        self.assertEqual([r["change"] for r in troubles(checks)["moved"]], [.02])
+
+    def without(self, ym, *platforms, key=None):
+        """The weekly file does not have this month of these platforms, in any of its lists: so it is at the start of a month."""
+        net = self.agreed()
+        blocks = [net, net["payment_reports"], net["finance_exports"], net["sitegiant"]]
+        for b in blocks:
+            for k in ("months", "months_missing"):
+                if k in b:
+                    b[k] = [m for m in b[k] if m["month"] != ym or m["platform"] not in platforms]
+        return net
+
+    def test_a_month_that_the_weekly_file_does_not_have_yet_is_neither_clear_nor_trouble(self):
+        checks = self.checks("2026-10", net=self.without("2026-10", SHOP, LAZ))
+        self.assertEqual((clear(checks), troubles(checks)), ([], {}))
+        self.assertEqual(not_yet(checks), "Not compared yet: SiteGiant's weekly file does not have this month.")
+        self.assertEqual([(c["level"], c["word"]) for c in checks], [("idle", "Not compared")])
+        one = {"toCheck": 0, "openOn": "all", "noFee": 0}
+        net = self.without("2026-10", SHOP, LAZ)
+        self.assertEqual(self.fx.ask({"fn": "mark", "check": one, **OCT}, net=net)[0], one, "a new month sets no mark")
+        self.assertEqual([(c["state"], c["lines"]) for c in self.fx.ask({"fn": "told", **OCT}, net=net)[0]], [("noted", [{"what": not_yet(checks)}])])
+
+    def test_the_sales_files_start_before_the_weekly_file(self):
+        checks = self.checks("2026-08")
+        self.assertEqual((clear(checks), troubles(checks)), ([], {}))
+        self.assertEqual(not_yet(checks), "Not compared: SiteGiant's weekly file starts with Sep 2026.")
+
+    def test_one_platform_without_the_month_is_named_and_nothing_is_clear_for_both(self):
+        net = self.without("2026-10", LAZ)
+        checks = self.checks(net=net)
+        self.assertEqual((clear(checks), troubles(checks)), ([], {}))
+        self.assertEqual(not_yet(checks), "Not compared yet: SiteGiant's weekly file does not have Lazada for this month.")
+        self.assertEqual(not_yet(self.checks(net=net, platform=LAZ)), not_yet(checks))
+        shopee = self.checks(net=net, platform=SHOP)
+        self.assertEqual((clear(shopee), not_yet(shopee)), (["payout", "oddFees", "export", "moved"], ""), "Shopee alone was compared")
+        net = self.agreed()
+        next(m for m in net["finance_exports"]["months"] if (m["month"], m["platform"]) == ("2026-10", LAZ))["order_export"].update(read=False, why="no order export was given")
+        checks = self.checks(net=net)
+        self.assertEqual(clear(checks), ["payout", "oddFees", "moved"], "Lazada's export was not compared, so the export is not clear for both")
+        self.assertEqual([r["platform"] for r in troubles(checks)["notCompared"]], [LAZ])
+
+    def test_changes_after_confirmed_are_clear_only_when_something_is_confirmed(self):
+        def none(orders, days):
+            for o in orders:
+                o[3], o[5] = "Provisional", "no payout yet"
+            for d in days:
+                d[2] = "Provisional"
+        net, m = self.still_open(none)
+        m["open"] = len(m["orders"])
+        self.assertNotIn("moved", clear(self.checks(net=net, platform=SHOP)))
+        self.assertIn("payout", clear(self.checks(net=net, platform=SHOP)))
+        m["orders"][0][3], m["orders"][0][5], m["open"] = "Confirmed", "", m["open"] - 1
+        self.assertIn("moved", clear(self.checks(net=net, platform=SHOP)), "one Confirmed order is something that could change")
+
+    def test_a_file_without_the_order_export_says_so(self):
+        net = self.agreed()
+        del net["finance_exports"]
+        checks = self.checks(net=net)
+        self.assertEqual((clear(checks), troubles(checks)), (["payout", "oddFees", "moved"], {}))
+        self.assertEqual(not_yet(checks), "The order export is not compared yet: SiteGiant's weekly file does not have it.")
 
     def test_a_month_that_is_not_compared_says_why_and_is_no_fault(self):
         net = self.agreed()
@@ -452,6 +580,7 @@ class OnTheChecksPage(unittest.TestCase):
         net = self.agreed()
         next(s for m in net["finance_exports"]["months"] if (m["month"], m["platform"]) == ("2026-10", SHOP) for s in m["steps"] if s["step"] == "shipping").update(says="Shipping that the buyer paid", unknown="the report stops at 28 Oct")
         self.assertEqual(troubles(self.checks(net=net)), {"notCompared": [{"platform": SHOP, "what": "Shipping that the buyer paid: not fully known. The report stops at 28 Oct."}]})
+        self.assertEqual(clear(self.checks(net=net)), ["payout", "oddFees", "moved"])
 
     def test_the_mark_on_the_tab_counts_what_is_to_check_and_opens_on_its_platform(self):
         one, all_ = {"toCheck": 0, "openOn": "all", "noFee": 0}, {"toCheck": 2, "openOn": LAZ, "noFee": 3}
@@ -485,24 +614,27 @@ class OnTheChecksPage(unittest.TestCase):
             self.assertIn("Reference: HUB-TEST.", rows[where][0]["what"])
             del net[key]
             rows = troubles(self.checks(net=net))
-            self.assertEqual(rows, {} if key == "finance_exports" else {"notCompared": [{"platform": "Shopee and Lazada", "what": "SiteGiant's fee lines are not in the weekly file yet."}]})
+            self.assertEqual(rows, {})
+            what = {"payment_reports": "The payout is not compared yet: SiteGiant's weekly file does not have the fee lines.", "finance_exports": "The order export is not compared yet: SiteGiant's weekly file does not have it."}[key]
+            self.assertEqual(not_yet(self.checks(net=net)), what)
 
     def test_without_the_weekly_file_it_says_that_nothing_is_compared(self):
-        rows = troubles(self.fx.ask({"fn": "checks", "nothing": True, **OCT})[0])
-        self.assertEqual(rows, {"notCompared": [{"platform": "Shopee and Lazada", "what": "SiteGiant's weekly file could not be loaded, so its payout is not compared."}]})
+        checks = self.fx.ask({"fn": "checks", "nothing": True, **OCT})[0]
+        self.assertEqual((clear(checks), troubles(checks)), ([], {}))
+        self.assertEqual(not_yet(checks), "Not compared: SiteGiant's weekly file could not be loaded.")
 
     def test_what_was_not_compared_is_never_clear(self):
-        keys = lambda month, net: [c["key"] for c in self.checks(month, net=net)]  # noqa: E731
-        self.assertEqual(keys("2026-09", self.agreed()), ["payout", "oddFees", "moved", "notCompared"], "September has no order export")
+        self.assertEqual(clear(self.checks("2026-09", net=self.agreed())), ["payout", "oddFees", "moved"], "September has no order export")
         net = self.agreed()
         del net["payment_reports"]
-        self.assertEqual(keys("2026-10", net), ["export", "moved", "notCompared"])
-        self.assertEqual([c["key"] for c in self.fx.ask({"fn": "checks", "nothing": True, **OCT})[0]], ["notCompared"])
+        self.assertEqual(clear(self.checks("2026-10", net=net)), ["export", "moved"])
 
-    def test_a_month_before_these_files_has_nothing_to_compare(self):
+    def test_a_month_before_these_files_has_no_trouble_of_a_refused_part(self):
         net = self.agreed()
         net["payment_reports"]["version"] = 2
-        self.assertEqual(troubles(self.checks("2026-07", net=net)), {})
+        checks = self.checks("2026-07", net=net)
+        self.assertEqual((clear(checks), troubles(checks)), ([], {}))
+        self.assertIn("starts with Sep 2026", not_yet(checks))
 
 
 class DamagedPaymentReports(unittest.TestCase):

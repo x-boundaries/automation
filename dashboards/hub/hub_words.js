@@ -68,7 +68,7 @@
     brandsByChannel: { say: "The same net sales, one column for each channel.", cols: { "Total": "All channels together, the same figure as Net sale above." } },
     "iss-oddFees": { cols: { "Difference": "The report's fees less the Hub's, S$ with GST." } },
     "iss-export": { cols: { "Difference": "Our net sale less the order's total and every step we know, S$ with GST." } },
-    "iss-moved": { cols: { "When Confirmed": "Net sales when the month became Confirmed, S$ without GST.", "Changed since": "What came on or off after that. Today's figure is the two added." } },
+    "iss-moved": { cols: { "When Confirmed": "Net sales when it became Confirmed, S$ without GST.", "Changed since": "What came on or off after that. Today's figure is the two added." } },
     "iss-shopify": { say: "Why Shopify in the Hub is not AutoCount's figure.", cols: { "Step": "A figure in bold, or what comes on or off on the way to the next one.", "Amount": "S$ without GST and shipping." } },
     "iss-shopify-orders": { say: "The orders behind it. Those to correct in AutoCount come first.", cols: { "Order": "Shopify's order number, or AutoCount's document number when it has none.", "Why": "What differs.", "To add": "S$ without GST that the Hub adds to AutoCount's sale of this month.", "In AutoCount": "Whether somebody has to correct the order there. An order that changed there since the check, or waits for a new one, is not put right in the Hub." } },
     bSpeed: { say: "", cols: {
