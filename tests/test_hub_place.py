@@ -42,11 +42,10 @@ class Rules(unittest.TestCase):
         self.assertEqual(rule("menuKind", 1024, 420, 124), "button")
 
     def test_how_much_of_a_heading_follows(self):
-        # height, menu, the heading: with its line, without it, in one row; the column titles
-        self.assertEqual(rule("headKind", 650, 124, [60, 40, 40], 36), "")
-        self.assertEqual(rule("headKind", 520, 100, [90, 70, 40], 36), "short", "the line goes first")
-        self.assertEqual(rule("headKind", 420, 90, [90, 70, 40], 36), "one", "then title and buttons share a row")
-        self.assertEqual(rule("headKind", 340, 100, [60, 40, 40], 36), "none", "then only the column titles follow")
+        # height, menu, the heading: as it is, in one row; the column titles
+        self.assertEqual(rule("headKind", 650, 124, [60, 40], 36), "")
+        self.assertEqual(rule("headKind", 420, 90, [90, 40], 36), "one", "title and buttons share a row")
+        self.assertEqual(rule("headKind", 340, 100, [60, 40], 36), "none", "then only the column titles follow")
 
     def test_the_pressed_thing_keeps_its_place_also_past_the_end_of_the_page(self):
         self.assertEqual(rule("scrollFor", 700, 900, 100, False), {"y": 700, "room": 0})
@@ -746,7 +745,7 @@ class HeadingsFollow(unittest.TestCase):
             h = self.under_each_other(r)
             self.assertEqual((h["title"], h["buttons"]), ("Styles that sold", ["Show top 20", "Export to Excel"]))
             self.assertLessEqual(abs(r["left"]), 1, "each title over its own column")
-        self.assertTrue(self.got["laptop"]["in a table"]["heads"][0]["line"].startswith("The styles behind these units"))
+            self.assertEqual(h["line"], "", "its line of text scrolls away, so the bar stays slim")
         for _, r in self.each("at the top"):
             self.assertEqual(r, [])
 
@@ -754,8 +753,6 @@ class HeadingsFollow(unittest.TestCase):
         for where, r in self.each("in a table"):
             self.assertLessEqual(r["titles"]["bottom"], r["high"] * (0.5 if where == "low window" else 0.4), where)
             self.assertEqual(r["heads"][0]["cut"], 0, where + ": every word of the title and the buttons")
-            if where in ("phone", "low window"):
-                self.assertEqual(r["heads"][0]["line"], "")
             self.assertLessEqual(r["heads"][0]["high"], {"low window": 40, "phone": 80}.get(where, 56), "a long line pushes no button down")
         r = self.small["the next section"]["heads"][0]
         self.assertEqual((r["title"], r["line"]), ("Season by season", ""))

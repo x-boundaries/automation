@@ -4,8 +4,8 @@
  * unchanged and hands the bytes to the artifact's `downloads` capability; tests/test_hub_report.py runs it with
  * Node over fake data.
  *
- * Input: a report view from XBHubMetrics.reportTables() or a frozen copy from XBHubMetrics.parseSnapshot()
- * (both have the same shape: title, unit, status, tables, notes). Every figure is already a display string,
+ * Input: a report view as XBReportOut.layout(view, true) lays it out, from XBHubMetrics.reportTables() or from a kept
+ * version (both have the same shape: title, unit, states, tables, notes). Every figure is already a display string,
  * so the PDF prints exactly the strings the screen and the email copy show; it formats nothing itself.
  *
  * The file is a plain PDF 1.4 with the two built-in fonts Helvetica and Helvetica-Bold (no font is embedded,
@@ -118,16 +118,17 @@
       y -= gap || 0;
     }
     newPage();
-    var subs = wrap([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, cw - 32), band = 52 + subs.length * 13;
+    var subs = wrap([view.unit].concat(opts.heading ? [opts.heading] : []).join(" · "), false, 9, cw - 32), top = view.answer ? 20 : 0, band = 52 + top + subs.length * 13;
     fill(PAGE.left, y - band, cw, band, NAVY);
     ink(PAGE.left + 16, y - 20, "X-BOUNDARIES · MARKETPLACES", false, 8, ONNAVY);
     ink(PAGE.left + 16, y - 41, view.title, true, 18, WHITE);
-    subs.forEach(function (ln, i) { ink(PAGE.left + 16, y - 57 - i * 13, ln, false, 9, ONNAVY); });
+    if (top) ink(PAGE.left + 16, y - 60, view.answer, true, 13, WHITE);
+    subs.forEach(function (ln, i) { ink(PAGE.left + 16, y - 57 - top - i * 13, ln, false, 9, ONNAVY); });
     y -= band + 8;
-    var badge = Math.max.apply(null, view.status.map(function (s) { return widthOf(s.state === "final" ? "FINAL" : "PROVISIONAL", true, 7.5); }).concat([0])) + 18;
-    view.status.forEach(function (s) {
-      var final = s.state === "final", word = final ? "FINAL" : "PROVISIONAL", w = widthOf(word, true, 7.5) + 10;
-      var lines = wrap(s.platform + (final ? ", " : ": ") + str(s.text).replace(/^(Final|Provisional):?\s*/, ""), false, 9, cw - badge);
+    var badge = Math.max.apply(null, view.states.map(function (s) { return widthOf(s.name.toUpperCase(), true, 7.5); }).concat([0])) + 18;
+    view.states.forEach(function (s) {
+      var final = s.final, word = s.name.toUpperCase(), w = widthOf(word, true, 7.5) + 10;
+      var lines = wrap(s.text, false, 9, cw - badge);
       y -= 14;
       fill(PAGE.left, y - 3.5, w, 13, final ? GOODSOFT : WARNSOFT);
       ink(PAGE.left + 5, y, word, true, 7.5, final ? GOOD : WARN);

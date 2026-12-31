@@ -63,6 +63,9 @@ table.top td, table.top th { padding-inline: 7px; }
 /* Margin per item: Top sellers, Items and brands, and what a row opens. A row that is open holds one cell over the whole
  * table; what is in it stays in view when the table scrolls sideways (the container is the table's own .scroll). */
 .phone { display: none; }
+/* A line that reports something missing stays open: one calm line with a dot, however many there are. */
+p[data-keep] { position: relative; margin: 0; padding-left: 14px; max-width: none; font-size: .85rem; line-height: 1.45; color: var(--ink); }
+p[data-keep]::before { content: ""; position: absolute; left: 0; top: .5em; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
 .under-total { display: grid; gap: 2px; margin-top: 8px; max-width: 100ch; font-size: .88rem; color: var(--muted); } .under-total p { margin: 0; } .under-total strong { color: var(--ink); }
 details.guide.how-t details.more:not([open]) > summary::before { content: "+ "; }
 .guide > p, .guide > ol, .guide > h4 { max-width: 76ch; margin: 8px 0; } .guide > ol { padding-left: 20px; } .guide > ol li { margin: 4px 0; }
@@ -101,7 +104,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 .rstate { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: .88rem; }
 .report-state { gap: 6px; }
 .vers { font-size: .88rem; } .vers summary { cursor: pointer; color: var(--accent); font-weight: 600; min-height: 32px; display: inline-flex; align-items: center; }
-.vers > summary::before { content: "\25B8"; margin-right: 6px; } .vers[open] > summary::before { content: "\25BE"; }
+.vers > summary::before { content: "+"; margin-right: 6px; } .vers[open] > summary::before { content: "\2212"; }
 .vers ol { list-style: none; margin: 4px 0 0; padding: 0; max-width: 76ch; } .vers ol > li { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 4px; }
 .vers p { margin: 0; } .vers ul { margin: 0; padding-left: 20px; } .vers ul li { overflow-wrap: anywhere; }
 .vhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
@@ -115,6 +118,20 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 @media (pointer: coarse), (max-width: 640px) { details.more > summary, details.rows > summary { padding: 11px 0; min-height: 44px; } label.ctl input, label.ctl select { min-height: 44px; } }
 @media print { .vers, .verbar { display: none !important; } }
 
+/* One colour for a button that does something, also in the shared parts: the accent of the headings. */
+body { --action: var(--accent); --on-action: var(--surface); }
+/* The main numbers side by side: one box with a line between them. */
+.calm-kpis { gap: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius); }
+.calm-kpi { border: 0; border-radius: 0; margin: -1px 0 0 -1px; border-top: 1px solid var(--line); border-left: 1px solid var(--line); padding: 10px 14px 11px; }
+.calm > section.panel, #view > section.panel { gap: 14px; } .calm-headline { text-wrap: pretty; font-size: clamp(1.3rem, 1rem + 1.1vw, 1.65rem); } section.panel > .calm-scope + .calm-headline { margin-top: -12px; }
+.sum-lead { font-size: clamp(1.25rem, 1rem + .9vw, 1.5rem); }
+.calm-kpi .c > * { white-space: nowrap; } .calm-kpi .c > .muted { white-space: normal; }
+/* Where sales came from: a bar under each name. */
+table.from > tbody > tr > * { padding-block: 7px; vertical-align: middle; border-bottom: 1px solid var(--line); } table.from > tbody > tr:not(.total) > td:nth-child(2) { font-weight: 600; }
+table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-strong); } table.from > tbody th { font: inherit; color: var(--ink); white-space: normal; } table.from > tbody > tr.total > * { font-weight: 600; } @media (min-width: 641px) { table.from th:first-child { width: 52%; } } @media (max-width: 640px) { table.from > * > tr > * { padding-inline: 6px; } }
+.from-bar { display: flex; height: 7px; margin-top: 4px; } .from-bar i { display: block; min-width: 3px; } .from-bar i:last-child { border-radius: 0 4px 4px 0; }
+
+[data-endline] { max-width: none; }
 /* Main figures stay in one piece (#292 row 130): Home's four numbers are in whole dollars, on one line. */
 .calm-kpi .v { white-space: nowrap; overflow-wrap: normal; font-variant-numeric: tabular-nums; }
 @media (max-width: 380px) { .calm-kpi .v { font-size: 1.25rem; } }
@@ -133,7 +150,7 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 @media (max-width: 1080px) {
   #view .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { position: sticky; left: 0; background: var(--surface); z-index: 1; box-shadow: 1px 0 0 var(--line); }
   #view .scroll.wide > table:not(.pin2) > thead > tr > :first-child:not([colspan]) { background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent), var(--head-line); }
-  #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--sunk); }
+  #view .scroll.wide > table:not(.pin2) > tbody > tr.total > :first-child:not([colspan]) { background: var(--cream); }
 }
 @media (max-width: 640px) {
   /* The name column takes the room the last whole column leaves over (--name, set by XBHubFit), so no figure is cut at the edge. */
@@ -146,6 +163,9 @@ table.card .name { display: block; max-width: 170px; margin-left: auto; white-sp
 }
 /* The names under the band's edge keep clear of it, and the rows line up with them, also in the narrow tables of a phone. */
 #view .scroll > table:not(.pin2) > thead > tr > :first-child, #view .scroll > table:not(.pin2, .in) > tbody > tr:not(.opened, .prod, .sku, .pstep, .sub) > :first-child { padding-left: 10px; }
+
+/* On a phone the way to the report has a line of its own, so its height does not push the sentence apart. */
+@media (max-width: 640px) { [data-endline] button { display: block; } }
 
 /* Where the round button has no room beside the page's column (a phone, a tablet, a small laptop), Ask Claude is a narrow tab
  * at the screen's edge, beside the figures and never over them. */

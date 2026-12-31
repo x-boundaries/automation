@@ -164,17 +164,19 @@
   }
   // Whose figure a cell has, under the figure; a column of its own in Excel. "" when there is nothing to say.
   function ownHtml(v, label, esc) { return v && v.own ? '<div class="small muted"><span data-xsub="' + esc(label) + ', whose figure">' + esc(v.own) + "</span></div>" : ""; }
-  /* storesWords(figures) -> { note, how, workbook }: the words of the Stores page. note = what the Marketplace and Shopify columns are;
+  /* storesWords(figures) -> { note, faults, rest, how, workbook }: the words of the Stores page. note = what the Marketplace and Shopify columns are, faults = its
+   * sentences on what is missing, for plain sight, rest = the others;
    * how = what the number of sales counts; workbook = what the weekly workbook, made in AutoCount's figures, does not have. */
   function storesWords(f) {
-    var has = function (name) { return !!f.stores && (f.stores.views || []).some(function (x) { return x.name === name; }); }, two = has(MARKET), shop = has(HS.CHANNEL), note = [];
-    if (two && f.sg.on) note.push("Marketplace is Shopee and Lazada after returns, by the day of the order, the same as on Home. Its number of sales counts orders. A figure with orders that only AutoCount has says so.");
+    var has = function (name) { return !!f.stores && (f.stores.views || []).some(function (x) { return x.name === name; }); }, two = has(MARKET), shop = has(HS.CHANNEL), note = [], faults = [], rest = [], say = function (list, t) { note.push(t); list.push(t); };
+    if (two && f.sg.on) say(rest, "Marketplace is Shopee and Lazada after returns, by the day of the order, the same as on Home. Its number of sales counts orders. A figure with orders that only AutoCount has says so.");
     if (two && !f.sg.on) {
       var b = basis(f, { spans: [{ from: f.model.dataFrom, to: f.model.dataTo }], channels: ["esales"] });
-      note.push(b.line.slice(b.lead.length).trim() + " Marketplace is AutoCount's figure here, by the day of its documents: a return that was never booked there is still in it.");
+      b.faults.forEach(function (t) { say(faults, t); });
+      say(rest, [b.rest.slice(b.lead.length).trim(), "Marketplace is AutoCount's figure here, by the day of its documents: a return that was never booked there is still in it."].filter(Boolean).join(" "));
     }
-    if (shop) note.push(HS.storesNote(f.shopify));
-    return { note: note.join(" "),
+    if (shop) say(f.shopify.on ? rest : faults, HS.storesNote(f.shopify));
+    return { note: note.join(" "), faults: faults, rest: rest.join(" "),
       how: "The number of sales counts receipts and invoices" + (two && f.sg.on ? "; for Marketplace it counts the orders with goods sold, and the average basket is after returns" : "") + ".",
       workbook: two || shop ? "The workbook has AutoCount's own figures" + (two ? ": a return that was never booked there is still in its Marketplace part" : "") + "." : "" };
   }
@@ -208,10 +210,11 @@
     catch (e) { return use(HN.shared(days, input.raw, { block: null, why: "refused", detail: String((e && (e.message || e.code)) || "rows") })); }
   }
 
-  /* basis(figures, { spans: [{ from, to }], channels }) -> { line, lead, more }: what these figures are, in words. spans = the days
+  /* basis(figures, { spans: [{ from, to }], channels }) -> { line, lead, faults, rest, more }: what these figures are, in words. spans = the days
    * shown first, then the days they are compared with (day numbers); channels = channel group keys, [] for all.
    * line: the one line for the page: what the margin leaves out, which figures are AutoCount's, and how far Shopify is checked;
    * lead: its first sentence, in bold; "" without Shopee and Lazada.
+   * faults: its sentences on what is missing and what stands in for it; rest: line without them.
    * more: [the rest], for "How this is worked out". */
   function basis(f, sel) { return HB.basis(factsOf(f, sel.spans.slice(0, 1), sel.channels), factsOf(f, sel.spans, sel.channels)); }
   function factsOf(f, spans, channels) {
@@ -220,23 +223,23 @@
       keep: function (r) { return picked.indexOf(r.channel === MARKET ? "esales" : r.part) >= 0 && (r.day === undefined || spans.some(function (s) { return r.day >= s.from && r.day <= s.to; })); } });
   }
 
-  /* units(figures) -> { whose, standIn } for the Buying pages, over every day the files hold: whose units they are, and what stands in for a file
+  /* units(figures) -> { whose, standIn, faults: the sentences of standIn on what is missing, rest: its others } for the Buying pages, over every day the files hold: whose units they are, and what stands in for a file
    * that is missing, cannot be used or is too old ("" when nothing does). An order that SiteGiant cannot have yet is no missing file. */
   function units(f) {
-    var g = factsOf(f, [{ from: f.model.dataFrom, to: f.model.dataTo }], []), shop = g.shop || { line: "" }, on = !!f.shopify && f.shopify.on, whose = [], standIn = [];
+    var g = factsOf(f, [{ from: f.model.dataFrom, to: f.model.dataTo }], []), shop = g.shop || { line: "" }, on = !!f.shopify && f.shopify.on, whose = [], standIn = [], rest = [];
     if (g.market && g.shared) {
       whose = ["Shopee and Lazada units are SiteGiant's: what came back is taken off, on the day of the order."].concat(HB.reading(g), HB.ownFiles(g), HB.autocounts(Object.assign({}, g, { monthOrders: 0 }), HB.UNITS));
-      standIn = HB.autocounts(Object.assign({}, g, { newOrders: 0, oldOrders: 0 }), HB.UNITS);
+      standIn = HB.standsIn(g, HB.UNITS);
       if ((f.model.dataTo + 1 - HM.dayNum(g.readOn)) * 1440 > HM.DEFAULTS.late.weekly) standIn.unshift("SiteGiant's figures are too old: they were last read on " + +g.readOn.slice(8) + " " + HM.monthLabel(g.readOn.slice(0, 7)) + ". Newer Shopee and Lazada orders use AutoCount's units until the next weekly file.");
-    } else if (g.market) standIn = HB.autocounts(g, HB.UNITS).concat("A return that was never booked in AutoCount still counts as sold there.");
+    } else if (g.market) { standIn = HB.standsIn(g, HB.UNITS); rest = ["A return that was never booked in AutoCount still counts as sold there."]; }
     if (shop.line) (on ? whose : standIn).push(shop.line);
     var own = [g.market && !g.shared ? "Shopee, Lazada" : "", shop.line && !on ? "Shopify" : "", "the shops", "wholesale", "key accounts"].filter(Boolean);
     whose.push("Units of " + own.slice(0, -1).join(", ") + " and " + own[own.length - 1] + " are AutoCount's.");
-    return { whose: whose.join(" "), standIn: standIn.join(" ") };
+    return { whose: whose.join(" "), standIn: standIn.concat(rest).join(" "), faults: standIn, rest: rest.join(" ") };
   }
 
-  // The line on a page: what the margin leaves out in bold, as under the totals of Items and brands.
-  function lineHtml(b, esc) { return b.line ? '<p class="facts" data-basis>' + (b.lead ? "<strong>" + esc(b.lead) + "</strong>" : "") + esc(b.line.slice(b.lead.length)) + "</p>" : ""; }
+  // The line on a page: what is missing in lines of their own that stay open (HB.kept), then what the margin leaves out in bold, as under the totals of Items and brands.
+  function lineHtml(b, esc) { return HB.kept(b.faults, esc) + (b.rest ? '<p class="facts" data-basis>' + (b.lead ? "<strong>" + esc(b.lead) + "</strong>" : "") + esc(b.rest.slice(b.lead.length)) + "</p>" : ""); }
 
   /* weeklyFile(figures) -> the weekly file as HM.homeAlerts takes the data files, so Home names it when it is late. It is read on
    * Mondays: late from the ninth day after that, the same day as in the daily health check (more than eight whole days).
@@ -248,5 +251,5 @@
     return [{ key: key, name: name, when: "read on " + +day.slice(8) + " " + HM.monthLabel(day.slice(0, 7)), asOf: day + "T00:00:00+08:00", staleAfterMinutes: HM.DEFAULTS.late.weekly }];
   }
 
-  return { of: of, storeCompare: storeCompare, storesWords: storesWords, ownHtml: ownHtml, basis: basis, units: units, lineHtml: lineHtml, weeklyFile: weeklyFile };
+  return { of: of, storeCompare: storeCompare, storesWords: storesWords, ownHtml: ownHtml, basis: basis, units: units, lineHtml: lineHtml, kept: HB.kept, weeklyFile: weeklyFile };
 });

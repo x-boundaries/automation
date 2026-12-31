@@ -155,5 +155,31 @@
       }).join("") + "</tbody></table></div> <p>" + esc(x.note) + "</p> <p>" + esc(entry.missing) + '</p> <details class="more"><summary>What each column means</summary><dl class="colmeans"></dl></details></details>';
   }
 
-  return { TITLE: TITLE, parse: parse, box: box, guide: guide };
+  /* tuck(view): the lines of text that stand open between the figures of a view go under "How this is worked out": the next box of the
+   * same part, else the one before it, else one of a part in it, else a new one at its end. A line that reports something missing or wrong, or a figure that leaves something
+   * out, is marked data-keep where it is made, has <strong> words or is a status, and stays where it is; so does the line beside a title, and all text of a form, a box or a table. */
+  function near(p, part, own) {
+    var next = null, last = null;
+    // A chart's part (.sc) is drawn anew by itself, so only its own lines go into its box.
+    Array.prototype.forEach.call(part.querySelectorAll("details.how-box"), function (b) {
+      if (own ? b.closest(".sc, .split, section.panel, dialog") !== part : b.closest(".sc, dialog")) return;
+      if (p.compareDocumentPosition(b) & 4) next = next || b; else last = b;
+    });
+    return next || last;
+  }
+  function tuck(view) {
+    var each = function (l, f) { Array.prototype.forEach.call(l, f); };
+    each(view.querySelectorAll("p.note, p.facts, .under-total"), function (p) {
+      if (p.closest("details, dialog, table, form, li, .panel-head, .banner, .xbc, .order, .inrow, .picks, .xbc-panel, .sc-month")) return;
+      if (p.matches("[data-keep], [role=status]") || p.querySelector("a, button") || (p.querySelector("strong") && !p.matches("[data-basis], .under-total"))) return;
+      var part = p.closest(".sc, .split, section.panel") || view, box = near(p, part, true) || near(p, part, false);
+      if (!box) { part.insertAdjacentHTML("beforeend", '<details class="how-t how-box"><summary>' + TITLE + "</summary></details>"); box = part.lastElementChild; }
+      // In the order they stood in, in front of what the box says itself.
+      var at = box.querySelector(":scope > .tucked");
+      if (!at) { box.querySelector("summary").insertAdjacentHTML("afterend", '<div class="tucked"></div>'); at = box.querySelector(":scope > .tucked"); }
+      at.appendChild(p);
+    });
+  }
+
+  return { TITLE: TITLE, parse: parse, box: box, guide: guide, tuck: tuck };
 });

@@ -262,8 +262,8 @@
     });
     kept = { of: function (code) {
       var x = by[codeKey(code)], it = x && x.it;
-      if (!x) return { key: "I|" + codeKey(code), name: "", alone: true, style: "", styleCode: "", title: "", colour: "", size: "", sizeOrder: null, category: "", stock: null, productStock: null };
-      return { key: x.g.key, name: (x.g.alone ? it.description : "") || x.g.name || it.description || it.code, alone: x.g.alone, style: x.style, styleCode: str(it.styleCode), title: [it.styleName || "No style name", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), colour: str(it.colour), size: str(it.size), sizeOrder: it.sizeOrder === undefined ? null : it.sizeOrder, category: x.g.category, stock: typeof it.stockNow === "number" ? it.stockNow : null, productStock: x.g.stock };
+      if (!x) return { key: "I|" + codeKey(code), name: "", alone: true, style: "", styleCode: "", title: "", brief: "", colour: "", size: "", sizeOrder: null, category: "", stock: null, productStock: null };
+      return { key: x.g.key, name: (x.g.alone ? it.description : "") || x.g.name || it.description || it.code, alone: x.g.alone, style: x.style, styleCode: str(it.styleCode), title: [it.styleName || "No style name", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), brief: [str(it.styleName) && codeKey(it.styleName) !== codeKey(x.g.name) ? it.styleName : "", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), colour: str(it.colour), size: str(it.size), sizeOrder: it.sizeOrder === undefined ? null : it.sizeOrder, category: x.g.category, stock: typeof it.stockNow === "number" ? it.stockNow : null, productStock: x.g.stock };
     } };
     if (index && productsKept) productsKept.set(index, kept);
     return kept;
@@ -272,14 +272,15 @@
    * -> [{ key, styleCode, title, units, list }]. */
   function styles(list) {
     var by = {};
-    list.forEach(function (x) { var s = by[x.of.style] = by[x.of.style] || { key: x.of.style, styleCode: x.of.styleCode, title: x.of.title, units: 0, list: [] }; s.units += x.units; s.list.push(x); });
+    list.forEach(function (x) { var s = by[x.of.style] = by[x.of.style] || { key: x.of.style, styleCode: x.of.styleCode, title: x.of.title, brief: x.of.brief, units: 0, list: [] }; s.units += x.units; s.list.push(x); });
     return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.units - a.units || (a.key < b.key ? -1 : 1); });
   }
 
   /* grids(styles, XBCharts): what styles() gives as HTML, for every page: a grid of colours by sizes for each style, sold and in stock now. */
+  function noGrid(list) { return list.every(function (st) { return st.list.every(function (x) { return !x.of.colour && !x.of.size; }); }); }
   function grids(list, XC) {
     var place = function (x) { return x.of.sizeOrder === null ? 1e9 : x.of.sizeOrder; }, sizeOfItem = function (x) { return x.of.size || "One size"; };
-    if (list.every(function (st) { return st.list.every(function (x) { return !x.of.colour && !x.of.size; }); })) return '<p class="small muted">The item list has no sizes or colours for it.</p>';
+    if (noGrid(list)) return '<p class="small muted">The item list has no sizes or colours for it.</p>';
     return list.map(function (st) {
       var cols = [], rows = {};
       st.list.slice().sort(function (a, b) { return place(a) - place(b); }).forEach(function (x) { if (cols.indexOf(sizeOfItem(x)) < 0) cols.push(sizeOfItem(x)); });
@@ -288,10 +289,10 @@
         r.units += x.units; c.v += x.units;
         if (x.of.stock !== null) c.left = (c.left || 0) + x.of.stock;
       });
-      return XC.sizes({ caption: st.title, cols: cols, rows: Object.keys(rows).map(function (k) { return rows[k]; }).sort(function (a, b) { return b.units - a.units || (a.name < b.name ? -1 : 1); }).map(function (r) {
+      return XC.sizes({ caption: st.brief || st.title, cols: cols, rows: Object.keys(rows).map(function (k) { return rows[k]; }).sort(function (a, b) { return b.units - a.units || (a.name < b.name ? -1 : 1); }).map(function (r) {
         return { name: r.name, cells: cols.map(function (c) { return r.by[c] || null; }) };
       }) });
-    }).join("") + '<p class="small muted">Large: sold in these days. Small: in stock now. Red: none left. An empty box: not sold.</p>';
+    }).join("");
   }
 
   // ---- Item attributes: the stock index first, the item days dictionary as fallback.
@@ -673,6 +674,7 @@
   // What one product is, in words: Items and brands (hub_brands.js) says it the same way.
   var WORDS = {
     whole: "Every size and colour of a style is in one line, men's and women's together.",
+    sizes: "In a grid of sizes the large figure is what sold in these days and the small one what is in stock now. Red: none left. An empty box: not sold.",
     alone: function (n) { return many(n, "item has", "items have") + " no style name or number in AutoCount, so " + (n === 1 ? "it has" : "each has") + " a line of its own."; }
   };
   function lineId(g) { return "g|" + g.key; }
@@ -734,20 +736,21 @@
     var lines = biggest(view.groups, k).filter(function (g) { return g[k] > 0; }), top = lines.slice(0, TEN);
     var got = top.reduce(function (n, g) { return n + g[k]; }, 0), all = view.total[k];
     return { by: k, items: top.map(function (g) { return { key: g.key, name: g.label, note: flat ? "" : many(g.products.length, "product", "products"), v: g[k], value: figure(g, k) }; }),
-      says: top.length ? (top.length < lines.length ? "The first " + top.length + " of " + many(lines.length, w[1], w[2]) + " by " + k : many(top.length, w[1], w[2]) + " by " + k) + (got <= all ? ": " + Math.round(got / all * 100) + "% of all " + k + " here." : ".") : "" };
+      says: top.length ? (top.length < lines.length ? "first " + top.length + " of " + many(lines.length, w[1], w[2]) + " by " + k : many(top.length, w[1], w[2]) + " by " + k) + (got <= all ? ", " + Math.round(got / all * 100) + "% of all " + k + " here" : "") : "" };
   }
   function biggest(list, k) { return list.slice().sort(function (a, b) { return b[k] - a[k] || b.sales - a.sales || (a.label || a.name).localeCompare(b.label || b.name); }); }
   function figure(t, k) { return k === "sales" ? "S$" + money(t.sales) : many(t.units, "unit", "units"); }
-  function about(t) { return [figure(t, "units"), figure(t, "sales"), t.without ? "no cost in AutoCount" : pct(t.marginPct) + " margin before fees"].concat(t.stockNow === null ? [] : t.stockNow.toLocaleString("en-SG") + " in stock").join(", "); }
+  function about(t) { return [figure(t, "sales"), t.without ? "no cost in AutoCount" : pct(t.marginPct) + " margin before fees"].join(", "); }
+  function big(t) { return { value: figure(t, "units"), sub: t.stockNow === null ? "" : t.stockNow.toLocaleString("en-SG") + " in stock", bad: t.stockNow !== null && t.stockNow <= 0 }; }
   function html(view, sel, ui) {
-    var esc = ui.esc, flat = view.groupBy === "product", word = LINES[view.groupBy], cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], un = view.unallocated, iss = view.issues;
+    var esc = ui.esc, flat = view.groupBy === "product", word = LINES[view.groupBy], cols = HEADS.filter(function (c) { return view.showAfterFees || c[0] !== "marginAfterFeesPct"; }), n = cols.length + 2, chips = [], says = [], open = [], un = view.unallocated, iss = view.issues;
     var prev = "Change against " + (view.prevPeriod ? view.prevPeriod.fromIso + " to " + view.prevPeriod.toIso : "the previous period, which starts before the data");
     if (sel.reloadFailed) chips.push('<span class="pill crit">Last reload failed: showing the earlier files</span>');
-    if (view.provisional.length) chips.push('<span class="pill warn" title="' + esc(view.provisional.map(function (m) { return m.month + ": " + m.provisional.map(function (p) { return p.reason; }).join("; "); }).join("\n")) + '">Marketplace provisional: ' + esc(view.provisional.map(function (m) { return m.month; }).join(", ")) + "</span>");
+    if (view.provisional.length) says.push("Marketplace provisional. " + view.provisional.map(function (m) { return m.month + ": " + m.provisional.map(function (p) { return p.reason; }).join("; "); }).join(". ") + ".");
     if (view.clamped) chips.push('<span class="pill">Period trimmed to the days in the data</span>');
-    if (sel.note) says.push(sel.note);
+    if (sel.note) open.push(sel.note);     // the item list could not be read
     if (flat && view.stockAvailable) says.push(WORDS.whole);
-    if (un.discounts || un.fees) says.push("Vouchers and fees on no item, " + un.months.join(", ") + ": S$" + money(un.discounts) + " and S$" + money(un.fees) + ". They are in the month's sales and fees but in no row here.");
+    if (un.discounts || un.fees) open.push("Vouchers and fees on no item, " + un.months.join(", ") + ": S$" + money(un.discounts) + " and S$" + money(un.fees) + ". They are in the month's sales and fees but in no row here.");
     if (un.otherCharges) says.push("Other charges, such as Shopify shipping: S$" + money(un.otherCharges) + ". Not sales and not fees.");
     function head(sorts, first) {
       return "<thead><tr>" + [["label", first || word[0]]].concat(cols).map(function (c) {
@@ -771,7 +774,7 @@
       var on = !shut && !!sel.openP[id], more = on ? ui.panel(p) : null, nums = p.styles.map(function (x) { return x.styleCode; }).filter(Boolean);
       return '<tr class="prod' + cls + '" data-openp="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td data-raw>' + opener(on) + esc(p.name) + '<div class="muted small">' + esc(p.brand) + (nums.length ? " \u00b7 " + esc(nums.slice(0, 3).join(", ")) + (nums.length > 3 ? " and " + (nums.length - 3) + " more" : "") : "") + " \u00b7 " + many(p.skus.length, "size or colour", "sizes and colours") +
         (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list") + "</div>" + partCost(p) + "</td>" + cellsOf(t, cols, ui, flat ? 0 : 1) + "</tr>" +
-        (on ? more.wide(n, more.steps, cls) + sizes(p) + (more.orders ? more.wide(n, more.orders, cls) : "") : "");
+        (on ? more.wide(n, figures(p.name, t, flat ? 0 : 1, sizes(p), LINES.product[0]) + more.steps + (more.orders || ""), cls) : "");
     }
     function line(g, cls, shut) {
       var id = lineId(g), on = !shut && !!sel.open[id];
@@ -784,33 +787,38 @@
     function figures(name, t, level, rows, first) {
       return '<div class="scroll"><table class="top" data-dressed data-noexport>' + head(false, first) + "<tbody><tr><td data-raw>" + esc(name) + "</td>" + cellsOf(t, cols, ui, level) + "</tr>" + rows + "</tbody></table></div>";
     }
+    // What a product is, in words. Its style numbers stand over its sizes; without sizes, here.
+    function what(p) {
+      return (noGrid(p.styles) ? p.styles.map(function (x) { return x.styleCode; }).filter(Boolean) : []).concat(many(p.skus.length, "size or colour", "sizes and colours"), p.consignment ? "consignment" : [], p.inIndex ? [] : "not in the item list, so no stock figure");
+    }
     function detail(p, t) {
-      var more = ui.panel(p), nums = p.styles.map(function (x) { return x.styleCode; }).filter(Boolean);
-      return '<p class="small muted">' + esc(nums.concat(many(p.skus.length, "size or colour", "sizes and colours")).join(" \u00b7 ")) + (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list, so no stock figure") + "</p>" + more.goes + grids(p.styles, XC) +
-        XC.fold(CHART, side, "figures", "Every figure, by size and colour", function () { return figures(p.name, t, flat ? 0 : 1, sizes(p), LINES.product[0]); }) + XC.fold(CHART, side, "steps", "Each step from price to margin", function () { return more.steps; }) +
-        (more.orders ? XC.fold(CHART, side, "orders", "Its orders", function () { return more.orders; }) : "");
+      var more = ui.panel(p);
+      return (flat ? "" : '<p class="small muted">' + esc(what(p).join(" \u00b7 ")) + "</p>") + more.goes + grids(p.styles, XC) +
+        '<div class="xbc-folds">' + XC.fold(CHART, side, "figures", "Every figure, by size and colour", function () { return figures(p.name, t, flat ? 0 : 1, sizes(p), LINES.product[0]); }) + XC.fold(CHART, side, "steps", "Each step from price to margin", function () { return more.steps; }) +
+        (more.orders ? XC.fold(CHART, side, "orders", "Its orders", function () { return more.orders; }) : "") + "</div>";
     }
     function picked(key) {
-      var g = view.groups.filter(function (x) { return x.key === key; })[0], p = g.products[0], k = chart.by, other = k === "sales" ? "units" : "sales", after = view.showAfterFees && !g.without ? pct(g.marginAfterFeesPct) + " margin after Shopee and Lazada fees" : "";
-      if (flat) return { title: g.label, about: [[p.brand, p.category].filter(Boolean).join(" \u00b7 "), about(g), after], html: detail(p, g) };
-      return { title: g.label, about: [about(g), after], best: { label: "Best products of " + g.label, word: "products", items: biggest(g.products, k).map(function (x) {
+      var g = view.groups.filter(function (x) { return x.key === key; })[0], p = g.products[0], k = chart.by, other = k === "sales" ? "units" : "sales", after = view.showAfterFees && !g.without ? pct(g.marginAfterFeesPct) + " after Shopee and Lazada fees" : "";
+      if (flat) return { title: g.label, big: big(g), about: [[p.brand, p.category].concat(what(p)).filter(Boolean).join(" \u00b7 "), [about(g), after].filter(Boolean).join(", ")], html: detail(p, g) };
+      return { title: g.label, big: big(g), about: [[about(g), after].filter(Boolean).join(", ")], best: { label: "Best products of " + g.label, word: "products", items: biggest(g.products, k).map(function (x) {
         return { key: x.key, name: x.name, note: view.groupBy === "brand" ? x.category : x.brand, v: x[k], value: figure(x, k), sub: figure(x, other) + ", " + (x.without ? "no cost" : pct(x.marginPct)), extra: x.stockNow === null ? { value: "n/a", sub: "in stock" } : { value: x.stockNow.toLocaleString("en-SG"), sub: "in stock", bad: x.stockNow <= 0 } };
       }), detail: function (id) { var x = g.products.filter(function (y) { return y.key === id; })[0]; return detail(x, x); } },
         foot: XC.fold(CHART, side, "whole", "Every figure of this " + word[1], function () { return figures(g.label, g, 0, ""); }) };
     }
     var body = sorted(view.groups, sel).map(function (g, i) { return line(g, i >= LONG ? " older" : "", drawn); }).join("");
-    if (iss.notInIndex.length && !view.stockAvailable) says.push("The item list is not here, so every size has a line of its own.");
+    if (iss.notInIndex.length && !view.stockAvailable) open.push("The item list is not here, so every size has a line of its own.");
     else if (view.alone) says.push(WORDS.alone(view.alone));
+    if (drawn) says.push(WORDS.sizes);
     var issues = iss.splitStyles.length + iss.notInIndex.length;
-    return '<div class="panel-head"><div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + '</p></div><div class="picks">' + ui.seg("data-tgroup", ui.groups || GROUPS, view.groupBy, "Group by") + (chart.items.length ? XC.viewSwitch(CHART) : "") + "</div></div>" + ui.guide() + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
-      (drawn ? '<div class="xbc-view"><p class="facts">' + esc(chart.says) + "</p>" + XC.beside({ id: CHART, label: "Best sellers", items: chart.items, side: side, stack: flat, panel: picked }) + "</div>" : "") +
+    return '<div class="panel-head"><div><h2>Top sellers</h2><p class="note">' + esc(view.fromIso) + " to " + esc(view.toIso) + " \u00b7 " + esc(sel.channels) + (drawn ? " \u00b7 " + esc(chart.says) : "") + (view.provisional.length ? " \u00b7 Marketplace provisional" : "") + '</p></div><div class="picks">' + ui.seg("data-tgroup", ui.groups || GROUPS, view.groupBy, "Group by") + (chart.items.length ? XC.viewSwitch(CHART) : "") + "</div></div>" + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "") + open.map(function (t) { return '<p class="facts" data-keep>' + esc(t) + "</p>"; }).join("") + says.map(function (t) { return '<p class="facts">' + esc(t) + "</p>"; }).join("") +
+      (drawn ? '<div class="xbc-view">' + XC.beside({ id: CHART, label: "Best sellers", items: chart.items, side: side, stack: flat, panel: picked }) + "</div>" : "") +
       ui.tbar("", (drawn ? "" : view.groups.length > LONG ? ui.allBtn("top", view.groups.length, word[2]) : "") + (drawn ? "" : ui.moreBtn("top"))) +
       '<div class="scroll cx' + ui.moreCls("top") + ui.shortCls("top") + (drawn ? XC.away(CHART) : "") + '"><table class="top" data-ttitle="Top sellers" data-box="itemGuide">' + head(true) + "<tbody>" + (body || '<tr><td colspan="' + n + '" class="empty">No sales in this period for these channels' + (view.query ? " and this search" : "") + ".</td></tr>") +
       '<tr class="total"><td>Total</td>' + cellsOf(Object.assign({ prev: view.prevTotal }, view.total), cols, ui) + "</tr></tbody></table></div>" + ui.under() +
-      '<p class="facts">' + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
+      '<p class="facts"' + (view.stockAvailable ? "" : " data-keep") + ">" + esc([view.coverage.matchedUnits.toLocaleString("en-SG") + " of " + view.coverage.units.toLocaleString("en-SG") + " units matched to the item list", view.stockAvailable ? "Stock as of " + ui.time(view.stockAsOf) : "Stock now: not available"].join(" \u00b7 ")) + "</p>" +
       (issues ? '<details class="issues"><summary>Data issues in this view (' + issues + ")</summary>" +
         (iss.splitStyles.length ? '<p class="note">Products whose sizes sit in more than one ' + word[1] + " (shown under each):</p><ul>" + iss.splitStyles.map(function (s) { return "<li>" + esc(s.product) + ": " + esc(s.groups.join(", ")) + "</li>"; }).join("") + "</ul>" : "") +
-        (iss.notInIndex.length ? '<p class="note" data-raw>Items sold but not in the item list, so each is its own product with no stock figure (' + iss.notInIndex.length + "): " + esc(iss.notInIndex.slice(0, 40).join(", ")) + (iss.notInIndex.length > 40 ? " \u2026" : "") + "</p>" : "") + "</details>" : "");
+        (iss.notInIndex.length ? '<p class="note" data-raw>Items sold but not in the item list, so each is its own product with no stock figure (' + iss.notInIndex.length + "): " + esc(iss.notInIndex.slice(0, 40).join(", ")) + (iss.notInIndex.length > 40 ? " \u2026" : "") + "</p>" : "") + "</details>" : "") + ui.guide();
   }
 
   return {

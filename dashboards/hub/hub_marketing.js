@@ -9,8 +9,7 @@
  * toSupplied(book) -> what the Marketplace report takes as supplied.marketing: { months: { ym: { channel: [part] } } }. A part:
  *   { id, name, says, from (its source in words, "" when not in yet), cents (null: not in yet), final, completeTo, note }. A month may mix sources.
  * waiting(text) -> the same while the figures are not there: loading, or refused.
- * monthsHtml(supplied, months, month, esc) -> the months as bars, newest first, with what is not final and what is not in yet.
- * Pure: no network, no DOM, no clock. Pairs with hub_marketing.css. Tests: tests/test_hub_fees_marketing.py.
+ * Pure: no network, no DOM, no clock. hub_report_view.js draws them. Tests: tests/test_hub_fees_marketing.py.
  */
 (function (root, factory) {
   "use strict";
@@ -27,7 +26,7 @@
   };
   // What to type in the column source -> how the page names it.
   var SOURCES = { "cost file": function () { return FE.COST_FILE.name; }, "monthly file": function (channel) { return channel + "'s own monthly file"; } };
-  var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" "), FIRST_YEAR = 2026, LAST_YEAR = 2099, MAX = 10000000 * 100, NOTE = 200, SHOWN = 6;
+  var MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" "), FIRST_YEAR = 2026, LAST_YEAR = 2099, MAX = 10000000 * 100, NOTE = 200;
 
   function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
   function text(v) { return String(v == null ? "" : v).trim(); }
@@ -82,26 +81,5 @@
   }
   function waiting(words) { return { months: {}, waiting: words }; }
 
-  function money(c) { return "S$" + (c / 100).toLocaleString("en-SG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
-  function monthsHtml(supplied, months, month, esc) {
-    var list = months.slice().sort().reverse(), shown = list.slice(0, SHOWN), most = 1;
-    if (list.indexOf(month) >= SHOWN) shown.push(month);
-    var drawn = shown.map(function (ym) {
-      var m = supplied.months[ym], parts = m ? Object.keys(m).map(function (c) {
-        var sum = m[c].some(function (p) { return p.cents === null; }) ? null : m[c].reduce(function (n, p) { return n + p.cents; }, 0);
-        most = Math.max(most, sum || 0);
-        return { channel: c, cents: sum };
-      }) : [];
-      return { ym: ym, parts: parts, final: !!m && Object.keys(m).every(function (c) { return m[c].every(function (p) { return p.final; }); }) };
-    });
-    return '<ul class="mk-months" aria-label="Marketing costs by month, S$ without GST">' + drawn.map(function (d) {
-      return "<li" + (d.ym === month ? ' aria-current="true"' : "") + '><div class="mk-head"><strong>' + MONTHS[+d.ym.slice(5) - 1] + " " + d.ym.slice(0, 4) + "</strong>" +
-        (d.parts.length ? '<span class="pill ' + (d.final ? "ok" : "warn") + '">' + (d.final ? "Final" : "Not final yet") + "</span>" : '<span class="muted">not in yet</span>') + "</div>" +
-        d.parts.map(function (p) {
-          return '<div class="mk-row"><span>' + esc(p.channel) + '</span><span class="mk-bar">' + (p.cents ? '<i style="width:' + (p.cents / most * 100).toFixed(1) + '%"></i>' : "") + '</span><span class="mk-n' + (p.cents === null ? " muted" : "") + '">' +
-            (p.cents === null ? "not in yet" : money(p.cents)) + "</span></div>";
-        }).join("") + "</li>";
-    }).join("") + "</ul>";
-  }
-  return { TAB: TAB, HEADER: HEADER, PARTS: PARTS, read: read, toSupplied: toSupplied, waiting: waiting, monthsHtml: monthsHtml };
+  return { TAB: TAB, HEADER: HEADER, PARTS: PARTS, read: read, toSupplied: toSupplied, waiting: waiting };
 });

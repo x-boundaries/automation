@@ -149,13 +149,14 @@
     // ---- The period control
     // Where the two handles stand on the line of n steps, and the middle between them: each one takes the presses of its own side.
     function stand(a, b, n) { return "--a:" + a / (n || 1) * 100 + "%;--b:" + b / (n || 1) * 100 + "%;--m:" + (a + b) / 2 / (n || 1); }
+    function lastMonths(p) { return '<div class="seg" role="group" aria-label="Last months">' + CHOICES.map(function (c) { return '<button type="button" data-sc-last="' + c[0] + '" title="' + c[2] + '" aria-pressed="' + (p.last === c[0]) + '">' + c[1] + "</button>"; }).join("") + "</div>"; }
     function control(p) {
       var d = env.data(), all = list(d.old && d.oldState === "in" && d.old.firstMonth < d.model.months[0] ? d.old.firstMonth : p.from < d.model.months[0] ? p.from : d.model.months[0], endOf(d)), n = all.length - 1, a = all.indexOf(p.from), b = all.indexOf(p.to);
       var part = function (i) { return n ? +(i / n * 100).toFixed(2) + "%" : "0%"; };
       var handle = function (k, i, label) { return '<input type="range" min="0" max="' + n + '" step="1" value="' + i + '" data-sc-end="' + k + '" aria-label="' + label + '" aria-valuetext="' + HM.monthLabel(all[i]) + '"' + (n ? "" : " disabled") + ">"; };
       var select = function (k, now, label, may) { return '<label class="ctl">' + label + '<select data-sc-list="' + k + '">' + all.filter(may).reverse().map(function (ym) { return '<option value="' + ym + '"' + (ym === now ? " selected" : "") + ">" + HM.monthLabel(ym) + "</option>"; }).join("") + "</select></label>"; };
       return '<div class="sc-period" role="group" aria-label="Period of the sales charts" data-sc-first="' + all[0] + '"><div class="sc-top"><p class="sc-words" role="status"><b data-sc-words>' + words(p) + "</b> <span data-sc-count>" + count(b - a + 1) + "</span></p>" +
-        '<div class="seg" role="group" aria-label="Last months">' + CHOICES.map(function (c) { return '<button type="button" data-sc-last="' + c[0] + '" title="' + c[2] + '" aria-pressed="' + (p.last === c[0]) + '">' + c[1] + "</button>"; }).join("") + "</div></div>" +
+        lastMonths(p) + "</div>" +
         '<div class="sc-line" style="' + stand(a, b, n) + '"><span class="sc-ticks" aria-hidden="true"><i class="on"></i>' + all.map(function (ym, i) { return '<i style="left:' + part(i) + '"' + (ym.slice(5) === "01" ? ' class="year"' : "") + "></i>"; }).join("") + "</span>" + handle("from", a, "First month") + handle("to", b, "Last month") + "</div>" +
         '<div class="sc-lists">' + select("from", p.from, "First month", function (ym) { return ym <= p.to; }) + select("to", p.to, "Last month", function (ym) { return ym >= p.from; }) + "</div></div>";
     }
@@ -205,7 +206,7 @@
       var line = function (r) {
         return '<tr data-month="' + r.month + '"' + (r.month === env.month() && v.id !== "home" ? ' class="sel"' : "") + '><td data-v="' + r.month + '">' + esc(lead(r)) + "</td>" + t.cells(r) + (old ? td(r.kind === "old" ? env.money(r.total) : DASH) : "") + (t.last ? t.last(r) : "") + "</tr>";
       };
-      return '<div class="scroll' + (v.id === "trend" ? " cx" + env.more().cls : "") + XC.away("sales-" + v.id) + '"><table data-tkey="sales-' + v.id + '" data-ttitle="' + esc(title(v) + ", " + words(v.p)) + '" data-own-period data-xtitle="' + esc(title(v) + ", " + words(v.p)) + '" data-xline="' + esc([v.name + ", S$ without GST."].concat(notes(v)).join("\n")) + '"><thead><tr><th scope="col">Month</th>' + t.head + (old ? th(OLD_NAME) : "") + (t.lastHead || "") + "</tr></thead><tbody>" +
+      return '<div class="scroll' + (v.id === "trend" ? " cx" + env.more().cls : "") + XC.away("sales-" + v.id) + '"><table data-tkey="sales-' + v.id + '" data-ttitle="' + esc(title(v) + ", " + words(v.p)) + '" data-own-period data-xtitle="' + esc(title(v) + ", " + words(v.p)) + '" data-xline="' + esc([v.name + ", S$ without GST."].concat(notes(v), missing(v, true) || []).join("\n")) + '"><thead><tr><th scope="col">Month</th>' + t.head + (old ? th(OLD_NAME) : "") + (t.lastHead || "") + "</tr></thead><tbody>" +
         v.rows.slice().reverse().map(line).join("") + '<tr class="total" data-sc-total="now"><td>' + esc(v.name + ", " + ofMonths(v, v.now.length)) + "</td>" + t.total + (old ? "<td></td>" : "") + (t.lastHead ? "<td></td>" : "") + "</tr>" +
         (old ? '<tr class="total" data-sc-total="old"><td>' + esc(OLD_NAME + ", " + ofMonths(v, v.old.length)) + "</td>" + t.blank + td(env.money(sum(v.old, function (r) { return r.total; }))) + (t.lastHead ? "<td></td>" : "") + "</tr>" : "") + "</tbody></table></div>";
     }
@@ -297,9 +298,15 @@
       if (v.p.from < first && online) out.push(before(v.d, v.shown));
       if (part.length) out.push(part.map(function (r) { return r.label; }).join(", ") + (part.length > 1 ? " are" : " is") + " only partly in the old book.");
       run.forEach(function (r) { out.push(HM.monthLabel(r.month) + " still runs: it counts " + r.label + "."); });
-      if (sales(v.id) && inOld(v.shown) === "yes" && v.p.from < first && v.d.oldState !== "in") out.push(v.d.oldState === "loading" ? "The old book is still loading: its months show by themselves when it is in." : "The old book could not be loaded. " + (v.d.oldNote || ""));
       return out;
     }
+    /* The months of the old book that are not in the chart, though its period and channels hold them -> the short line that stands in plain sight
+     * under the chart, and with whole = true the reason too, for the box and for Excel. "" when nothing is missing. */
+    function missing(v, whole) {
+      if (!sales(v.id) || inOld(v.shown) !== "yes" || v.p.from >= v.d.model.months[0] || v.d.oldState === "in") return "";
+      return v.d.oldState === "loading" ? "The old book is still loading: its months show by themselves when it is in." : ("The old book could not be loaded. " + (whole || /^Reference: /.test(v.d.oldNote) ? v.d.oldNote || "" : "")).trim();
+    }
+    function missingHtml(v) { var t = missing(v); return t && '<p class="note" data-keep>' + esc(t) + "</p>"; }
     function how(v) {
       var net = "net sales (ex-GST, after vouchers and discounts, returns as minus) per calendar month, vouchers on no item included.", out = [];
       if (v.id === "trend") out.push("net sales = item lines after vouchers (returns as minus) + vouchers on no item; margin before fees = net sales - cost; margin after fees = margin before fees + platform fees (costs are minus); after fees % = margin after fees / net sales." +
@@ -307,17 +314,29 @@
         (v.now.length ? " Here: " + v.now.map(function (r) { var part = function (k) { return ((r.tile[k].how.split(" Here: ")[1] || "").split("; ")[0]); }; return r.label + ": " + [part("margin_after_fees"), part("net_sales")].filter(Boolean).join("; "); }).join(" | ") + "." : ""));
       else out.push(v.id === "market" ? "sales = net sale ex-GST after vouchers and returns, as on the month cards." : v.id === "stores" ? "sales = till and order sales ex-GST after discounts, returns as minus, as in the table of all months by store." : net);
       out.push("The total of a period adds up the months that have a figure, and says how many. A month without one is left out, never counted as zero.");
-      return env.how(out.concat(env.notes(v.id, v.now.map(function (r) { return r.month; }), v.groups)));
+      return env.how(notes(v).concat(missing(v, true) === missing(v) ? [] : missing(v, true), out, env.notes(v.id, v.now.map(function (r) { return r.month; }), v.groups)));
     }
 
+    // The numbers of the period in words, for Home: there is no room for tiles beside the table of the channels.
+    function inOneLine(v) {
+      var both = [v.now.length ? words(v.p) + ", " + v.name + ": " + env.money(sum(v.now, function (x) { return x.total; })) + ". " + ofMonths(v, v.now.length) + " have a figure." : "", v.old.length ? OLD_NAME + ": " + env.money(sum(v.old, function (x) { return x.total; })) + ". " + ofMonths(v, v.old.length) + ", never added to the others." : ""];
+      return '<p class="note">' + esc(both.filter(Boolean).join(" ")) + "</p>";
+    }
+    // What stands beside Home's table: the chart or the exact table, the last months to pick, and the rest under "How this is worked out".
+    // The line to pick any two months and one channel alone are on Sales & margin, with the same period.
+    function short(v, chart) {
+      return '<div class="sc" data-sales="' + v.id + '"><div class="xb-title"><h2>' + esc(title(v)) + '</h2><span class="sc-now">' + esc(words(v.p)) + "</span>" + lastMonths(v.p) + "</div>" + table(v) + (chart ? '<div class="sc-charts">' + salesChart(v) + legend(v) + salesLine(v) + detail(v) + "</div>" : "") + inOneLine(v) +
+        missingHtml(v) + '<div class="xb-end">' + how(v) + '<div class="tbar-r">' + XC.viewSwitch("sales-" + v.id) + "</div></div></div>";
+    }
     function html(id) {
       var v = look(id), key = "sales-" + id, chart = XC.view(key) === "chart", bar = (id === "trend" && !chart ? env.more().button : "") + XC.viewSwitch(key);
       if (!v.all.length) return "";
+      if (id === "home") return short(v, chart);
       if (id === "trend") v.now.forEach(function (r) { r.home = tiles(v, r.month); r.tile = {}; r.home.tiles.forEach(function (t) { r.tile[t.key] = t; }); });
       return '<div class="sc" data-sales="' + id + '"><div class="sc-head"><h2>' + esc(title(v)) + '</h2><span class="small muted">' + esc(v.name) + " \u00b7 S$ without GST</span></div>" + (id === "market" ? '<p class="sc-same">' + esc(words(v.p) + ", the period picked above.") + "</p>" : control(v.p)) +
-        tilesHtml(v) + chipsHtml(v) + '<div class="tbar"><h3>' + esc(v.name + ", " + words(v.p)) + '</h3><div class="tbar-r">' + bar + "</div></div>" + table(v) +
+        tilesHtml(v) + chipsHtml(v) + '<div class="tbar' + (chart ? " xb-title" : "") + '"><h3>' + esc(v.name + ", " + words(v.p)) + '</h3><div class="tbar-r">' + bar + "</div></div>" + table(v) +
         (chart ? '<div class="sc-charts">' + (id === "trend" ? "<h4>Net sales</h4>" : "") + salesLine(v) + salesChart(v) + (id === "trend" ? "<h4>Margin after fees, % of net sales</h4>" + marginLine(v) + marginChart(v) : "") + legend(v) + detail(v) + "</div>" : "") +
-        notes(v).map(function (t) { return '<p class="note">' + esc(t) + "</p>"; }).join("") + how(v) + "</div>";
+        missingHtml(v) + how(v) + "</div>";
     }
 
     // ---- Presses. Only the charts are drawn again; the rest of the page stays as it is.
@@ -354,7 +373,12 @@
     }
     function ends(box) { return ["from", "to"].map(function (k) { return +box.querySelector('[data-sc-end="' + k + '"]').value; }); }
 
-    return { html: html, mount: mount, refresh: refresh, period: per };
+    // What the sale of a channel group is made of in one month, for a bar beside its name: Shopee and Lazada apart, as in the chart.
+    function made(ym, key, cents) {
+      var d = env.data(), all = parts("home", d), r = month("home", d, ym, all), own = all.filter(function (x) { return x.groups.length === 1 && x.groups[0] === key; });
+      return r.kind === "new" && own.length ? own.map(function (x) { return { v: r.values[x.key], c: x.colour }; }) : [{ v: cents, c: "other" }];
+    }
+    return { html: html, mount: mount, refresh: refresh, period: per, made: made };
   }
 
   return { LAST: LAST, CHOICES: CHOICES, period: period, make: make };

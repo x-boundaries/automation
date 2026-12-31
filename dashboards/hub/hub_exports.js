@@ -221,9 +221,9 @@
     return Object.keys(by).map(function (why) { return K.both(by[why]) + ": the total is from SiteGiant's payment report, because " + dot(why); }).join(" ");
   }
   function html(v, sel, ui) {
-    var none = !v.parts.length, note = function (s) { return s ? '<p class="note">' + ui.esc(s) + "</p>" : ""; };
+    var none = !v.parts.length, note = function (s, keep) { return s ? '<p class="note"' + (keep ? " data-keep" : "") + ">" + ui.esc(s) + "</p>" : ""; };
     if (none && !v.missing.length) return '<p class="empty">No marketplace net sales for ' + ui.esc(v.label) + " in this file. Pick another month.</p>";
-    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(goneSays(v)) + "</strong></p>" : "") + (none ? "" : '<p class="facts">' + ui.esc(K.monthSays(v)) + "</p>" + note(EXAMPLE) + (noExport(v) ? '<p class="facts">' + ui.esc(noExport(v)) + "</p>" : "") + stepsHtml(v, sel, ui) + listHtml(v, ui) + findHtml(v, sel, ui)) + note(elsewhere(v)) + (none ? "" : ui.guide());
+    return (v.missing.length ? '<p class="facts"><strong>' + ui.esc(goneSays(v)) + "</strong></p>" : "") + (none ? "" : '<p class="facts" data-keep>' + ui.esc(K.monthSays(v)) + "</p>" + note(EXAMPLE) + (noExport(v) ? '<p class="facts" data-keep>' + ui.esc(noExport(v)) + "</p>" : "") + stepsHtml(v, sel, ui) + listHtml(v, ui) + findHtml(v, sel, ui)) + note(elsewhere(v), true) + (none ? "" : ui.guide());
   }
 
   // ---- The Excel file: every step open, the return list, and every order with all its steps.
