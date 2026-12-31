@@ -2539,8 +2539,8 @@ class AutoSyncListEmailTests(unittest.TestCase):
         "The last run failed (source_error); there is no list yet": {**FAILED, "list_of": None},
         "The last run failed (write_failed)": {"code": "write_failed", "exit": 1, "email": "run_failed"},
         "Its email could not be sent (it is tried again every morning)": {"email": "send_failed"},
-        "No new run for 25 h (last 18 Nov 06:50)": {"finished_at": "2026-11-18T06:50:00+08:00", "list_of": "2026-11-18"},
-        "No new run for 2 days (last 17 Nov 06:50)": {"finished_at": "2026-11-17T06:50:00+08:00", "list_of": "2026-11-17"},
+        "No new run for 25 h (last 18 Nov 06:55)": {"finished_at": "2026-11-18T06:55:00+08:00", "list_of": "2026-11-18"},
+        "No new run for 2 days (last 17 Nov 06:55)": {"finished_at": "2026-11-17T06:55:00+08:00", "list_of": "2026-11-17"},
         "Its status file is missing or unreadable": {"schema": "x"},
     }
 

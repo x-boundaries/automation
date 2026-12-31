@@ -326,7 +326,7 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # The item poster runs at :12, :27, :42 and :57 and writes its status file at the end of every run: the same two ages.
     "item_poster_warn_age": (45, 5, 600),
     "item_poster_fail_age": (120, 15, 1440),
-    # The auto-sync list is made at 06:50 every day: over 24 h this morning's run is missing, over 48 h two.
+    # The auto-sync list is made at 06:55 every day: over 24 h this morning's run is missing, over 48 h two.
     "auto_sync_warn_age": (24 * 60, 60, 7 * 1440),
     "auto_sync_fail_age": (48 * 60, 120, 14 * 1440),
     # #325 row 3. The member sync and the member core run every 15 minutes: no new file for over 1 h (four runs)
@@ -1220,7 +1220,7 @@ class ItemPosterRules:
 
 
 class AutoSyncListRules:
-    """The closed status file of the daily auto-sync list (``\\XB\\XB Auto-sync List`` on the AC2 VM, 06:50), written by
+    """The closed status file of the daily auto-sync list (``\\XB\\XB Auto-sync List`` on the AC2 VM, 06:55), written by
     ``scripts/autocount_auto_sync_list.py`` after every run (schema ``xb.ac2.auto_sync_list_status.v1``; shared fake
     example ``tests/fixtures/auto_sync_list_status.fake.fixture``, which the job's own tests also check its writer
     against). Default-deny: a file that is not exactly that shape is ``status_missing``. Codes, a day and counts only."""

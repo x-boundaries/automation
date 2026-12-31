@@ -30,7 +30,7 @@ RUNBOOK = ROOT / "docs" / "autocount2-automation" / "auto_sync_list_runbook.md"
 STATUS_FIXTURE = ROOT / "tests" / "fixtures" / "auto_sync_list_status.fake.fixture"
 EVENT_FIXTURE = ROOT / "tests" / "fixtures" / "auto_sync_list_event.fake.fixture"
 SGT = timezone(timedelta(hours=8))
-DAY_1 = datetime(2026, 12, 7, 6, 50, 11, tzinfo=SGT)
+DAY_1 = datetime(2026, 12, 7, 6, 55, 11, tzinfo=SGT)
 ENV = {
     "AUTOCOUNT_EXPECTED_SQL_LOGIN": "EXAMPLE\\reader",
     "AUTOCOUNT_EXPECTED_SQL_USER": "reader",
@@ -45,9 +45,10 @@ PINNED_QUERY_SHA256 = {
     "balances": "a61359d4a7bfd9951b0103278d4305bcbb48ce18dbab32d5c55e53343b3c95d2",
     "identity": "5429df38941a267a8ece8d3c8e3a6b4b9543974ee4e11d13d0386b1d17ba36f6",
     "items": "9c51dee5933cdf2e7d4a5433baeb250c6ee85358c1dd286629ff9522c9004f01",
-    "links": "2318dd3e908afef6ea4fdb287fb15f0c367094e143f39b075b56ed5c5354ec7a",
+    "links": "115bfddde5be4b94f022d733aff5817f44ec2ee588dbdd0459b504fd9b6c433c",
     "links_written": "a6877af47f5866926df23abe5a2beed4db11f4d3b02023f8f1ff94379be00490",
     "multi_uom": "6009384a934acd182a0bf39218113836ba326c50eeecd1dfcabacd84df9e73ca",
+    "online_places": "da02793d493420deb10155b006c2a6118b8290515df69be50b66fd581aa02623",
     "sql_time": "55ea2791766679fd010ed952b66c92c99af438d8d8b1f972a256b83a251217bd",
 }
 
@@ -60,6 +61,7 @@ class FakeBook:
         self.links_written = datetime(2026, 12, 7, 5, 0)
         self.multi_uom, self.identity, self.opened, self.fail, self.queries = 0, dict(IDENTITY), 0, [], []
         self.now = None
+        self.online, self.kits, self.written_refused = ["HQ ", "shop"], [], False
         self.item("OK-1", stock={"HQ": 9}, auto_sync=True)  # a healthy item is always there
 
     def item(self, code, stock=None, link=True, auto_sync=False, name=None, size="M", colour="BLUE", active="T", control="T",
@@ -107,9 +109,12 @@ class FakeBook:
 
     def _fetch_dicts(self, sql, params=None):
         self.queries.append(sql)
+        if sql == job.LINK_WRITTEN_QUERY and self.written_refused:
+            raise stock.SourceReadError("SQL read failed")
         return {
             job.ITEM_QUERY: lambda: [dict(row) for row in self.items.values()],
-            job.LINK_QUERY: lambda: [{"iSKU": code} for code in self.links],
+            job.LINK_QUERY: lambda: [{"iSKU": code, "IsKit": "T" if code in self.kits else "F", "ItemName": "Shop " + code} for code in self.links],
+            job.ONLINE_PLACE_QUERY: lambda: [{"Location": place} for place in self.online],
             job.AUTO_SYNC_QUERY: lambda: [dict(row) for row in self.auto_sync],
             job.LINK_WRITTEN_QUERY: lambda: [{"LastWritten": self.links_written}],
         }[sql]()
@@ -171,7 +176,7 @@ class ListTests(JobCase):
         row = self.file()["items"][0]
         self.assertEqual(row, {
             "code": "JKT-1", "part": "in_stock", "todo": "tick_auto_sync", "name": "Fake JKT-1", "size": "M", "colour": "BLUE",
-            "pieces": 7, "first_seen": "2026-12-07",
+            "pieces": 7, "first_seen": "2026-12-07", "linked": True,
             "places": [{"location": "HQ", "name": "HQ store", "pieces": 5}, {"location": "SHOP", "name": "SHOP store", "pieces": 2}]})
         self.assertEqual(self.file()["counts"], {"in_stock": 1, "no_stock": 0, "no_item": 0, "pieces": 7, "linked": 2, "on_auto_sync": 1})
         self.assertTrue(self.file()["complete"])
@@ -186,7 +191,22 @@ class ListTests(JobCase):
         self.book.links.append("GHOST-1")
         self.run_day()
         self.assertEqual(self.file()["without_item"],
-                         [{"code": "GHOST-1", "part": "no_item", "todo": "import_item", "first_seen": "2026-12-07"}])
+                         [{"code": "GHOST-1", "part": "no_item", "todo": "import_item", "name": "Shop GHOST-1", "kit": False, "first_seen": "2026-12-07"}])
+
+    def test_a_kit_without_an_item_is_marked(self):
+        self.run_day(1)
+        self.book.links.append("SET-1")
+        self.book.kits.append("SET-1")
+        self.assertEqual(self.emails(2)[0]["no_item"], [{"code": "SET-1", "name": "Shop SET-1", "kit": True}])
+        self.assertTrue(self.file()["without_item"][0]["kit"])
+
+    def test_only_stock_at_the_places_of_the_shops_counts(self):
+        """Stock at a wholesale, defective or in-transit place never reaches the shops: no alarm, and not in the pieces."""
+        self.book.item("WHOLE-1", stock={"WHOLESALE": 9, "TRANSIT": 2})
+        self.book.item("BOTH-1", stock={"WHOLESALE": 9, "SHOP": 1})
+        event = self.emails(1)[0]
+        self.assertEqual([(row["code"], row["pieces"], row["where"]) for row in event["in_stock"]], [("BOTH-1", 1, "SHOP 1")])
+        self.assertEqual(self.codes("no_stock"), ["WHOLE-1"])
 
     def test_not_listed_on_auto_sync_not_linked_inactive_or_not_a_stock_item(self):
         self.book.item("ON-1", stock={"HQ": 1}, auto_sync=True)
@@ -211,12 +231,6 @@ class ListTests(JobCase):
         self.assertEqual(self.codes("in_stock"), ["Mix-1"])
         self.assertEqual(self.file()["without_item"], [])
 
-    def test_items_that_differ_only_in_capitals_are_kept_apart(self):
-        self.book.item("Twin", stock={"HQ": 1}, auto_sync=True)
-        self.book.item("TWIN", stock={"HQ": 4})
-        self.run_day()
-        self.assertEqual([(row["code"], row["pieces"]) for row in self.file()["items"]], [("TWIN", 4)])
-
     def test_the_most_pieces_come_first(self):
         for code, pieces in (("A-1", 1), ("B-1", 30), ("C-1", 4)):
             self.book.item(code, stock={"HQ": pieces})
@@ -224,15 +238,15 @@ class ListTests(JobCase):
         self.assertEqual(self.codes("in_stock"), ["B-1", "C-1", "A-1"])
 
 
-class LeavingTests(JobCase):
-    """An item leaves only when it is really on the auto-sync list; any other way out is told by name."""
+class StayingTests(JobCase):
+    """Products drop out of the plugin's list for hours. That solves nothing, and their return is no news."""
 
     def test_an_item_leaves_when_it_is_ticked(self):
         self.book.item("JKT-1", stock={"HQ": 1})
         self.run_day(1)
         self.book.tick("JKT-1")
         self.assertEqual(self.emails(2), [None])
-        self.assertEqual((self.file()["items"], self.file()["left"]), ([], []))
+        self.assertEqual(self.file()["items"], [])
 
     def test_selling_the_last_piece_does_not_take_it_off_the_list_and_is_no_news(self):
         self.book.item("JKT-1", stock={"HQ": 1})
@@ -241,45 +255,125 @@ class LeavingTests(JobCase):
         self.assertEqual(self.emails(2), [None])
         self.assertEqual(self.codes("no_stock"), ["JKT-1"])
 
-    def test_any_other_way_out_is_told_once_by_name_with_the_reason(self):
-        for code in ("LINK-1", "DEAD-1", "SERV-1"):
-            self.book.item(code, stock={"HQ": 1})
+    def test_an_open_item_that_drops_out_of_the_list_stays_open_and_comes_back_as_no_news(self):
+        self.book.item("JKT-1", stock={"HQ": 1})
         self.run_day(1)
-        self.book.links.remove("LINK-1")
-        self.book.items["DEAD-1"]["IsActive"] = "F"
-        self.book.items["SERV-1"]["StockControl"] = "F"
-        event, after = self.emails(2, 3)
-        self.assertEqual({row["code"]: row["reason"] for row in event["left"]},
-                         {"LINK-1": "link_gone", "DEAD-1": "item_inactive", "SERV-1": "not_a_stock_item"})
-        self.assertIsNone(after)
+        self.book.links.remove("JKT-1")
+        self.assertEqual(self.emails(2, 3), [None, None])
+        self.assertEqual([(row["code"], row["linked"], row["first_seen"]) for row in self.file()["items"]], [("JKT-1", False, "2026-12-07")])
+        self.assertEqual(self.file()["counts"]["in_stock"], 1)
+        self.book.links.append("JKT-1")
+        self.assertEqual(self.emails(4), [None])
+        self.assertEqual([(row["linked"], row["first_seen"]) for row in self.file()["items"]], [(True, "2026-12-07")])
 
-    def test_a_lost_item_is_told_later_when_the_email_failed(self):
-        self.book.item("LINK-1", stock={"HQ": 1})
+    def test_a_dropped_out_item_is_still_told_again_after_a_week_and_marked(self):
+        self.book.item("JKT-1", stock={"HQ": 1})
         self.run_day(1)
-        self.book.links.remove("LINK-1")
-        self.answer = 502
-        self.run_day(2)
-        self.answer = 200
-        self.assertEqual([row["code"] for row in self.emails(3)[0]["left"]], ["LINK-1"])
+        self.book.links.remove("JKT-1")
+        event = self.emails(8)[0]
+        self.assertEqual([(row["code"], row["linked"]) for row in event["in_stock"]], [("JKT-1", False)])
 
-    def test_a_lost_item_that_was_not_told_is_dropped_when_it_is_ticked_or_back(self):
-        for code in ("LINK-1", "LINK-2"):
+    def test_a_dropped_out_item_is_solved_by_the_tick_by_inactive_or_without_stock_for_the_shops(self):
+        for code in ("TICK-1", "DEAD-1", "SOLD-1", "MOVED-1", "STAY-1"):
             self.book.item(code, stock={"HQ": 1})
         self.run_day(1)
         self.book.links = ["OK-1"]
-        self.answer = 502
-        self.run_day(2)
-        self.answer = 200
-        self.book.links += ["LINK-1", "LINK-2"]
-        self.book.tick("LINK-2")
-        event = self.emails(3)[0]
-        self.assertEqual(([row["code"] for row in event["in_stock"]], event["left"]), (["LINK-1"], []))
+        self.book.tick("TICK-1")
+        self.book.items["DEAD-1"]["IsActive"] = "F"
+        self.book.stock("SOLD-1", {})
+        self.book.stock("MOVED-1", {"WHOLESALE": 1})
+        self.assertEqual(self.emails(2), [None])
+        self.assertEqual([row["code"] for row in self.file()["items"]], ["STAY-1"])
 
-    def test_an_old_product_without_an_item_that_is_gone_needs_nobody(self):
+    def test_what_was_solved_only_by_dropping_out_is_no_news_when_it_is_back(self):
+        self.book.item("ZERO-1")
+        self.book.item("SOLD-1", stock={"HQ": 1})
         self.book.links.append("GHOST-1")
         self.run_day(1)
-        self.book.links.remove("GHOST-1")
+        self.book.links = ["OK-1"]
+        self.book.stock("SOLD-1", {})
+        self.assertEqual(self.emails(2, 3), [None, None])
+        self.assertEqual((self.file()["items"], self.file()["without_item"]), ([], []))
+        self.book.links += ["ZERO-1", "SOLD-1", "GHOST-1"]
+        self.assertEqual(self.emails(4), [None])
+        rows = self.file()["items"] + self.file()["without_item"]
+        self.assertEqual({row["code"]: row["first_seen"] for row in rows}, dict.fromkeys(("ZERO-1", "SOLD-1", "GHOST-1"), "2026-12-07"))
+
+    def test_stock_for_an_item_that_was_solved_and_is_still_not_in_the_list_is_no_alarm(self):
+        self.book.item("ZERO-1")
+        self.run_day(1)
+        self.book.links = ["OK-1"]
+        self.run_day(2)
+        self.book.stock("ZERO-1", {"HQ": 5})
+        self.assertEqual(self.emails(3), [None])
+        self.assertEqual(self.file()["items"], [])
+
+    def test_an_item_that_was_ticked_and_is_switched_off_again_is_new(self):
+        self.book.item("ZERO-1")
+        self.run_day(1)
+        self.book.tick("ZERO-1")
+        self.run_day(2)
+        self.book.auto_sync.pop()
+        self.assertEqual([row["code"] for row in self.emails(3)[0]["no_stock"]], ["ZERO-1"])
+
+
+class FallTests(JobCase):
+    """The plugin's list is counted each day: an empty or clearly shorter one cannot say that nothing is missing."""
+
+    def setUp(self):
+        super().setUp()
+        self.book.links += ["GHOST-%02d" % n for n in range(30)]
+        self.run_day(1)
+
+    def source(self):
+        return {key: self.file()["source"][key] for key in ("state", "reasons", "fell")}
+
+    def test_a_clear_fall_is_told_and_means_cannot_know(self):
+        self.book.links = self.book.links[:-10]
+        event = self.emails(2)[0]
+        self.assertEqual(event["source"], {"state": "unknown", "reasons": ["list_fell"], "written_at": "2026-12-08T05:55", "linked": 21, "fell": 10})
+        self.assertFalse(self.file()["complete"])
+
+    def test_a_small_fall_sends_no_email_but_is_named_in_one(self):
+        self.book.links = self.book.links[:-9]
         self.assertEqual(self.emails(2), [None])
+        self.assertEqual((self.source(), self.file()["complete"]), ({"state": "fresh", "reasons": [], "fell": 9}, True))
+        self.book.item("JKT-1", stock={"HQ": 1})
+        self.assertEqual(self.emails(3)[0]["source"]["fell"], 8)
+
+    def test_a_slow_fall_adds_up_over_the_week(self):
+        for day in (2, 3):
+            self.book.links = self.book.links[:-6]
+            self.run_day(day)
+        self.assertEqual(self.source(), {"state": "unknown", "reasons": ["list_fell"], "fell": 12})
+
+    def test_an_empty_list_is_cannot_know_and_solves_nothing(self):
+        self.book.item("JKT-1", stock={"HQ": 1})
+        self.run_day(2)
+        kept, self.book.links = self.book.links, []
+        event = self.emails(3)[0]
+        self.assertEqual((event["source"]["state"], event["source"]["reasons"], event["source"]["linked"]), ("unknown", ["list_empty"], 0))
+        self.assertEqual((self.file()["complete"], self.codes("in_stock")), (False, ["JKT-1"]))
+        self.book.links = kept
+        self.assertEqual(self.emails(4), [None])
+        self.assertEqual((self.source()["state"], self.file()["counts"]["no_item"]), ("fresh", 30))
+
+    def test_an_empty_list_on_the_very_first_run_is_told_too(self):
+        shutil.rmtree(self.archive)
+        self.book.links = []
+        self.assertEqual(self.emails(1)[0]["source"]["reasons"], ["list_empty"])
+
+    def test_a_shorter_list_is_the_new_normal_after_a_week(self):
+        self.book.links = self.book.links[:-20]
+        sent = self.emails(2, 3, 8, 9)
+        self.assertEqual([event is not None for event in sent], [True, False, False, False])
+        self.assertEqual(self.source(), {"state": "fresh", "reasons": [], "fell": 0})
+
+    def test_a_second_run_on_the_same_day_says_the_same(self):
+        self.book.links = self.book.links[:-20]
+        self.run_day(2)
+        self.run_day(2)
+        self.assertEqual(self.source()["reasons"], ["list_fell"])
 
 
 class SourceAgeTests(JobCase):
@@ -288,8 +382,8 @@ class SourceAgeTests(JobCase):
     def test_fresh(self):
         result = self.run_day()
         self.assertEqual((result["source"], result["email"], self.posts), ("fresh", "nothing_to_tell", []))
-        self.assertEqual(self.file()["source"], {"state": "fresh", "reasons": [], "written_at": "2026-12-07T05:50",
-                                                 "newest_item_at": "2026-11-01T10:00"})
+        self.assertEqual(self.file()["source"], {"state": "fresh", "reasons": [], "written_at": "2026-12-07T05:55",
+                                                 "newest_item_at": "2026-11-01T10:00", "fell": 0})
 
     def test_older_than_the_newest_item(self):
         self.book.item("NEW-1", link=False, created=datetime(2026, 12, 7, 6, 0))
@@ -306,7 +400,7 @@ class SourceAgeTests(JobCase):
         self.assertEqual(self.file()["source"]["state"], "fresh")
 
     def test_older_than_the_set_days(self):
-        self.book.links_written = datetime(2026, 11, 30, 6, 50, 11)
+        self.book.links_written = datetime(2026, 11, 30, 6, 55, 11)
         self.run_day(1, fresh=False)
         self.assertEqual(self.file()["source"]["state"], "fresh")
         self.book.links_written -= timedelta(seconds=1)
@@ -314,18 +408,24 @@ class SourceAgeTests(JobCase):
         self.run_day(1, fresh=False)
         self.assertEqual(self.file()["source"]["reasons"], ["older_than_limit"])
 
-    def test_unknown_when_sql_server_forgot_and_nothing_is_remembered(self):
-        self.book.links_written = None
-        event = self.emails(1, fresh=False)[0]
-        self.assertEqual((event["source"], self.file()["complete"]), ({"state": "unknown", "reasons": [], "written_at": None}, False))
-
-    def test_the_remembered_time_is_used_after_a_restart_and_still_grows_old(self):
+    def test_unknown_when_sql_server_forgot_the_time_or_does_not_let_the_login_ask(self):
+        """After a restart, too: a time that the job saw on an earlier day says nothing about today's list."""
         self.run_day(1)
         self.book.links_written = None
-        self.assertEqual(self.emails(2, 7, fresh=False), [None, None])
-        self.assertEqual(self.file()["source"]["written_at"], "2026-12-07T05:50")
-        event = self.emails(8, fresh=False)[0]
-        self.assertEqual(event["source"]["reasons"], ["older_than_limit"])
+        event = self.emails(2, fresh=False)[0]
+        self.assertEqual(event["source"], {"state": "unknown", "reasons": ["no_write_time"], "written_at": None, "linked": 1, "fell": 0})
+        self.assertFalse(self.file()["complete"])
+        self.assertEqual(self.emails(3, 8, fresh=False), [None, None])
+        self.assertIsNotNone(self.emails(9, fresh=False)[0])
+        self.book.written_refused = True
+        self.assertEqual((self.run_day(10)["code"], self.file()["source"]["reasons"]), ("ok", ["no_write_time"]))
+
+    def test_a_second_reason_is_told_although_the_first_was_told(self):
+        self.book.links_written = datetime(2026, 12, 1)
+        self.book.item("NEW-1", link=False, created=datetime(2026, 12, 5))
+        sent = self.emails(1, 2, 3, fresh=False)
+        self.assertEqual([event and event["source"]["reasons"] for event in sent],
+                         [["older_than_newest_item"], ["older_than_newest_item", "older_than_limit"], None])
 
     def test_the_refresh_is_asked_for_once_a_week_and_at_once_when_it_grows_old_again(self):
         self.book.links_written = datetime(2026, 11, 1)
@@ -362,7 +462,7 @@ class EmailTests(JobCase):
         self.book.item("ZERO-2")
         self.book.links.append("GHOST-2")
         event = self.emails(2)[0]
-        self.assertEqual(([row["code"] for row in event["no_stock"]], event["no_item"]), (["ZERO-2"], ["GHOST-2"]))
+        self.assertEqual(([row["code"] for row in event["no_stock"]], event["no_item"]), (["ZERO-2"], [{"code": "GHOST-2", "name": "Shop GHOST-2", "kit": False}]))
         self.assertEqual(self.emails(3, 9, 16), [None, None, None])
 
     def test_the_same_open_item_is_told_again_only_after_a_week(self):
@@ -435,12 +535,13 @@ class EmailTests(JobCase):
     def test_the_event(self):
         """The shape that n8n checks. The workflow tests feed this same file to the workflow."""
         self.book.item("GONE-1", stock={"HQ": 1})
+        self.answer = 502
         self.run_day(1)
+        self.answer = 200
         self.book.links.remove("GONE-1")
         self.book.item("JKT-1", stock={"HQ": 5, "SHOP": 2}, name="Fake Rain Jacket Blue", size="L")
         self.book.item("ZERO-1", name="Fake Cap", colour="", size="")
         self.book.links.append("GHOST-1")
-        self.book.links_written = datetime(2026, 11, 1)
         self.book.item("NEW-1", link=False, created=datetime(2026, 12, 8, 6, 0))
         event = self.emails(2, fresh=False)[0]
         self.assertRegex(event.pop("run_id"), r"\A[0-9a-f]{32}\Z")
@@ -476,7 +577,7 @@ class FailureTests(JobCase):
 
     def test_an_empty_table_is_a_failed_read_not_a_clean_list(self):
         before = self.good_day()
-        for name in ("links", "auto_sync", "items"):
+        for name in ("online", "auto_sync", "items"):
             with self.subTest(empty=name):
                 kept, empty = getattr(self.book, name), type(getattr(self.book, name))()
                 setattr(self.book, name, empty)
@@ -507,7 +608,8 @@ class FailureTests(JobCase):
         good = self.state()
         bad = [b"{", b"[]", json.dumps(dict(good, schema="x")).encode(), json.dumps(dict(good, open=[{"code": "JKT-1"}])).encode(),
                json.dumps(dict(good, open=[dict(good["open"][0], told={"in_stock": "soon"})])).encode(),
-               json.dumps({k: v for k, v in good.items() if k != "left"}).encode()]
+               json.dumps(dict(good, source_told={"other": "2026-12-07"})).encode(), json.dumps(dict(good, linked_days={"2026-12-07": "2"})).encode(),
+               json.dumps({k: v for k, v in good.items() if k != "away"}).encode()]
         for data in bad:
             with self.subTest(data[:40]):
                 path.write_bytes(data)
@@ -569,7 +671,7 @@ class SettingsAndSqlTests(unittest.TestCase):
         settings = job.validate_settings(self.raw())
         self.assertFalse(settings["stock"]["alert"]["webhook_enabled"])
         self.assertFalse(settings["stock"]["identity"]["allow_privileged_identity"])
-        self.assertEqual(settings["rule"], {"source_max_age_days": 7, "repeat_days": 7})
+        self.assertEqual(settings["rule"], {"source_max_age_days": 7, "repeat_days": 7, "clear_fall": 10})
 
     def test_bad_settings_are_refused_by_name(self):
         def change(path, value):
@@ -582,6 +684,7 @@ class SettingsAndSqlTests(unittest.TestCase):
 
         cases = [([], "JSON object"), (change(["ledger"], {}), "ledger"), (change(["rule"], []), "rule must"),
                  (change(["rule", "repeat_days"], 0), "rule.repeat_days"), (change(["rule", "source_max_age_days"], True), "rule.source_max_age_days"),
+                 (change(["rule", "clear_fall"], 0), "rule.clear_fall"),
                  (change(["rule", "extra"], 1), "rule.extra"), (change(["schedule", "run_time"], "7:00"), "schedule.run_time"),
                  (change(["schedule", "run_minute"], 5), "schedule.run_minute"), (change(["schedule", "logon_type"], "Password"), "logon_type"),
                  (change(["output", "delivery_root"], None), "output.delivery_root"), (change(["output", "archive_root"], None), "archive_root"),
@@ -602,6 +705,12 @@ class SettingsAndSqlTests(unittest.TestCase):
                 self.assertTrue(text.startswith("SELECT"))
                 self.assertNotIn(";", text)
                 self.assertIsNone(re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|EXEC(UTE)?|INTO|DROP|ALTER|CREATE|TRUNCATE|GRANT)\b", text, re.I))
+
+    def test_the_products_value_is_read_for_its_name_only(self):
+        """The same column holds a cost price."""
+        rest = job.LINK_QUERY.replace("ISJSON(s.Value) = 1", "").replace("JSON_VALUE(s.Value, '$.item_name')", "")
+        self.assertNotIn("Value", rest)
+        self.assertNotIn("*", rest)
 
     def test_the_check_command_reads_no_data_and_a_bad_file_fails(self):
         for path, code in ((EXAMPLE, 0), (ROOT / "config" / "no_such_file.json", 1)):
@@ -648,15 +757,15 @@ class InstallerAndDocsTests(unittest.TestCase):
             capture_output=True, text=True, timeout=180, env=env, cwd=str(tmp))
         out = done.stdout + done.stderr
         self.assertEqual(done.returncode, 0, out)
-        self.assertIn("Runs daily at 06:50, IgnoreNew, 15 minute limit, RunLevel Limited, LogonType S4U (windows_integrated).", out)
+        self.assertIn("Runs daily at 06:55, IgnoreNew, 15 minute limit, RunLevel Limited, LogonType S4U (windows_integrated).", out)
         self.assertIn("Nothing was registered.", out)
 
     def test_the_runbook_documents_every_key_and_code(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for word in (*job.PARTS, *job.SOURCE_STATES, *job.SOURCE_REASONS, *job.LEFT_REASONS, *job.EMAIL_CODES, *job.FAILURE_CLASSES,
+        for word in (*job.PARTS, *job.SOURCE_STATES, *job.SOURCE_REASONS, *job.EMAIL_CODES, *job.FAILURE_CLASSES,
                      job.LIST_NAME, job.LIST_SCHEMA, job.STATE_NAME, job.STATUS_NAME, job.TODO_TICK, job.TODO_IMPORT, INSTALLER.name,
-                     "autocount_auto_sync_list.py", "auto_sync_list_email.workflow.json", "`complete`", "`without_item`", "`first_seen`",
-                     "-DryRun", "--no-send", "check-settings", "VIEW SERVER STATE", "Undo"):
+                     "autocount_auto_sync_list.py", "auto_sync_list_email.workflow.json", "`complete`", "`without_item`", "`first_seen`", "`linked`", "clear_fall",
+                     "-DryRun", "--no-send", "check-settings", "Undo"):
             self.assertIn(word, runbook)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("auto_sync_list_runbook.md", readme)

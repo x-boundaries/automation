@@ -3,15 +3,16 @@
   "event": "ac2_auto_sync_list",
   "run_id": "0123456789abcdef0123456789abcdef",
   "list_of": "2026-12-08",
-  "counts": {"in_stock": 1, "no_stock": 1, "no_item": 1, "pieces": 7},
-  "source": {"state": "old", "reasons": ["older_than_newest_item"], "written_at": "2026-12-07T05:50"},
-  "in_stock": [{"code": "JKT-1", "name": "Fake Rain Jacket Blue, L", "pieces": 7, "where": "HQ 5, SHOP 2"}],
+  "counts": {"in_stock": 2, "no_stock": 1, "no_item": 1, "pieces": 8},
+  "source": {"state": "old", "reasons": ["older_than_newest_item"], "written_at": "2026-12-07T05:55", "linked": 4, "fell": 0},
+  "in_stock": [
+    {"code": "JKT-1", "name": "Fake Rain Jacket Blue, L", "pieces": 7, "where": "HQ 5, SHOP 2", "linked": true},
+    {"code": "GONE-1", "name": "Fake GONE-1, BLUE, M", "pieces": 1, "where": "HQ 1", "linked": false}
+  ],
   "in_stock_waiting": 0,
   "in_stock_told": 0,
   "no_stock": [{"code": "ZERO-1", "name": "Fake Cap"}],
   "no_stock_more": 0,
-  "no_item": ["GHOST-1"],
-  "no_item_more": 0,
-  "left": [{"code": "GONE-1", "name": "Fake GONE-1", "reason": "link_gone"}],
-  "left_more": 0
+  "no_item": [{"code": "GHOST-1", "name": "Shop GHOST-1", "kit": false}],
+  "no_item_more": 0
 }

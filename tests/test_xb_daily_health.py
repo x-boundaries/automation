@@ -124,7 +124,7 @@ def healthy_obs():
         "ap_poster_status": poster_status(),
         # The item poster's status file after its 07:27 run (the shared fixture).
         "item_poster_status": item_poster_status(),
-        # The auto-sync list's status file after its 06:50 run (the shared fixture, moved to this day).
+        # The auto-sync list's status file after its 06:55 run (the shared fixture, moved to this day).
         "auto_sync_list_status": auto_sync_status(),
         # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
         # their 07:15 runs, the member tags after its 06:11 run, the XT till status after last night's 22:20 run.
@@ -152,7 +152,7 @@ def item_poster_status(**changes):
 def auto_sync_status(**changes):
     """The shared fixture, moved to this morning: what scripts/autocount_auto_sync_list.py writes after a good run."""
 
-    return {**json.loads(AUTO_SYNC_FIXTURE.read_text(encoding="utf-8")), "finished_at": "2026-11-19T06:50:11+08:00", "list_of": "2026-11-19", **changes}
+    return {**json.loads(AUTO_SYNC_FIXTURE.read_text(encoding="utf-8")), "finished_at": "2026-11-19T06:55:11+08:00", "list_of": "2026-11-19", **changes}
 
 
 def marketplace_status(**changes):
@@ -1570,14 +1570,14 @@ class AutoSyncListTests(unittest.TestCase):
                 ({"code": "delivery_failed", "exit": 1, "list_of": "2026-11-18"}, ("WARN", ["run_failed"], "delivery_failed", 1)),
                 *(({"email": email}, ("WARN", ["alert_send_failed"], None, 0)) for email in ("disabled", "no_send", "send_failed", "secret_unavailable", "error")),
                 ({"finished_at": "2026-11-18T07:30:00+08:00", "list_of": "2026-11-18"}, ("OK", [], None, 1)),
-                ({"finished_at": "2026-11-18T06:50:11+08:00", "list_of": "2026-11-18"}, ("WARN", ["last_run_old"], None, 1)),
-                ({"finished_at": "2026-11-17T06:50:11+08:00", "list_of": "2026-11-17"}, ("FAIL", ["last_run_too_old"], None, 2))):
+                ({"finished_at": "2026-11-18T06:55:11+08:00", "list_of": "2026-11-18"}, ("WARN", ["last_run_old"], None, 1)),
+                ({"finished_at": "2026-11-17T06:55:11+08:00", "list_of": "2026-11-17"}, ("FAIL", ["last_run_too_old"], None, 2))):
             self.assertEqual(self.shown(auto_sync_status(**changes)), want, changes)
 
     def test_a_file_that_is_not_the_contract_is_no_status(self):
         good = auto_sync_status()
         for bad in (None, [], {}, {**good, "item": "x"}, {k: v for k, v in good.items() if k != "source"}, *(auto_sync_status(**change) for change in (
-                {"schema": "x"}, {"finished_at": "2026-11-19T06:50:11"}, {"code": "failed"}, {"exit": 1}, {"exit": "0"}, {"code": 5}, {"email": "maybe"}, {"email": None},
+                {"schema": "x"}, {"finished_at": "2026-11-19T06:55:11"}, {"code": "failed"}, {"exit": 1}, {"exit": "0"}, {"code": 5}, {"email": "maybe"}, {"email": None},
                 {"email": "run_failed"}, {"source": "stale"}, {"source": None}, {"in_stock": None}, {"no_stock": -1}, {"no_item": 1.5}, {"list_of": None},
                 {"list_of": "19 Nov"}, {"list_of": 20261119}, {**self.FAILED, "in_stock": 1}, {**self.FAILED, "code": "Login failed for X"}))):
             self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)

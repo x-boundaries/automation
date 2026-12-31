@@ -4,16 +4,17 @@ Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGian
 the plugin's auto-sync list. An item whose shop side was made before its AutoCount side stays off that list
 until a person ticks it, and the shops show it as sold out. This job reads AutoCount once a day and tells:
 
-* in_stock   linked to SiteGiant, stock in AutoCount, not on auto-sync: sold out in the shops, by mistake;
-* no_stock   the same without stock: a number, and the new ones by name;
+* in_stock   linked to SiteGiant, stock at a place that the shops sell from, not on auto-sync: sold out in the shops
+             by mistake;
+* no_stock   the same without stock at those places: a number, and the new ones by name;
 * no_item    in SiteGiant, but no AutoCount item has that code: a number, and the new ones by name;
-* source     when the plugin last wrote its own list of SiteGiant products (iSKUs) into AutoCount. The plugin
-             does that only when somebody uses its screens. A list older than the newest item, or older than
-             rule.source_max_age_days, cannot show the newest links: the job then says that it cannot know and
-             asks for a refresh. It never says "nothing missing" from an old list.
+* source     whether the plugin's own list of SiteGiant products (iSKUs) in AutoCount can be trusted today. When it is
+             older than the newest item or than rule.source_max_age_days, when nobody can tell its age, or when it is
+             empty or clearly shorter than in the last days, the job says that it cannot know and asks for a refresh.
+             It never says "nothing missing" from such a list.
 
-An item leaves the list when it is on auto-sync. One that drops out for another reason (its link to SiteGiant
-is gone, or the item is inactive or no longer a stock item) is told once by name, never dropped in silence.
+Products drop out of the plugin's list for hours and come back. So an open item that is not in it today stays open,
+marked so. It is solved when it is on auto-sync, inactive, or without stock at the places that the shops sell from.
 
 Safety contract (docs/autocount2-automation/auto_sync_list_runbook.md):
 
@@ -93,8 +94,10 @@ EMAIL_CODES = (
 IN_STOCK, NO_STOCK, NO_ITEM = PARTS = ("in_stock", "no_stock", "no_item")
 TODO_TICK, TODO_IMPORT = "tick_auto_sync", "import_item"
 SOURCE_FRESH, SOURCE_OLD, SOURCE_UNKNOWN = SOURCE_STATES = ("fresh", "old", "unknown")
-OLDER_THAN_ITEM, OLDER_THAN_LIMIT = SOURCE_REASONS = ("older_than_newest_item", "older_than_limit")
-LEFT_REASONS = ("link_gone", "item_inactive", "not_a_stock_item")
+OLD_REASONS = OLDER_THAN_ITEM, OLDER_THAN_LIMIT = ("older_than_newest_item", "older_than_limit")
+UNKNOWN_REASONS = NO_WRITE_TIME, LIST_EMPTY, LIST_FELL = ("no_write_time", "list_empty", "list_fell")
+SOURCE_REASONS = OLD_REASONS + UNKNOWN_REASONS
+COUNT_DAYS = 7  # a fall is measured against the most products of this many days before
 
 MAX_NAMED = 20  # rows per table in the email (the sender's limit is 25, and up to two rows count the rest)
 MAX_TEXT = 200
@@ -113,11 +116,16 @@ ITEM_QUERY = """SELECT
     i.StockControl,
     i.CreatedTimeStamp
 FROM dbo.Item AS i"""
-# The SiteGiant products that the plugin knows. Its column LastSyncTime is blank on every row (22 Dec 2026).
-LINK_QUERY = "SELECT s.iSKU FROM dbo.TD_SG_ISku AS s"
+# The SiteGiant products that the plugin knows. Value also holds a cost price: only the name is ever read from it.
+LINK_QUERY = (
+    "SELECT s.iSKU, s.IsKit, CASE WHEN ISJSON(s.Value) = 1 THEN JSON_VALUE(s.Value, '$.item_name') END AS ItemName "
+    "FROM dbo.TD_SG_ISku AS s"
+)
 AUTO_SYNC_QUERY = "SELECT a.ItemCode, a.IsActive FROM dbo.TD_SG_AutoSyncItem AS a"
-# So SQL Server itself says when that list was last written, on the server's clock like CreatedTimeStamp. It
-# forgets this when it restarts: then the job uses the time that it remembered (see judge_source).
+# The places whose stock the plugin sends to the shops.
+ONLINE_PLACE_QUERY = "SELECT o.Location FROM dbo.TD_SG_OnlineLocation AS o"
+# The plugin keeps no date with its products, so SQL Server itself says when that table was last written, on the
+# server's clock like CreatedTimeStamp. It forgets this when it restarts.
 LINK_WRITTEN_QUERY = (
     "SELECT MAX(u.last_user_update) AS LastWritten FROM sys.dm_db_index_usage_stats AS u "
     "WHERE u.database_id = DB_ID() AND u.object_id = OBJECT_ID(N'dbo.TD_SG_ISku')"
@@ -125,7 +133,7 @@ LINK_WRITTEN_QUERY = (
 QUERIES = {
     "identity": stock.IDENTITY_QUERY, "sql_time": stock.SQL_TIME_QUERY, "balances": stock.BALANCE_QUERY,
     "multi_uom": stock.MULTI_UOM_QUERY, "items": ITEM_QUERY, "links": LINK_QUERY, "auto_sync": AUTO_SYNC_QUERY,
-    "links_written": LINK_WRITTEN_QUERY,
+    "links_written": LINK_WRITTEN_QUERY, "online_places": ONLINE_PLACE_QUERY,
 }
 
 
@@ -139,7 +147,7 @@ def queries_sha256():
 
 SETTING_KEYS = ("timezone", "schedule", "source", "identity", "read", "output", "rule", "alert")
 OWN_KEYS = {"schedule": ("run_time", "logon_type"), "output": ("archive_root", "delivery_root"),
-            "rule": ("source_max_age_days", "repeat_days")}
+            "rule": ("source_max_age_days", "repeat_days", "clear_fall")}
 # The hourly export knows these two; here they would do nothing.
 UNUSED_KEYS = {"source": ("sync_registration_time_column",), "alert": ("repeat_hours",)}
 
@@ -158,12 +166,13 @@ def validate_settings(raw):
         unknown += ["%s.%s" % (section, stock._safe_key(key)) for key in sorted(extra)]
     if unknown:
         raise ConfigError("unknown setting(s): " + ", ".join(unknown))
-    schedule = {"run_time": "06:50", "logon_type": "S4U", **raw.get("schedule", {})}
+    schedule = {"run_time": "06:55", "logon_type": "S4U", **raw.get("schedule", {})}
     if not isinstance(schedule["run_time"], str) or not TIME_RE.match(schedule["run_time"]):
         raise ConfigError("schedule.run_time must be HH:MM")
-    rule = {"source_max_age_days": 7, "repeat_days": 7, **raw.get("rule", {})}
+    rule = {"source_max_age_days": 7, "repeat_days": 7, "clear_fall": 10, **raw.get("rule", {})}
     stock._require_int(rule["source_max_age_days"], "rule.source_max_age_days", 1, 60)
     stock._require_int(rule["repeat_days"], "rule.repeat_days", 1, 60)
+    stock._require_int(rule["clear_fall"], "rule.clear_fall", 1, 10000)
     if not raw.get("output", {}).get("delivery_root"):
         raise ConfigError("output.delivery_root is required")
     shared = {key: copy.deepcopy(raw[key]) for key in ("timezone", "source", "identity", "read", "output", "alert") if key in raw}
@@ -180,6 +189,14 @@ def settings_sha256(settings):
 # ---------------------------------------------------------------------------------------------
 
 
+def read_written(session):
+    """When the plugin's list was last written. None when SQL Server does not say, or does not let this login ask."""
+    try:
+        return session._fetch_dicts(LINK_WRITTEN_QUERY)[0]["LastWritten"]
+    except stock.SourceReadError:
+        return None
+
+
 def read_book(source, settings, environ=None, sleep=time.sleep):
     """Login check, then every read on that one connection. A lock timeout tries again."""
     read = settings["stock"]["read"]
@@ -192,10 +209,11 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
                 book = {
                     "now": session.read_sql_time().replace(tzinfo=None),
                     # The write time first: a refresh during the read must not make the older rows look new.
-                    "links_written": session._fetch_dicts(LINK_WRITTEN_QUERY)[0]["LastWritten"],
-                    "links": [row["iSKU"] for row in session._fetch_dicts(LINK_QUERY)],
+                    "links_written": read_written(session),
+                    "links": session._fetch_dicts(LINK_QUERY),
                     "auto_sync": [row["ItemCode"] for row in session._fetch_dicts(AUTO_SYNC_QUERY)
                                   if stock._clean(row["IsActive"]) == "T"],
+                    "online_places": [row["Location"] for row in session._fetch_dicts(ONLINE_PLACE_QUERY) if stock._clean(row["Location"])],
                     "items": session._fetch_dicts(ITEM_QUERY),
                     "balances": session.read_balances(),
                 }
@@ -208,7 +226,8 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
             raise RunFailure(stock.FAILURE_SOURCE, sanitize_error(str(exc))) from exc
         if guard["result"] != "pass":
             raise RunFailure(stock.FAILURE_UOM, "Stock is kept in more than one unit, so pieces cannot be added up")
-        for name in ("links", "auto_sync", "items"):
+        # An empty list of products is not among these: it comes and goes, and judge_source says "cannot know".
+        for name in ("auto_sync", "online_places", "items"):
             if not book[name]:
                 raise RunFailure(FAILURE_EMPTY, "The read of %s gave no rows" % name)
         return book
@@ -220,57 +239,59 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
 # ---------------------------------------------------------------------------------------------
 
 
+def fold(code):
+    """AutoCount's own sorting rule: capitals do not matter, nor do spaces at the ends."""
+    return stock._clean(code).casefold()
+
+
 class Book:
-    """The day's reads, joined by item code. Capitals and spaces at the ends of a code do not matter, except
-    between items whose codes differ in nothing else: those must match exactly."""
+    """The day's reads, joined by item code."""
 
     def __init__(self, book):
-        codes = [stock._clean(row["ItemCode"]) for row in book["items"]]
-        folds = Counter(code.casefold() for code in codes)
-        self._twins = {fold for fold, count in folds.items() if count > 1}
-        self.items = {self.key(code): dict(row, ItemCode=code) for code, row in zip(codes, book["items"])}
-        self.links = {self.key(code): stock._clean(code) for code in book["links"] if stock._clean(code)}
-        self.auto_sync = {self.key(code) for code in book["auto_sync"]}
+        self.items = {fold(row["ItemCode"]): row for row in book["items"]}
+        self.links = {fold(row["iSKU"]): row for row in book["links"] if stock._clean(row["iSKU"])}
+        self.auto_sync = {fold(code) for code in book["auto_sync"]}
+        online = {fold(place) for place in book["online_places"]}
         self.places = {}
         for row in book["balances"]:
             pieces = stock.to_decimal(row["BalQty"])
-            if pieces > 0:
+            # The one stock rule: only the places that the plugin sends to the shops. Stock elsewhere (wholesale,
+            # defective, in transit) never reaches them, so it is no stock here.
+            if pieces > 0 and fold(row["Location"]) in online:
                 place = {"location": stock._clean(row["Location"]), "name": stock._clean(row["LocationDescription"]),
                          "pieces": number(pieces)}
-                self.places.setdefault(self.key(row["ItemCode"]), []).append(place)
-
-    def key(self, code):
-        code = stock._clean(code)
-        return code if code.casefold() in self._twins else code.casefold()
+                self.places.setdefault(fold(row["ItemCode"]), []).append(place)
 
     def is_live(self, key):
         item = self.items.get(key)
         return item is not None and stock._clean(item["IsActive"]) == "T" and stock._clean(item["StockControl"]) == "T"
 
-    def open_entries(self):
-        """{key: entry} of every link that still needs somebody."""
+    def open_entries(self, open_before):
+        """{key: entry} of everything that still needs somebody: every product in the plugin's list, and those of
+        ``open_before`` that are not in it today and have stock for the shops."""
         found = {}
-        for key, link in self.links.items():
+        for key in [*self.links, *(key for key in open_before if key not in self.links)]:
+            linked = key in self.links
             if key not in self.items:
-                found[key] = {"code": link, "part": NO_ITEM, "todo": TODO_IMPORT}
+                if linked:
+                    row = self.links[key]
+                    found[key] = {"code": stock._clean(row["iSKU"]), "part": NO_ITEM, "todo": TODO_IMPORT,
+                                  "name": stock._clean(row["ItemName"]), "kit": stock._clean(row["IsKit"]) == "T"}
             elif self.is_live(key) and key not in self.auto_sync:
                 item = self.items[key]
                 places = sorted(self.places.get(key, []), key=lambda place: (-place["pieces"], place["location"]))
-                found[key] = {
-                    "code": item["ItemCode"], "part": IN_STOCK if places else NO_STOCK, "todo": TODO_TICK,
-                    "name": stock._clean(item["Description"]), "size": stock._clean(item["StockSize"]),
-                    "colour": stock._clean(item["StockColour"]), "pieces": number(sum(p["pieces"] for p in places)),
-                    "places": places,
-                }
+                if linked or places:
+                    found[key] = {
+                        "code": stock._clean(item["ItemCode"]), "part": IN_STOCK if places else NO_STOCK, "todo": TODO_TICK,
+                        "name": stock._clean(item["Description"]), "size": stock._clean(item["StockSize"]),
+                        "colour": stock._clean(item["StockColour"]), "pieces": number(sum(p["pieces"] for p in places)),
+                        "places": places, "linked": linked,
+                    }
         return found
 
-    def left_reason(self, key):
-        """Why an item that was on the list and is not any more dropped out, or None when it is on auto-sync."""
-        if key in self.auto_sync:
-            return None
-        if key not in self.links:
-            return "link_gone"
-        return "item_inactive" if stock._clean(self.items[key]["IsActive"]) != "T" else "not_a_stock_item"
+    def may_come_back(self, key):
+        """Solved only because the plugin's list does not have it today: when it is back, it is no news."""
+        return key not in self.links and key not in self.auto_sync and (key not in self.items or self.is_live(key))
 
     def newest_item(self, now):
         """When the newest live stock item was made. A time after the server's own clock is no use."""
@@ -286,51 +307,46 @@ def minute(value):
     return None if value is None else value.strftime("%Y-%m-%dT%H:%M")
 
 
-def judge_source(written, remembered, newest, now, max_age_days):
-    """How far the plugin's own list can be trusted.
-
-    SQL Server forgets the write time when it restarts. Then the remembered time counts: the list is at least that
-    new, so at worst the job asks for a refresh too early, and never takes an old list for a new one.
-    """
-    times = [value for value in (written, remembered) if isinstance(value, datetime)]
-    written = max(times, default=None)
+def judge_source(written, newest, now, linked, days, rule):
+    """Whether the plugin's own list can be trusted today. ``days``: {day: number of products} of the days before."""
+    fell = max(max(days.values(), default=linked) - linked, 0)
     reasons = []
-    if written is not None:
+    if written is None:
+        reasons.append(NO_WRITE_TIME)
+    else:
         if newest is not None and written < newest:
             reasons.append(OLDER_THAN_ITEM)
-        if now - written > timedelta(days=max_age_days):
+        if now - written > timedelta(days=rule["source_max_age_days"]):
             reasons.append(OLDER_THAN_LIMIT)
-    state = SOURCE_UNKNOWN if written is None else SOURCE_OLD if reasons else SOURCE_FRESH
-    return {"state": state, "reasons": reasons, "written": written, "written_at": minute(written), "newest_item_at": minute(newest)}
+    if not linked:
+        reasons.append(LIST_EMPTY)
+    elif fell >= rule["clear_fall"]:
+        reasons.append(LIST_FELL)
+    state = SOURCE_UNKNOWN if set(reasons) & set(UNKNOWN_REASONS) else SOURCE_OLD if reasons else SOURCE_FRESH
+    return {"state": state, "reasons": reasons, "written_at": minute(written), "newest_item_at": minute(newest), "linked": linked, "fell": fell}
 
 
 def due(told_on, today, repeat_days):
     return told_on is None or (today - date.fromisoformat(told_on)).days >= repeat_days
 
 
-def merge(entries, state, book, today):
+def merge(book, state, today):
     """Today's entries with their memory: since when each is open and when each part of it was told.
 
     On the very first run there is no "since last time": what stands without stock or without an item that day is a
-    number, never named as new. Items with stock are always named. Returns (entries, those that dropped out)."""
-    first_run = state is None
-    before = {} if first_run else {book.key(old["code"]): old for old in state["open"]}
+    number, never named as new. Items with stock are always named. Returns (entries, away): ``away`` are solved only
+    because the plugin's list does not have them today, kept so that they are no news when they come back."""
+    before = {fold(old["code"]): old for old in [*state["open"], *state["away"]]} if state else {}
+    entries = book.open_entries([fold(old["code"]) for old in state["open"]] if state else [])
     for key, entry in entries.items():
         old = before.get(key, {"first_seen": today.isoformat(), "told": {}})
         entry.update(first_seen=old["first_seen"], told=dict(old["told"]))
-        if first_run and entry["part"] != IN_STOCK:
+        if state is None and entry["part"] != IN_STOCK:
             entry["told"][entry["part"]] = today.isoformat()
-    # Not told yet from an earlier run, unless the item is back on the list or on auto-sync since then.
-    left = [] if first_run else [row for row in state["left"] if book.key(row["code"]) not in {*entries, *book.auto_sync}]
-    for key, old in before.items():
-        reason = None if key in entries else book.left_reason(key)
-        # A product that never had an AutoCount item and is gone from SiteGiant needs nobody.
-        if reason and not (reason == "link_gone" and old["part"] == NO_ITEM):
-            left.append({"code": old["code"], "name": old["name"], "reason": reason})
-    return entries, left
+    return entries, [old for key, old in before.items() if key not in entries and book.may_come_back(key)]
 
 
-def plan_email(entries, left, source, source_told, today, repeat_days):
+def plan_email(entries, source, source_told, today, repeat_days):
     """What today's email has to say; None when there is nothing to tell.
 
     Named: items with stock that were never told, or not for repeat_days; and what is new since the last email.
@@ -341,21 +357,19 @@ def plan_email(entries, left, source, source_told, today, repeat_days):
     # An item that was told while it had stock is not new when the last piece is sold.
     new_empty = [e for e in rows if e["part"] == NO_STOCK and not (e["told"].get(NO_STOCK) or e["told"].get(IN_STOCK))]
     new_links = [e for e in rows if e["part"] == NO_ITEM and not e["told"].get(NO_ITEM)]
-    ask_refresh = source["state"] != SOURCE_FRESH and due(source_told, today, repeat_days)
-    if not (due_stock or new_empty or new_links or left or ask_refresh):
+    ask_refresh = any(due(source_told.get(reason), today, repeat_days) for reason in source["reasons"])
+    if not (due_stock or new_empty or new_links or ask_refresh):
         return None
     return {"in_stock": due_stock[:MAX_NAMED], "in_stock_waiting": len(due_stock[MAX_NAMED:]),
-            "in_stock_told": len(stocked) - len(due_stock), "no_stock": new_empty, "no_item": new_links, "left": left}
+            "in_stock_told": len(stocked) - len(due_stock), "no_stock": new_empty, "no_item": new_links}
 
 
-def mark_told(plan, state, today):
+def mark_told(plan, source, state, today):
     """The memory after an email that was sent."""
     for part in PARTS:
         for entry in plan[part]:
             entry["told"][part] = today.isoformat()
-    state["left"] = []
-    if state["source_state"] != SOURCE_FRESH:
-        state["source_told"] = today.isoformat()
+    state["source_told"] = {reason: today.isoformat() for reason in source["reasons"]}
 
 
 def count_parts(entries):
@@ -381,32 +395,33 @@ def load_state(path):
     try:
         if state["schema"] != STATE_SCHEMA:
             raise ValueError("schema")
-        for value in (state["list_of"], state["source_told"]):
-            if value is not None:
-                date.fromisoformat(value)
-        if state["source_written"] is not None:
-            datetime.fromisoformat(state["source_written"])
-        for entry in state["open"]:
+        if state["list_of"] is not None:
+            date.fromisoformat(state["list_of"])
+        for reason, told_on in state["source_told"].items():
+            SOURCE_REASONS.index(reason)
+            date.fromisoformat(told_on)
+        for day, linked in state["linked_days"].items():
+            date.fromisoformat(day)
+            if type(linked) is not int:
+                raise ValueError("linked_days")
+        for entry in [*state["open"], *state["away"]]:
+            if set(entry) != {"code", "first_seen", "told"} or not isinstance(entry["code"], str):
+                raise ValueError("entry")
             date.fromisoformat(entry["first_seen"])
             for part, told_on in entry["told"].items():
-                date.fromisoformat(told_on)
                 PARTS.index(part)
-            if entry["part"] not in PARTS or not isinstance(entry["code"], str) or not isinstance(entry["name"], str):
-                raise ValueError("entry")
-        if not all(set(row) == {"code", "name", "reason"} for row in state["left"]):
-            raise ValueError("left")
+                date.fromisoformat(told_on)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise RunFailure(FAILURE_STATE, "The memory file is damaged") from exc
     return state
 
 
 def save_state(path, state, entries, run_id):
-    state["open"] = [{"code": e["code"], "name": e.get("name", ""), "part": e["part"], "first_seen": e["first_seen"], "told": e["told"]}
-                     for _, e in sorted(entries.items())]
+    state["open"] = [{key: e[key] for key in ("code", "first_seen", "told")} for _, e in sorted(entries.items())]
     stock.replace_atomic(path, stock.json_bytes(state), run_id[:8])
 
 
-def build_list(run_id, read_at, entries, left, source, book):
+def build_list(run_id, read_at, entries, source, book):
     """The result file (runbook, "The list file"). A later job reads this, so its keys are a contract."""
     def rows(*parts):
         chosen = [e for e in entries.values() if e["part"] in parts]
@@ -416,11 +431,11 @@ def build_list(run_id, read_at, entries, left, source, book):
     return {
         "schema": LIST_SCHEMA, "run_id": run_id, "read_at": read_at.isoformat(timespec="seconds"),
         "list_of": read_at.date().isoformat(),
-        # False: the source is old, so an item that is not on this list may still need auto-sync.
+        # False: the plugin's list cannot be trusted today, so an item that is not on this list may still need auto-sync.
         "complete": source["state"] == SOURCE_FRESH,
-        "source": {key: source[key] for key in ("state", "reasons", "written_at", "newest_item_at")},
-        "counts": {**count_parts(entries), "linked": len(book.links), "on_auto_sync": len(book.auto_sync)},
-        "items": rows(IN_STOCK, NO_STOCK), "without_item": rows(NO_ITEM), "left": left,
+        "source": {key: source[key] for key in ("state", "reasons", "written_at", "newest_item_at", "fell")},
+        "counts": {**count_parts(entries), "linked": source["linked"], "on_auto_sync": len(book.auto_sync)},
+        "items": rows(IN_STOCK, NO_STOCK), "without_item": rows(NO_ITEM),
     }
 
 
@@ -442,14 +457,13 @@ def build_event(run_id, today, plan, source, counts):
 
     return {
         "schema": EVENT_SCHEMA, "event": EVENT_NAME, "run_id": run_id, "list_of": today.isoformat(), "counts": counts,
-        "source": {key: source[key] for key in ("state", "reasons", "written_at")},
+        "source": {key: source[key] for key in ("state", "reasons", "written_at", "linked", "fell")},
         "in_stock": [{"code": text(e["code"]), "name": label(e), "pieces": e["pieces"],
-                      "where": text(", ".join("%s %s" % (p["location"], p["pieces"]) for p in e["places"]))} for e in plan["in_stock"]],
+                      "where": text(", ".join("%s %s" % (p["location"], p["pieces"]) for p in e["places"])), "linked": e["linked"]} for e in plan["in_stock"]],
         "in_stock_waiting": plan["in_stock_waiting"], "in_stock_told": plan["in_stock_told"],
         "no_stock": [{"code": text(e["code"]), "name": label(e)} for e in plan["no_stock"][:MAX_NAMED]],
         "no_stock_more": len(plan["no_stock"][MAX_NAMED:]),
-        "no_item": [text(e["code"]) for e in plan["no_item"][:MAX_NAMED]], "no_item_more": len(plan["no_item"][MAX_NAMED:]),
-        "left": [dict(row, code=text(row["code"]), name=text(row["name"])) for row in plan["left"][:MAX_NAMED]], "left_more": len(plan["left"][MAX_NAMED:]),
+        "no_item": [{"code": text(e["code"]), "name": text(e["name"]), "kit": e["kit"]} for e in plan["no_item"][:MAX_NAMED]], "no_item_more": len(plan["no_item"][MAX_NAMED:]),
     }
 
 
@@ -492,32 +506,34 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
                           settings, environ, sleep)
     read_at = stock._now(stock.load_zone(shared["timezone"]), clock)
     today, book = read_at.date(), Book(book_rows)
-    remembered = state and state["source_written"] and datetime.fromisoformat(state["source_written"])
-    judged = judge_source(book_rows["links_written"], remembered, book.newest_item(book_rows["now"]), book_rows["now"],
-                          settings["rule"]["source_max_age_days"])
-    entries, left = merge(book.open_entries(), state, book, today)
+    # A second run on the same day compares with the days before, not with itself.
+    first_day = (today - timedelta(days=COUNT_DAYS)).isoformat()
+    days = {day: linked for day, linked in (state["linked_days"] if state else {}).items() if first_day <= day < today.isoformat()}
+    judged = judge_source(book_rows["links_written"], book.newest_item(book_rows["now"]), book_rows["now"], len(book.links), days,
+                          settings["rule"])
+    entries, away = merge(book, state, today)
     counts = count_parts(entries)
     result.update(source=judged["state"], counts=counts)
 
     try:
-        stock.publish_verified(delivery / LIST_NAME, stock.json_bytes(build_list(run_id, read_at, entries, left, judged, book)), run_id[:8])
+        stock.publish_verified(delivery / LIST_NAME, stock.json_bytes(build_list(run_id, read_at, entries, judged, book)), run_id[:8])
         result["list_of"] = today.isoformat()
     except OSError:
         result.update(code=FAILURE_DELIVERY, message="The list could not be written to the Drive folder")
 
-    source_told = None if state is None or judged["state"] == SOURCE_FRESH else state["source_told"]
-    memory = {"schema": STATE_SCHEMA, "list_of": result["list_of"], "source_state": judged["state"], "source_told": source_told,
-              "source_written": judged["written"] and judged["written"].isoformat(), "left": left}
+    source_told = {reason: told_on for reason, told_on in (state["source_told"] if state else {}).items() if reason in judged["reasons"]}
+    memory = {"schema": STATE_SCHEMA, "list_of": result["list_of"], "source_told": source_told,
+              "linked_days": {**days, today.isoformat(): judged["linked"]}, "away": away}
     try:
         # Before the email: when the memory cannot be written, the same email would go out every day.
         save_state(state_path, memory, entries, run_id)
     except OSError as exc:
         raise RunFailure(stock.FAILURE_WRITE, "The memory file could not be written, so no email was sent") from exc
-    plan = plan_email(entries, left, judged, source_told, today, settings["rule"]["repeat_days"])
+    plan = plan_email(entries, judged, source_told, today, settings["rule"]["repeat_days"])
     result["email"] = send_email(shared["alert"], plan and (lambda: build_event(run_id, today, plan, judged, counts)), send,
                                  environ, transport, credential_reader)
     if result["email"] == EMAIL_SENT:
-        mark_told(plan, memory, today)
+        mark_told(plan, judged, memory, today)
         try:
             save_state(state_path, memory, entries, run_id)
         except OSError as exc:

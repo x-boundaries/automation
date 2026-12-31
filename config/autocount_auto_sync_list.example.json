@@ -1,7 +1,7 @@
 {
   "timezone": "Asia/Singapore",
   "schedule": {
-    "run_time": "06:50",
+    "run_time": "06:55",
     "logon_type": "S4U"
   },
   "source": {
@@ -32,7 +32,8 @@
   },
   "rule": {
     "source_max_age_days": 7,
-    "repeat_days": 7
+    "repeat_days": 7,
+    "clear_fall": 10
   },
   "alert": {
     "webhook_enabled": false,

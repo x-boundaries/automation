@@ -5,7 +5,7 @@
 Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGiant), and only for items that are on the plugin's auto-sync list. An item whose shop side was made before its AutoCount side stays off that list until somebody ticks it. The shops then show it as sold out while it stands in the shop. Once a day this job reads AutoCount and says which items those are.
 
 - **Job:** `scripts/autocount_auto_sync_list.py` (read-only SQL, the rules, the list, the email event). It uses the hourly stock export's own login check, settings check, lock, file writer and email POST.
-- **Task installer:** `scripts/install_autocount_auto_sync_list_task.ps1` (`-DryRun` first). Task `\XB\XB Auto-sync List`, 06:50 every day.
+- **Task installer:** `scripts/install_autocount_auto_sync_list_task.ps1` (`-DryRun` first). Task `\XB\XB Auto-sync List`, 06:55 every day.
 - **Settings:** `config/autocount_auto_sync_list.example.json` (copy to a private `*.local.json` on the AutoCount server).
 - **Email workflow:** `n8n-workflows/auto_sync_list_email.workflow.json` (`Auto-sync List - Daily Email`), through the shared `XB Ops Alert Email` as system `AUTO-SYNC`.
 - **Tests:** `tests/test_autocount_auto_sync_list.py`, `tests/test_auto_sync_list_email_workflow.py`, and the health check's own.
@@ -14,27 +14,30 @@ Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGian
 
 | Part | What it is | In the email | What to do |
 | --- | --- | --- | --- |
-| `in_stock` | Linked to SiteGiant, stock in AutoCount, not on auto-sync | Code, name with colour and size, pieces, and where they are | Tick auto-sync in Unicart+ (stock listing, Inquiry) |
-| `no_stock` | The same without stock | A number, and the new ones by name | Tick auto-sync, so it is right when stock comes |
-| `no_item` | In SiteGiant, but no AutoCount item has that code (row 82) | A number, and the new ones by name | Import the item into AutoCount |
-| Source | When the plugin last wrote its own list of SiteGiant products into AutoCount (row 85) | Only when it is too old, or its age is not known | Refresh the SiteGiant products in Unicart+ |
+| `in_stock` | Linked to SiteGiant, stock at a place the shops sell from, not on auto-sync | Code, name with colour and size, pieces, and where they are | Tick auto-sync in Unicart+ (stock listing, Inquiry) |
+| `no_stock` | The same without stock at those places | A number, and the new ones by name | Tick auto-sync, so it is right when stock comes |
+| `no_item` | In SiteGiant, but no AutoCount item has that code (row 82) | A number, and the new ones by name; a kit is marked | Import the item into AutoCount |
+| Source | Whether the plugin's own list of SiteGiant products can be trusted today (row 85) | Only when it cannot | Refresh the SiteGiant products in Unicart+ |
 
 **The rules:**
 
-- **Linked** means that the code is in the plugin's list of SiteGiant products (`TD_SG_ISku`). **On auto-sync** means a row in `TD_SG_AutoSyncItem` with `IsActive` `T`.
-- Capitals and spaces at the ends of a code do not matter, except between two items whose codes differ in nothing else.
-- Only active stock items count (`IsActive` and `StockControl` both `T`). Stock at any location counts, and the email shows each location.
-- **An item leaves the list when it is on auto-sync.** One that drops out for another reason is told once by name: `link_gone` (no longer linked to SiteGiant), `item_inactive`, or `not_a_stock_item`. A SiteGiant product that never had an AutoCount item and is gone from SiteGiant needs nobody.
+- **Linked** means that the code is in the plugin's list of SiteGiant products (`TD_SG_ISku`). **On auto-sync** means a row in `TD_SG_AutoSyncItem` with `IsActive` `T`; this is worked out from the data, the vendor has not confirmed it.
+- **Only stock at the places in `TD_SG_OnlineLocation` counts:** those are the ones the plugin sends to the shops. Wholesale, defective and in-transit stock never reaches them. The rule is one line in the class `Book`.
+- Capitals and spaces at the ends of a code do not matter.
+- Only active stock items count (`IsActive` and `StockControl` both `T`).
 
-**How old the source is.** The plugin writes its list of SiteGiant products only when somebody uses its screens, and it keeps no date with it. The job asks SQL Server when that table was last written.
+**When an item is solved.** Products drop out of the plugin's list for hours and come back. So an open item that is not in it today **stays open**, marked "not in SiteGiant's list today". It is solved only when it is on auto-sync, inactive, or without stock at the places the shops sell from. What was solved that way while it was out of the list is no news when it comes back.
 
-| State | When | What the job says |
+**When the list cannot know.** The job never says "nothing missing" from a list it cannot trust.
+
+| State | Reasons | When |
 | --- | --- | --- |
-| `fresh` | Not older than the newest item, and not older than `rule.source_max_age_days` | The list is complete |
-| `old` | `older_than_newest_item` or `older_than_limit` | It cannot know whether something is missing, and asks for a refresh |
-| `unknown` | SQL Server has no time, and the job remembers none | The same |
+| `fresh` | none | The list is complete |
+| `old` | `older_than_newest_item`, `older_than_limit` | Last written before the newest item was made, or more than `rule.source_max_age_days` days ago |
+| `unknown` | `no_write_time` | SQL Server does not say when the table was last written. It forgets this at every restart, until the plugin writes again |
+| `unknown` | `list_empty`, `list_fell` | The list is empty, or has at least `rule.clear_fall` products fewer than on the best of the last 7 days |
 
-SQL Server forgets this time when it restarts. The job then uses the last time it saw. So at worst it asks for a refresh too early; it never takes an old list for a new one.
+The plugin keeps no date with its list, so the time comes from SQL Server's own figures. What writes the list, and when, is not known for certain. A smaller fall is no reason to email; when an email goes out anyway, its small print names it. After 7 days a shorter list is the new normal.
 
 ## When it emails
 
@@ -42,8 +45,7 @@ One email to the operations inbox when at least one of these is true. Nothing to
 
 - An item with stock is on the list and was not told in the last `rule.repeat_days` days.
 - Something new came onto the list, in any part.
-- An item left the list without being on auto-sync.
-- The source is `old` or `unknown`, and that was not told in the last `rule.repeat_days` days.
+- The list cannot know, for a reason that was not told in the last `rule.repeat_days` days.
 
 An item counts as told only after the email was really sent. A lost email is therefore tried again the next morning. A table names at most 20 items; items with stock that did not fit come the next day.
 
@@ -58,11 +60,10 @@ An item counts as told only after the email was really sent. A lost email is the
 | `schema` | `xb.ac2.auto_sync_list.v1`. Refuse any other value |
 | `run_id`, `read_at`, `list_of` | The run, when AutoCount was read (Singapore time), and that day |
 | `complete` | `true` only when the source is `fresh`. **When `false`, an item that is not on this list may still need auto-sync** |
-| `source` | `state`, `reasons`, `written_at` and `newest_item_at` (the server's clock, to the minute, or `null`) |
-| `counts` | `in_stock`, `no_stock`, `no_item`, `pieces` (of the items with stock), `linked`, `on_auto_sync` |
-| `items` | Every open item of the parts `in_stock` and `no_stock`: `code`, `part`, `todo` (`tick_auto_sync`), `name`, `size`, `colour`, `pieces`, `places` (each `location`, `name`, `pieces`), `first_seen` |
-| `without_item` | Every open `no_item` entry: `code` (as SiteGiant has it), `part`, `todo` (`import_item`), `first_seen` |
-| `left` | What dropped out and was not told yet: `code`, `name`, `reason` |
+| `source` | `state`, `reasons`, `written_at` and `newest_item_at` (the server's clock, to the minute, or `null`), `fell` (products fewer than on the best of the last 7 days) |
+| `counts` | `in_stock`, `no_stock`, `no_item`, `pieces` (of the items with stock), `linked` (products in the plugin's list), `on_auto_sync` |
+| `items` | Every open item of the parts `in_stock` and `no_stock`: `code`, `part`, `todo` (`tick_auto_sync`), `name`, `size`, `colour`, `pieces`, `places` (each `location`, `name`, `pieces`), `linked` (`false`: not in the plugin's list today), `first_seen` |
+| `without_item` | Every open `no_item` entry: `code` (as SiteGiant has it), `part`, `todo` (`import_item`), `name` (as SiteGiant has it), `kit`, `first_seen` |
 
 `first_seen` is the day an entry came onto the list. A reader checks `schema`, `list_of` (today?) and `complete` before it says anything about an item that is not in the file.
 
@@ -77,9 +78,9 @@ A failed read changes neither the list nor the memory: the last good list stays 
 | `config_invalid`, `timezone_unavailable` | The settings or the time zone data | `check-settings` |
 | `already_running`, `stale_lock` | Another run holds the lock, or a dead one left it | The task's last runs |
 | `identity_refused`, `credential_unavailable` | Another login, user or book than expected, a login with too many rights, or no password | "Login" below |
-| `lock_timeout`, `source_error` | AutoCount was busy on every attempt, or a read failed (also: a plugin table or the right `VIEW SERVER STATE` is missing) | Run it again; then the plugin's version |
+| `lock_timeout`, `source_error` | AutoCount was busy on every attempt, or a read failed (also: a plugin table or one of its columns is missing) | Run it again; then the plugin's version |
 | `uom_guard` | Stock is kept in more than one unit, so pieces cannot be added up | As for the hourly stock export |
-| `source_empty` | The items, the links or the auto-sync list came back empty, which cannot be true | Unicart+: was the plugin reinstalled? |
+| `source_empty` | The items, the auto-sync list or the places of the shops came back empty, which cannot be true | Unicart+: was the plugin reinstalled? |
 | `state_unreadable` | The memory file is damaged. The job stops, because starting afresh would call every open item old | Put back the file from the backup, or move it away on purpose: the next run is then a first run |
 | `write_failed` | The work folder cannot be written. No email goes out, or it would repeat every day | The folder's rights and space |
 | `delivery_failed` | The Drive folder cannot be written | Google Drive on the server |
@@ -91,13 +92,14 @@ The field `email` in the status file: `sent`, `nothing_to_tell`, `disabled` (swi
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `schedule.run_time` | `06:50` | After the hourly export's 06:30 run and before the health check at 07:30 |
+| `schedule.run_time` | `06:55` | A free minute on the server, 35 minutes before the health check |
 | `schedule.logon_type` | `S4U` | `S4U` with `windows_integrated`; `Password` with `sql_login` |
 | `source`, `identity`, `read`, `alert` | | As in the [hourly stock export](stock_balance_hourly_runbook.md); `alert` without `repeat_hours` |
 | `output.archive_root` | required | Private folder on the server: the memory and the lock |
 | `output.delivery_root` | required | Its own folder in "Automation Source Data": the list and the status file |
 | `rule.source_max_age_days` | `7` | How old the plugin's list may be |
 | `rule.repeat_days` | `7` | After how many days an item that is still open is told again |
+| `rule.clear_fall` | `10` | From how many products fewer the plugin's list cannot be trusted that day |
 
 ## Commands
 
@@ -111,13 +113,15 @@ python scripts\autocount_auto_sync_list.py run --config C:\path\to\autocount_aut
 
 ## Login
 
-The same read-only login as the other extract jobs ([read-only SQL login](readonly_sql_login_runbook.md)); the job refuses `sa`, and a `sysadmin` or `db_owner` login unless `identity.allow_privileged_identity` is `true`. It needs `SELECT` on the book and, new for this job, **`VIEW SERVER STATE`** (to read when the plugin's table was last written). That right shows server figures, not business data. Without it the read fails as `source_error`.
+The same account and login settings as the other extract jobs ([read-only SQL login](readonly_sql_login_runbook.md)); this job needs no new right. The settings checks are the hourly export's: never `sa`, and `identity.allow_privileged_identity` works as there. When the login may not read SQL Server's figures, the list says `no_write_time` and goes on.
+
+From the plugin's product column `Value` only the product's name is read. The same column holds a cost price, which is never read, logged or sent.
 
 ## Switch on
 
 Each step needs its own OK. Nothing is written to AutoCount or to a plugin table at any step.
 
-1. **Facts, read-only, on the server:** the columns the job reads exist (`dbo.Item`: `ItemCode`, `Description`, `UDF_StockColour`, `UDF_StockSize`, `IsActive`, `StockControl`, `CreatedTimeStamp`; `dbo.TD_SG_ISku.iSKU`; `dbo.TD_SG_AutoSyncItem`: `ItemCode`, `IsActive`); the login of the task can read them and has `VIEW SERVER STATE`; 06:50 is free of other tasks.
+1. **Facts, read-only, on the server.** Done on 31 Dec 2026: the plugin's tables and columns, the places of the shops, and the free minute 06:55. Check again only when the plugin was updated since.
 2. **Folders and settings.** Make the Drive folder and the work folder, and a pinned clone at the merged commit ([pinned clones](vm_pinned_clones_runbook.md)). Copy the example to a private `*.local.json` outside the clone and fill it; `alert.webhook_enabled` stays `false`. Run `check-settings`.
 3. **By-hand run:** `run --no-send`. Compare the counts with Unicart+: pick three items from the list and look at each one's auto-sync tick, and three that are ticked and must not be on it. **Then the source:** refresh the SiteGiant products in Unicart+, run again, and see `written_at` move to that minute.
 4. **Email workflow.** Update `XB Ops Alert Email` so that it knows system `AUTO-SYNC` and publish it, then import `auto_sync_list_email.workflow.json` inactive, set its two placeholders, bind its own Header Auth credential, and activate it.
@@ -129,7 +133,9 @@ Each step needs its own OK. Nothing is written to AutoCount or to a plugin table
 
 ## Known limits
 
-- **Which Unicart+ screen refreshes the list of SiteGiant products is not proven yet.** Step 3 shows it. Write its name into the email's words then.
-- **A write that changes nothing still counts as a write** in SQL Server's figure. If the plugin touches the table without fetching anything, the source looks newer than it is.
-- **An old source hides only what is missing.** What stands on the list is true either way; `complete` says whether it is all.
+- **Which Unicart+ screen refreshes the list of SiteGiant products is not proven yet,** nor what else writes it. Step 3 shows it. Write its name into the email's words then.
+- **A write that changes nothing still counts as a write** in SQL Server's figure, and it says nothing about what was written. The count of products catches a list that got shorter.
+- **A product taken out of SiteGiant for good** stays on the list while its item has stock, is active and is not on auto-sync. Its mark says so.
+- **Consignment stock is not counted,** as in the hourly stock export. An item with only consignment stock stands under "no stock".
+- **A list that cannot know hides only what is missing.** What stands on the list is true either way; `complete` says whether it is all.
 - **Rows 83 and 84 are not built.** The item import's email does not mark new items yet, and nobody but a person ticks auto-sync.

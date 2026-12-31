@@ -7,7 +7,7 @@ NOT RUN BY THE BUILD. Registering this task needs a separate owner OK on the VM.
 docs/autocount2-automation/auto_sync_list_runbook.md, section "Switch on".
 
 Behaviour:
-- ONE daily trigger at schedule.run_time (default 06:50, before the daily health check at 07:30).
+- ONE daily trigger at schedule.run_time (default 06:55, before the daily health check at 07:30).
   A failed run or a failed email is tried again the next day.
 - MultipleInstances IgnoreNew, ExecutionTimeLimit 15 minutes, RunLevel Limited.
 - PythonExe is the full path to python.exe, never a name resolved from PATH.
