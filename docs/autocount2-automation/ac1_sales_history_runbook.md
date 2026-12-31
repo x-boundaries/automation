@@ -1,4 +1,4 @@
-# AC1 sales history build runbook
+# AC1 sales history build runbook (#292)
 
 One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
 
