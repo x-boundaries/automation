@@ -53,8 +53,8 @@
       '<p class="note" data-keep>' + esc(h.why) + "</p>" +
       '<div class="sc"><div class="tbar xb-title"><h3>Sales by month, ' + esc(span) + '</h3><div class="tbar-r">' + XC.viewSwitch(KEY) + "</div></div>" + months + (chart ? '<div class="sc-charts">' + bars + (keys.length ? XC.legend(keys) : "") + "</div>" : "") +
       ui.how(["Sales are the Subtotal of the old AutoCount's reports, to the cent; units are the pieces sold, returns as minus. Change is against the same month a year before, when both months are whole."].concat(h.notes)) + "</div></section>" +
-      '<div class="xb-stack"><section class="panel"><h3>By year</h3>' + years + '</section><section class="panel"><div class="tbar"><h3>By brand</h3><div class="tbar-r">' + (h.brands.length > FEW ? ui.allBtn(BRANDS, h.brands.length, "brands") : "") + "</div></div>" + brands +
-      ui.how(["Share is the brand's part of the sales of the years picked."].concat(also.length ? "In the old AutoCount " + also.join("; ") + "." : [])) + "</section></div>";
+      '<section class="panel"><div class="tbar"><h3>By year</h3></div>' + years + '</section><section class="panel"><div class="tbar"><h3>By brand</h3><div class="tbar-r">' + (h.brands.length > FEW ? ui.allBtn(BRANDS, h.brands.length, "brands") : "") + "</div></div>" + brands +
+      ui.how(["Share is the brand's part of the sales of the years picked."].concat(also.length ? "In the old AutoCount " + also.join("; ") + "." : [])) + "</section>";
   }
   return { KEY: KEY, html: html };
 });

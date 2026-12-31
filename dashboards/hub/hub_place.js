@@ -313,7 +313,7 @@
         } else if (e.tagName === "TABLE") { var own = e.querySelector(".xb-band"); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
         else if (e.matches(".tbar")) owner(e);
         // The buttons that stand beside the title: not the ones under a chart or a table (Export to Excel).
-        else if (last && !last.table && (last.band ? last.from : last.box).contains(e) && !e.closest(".xb-end")) {
+        else if (last && !last.table && (last.band ? last.from : last.box).contains(e)) {
           last.buttons.push(e);
         }
       });

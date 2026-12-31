@@ -135,7 +135,7 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
 .xb-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; } .xb-end > details.how-t { margin: 0; } .xb-end > .tbar-r { margin-left: auto; }
 /* Parts under each other: never two tables side by side. */
 .tbar:not(:has(:not(span:empty, .tbar-r:empty))) { display: none; }
-.xb-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; } .xb-stack > * { min-width: 0; display: grid; gap: 10px; align-content: start; } .xb-stack > section.panel { gap: 12px; }
+.xb-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; } .xb-stack > * { min-width: 0; display: grid; gap: 10px; align-content: start; }
 /* A table is as wide as its card. One of two or three columns has them at even places, and each figure stands near the start of its
  * column, so on a wide screen no figure is far from its name. */
 @media (min-width: 641px) { .scroll:not(:has(> table > thead > tr > :nth-child(4))) { container-type: inline-size; } }

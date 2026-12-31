@@ -39,6 +39,7 @@ WORK = r"""
     const bands = () => all(".tbar, .xb-title").filter((e) => e.querySelector("[data-xbc-view]") && !e.closest(".xbc-panel") && e.getClientRects().length);
     window.walk = async (name, v) => {
       scrollTo(0, 0); await go(name, v); await wait(); const e = bands()[0], h = e && e.querySelector("h2, h3, h4"), out = { bands: bands().length, rest: h ? see(e, h) : null, on: all("[data-xbc-view][aria-pressed=true]").map(words), wide: document.documentElement.scrollWidth - innerWidth };
+      let n = e && e.nextElementSibling; while (n && box(n).height < 2) n = n.nextElementSibling; out.under = n ? Math.round(box(n).top - box(e).bottom) : null;
       if (!h) return out;
       const menu = () => box(document.getElementById("ctrls")).bottom; for (let i = 0; i < 2; i++) { scrollTo(0, scrollY + box(e).bottom - menu() + 60); await wait(6); }
       const f = [...document.querySelectorAll(".hub-head")].filter((x) => look(x).visibility !== "hidden"); out.heads = f.length; if (f.length) { out.follow = see(f[0], f[0].querySelector(".hub-head-t b")); out.gap = Math.round(box(f[0]).top - menu()); }
@@ -66,7 +67,7 @@ def steady_page():
                      ('<div id="view"></div><script>', '<div class="wrap" id="app"><div id="top"><div class="xbt-band"><div style="height: 28px">Title</div><nav class="xbt-tabs"><button class="xbt-tab">Page</button></nav></div></div><div id="tabs"></div><div id="ctrls" class="fb-host"><div class="fb" style="height: 60px">Filters</div></div><main id="view" class="stack" tabindex="-1"></main></div>'
                       "<script>window.requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 16);</script>" + more + "<script>"),
                      # In the order of the Hub's page: the shared look, the headings and the charts, then the Hub's own.
-                     ("body { margin: 0;", css("shared/xb_dash_top.css", "shared/xb_look.css", "shared/xb_headings.css", "shared/xb_charts.css", "hub/hub_look.css", "hub/hub_place.css", "hub/hub_sales_charts.css") + ":root { --font-body: Arial, sans-serif; --bg: #f6f4ee; } button { font: inherit; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; } .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; } .scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; } h1, h2, h3, h4, p { margin: 0; } body { font: 15px/1.5 Arial, sans-serif; margin: 0;"),
+                     ("body { margin: 0;", css("shared/xb_dash_top.css", "shared/xb_look.css", "shared/xb_headings.css", "shared/xb_charts.css", "hub/hub_look.css", "hub/hub_place.css", "hub/hub_sales_charts.css") + ":root { --font-body: Arial, sans-serif; --bg: #f6f4ee; } button { font: inherit; } #view { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; } section.panel { padding: 16px; display: grid; gap: 12px; min-width: 0; } .panel-head { display: flex; flex-wrap: wrap; justify-content: space-between; } .scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; } h1, h2, h3, h4, p { margin: 0; } body { font: 15px/1.5 Arial, sans-serif; margin: 0;"),
                      ('moreBtn: () => ""', "moreBtn: (k) => " + BUTTON % ("more", "k", '"More columns"')), ('allBtn: () => ""', "allBtn: (k, n, what) => " + BUTTON % ("showall", "k", '"Show all " + n + " " + what')),
                      ("  const draw = () => {", '  const place = XBHubPlace.make({ view, band: document.getElementById("top"), tabs: document.getElementById("tabs"), bar: document.getElementById("ctrls"), root: document.documentElement, settle: fit, pages: () => [], now: () => ({}), onPick: () => {} });\n  const draw = () => (window.shown || paint)(), paint = () => {')):
         assert out.count(old) == 1, (out.count(old), old)
@@ -107,6 +108,9 @@ class OnEveryPage(unittest.TestCase):
         self.assertEqual([at for at, r in self.seen.items() if not r["rest"]], [])
         self.assertEqual(len(looks), 1, "one colour, one size and one start: %s" % looks)
         self.assertNotIn("rgba(0, 0, 0, 0)", next(iter(looks)))
+
+    def test_what_stands_under_a_band_never_touches_it(self):
+        self.assertEqual({at: r["under"] for at, r in self.seen.items() if r["under"] is None or not 4 <= r["under"] <= 28}, {})
 
     def test_chart_and_table_never_move_between_the_views(self):
         for w in WIDTHS:
