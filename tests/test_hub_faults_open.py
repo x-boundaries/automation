@@ -15,8 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-from tests import (test_hub_brands as brands, test_hub_buying as speed, test_hub_buying_units as buying, test_hub_exports as exports, test_hub_fees_marketing as fees,  # noqa: E402
-                   test_hub_figures as figures, test_hub_payments as payments, test_hub_shopify as shopify, test_hub_stores as stores)
+from tests import (test_hub_brands as brands, test_hub_buying as speed, test_hub_buying_units as buying, test_hub_fees_marketing as fees,  # noqa: E402
+                   test_hub_figures as figures, test_hub_shopify as shopify, test_hub_stores as stores)
 from tests.test_hub_notes import on_a_page  # noqa: E402
 
 OCT, SEP, SHOP, LAZ = "2026-10", "2026-09", figures.SHOP, figures.LAZ
@@ -69,29 +69,6 @@ def drawn():
     clear = speed.BuyingViews
     clear.setUpClass()
     out["Buying, dates"] = clear.run_({"fn": "speed", "s": {"period": "d|2026-01-01|" + clear.held["to"]}})[0]
-
-    pay = payments.Reports()
-    html = lambda month=OCT, **more: dict({"fn": "html", "month": month}, **more)  # noqa: E731
-    out["payments, margin off"] = pay.ask(html(), other=.01)[0]
-    out["payments, SiteGiant's columns"] = pay.ask(html(sel={"tab": "columns"}))[0]
-    gone = copy.deepcopy(pay.net)
-    gone["payment_reports"]["months"] = [m for m in gone["payment_reports"]["months"] if m["month"] != SEP]
-    gone["payment_reports"]["months_missing"] = [{"month": SEP, "platform": p} for p in (SHOP, LAZ)]
-    out["payments, a month missing"] = pay.ask(html(), net=gone)[0]
-    free = payments.Reports()
-    free.orders, free.lost = [(SHOP, "EXAMPLE1", "2026-10-05", [["WARMER", 1, 0, 0, 1090, 0, 0, 0, 0, 0, 0, 0, 0, None]])], (LAZ, "", "2026-01-01", 0)
-    for m in free.feed["months"]:
-        m["orders"] = []
-    free.net = free.file(free.orders)
-    free.net["payment_reports"] = free.reports()
-    out["payments, no cost"] = free.ask(html(platform=SHOP))[0]
-
-    steps = exports.Block()
-    out["steps, no export"] = steps.ask(html(SEP))[0]
-    key = steps.net["finance_exports"]
-    key["months"] = [m for m in key["months"] if (m["month"], m["platform"]) != (SEP, LAZ)]
-    key["months_missing"] = [{"month": SEP, "platform": LAZ, "why": "an older version of the tool read this month last"}]
-    out["steps, a month missing"] = steps.ask(html())[0]
     return out
 
 
@@ -184,18 +161,6 @@ class InPlainSight(unittest.TestCase):
     def test_buying_says_that_a_list_is_cut_or_that_the_dates_are_not_the_picked_ones(self):
         self.says("Buying", "The first 100 of ")
         self.says("Buying, dates", "You picked 1 Jan 2026 to 30 Nov 2026. Sales and stock data start on 1 Aug 2026")
-
-    # What the platforms paid, step by step.
-    def test_the_margin_of_the_payment_reports(self):
-        self.says("payments, no cost", "No cost in AutoCount for S$10.00 of these sales, so the margin reads too high.")
-        self.says("payments, margin off", "The margin is not here: it does not agree with Home to the cent.")
-
-    def test_a_month_that_is_not_here_yet(self):
-        self.says("payments, a month missing", "Sep 2026 (Shopee and Lazada)", line=False)
-        self.says("steps, a month missing", "Not here yet: Sep 2026 Lazada. Reason: an older version of the tool read this month last.")
-
-    def test_a_month_without_an_order_export(self):
-        self.says("steps, no export", "no order export", line=False)
 
 
 class TheStores(unittest.TestCase):

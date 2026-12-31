@@ -273,8 +273,8 @@ __CSS__ * { box-sizing: border-box; } body { margin: 0; padding: 0 16px; font: 1
 
 
 class PagesOfTables(unittest.TestCase):
-    """The pages without a chart: payout to margin, the steps of the platforms' own exports, sizes and colours, and the lines of the report."""
-    VIEWS = ("payments, margin off", "payments, SiteGiant's columns", "steps, a month missing", "Buying, sizes", "Buying", "report")
+    """The pages without a chart: sizes and colours, clear speed, and the lines of the report."""
+    VIEWS = ("Buying, sizes", "Buying", "report")
 
     PLAIN = '<section class="card" data-name="plain" style="display: grid; gap: 14px"><h3>By year</h3><div class="scroll"><table class="t" data-tkey="years"><thead><tr><th>Year</th><th class="n">Sales</th></tr></thead><tbody><tr><td>2025</td><td class="n">1.00</td></tr></tbody></table></div></section>'
 
@@ -297,13 +297,9 @@ class PagesOfTables(unittest.TestCase):
                 for t in tables:
                     self.assertLessEqual(max(abs(t["left"]), t["right"], t["short"]), 1, (w, name, t))
 
-    def test_the_tables_of_shopee_and_lazada_stand_under_each_other(self):
-        for w, r in self.r.items():
-            self.assertGreaterEqual(sum("payColumns" in t["of"] for t in r["views"]["payments, SiteGiant's columns"]), 2, w)
-
     def test_figures_end_at_the_right_edge_and_each_name_ends_over_its_figures(self):
         for w in (1280, 1536):
-            self.assertGreaterEqual(sum(even_ends(self, (w,), t) for t in self.r[str(w)]["ends"]), 4, "tables of three columns")
+            self.assertGreaterEqual(sum(even_ends(self, (w,), t) for t in self.r[str(w)]["ends"]), 1, "tables of three columns")
 
     def test_on_a_phone_the_band_ends_with_the_heading_and_the_names_stand_on_white(self):
         rows = {r["of"]: r for r in self.r["375"]["joined"]}

@@ -25,7 +25,7 @@ DRIVER = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js'), BT = require(D + '/sales_margin_desk/buying_tools.js');
 const HM = hub('hub_metrics'), HN = hub('hub_marketplace'), HF = hub('hub_figures'), BV = hub('hub_buying'), N = hub('hub_notes');
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const ui = { esc, cls: () => '', pct: (v, n) => (v * 100).toFixed(n) + '%', tbar: (t, r) => '<h3>' + t + '</h3>' + r, segHtml: () => '', moreBtn: () => '', moreCls: () => '', allBtn: () => '', howBox: (l) => N.box([].concat(l)),
+const ui = { esc, cls: () => '', pct: (v, n) => (v * 100).toFixed(n) + '%', tbar: (t, r) => '<h3>' + t + '</h3>' + r, segHtml: () => '', moreBtn: () => '', moreCls: () => '', allBtn: (k, n, what) => '<button data-showall>Show all ' + n + ' ' + what + '</button>', howBox: (l) => N.box([].concat(l)),
   notesList: (l) => '<ul>' + l.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>', flagWords: (l) => l, head: (t, s) => '<h2>' + esc(t) + '</h2><p>' + esc(s) + '</p>', adjustText: () => '', rowName: (r) => r.key };
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), given = JSON.stringify(job.days), read = typeof job.net === 'string' ? { block: null, why: job.net, detail: '' } : HN.items(job.net, HN.parse(job.net));

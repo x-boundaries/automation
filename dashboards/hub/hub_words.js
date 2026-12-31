@@ -66,19 +66,11 @@
     groupTable: { say: "How much each channel sold, and how that compares." },
     items: { say: "What each item leaves us, step by step. Press a title to sort." },
     brandsByChannel: { say: "The same net sales, one column for each channel.", cols: { "Total": "All channels together, the same figure as Net sale above." } },
-    netWay: { say: "How the platforms' payout becomes our net sales, and what is left of them. Press a line for its steps and orders.", cols: {
-      "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
-    payColumns: { say: "Every column of SiteGiant's payment report, with its total. Press one for its orders.", cols: {
-      "Column in the report": "The name in SiteGiant, and what we count it as.", "Total": "The total of the column in SiteGiant's report, S$ with GST." } },
-    netExport: { say: "How the total of SiteGiant's order export becomes our net sales. Press a line for its steps and orders.", cols: {
-      "Step": "What is added or taken off. The bold lines are where the lines above them lead.", "Shopee": "Shopee's orders, by the day of the order.", "Lazada": "Lazada's orders, by the day of the order." } },
+    "iss-oddFees": { cols: { "Difference": "The report's fees less the Hub's, S$ with GST." } },
+    "iss-export": { cols: { "Difference": "Our net sale less the order's total and every step we know, S$ with GST." } },
+    "iss-moved": { cols: { "When Confirmed": "Net sales when the month became Confirmed, S$ without GST.", "Changed since": "What came on or off after that. Today's figure is the two added." } },
     "iss-shopify": { say: "Why Shopify in the Hub is not AutoCount's figure.", cols: { "Step": "A figure in bold, or what comes on or off on the way to the next one.", "Amount": "S$ without GST and shipping." } },
     "iss-shopify-orders": { say: "The orders behind it. Those to correct in AutoCount come first.", cols: { "Order": "Shopify's order number, or AutoCount's document number when it has none.", "Why": "What differs.", "To add": "S$ without GST that the Hub adds to AutoCount's sale of this month.", "In AutoCount": "Whether somebody has to correct the order there. An order that changed there since the check, or waits for a new one, is not put right in the Hub." } },
-    netReturns: { say: "Why the refund column of SiteGiant's return list adds up to more than buyers got back.", cols: {
-      "Refunds": "From the column's total to what was given back.", "Shopee": "Returns of the month's Shopee orders.", "Lazada": "Returns of the month's Lazada orders." } },
-    netMonths: { say: "Shopee and Lazada sales of the month, from the platforms' own reports." },
-    netDays: { say: "The same sales by the day of the order." },
-    netOrders: { say: "The same sales, one line per order." },
     bSpeed: { say: "", cols: {
       "#": "Place in the ranking.",
       "Sold per day": "Units without free gifts for each day it was in stock. Days without stock do not count against it.",
@@ -138,11 +130,12 @@
         note: "The margin is a % of the net sale without GST: 144.00, 36.00 and 180.00." },
       missing: "Not in it: ads, campaign packages and Lazada's programme fee, so " + FE.COST_FILE.margin + " is lower. Lazada bills that fee apart from its orders, so it is not in the voucher and free shipping fees. Shopify's payment fees are not in it either."
     },
+    // The two ways to our net sales, for Ask Claude (#292 row 312). No page draws them.
     payments: {
       answers: "How the payout in SiteGiant's report becomes our net sales, and what is left after fees and cost.",
       steps: [["Payout", "what Shopee and Lazada pay us for the month's orders, by the day of the order."],
         ["Sale in SiteGiant's report", "the payout, with the fees and shipping that came off added back."],
-        ["What we count in another way", "orders where SiteGiant's report is behind, such as a refund after the payout. Each line has its reason and its orders."],
+        ["What we count in another way", "orders where SiteGiant's report is behind, such as a refund after the payout, each with its reason."],
         ["Net sales", "the same without GST. Home, Summary and the Marketplace report have this figure, plus AutoCount's sale of orders that SiteGiant has no payout for yet."],
         ["Margin after fees", "net sales, less the fees without GST, less AutoCount's cost, as a % of net sales. It is the margin of the other pages, to the cent."]],
       example: { title: "An example: one order", cols: ["Order"], key: ["Sale in SiteGiant's report", "Net sales", "Profit after fees", "Margin after fees"],
@@ -155,12 +148,12 @@
       steps: [["Total of the orders", "every order of the month in the order export, once. Without that export, the orders in SiteGiant's payment report."],
         ["Returns", "what buyers got back by the return list, each return once. When the platform took back more than that, it is mostly what its voucher or coins had paid."],
         ["Discounts that the platforms pay us", "the buyer paid less, and Shopee or Lazada pays us the rest. So it is our sale."],
-        ["Net sales with GST", "what is left. Each order can be opened to see its own steps."],
-        ["Net sales", "the same without GST. It is the month's figure on the other tabs."]],
+        ["Net sales with GST", "what is left."],
+        ["Net sales", "the same without GST. It is the month's figure on the other pages."]],
       example: { title: "An example: four orders on Lazada", cols: ["Column, added up", "Counted once"], key: ["Total of the orders", "Net sales with GST", "Net sales"],
         rows: [["Total of the orders", "343.60", "300.00"], ["Cancelled orders", "", "-60.00"], ["Given back on the return list", "-87.20", "-43.60"], ["Lazada's part of a discount", "", "+5.00"], ["Net sales with GST", "", "201.40"], ["GST", "", "-16.63"], ["Net sales", "", "184.77"]],
         note: "The returned order had two items, so both exports have it in two rows: its total of 43.60 and its refund of 43.60 are there twice. We count each once." },
-      missing: "Not in it: fees, cost and margin. They are on the tab From payout to margin."
+      missing: "Not in it: fees, cost and margin. They are in the way from the payout."
     }
   };
   // The views that count by day or week, and the line that says which day a till sale counts on (#292 row 137).

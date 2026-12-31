@@ -92,17 +92,15 @@ class HubMarketplaceTest(made_up.SalesCase):
         self.assertEqual({n: orders[n]["figure"]["changed"] for n in (self.CHANGED_ORDER, "FAKES1104", "2611FAKE000006")},
                          {self.CHANGED_ORDER: -10000, "FAKES1104": -1000, "2611FAKE000006": 1000})
 
-    def test_a_confirmed_order_that_is_open_again_is_counted_and_comes_first(self):
+    def test_a_confirmed_order_that_is_open_again_is_counted(self):
         self.lazada_row("900000000003", price=5450)
         self.invoice("Lazada", "900000000003", "IV-3", "2026-11-10", [("SKU-A", 1, 5450)])
         self.run_sales("three")
         self.came_back("900000000003", "SKU-A", platform="Lazada", status="BUYER_RETURN_ITEM")
         self.run_sales("four", previous="three")
         month, _ = self.month("Lazada")
-        orders, reasons, snapshot = (run((fn, self.written(), {"month": "2026-11", "platform": "Lazada"}))[0] for fn in ("orderRows", "reasons", "snapshot"))
+        reasons, snapshot = (run((fn, self.written(), {"month": "2026-11", "platform": "Lazada"}))[0] for fn in ("reasons", "snapshot"))
         self.assertEqual((month["figure"]["status"], month["open"], snapshot["months"][0]["orders_still_open"]), ("Provisional", 2, 2))
-        self.assertEqual([(r["number"], r["status"], r["why"]) for r in orders[:2]], [
-            (self.OPEN_ORDER, "Provisional", "not paid out yet"), ("900000000003", "Confirmed", "return not decided yet: still in net sales")])
         self.assertEqual({r["why"]: r["orders"] for r in reasons}, {"not paid out yet": 1, "return not decided yet: still in net sales": 1})
 
     def test_months_show_the_word_and_the_change_on_a_row_of_its_own(self):
@@ -115,23 +113,12 @@ class HubMarketplaceTest(made_up.SalesCase):
 
     def test_the_rows_are_the_tools_own_tables(self):
         """The Hub and the finance files must never say two things."""
-        months, days, orders = run(("monthRows", self.raw, {}), ("dayRows", self.raw, self.NOVEMBER), ("orderRows", self.raw, self.NOVEMBER))
+        (months,) = run(("monthRows", self.raw, {}))
         def shown(rows, *keys):
             return sorted((*(r[k] for k in keys), r["line"], f"{r['cents'] / 100:.2f}", r["status"]) for r in rows)
         def table(name, *keys):
             return sorted((*(r[k] for k in keys), r["Line"], r["Amount ex GST"], r["Status"]) for r in self.table(name, None))
         self.assertEqual(shown(months, "month", "platform"), table("net_sales.csv", "Month", "Channel"))
-        self.assertEqual(shown(days, "day", "platform"), table("net_sales_by_day.csv", "Day", "Channel"))
-        self.assertEqual({r["number"] for r in orders}, set(self.table("sitegiant_orders.csv")))
-
-    def test_orders_that_need_a_look_come_first_with_the_reason(self):
-        orders, found, one_day = run(("orderRows", self.raw, self.NOVEMBER), ("orderRows", self.raw, {**self.NOVEMBER, "query": " #2611fake "}),
-                                     ("dayRows", self.raw, {"month": "2026-11", "platform": "Lazada"}))
-        self.assertEqual([(r["number"], r["line"], r["status"], r["why"]) for r in orders[:3]], [
-            (self.CHANGED_ORDER, "Net sales", "Confirmed", ""), (self.CHANGED_ORDER, "Changed after Confirmed", "Confirmed", ""),
-            (self.OPEN_ORDER, "Net sales", "Provisional", "not paid out yet")])
-        self.assertEqual({r["number"] for r in found}, {self.CHANGED_ORDER})
-        self.assertEqual([r["day"] for r in one_day if r["status"] == "Provisional"], ["2026-11-10"])
 
     def test_reasons_count_the_return_time_once_whatever_its_date(self):
         lazada = next(m for m in self.raw["months"] if m["platform"] == "Lazada")

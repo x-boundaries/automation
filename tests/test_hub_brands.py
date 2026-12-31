@@ -649,7 +649,7 @@ class SharedRowsRefused(unittest.TestCase):
             state, v = self.fx.run({"fn": "state"}, {"fn": "view", "month": "2026-09", "channel": net["months"][0]["platform"]}, net=net)
             self.assertEqual(state["why"], why)
             if not why:
-                self.assertEqual(sum(i["net"] for i in v["items"]), net["months"][0]["figure"][0], "the page's cents follow the figure of Marketplace net sales")
+                self.assertEqual(sum(i["net"] for i in v["items"]), net["months"][0]["figure"][0], "the page's cents follow the weekly file's figure of the month")
 
     def test_without_the_key_the_sales_file_is_used_as_it_is(self):
         net = dict(self.fx.net)
