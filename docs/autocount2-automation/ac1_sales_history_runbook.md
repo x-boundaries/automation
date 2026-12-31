@@ -1,4 +1,4 @@
-# AC1 sales history build runbook (#292)
+# AC1 sales history build runbook
 
 One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
 
@@ -9,7 +9,7 @@ Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_a
 
 ## Owner decisions (9 Nov 2026)
 
-- **Changed in Dec 2026 (INT-AUT292-071 and -072 on #292):** the Hub shows the old sales in one view of their own, Before August 2026, and nowhere else: sales and units per month and year, and sales per brand. It names no shop or channel and shows no cost, profit or margin of them. Buying does not use them any more: no season, no size split and no order starts from them.
+- **Changed in Dec 2026 (owner decisions INT-AUT292-071 and INT-AUT292-072):** the Hub shows the old sales in one view of their own, Before August 2026, and nowhere else: sales and units per month and year, and sales per brand. It names no shop or channel and shows no cost, profit or margin of them. Buying does not use them any more: no season, no size split and no order starts from them.
 - Stock-based views (stock-outs, zero days, corrected share, sell-through, slow sellers, placement) stay AC2-only from 31 Jul 2026.
 - Use as much AC1 data as exists. **Each month comes from one source:** AC1 up to and including **Jul 2026**, AC2 from **Aug 2026**. AC2 has outlet sales from 3 Jul 2026 that are the same sales as AC1's July; AC2's July is outlet-only and misses 1-2 Jul, so AC1's complete July is kept and AC2's July is not added to this series.
 - Label: **"AC1 history (the shops only)"**. AC1 holds the MG and JBM stores together, with no marketplace, Shopify or wholesale sales (found Dec 2026; the proof is in [AC2_DATA_GUIDE.md](AC2_DATA_GUIDE.md)). The AC1 exports have no location, day or channel column. The files in the folders today were built earlier and still say "(channel mix unconfirmed)"; the next build puts it right. The Hub uses its own name for it, "Old AutoCount, all sales in the report", because the reports do not say which shop or channel a sale is from. Show it as its own series; never add it into AC2 per-channel totals.
