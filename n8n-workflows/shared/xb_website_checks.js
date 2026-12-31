@@ -115,6 +115,10 @@ const XB_NOT_RUN_WORDS = {
   list_not_saved: 'An order could not be written on the list in n8n',
   email_not_sent: 'An email did not leave',
   step_not_run: 'n8n could not run a step',
+  no_internet: 'This computer had no internet',
+  check_blocked: 'The website turned our check away, which says nothing about visitors',
+  runs_not_read: 'The list of earlier looks in n8n could not be read',
+  row_not_saved: 'What this look saw could not be written in n8n',
 };
 const xbNotRunAlert = (title, what, checks) => {
   const next = 'Forward this email to Claude.';
