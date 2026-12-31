@@ -40,6 +40,7 @@ VM_INSTALLERS = (
     "install_member_removals_task.ps1",
     "install_xt_till_status_task.ps1",
     "install_write_proof_task.ps1",
+    "install_member_watch_task.ps1",
     "install_autocount_ap_poster_task.ps1",
     "install_autocount_item_poster_task.ps1",
     "install_autocount_auto_sync_list_task.ps1",

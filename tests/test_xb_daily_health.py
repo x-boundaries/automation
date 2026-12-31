@@ -37,6 +37,7 @@ COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
 ITEM_POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "item_poster_status.fake.fixture"
+MEMBER_WATCH_FIXTURE = ROOT / "tests" / "fixtures" / "member_watch_status.fake.fixture"
 AUTO_SYNC_FIXTURE = ROOT / "tests" / "fixtures" / "auto_sync_list_status.fake.fixture"
 TASK_RUN_FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
 PROOF_FIXTURE = ROOT / "tests" / "fixtures" / "write_proof_status.fake.fixture"
@@ -62,6 +63,7 @@ def raw_settings(tmp, **overrides):
                member_core_folder=str(Path(tmp) / "drive" / "member_core"),
                member_tags_folder=str(Path(tmp) / "drive" / "member_tags"),
                xt_till_status_folder=str(Path(tmp) / "drive" / "xt_till_status"),
+               member_watch_folder=str(Path(tmp) / "drive" / "member_watch"),
                n8n_backup_folder=str(Path(tmp) / "n8n_backups"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth",
@@ -132,6 +134,8 @@ def healthy_obs():
         "member_core_status": task_run_status("member_core", "2026-11-19T07:16:02+08:00"),
         "member_tags_status": task_run_status("member_tags", "2026-11-19T06:11:42+08:00"),
         "xt_till_status_status": task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00"),
+        # The weekly member check's status file after Monday's 06:15 run (the shared fixture, moved to this week).
+        "member_watch_status": member_watch_status(),
         # #325 row 4: the newest n8n backup zip, written at 03:03 by the backup task.
         "n8n_backup_newest": datetime(2026, 11, 19, 3, 3, tzinfo=SGT),
     }
@@ -141,6 +145,14 @@ def task_run_status(job, finished_at, **changes):
     """The shared did-it-run fixture (the VM task-run wrapper's exact contract) for one job."""
 
     return dict(json.loads(TASK_RUN_FIXTURE.read_text(encoding="utf-8")), job=job, finished_at=finished_at, **changes)
+
+
+def member_watch_status(day="2026-11-16", **changes):
+    """The shared fixture, moved to a day: what directlocal/xb_member_watch_status.py writes after a good run."""
+
+    good = json.loads(MEMBER_WATCH_FIXTURE.read_text(encoding="utf-8"))
+    good.update(finished_at=day + "T06:16:40+08:00", pairs=dict(good["pairs"], compared_at=day + "T05:00"))
+    return {**good, **changes}
 
 
 def item_poster_status(**changes):
@@ -298,9 +310,10 @@ class RuleTests(unittest.TestCase):
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
         # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
         # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49), plus the item
-        # poster and the item import workflows (#546 row 64), plus the auto-sync list (#546 rows 3, 82 and 85): 32 jobs.
+        # poster and the item import workflows (#546 row 64), plus the auto-sync list (#546 rows 3, 82 and 85), plus the
+        # weekly member check (#268 rows 145 and 185): 33 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
-            "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
+            "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "member_watch", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
             "sitegiant_orders", "ap_poster", "item_poster", "auto_sync_list", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
             "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
@@ -311,7 +324,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
+                if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "member_watch",
                                 "simba_intake", "item_import", "item_poster", "auto_sync_list", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
@@ -510,7 +523,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 32)
+        self.assertEqual(len(jobs), 33)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1637,6 +1650,97 @@ class AutoSyncListTests(unittest.TestCase):
             (Path(parsed["auto_sync_folder"]) / health.STATUS_FILE).write_text(json.dumps({"from": "list"}), encoding="utf-8")
             obs = health.observe(parsed, task_reader=lambda path: [])
         self.assertEqual((obs["auto_sync_list_status"], obs["item_poster_status"]), ({"from": "list"}, None))
+
+
+class MemberWatchTests(unittest.TestCase):
+    """#268 rows 145 and 185: the weekly member check, from its own codes-only status file."""
+
+    MONDAY = datetime(2026, 11, 23, 7, 30, tzinfo=SGT)
+
+    def event(self, status, now=MONDAY, state="on", **settings_too):
+        return judge(dict(healthy_obs(), member_watch_status=status), now=now, expected=dict(settings()["expected"], member_watch=state), **settings_too)
+
+    def shown(self, status, now=MONDAY):
+        e = entry(self.event(status, now), "member_watch")
+        return e["verdict"], e["reasons"], e["detail"]
+
+    def test_each_thing_that_is_wrong(self):
+        good = member_watch_status("2026-11-23")
+        failed = {"count": None, "count_code": "shopify_transport_failed"}
+        for status, want in (
+                (good, ("OK", [], None)),  # whom to look at is a list, not a problem of the job
+                ({**good, **failed}, ("WARN", ["run_failed"], "shopify_transport_failed")),
+                ({**good, "pairs": None, "pairs_code": "sync_ledger_missing"}, ("WARN", ["run_failed"], "sync_ledger_missing")),
+                ({**good, "pairs": dict(good["pairs"], compared_at="2026-11-22T05:00")}, ("OK", [], None)),
+                ({**good, "pairs": dict(good["pairs"], compared_at="2026-11-21T05:00")}, ("WARN", ["comparison_old"], None)),
+                ({**good, "pairs": dict(good["pairs"], compared_at=None, to_look_at=0, listed=[])}, ("WARN", ["comparison_old"], None)),
+                (member_watch_status("2026-11-16"), ("WARN", ["last_run_old"], None)),  # this morning's run is missing
+                (member_watch_status("2026-11-09"), ("FAIL", ["last_run_too_old"], None))):
+            self.assertEqual(self.shown(status), want, status)
+        self.assertEqual(self.shown(good, datetime(2026, 11, 29, 7, 30, tzinfo=SGT)), ("OK", [], None))  # until the next Monday
+
+    def test_the_list_goes_out_once_in_the_first_check_after_the_run(self):
+        good = member_watch_status("2026-11-23")
+        self.assertEqual(self.event(good)["member_watch"], {
+            "pairs": 3, "listed": good["pairs"]["listed"], "customers": 4, "linked_twice": 1,
+            "classes": [{"code": "backfill_no_phone", "count": 3}, {"code": "gap", "count": 1}]})
+        for day in range(24, 30):
+            self.assertNotIn("member_watch", self.event(good, datetime(2026, 11, day, 7, 30, tzinfo=SGT)))
+        late = {**good, "finished_at": "2026-11-23T10:05:00+08:00"}  # the server was off on Monday morning
+        self.assertIn("member_watch", self.event(late, datetime(2026, 11, 24, 7, 30, tzinfo=SGT)))
+        self.assertNotIn("member_watch", self.event(None))
+        self.assertNotIn("member_watch", self.event(good, state="off"))
+        pause = [{"job": "member_watch", "until": "2026-11-24T09:00", "reason_code": "maintenance"}]
+        self.assertNotIn("member_watch", self.event(good, pauses=pause))
+        one_part = self.event({**good, "pairs": None, "pairs_code": "sync_ledger_missing"})["member_watch"]
+        self.assertEqual((one_part["pairs"], one_part["listed"], one_part["customers"]), (0, [], 4))
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        good = member_watch_status("2026-11-23")
+
+        def part(name, **changes):
+            return {**good, name: {**good[name], **changes}}
+        first = good["pairs"]["listed"][0]
+        for bad in (None, [], {}, {**good, "name": "x"}, {k: v for k, v in good.items() if k != "count"}, {**good, "schema": "x"},
+                    {**good, "finished_at": "2026-11-23T06:15:00"}, {**good, "finished_at": 5}, {**good, "pairs": None}, {**good, "count": None},
+                    {**good, "pairs_code": "failed"}, {**good, "pairs_code": "12345678", "pairs": None}, {**good, "count_code": None, "count": None},
+                    part("pairs", to_look_at=2), part("pairs", compared=-1), part("pairs", compared_at="today"), part("pairs", compared_at="2026-13-40T05:00"),
+                    part("pairs", listed=None), part("pairs", listed=[first, first, {**first, "customer": "1001"}]),
+                    part("pairs", listed=[first, first, {**first, "member": "4567"}]), part("pairs", listed=[first, first, {**first, "differs": []}]),
+                    part("pairs", listed=[first, first, {**first, "differs": ["email", "phone"]}]), part("pairs", listed=[first, first, {**first, "ref": "x"}]),
+                    part("count", classes={"gap": 3}), part("count", classes={"other": 4}), part("count", classes={"gap": 4, "backfill_no_name": 0}),
+                    part("count", linked_twice=True), part("count", extra=1)):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_closed_lists_are_the_writers(self):
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_member_match  # noqa: E402
+        import xb_member_watch_status as writer  # noqa: E402
+
+        rules = health.MemberWatchRules
+        self.assertEqual((rules.schema, rules.classes, rules.differs, rules.max_listed),
+                         (writer.STATUS_SCHEMA, writer.CLASSES, xb_member_match.PAIR_DIFFERS, writer.MAX_LISTED))
+
+    def test_nothing_is_said_before_the_switch_on(self):
+        self.assertEqual(settings()["expected"]["member_watch"], "not_installed")
+        event = self.event(None, state="not_installed")
+        self.assertEqual((entry(event, "member_watch")["verdict"], entry(event, "member_watch")["reasons"]), ("NA", []))
+
+    def test_the_settings_need_the_folder_and_only_the_status_file_is_read(self):
+        for mutate, code in ((lambda r: r.pop("member_watch_folder"), "settings_keys"),
+                             (lambda r: r.update(member_watch_folder="watch"), "settings_member_watch_folder_invalid"),
+                             (lambda r: r["expected"].pop("member_watch"), "settings_expected_keys")):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            self.assertEqual(caught.exception.code, code)
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            Path(parsed["member_watch_folder"]).mkdir(parents=True)
+            (Path(parsed["member_watch_folder"]) / health.STATUS_FILE).write_text(json.dumps({"from": "watch"}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual((obs["member_watch_status"], obs["member_sync_status"]), ({"from": "watch"}, None))
 
 
 class CourierStatementsTests(unittest.TestCase):

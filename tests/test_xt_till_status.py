@@ -3163,6 +3163,31 @@ class AddUseCliTests(CliTests):
         self.assertEqual((exit_code, out["command"]), (0, "remove-use"))
         self.assertEqual(self.main("status", "--config", path)[1]["added_uses"], {"active": 0, "removed": 1})
 
+    def test_add_use_counts_the_receipt_of_a_traveller_whose_link_to_a_wrong_record_was_taken_apart(self):
+        """#268 row 167: the code finds no record any more, so staff add the use by hand and the next run counts it. Also
+        when the wrong record is a MEMBER, whose own sales never use the traveller's code, before or after."""
+
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        for n, wrong in enumerate(("GUEST", "MEMBER"), 1):
+            for phone in (None, n):  # on no other way to the record, and still found by the mobile
+                with self.subTest(wrong, phone=phone):
+                    self.shopify.store.clear()
+                    code = self.shopify.add(make_code(n + 10 * (phone or 0), customer_n=n, phone_n=phone))
+                    self.book.members[sg(n)] = wrong
+                    self.sync_links[:], self.voided[:] = [], [(customer_gid(n), sg(n))]
+                    self.book.receipt(sg(n), RECEIPT_DAY)  # the wrong person's own sale
+                    use = ("--config", path, "--code", code.name, "--receipt", self.book.doc_no(self.book.receipt(None, RECEIPT_DAY)), "--by", JOB)
+                    observe = lambda: self.main("observe", "--config", path, factory=self.factory)[1]
+                    before = observe()
+                    self.assertEqual(before["counts"].get("in_store_uses", 0), 0)
+                    for apply, command in ((), "add-use-dry-run"), (("--apply",), "add-use"):
+                        exit_code, out = self.main("add-use", *use, *apply, factory=self.factory)
+                        self.assertEqual((exit_code, out.get("command"), out.get("in_store_uses"), out.get("in_store_uses_after")), (0, command, 0, 1))
+                        self.assert_private(out)
+                    after = observe()
+                    self.assertEqual((after["counts"]["in_store_uses"], after["alerts"]), (1, before["alerts"]))
+
     def test_add_use_refuses_a_receipt_with_a_member_number_on_it(self):
         """A mistyped receipt number most likely lands on a member's 15% sale:
         any member number on the receipt is refused, dry run or not."""
