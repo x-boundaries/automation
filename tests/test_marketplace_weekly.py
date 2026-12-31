@@ -1598,6 +1598,14 @@ class MarginTest(WeeklyCase):
         self.command("run")
         self.assertEqual(self.margins()["stock_receives_read_on"], "2026-12-21")
 
+    def test_the_platforms_files_for_returned_items_are_told_and_stop_nothing(self):
+        """Without them the run says that they could not be read, and goes on."""
+        self.settings["returned_items_folder"] = str(self.dir / "Marketplace")
+        for more in (("--no-hub",), ()):
+            self.command("run", *more)
+            self.assertIn("CHECK: the income files of Shopee, the income files of Lazada could not be read, so some returned items can stand as SiteGiant has them.", self.said)
+        self.assertEqual(self.record()["returned_items_not_read"], ["the income files of Shopee", "the income files of Lazada"])
+
     def test_a_list_that_cannot_be_read_stops_the_run(self):
         self.receives("20261220", ["SR-1", "yesterday", "SKU-A", "1", "yes"])
         self.stops("match_stopped")
