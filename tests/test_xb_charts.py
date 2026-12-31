@@ -342,35 +342,68 @@ class SizesOnAPhone(unittest.TestCase):
                     self.assertEqual(r["names"], ["row"])
 
 
-PARTS = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --accent: #0f1e3d; --ink: #111; --muted: #555; --line: #ddd; --surface: #fff; } * { box-sizing: border-box; } body { margin: 0; font: 16px/1.5 Verdana, sans-serif; }
+PARTS = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>:root { --accent: #0f1e3d; --ink: #111; --muted: #555; --line: #ddd; --surface: #fff; } * { box-sizing: border-box; } body { margin: 0; font: 16px/1.5 __FONT__, sans-serif; }
 __CSS__</style><div id="view"></div><script>__JS__</script><script>
 (async () => { while (innerWidth + "px" !== frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
-  const C = window.XBCharts, view = document.getElementById("view"), out = window.__xbt_result = [], bars = [["Shopee and Lazada fees", 16], ["Fees", 17], ["Marketing", 14], ["Left before marketing", 28], ["Left", 3]];
-  for (const [name, share] of bars) for (const px of [280, 300, 375, 459, 560, 639, 640, 676, 1166]) {
-    view.innerHTML = '<div style="width:' + px + 'px">' + C.split({ items: [{ name: "Cost", v: 100 - share, c: "cost", text: "S$18,956.66" }, { name, v: share, c: "fees", text: name === "Fees" ? "S$3,528.17" : share + ".0" }] }) + "</div>";
-    const span = [...view.querySelectorAll(".xbc-parts span")], on = getComputedStyle(span[0]).display !== "none", under = getComputedStyle(view.querySelector(".xbc-legend"));
-    // A range ends where the words end, also when the part cuts them.
-    const cut = on && span.some((s) => { const r = document.createRange(), part = s.parentNode.getBoundingClientRect(); return [s.firstChild, s.querySelector("b").firstChild].some((n) => { r.selectNodeContents(n); return r.getBoundingClientRect().right > part.right; }); });
-    out.push({ name, share, px, on, cut, under: under.position !== "absolute", slant: getComputedStyle(span[0]).fontStyle }); }
+  const C = window.XBCharts, view = document.getElementById("view"), out = window.__xbt_result = [];
+  for (const [bar, items] of __BARS__) for (const px of __WIDTHS__) {
+    view.innerHTML = '<div style="width:' + px + 'px">' + C.split({ items }) + "</div>";
+    const parts = view.querySelector(".xbc-parts"), legend = [...view.querySelectorAll(".xbc-legend > span")], whole = parts.getBoundingClientRect();
+    // How much of the words can be read inside e: all of them, or none. A range ends where the words end, also when a box cuts them.
+    const read = (nodes, e) => { const c = e.getBoundingClientRect(); const seen = nodes.map((n) => { const r = document.createRange(); r.selectNodeContents(n); const b = r.getBoundingClientRect(); return c.height < 1 || c.width < 1 || b.top >= c.bottom - 1 ? "none" : b.left >= c.left - .5 && b.right <= c.right + .5 && b.top >= c.top - 1 && b.bottom <= c.bottom + 1 ? "all" : "cut"; }); return new Set(seen).size === 1 ? seen[0] : "cut"; };
+    out.push({ bar, px, high: whole.height, over: document.documentElement.scrollWidth - innerWidth, parts: items.map((it, i) => { const p = parts.children[i], s = p && p.querySelector("span"), l = legend[i];
+      return { name: it.name, wide: p ? p.getBoundingClientRect().width : 0, high: p ? p.getBoundingClientRect().height : 0, slant: s ? getComputedStyle(s).fontStyle : "", inside: s ? read([s.firstChild, s.querySelector("b").firstChild], s) : "none", under: read([l.childNodes[1], l.querySelector("b").firstChild], l), said: l.textContent, top: s ? s.getBoundingClientRect().top - whole.top : 0 }; }) }); }
   window.__xbt_done = true; })();
 </script>"""
 
 
-class PartsOfASum(unittest.TestCase):
-    """#292 row 254: the words stand in the bar only where all of them fit, and once: in it or under it."""
+def month(*shares):
+    """The bar of "Where S$100 of sales goes": made-up shares, like the ones of a finished month."""
+    return [{"name": n, "v": v, "c": c, "text": "%.2f" % v} for (n, c), v in zip((("Cost of the goods", "cost"), ("Platform fees", "fees"), ("Marketing", "spend"), ("Left", "left")), shares)]
 
-    def test_no_word_is_cut_and_none_is_missing(self):
+
+class PartsOfASum(unittest.TestCase):
+    """#292 row 294: a name and its figure stand inside the part, and only the ones of a part that is too narrow stand under the bar. Each once and whole."""
+    MONTHS = {"a": month(44.10, 28.30, 12.40, 15.20), "b": month(42.70, 30.10, 11.20, 16.00), "c": month(43.20, 29.60, 14.10, 13.10), "one narrow": month(46.00, 30.00, 5.00, 19.00)}
+    OPEN = {"no marketing yet": [{"name": "Cost of the goods", "v": 44, "c": "cost", "text": "44.00"}, {"name": "Platform fees", "v": 29, "c": "fees", "text": "29.00"}, {"name": "Left before marketing", "v": 27, "c": "left", "text": "27.00"}]}
+    MONEY = {"%s %s" % (n, v): [{"name": "Cost", "v": 100 - v, "c": "cost", "text": "S$18,956.66"}, {"name": n, "v": v, "c": "fees", "text": "S$3,528.17"}] for n, v in (("Shopee and Lazada fees", 16), ("Fees", 17), ("Marketing", 14), ("Left", 3))}
+
+    @classmethod
+    def setUpClass(cls):
+        bars, cls.got = list({**cls.MONTHS, **cls.OPEN, **cls.MONEY}.items()), {}
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            page = PARTS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8"))
-            got = run_chrome(page, tmp, [("parts", 1280, 700)], "parts")[0]["result"]
-        self.assertEqual(len(got), 45)
-        for r in got:
-            self.assertFalse(r["cut"], r)
-            self.assertEqual(r["under"], not r["on"], r)
-            self.assertEqual(r["slant"], "normal")
-        self.assertTrue(all(r["on"] for r in got if r["px"] == 1166 and r["share"] > 13 and len(r["name"]) < 22), "a wide bar has its words in it, as drawn")
-        self.assertTrue(next(r for r in got if (r["name"], r["px"]) == ("Fees", 676))["on"])
-        self.assertFalse(any(r["on"] for r in got if r["share"] == 3), "3 percent has no room for words")
+            for font in ("Verdana", "Arial"):           # a wide letter and a narrow one
+                page = PARTS.replace("__CSS__", CSS.read_text(encoding="utf-8")).replace("__JS__", JS.read_text(encoding="utf-8")).replace("__FONT__", font).replace("__BARS__", json.dumps(bars)).replace("__WIDTHS__", "[1166, 842, 676, 459, 309, 280]")
+                for r in run_chrome(page, tmp, [("parts", 1280, 700)], "parts" + font)[0]["result"]:
+                    cls.got[font, r["bar"], r["px"]] = r
+
+    def test_every_name_stands_whole_in_one_place(self):
+        self.assertEqual(len(self.got), 2 * 9 * 6)
+        for at, r in self.got.items():
+            self.assertLessEqual(r["over"], 0, at)
+            for p in r["parts"]:
+                self.assertEqual(sorted((p["inside"], p["under"])), ["all", "none"], (at, p))
+                self.assertIn(p["name"], p["said"], "read aloud either way")
+
+    def test_the_bar_has_one_height_in_every_month_and_width(self):
+        self.assertEqual({(r["high"], p["high"]) for r in self.got.values() for p in r["parts"]}, {(46, 46)})
+        self.assertEqual({p["slant"] for r in self.got.values() for p in r["parts"]}, {"normal"})
+
+    def test_on_a_computer_the_names_stand_inside_in_every_month(self):
+        for font in ("Verdana", "Arial"):
+            for bar in self.MONTHS:
+                parts = self.got[font, bar, 1166]["parts"]
+                self.assertEqual([p["name"] for p in parts if p["inside"] != "all"], ["Marketing"] if bar == "one narrow" else [], (font, bar))
+                self.assertEqual(len({p["top"] for p in parts}), 1, "at one height")
+            self.assertEqual({p["inside"] for p in self.got[font, "no marketing yet", 1166]["parts"]}, {"all"}, font)
+
+    def test_only_the_part_that_is_too_narrow_has_its_name_under_the_bar(self):
+        for at, r in self.got.items():
+            for p in r["parts"]:
+                if p["inside"] == "none":
+                    self.assertLess(p["wide"], 210, (at, p))
+        phone = {p["name"]: p["inside"] for p in self.got["Arial", "a", 309]["parts"]}
+        self.assertEqual((phone["Cost of the goods"], phone["Marketing"]), ("all", "none"), "one part's name goes under the bar, not all of them")
 
 
 class Files(unittest.TestCase):

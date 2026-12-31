@@ -73,6 +73,7 @@ def drawn():
     pay = payments.Reports()
     html = lambda month=OCT, **more: dict({"fn": "html", "month": month}, **more)  # noqa: E731
     out["payments, margin off"] = pay.ask(html(), other=.01)[0]
+    out["payments, SiteGiant's columns"] = pay.ask(html(sel={"tab": "columns"}))[0]
     gone = copy.deepcopy(pay.net)
     gone["payment_reports"]["months"] = [m for m in gone["payment_reports"]["months"] if m["month"] != SEP]
     gone["payment_reports"]["months_missing"] = [{"month": SEP, "platform": p} for p in (SHOP, LAZ)]

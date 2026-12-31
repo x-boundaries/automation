@@ -191,7 +191,7 @@
       var cells = "<td>" + (can ? K.mark(on) : '<span class="tw"></span> ') + ui.esc(l.title) + under(ui.esc(l.key === "x|orders" || sub || on ? l.says : "")) + under(ui.esc(on && l.lines ? "" : l.reason), true) + "</td>" + v.parts.map(function (p, i) { return K.figure(shown(l, i, l.key === "x|orders"), l.total && l.cells[i] < 0); }).join("");
       var cls = (l.total ? " sum" : "") + (sub ? " pstep" : "");
       return (can ? K.row(l.key, on, cls, cells, ui) : "<tr" + (cls ? ' class="' + cls.trim() + '"' : "") + ">" + cells + "</tr>") +
-        (!on ? "" : l.lines ? l.lines.map(function (x) { return draw(x, true); }).join("") : K.wide(n, '<div class="pay-two">' + v.parts.map(function (p, i) { return l.behind[i].length ? "<div>" + K.orderList(p, l.behind[i], l.key, "S$", sel, ui, card) + "</div>" : ""; }).join("") + "</div>"));
+        (!on ? "" : l.lines ? l.lines.map(function (x) { return draw(x, true); }).join("") : K.wide(n, '<div class="xb-stack">' + v.parts.map(function (p, i) { return l.behind[i].length ? "<div>" + K.orderList(p, l.behind[i], l.key, "S$", sel, ui, card) + "</div>" : ""; }).join("") + "</div>"));
     }
     var last = v.lines.length - 1;
     return ui.tbar("From order export to net sales, " + v.label) + '<div class="scroll"><table id="netExport" class="pay" data-box="exportGuide">' + heads("Step", v, ui) + band("With GST", "S$") + v.lines.slice(0, last).map(function (l) { return draw(l); }).join("") + band("Without GST", "as on the other tabs, S$") + draw(v.lines[last]) + "</tbody></table></div>" +
@@ -206,7 +206,7 @@
   function findHtml(v, sel, ui) {
     var q = String(sel.query || "").replace(/^[\s#]+/, "").trim().toLowerCase();      // SiteGiant writes a # before Lazada's order numbers
     var found = v.parts.map(function (p) { return { part: p, rows: q ? p.orders.filter(function (o) { return o.number.toLowerCase().indexOf(q) >= 0; }).map(function (o) { return { order: o, cents: o.net_sale }; }) : [] }; }).filter(function (x) { return x.rows.length; });
-    return "<h3>One order</h3>" + ui.search(sel.query || "") + (!q ? "" : found.length ? '<div class="pay-two">' + found.map(function (x) { return K.orderList(x.part, x.rows, "x|find", "Net sale, S$", sel, ui, card); }).join("") + "</div>" : '<p class="empty">No order of ' + ui.esc(v.label) + " matches.</p>");
+    return '<h3 class="xb-title">One order</h3>' + ui.search(sel.query || "") + (!q ? "" : found.length ? '<div class="xb-stack">' + found.map(function (x) { return K.orderList(x.part, x.rows, "x|find", "Net sale, S$", sel, ui, card); }).join("") + "</div>" : '<p class="empty">No order of ' + ui.esc(v.label) + " matches.</p>");
   }
   // Why a month has no steps, or no order export: the file's own reasons.
   function goneSays(v) { return v.missing.map(function (m) { return "The steps of " + v.label + " are not here for " + m.platform + ": " + dot(m.why); }).join(" "); }

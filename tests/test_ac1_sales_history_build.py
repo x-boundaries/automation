@@ -382,6 +382,7 @@ class Ac1MoneyBuildTests(unittest.TestCase):
         data, manifest = self.run_build()
         self.assertEqual(data["schema"], b.MONEY_DATA_SCHEMA)
         self.assertEqual(data["label"], b.LABEL)
+        self.assertIn("sales and units by month and brand, with no cost or margin to be given from it (INT-AUT292-072)", data["use"])
         self.assertEqual(data["fields"], ["item", "month", "sold", "subtotal", "cost"])
         self.assertEqual(data["items"], ["FAKE0001", "FAKE0009", "FAKE0002"])
         self.assertEqual(data["item_mapped"], [True, False, True])

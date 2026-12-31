@@ -264,15 +264,14 @@
       return env.how(notes(v).concat(out, env.notes(v.id, v.now.map(function (r) { return r.month; }), v.groups)));
     }
 
-    // The numbers of the period in words, for Home: there is no room for tiles beside the table of the channels.
+    // The numbers of the period in words, for Home: its four numbers stand above.
     function inOneLine(v) {
       return v.now.length ? '<p class="note">' + esc(words(v.p) + ", " + v.name + ": " + env.money(sum(v.now, function (x) { return x.total; })) + ". " + ofMonths(v, v.now.length) + " have a figure.") + "</p>" : "";
     }
-    // What stands beside Home's table: the chart or the exact table, the last months to pick, and the rest under "How this is worked out".
+    // What stands under Home's table: the chart or the exact table, the last months to pick, and the rest under "How this is worked out".
     // The line to pick any two months and one channel alone are on Sales & margin, with the same period.
     function short(v, chart) {
-      return '<div class="sc" data-sales="' + v.id + '"><div class="xb-title"><h2>' + esc(title(v)) + '</h2><span class="sc-now">' + esc(words(v.p)) + "</span>" + lastMonths(v.p) + "</div>" + table(v) + (chart ? '<div class="sc-charts">' + salesChart(v) + legend(v) + salesLine(v) + detail(v) + "</div>" : "") + inOneLine(v) +
-        '<div class="xb-end">' + how(v) + '<div class="tbar-r">' + XC.viewSwitch("sales-" + v.id) + "</div></div></div>";
+      return '<div class="sc" data-sales="' + v.id + '"><div class="xb-title"><h2>' + esc(title(v)) + '</h2><span class="sc-now">' + esc(words(v.p)) + '</span><div class="tbar-r">' + lastMonths(v.p) + XC.viewSwitch("sales-" + v.id) + "</div></div>" + table(v) + (chart ? '<div class="sc-charts">' + salesChart(v) + legend(v) + salesLine(v) + detail(v) + "</div>" : "") + inOneLine(v) + how(v) + "</div>";
     }
     function html(id) {
       var v = look(id), key = "sales-" + id, chart = XC.view(key) === "chart", bar = (id === "trend" && !chart ? env.more().button : "") + XC.viewSwitch(key);
@@ -280,7 +279,7 @@
       if (id === "home") return short(v, chart);
       if (id === "trend") v.now.forEach(function (r) { r.home = tiles(v, r.month); r.tile = {}; r.home.tiles.forEach(function (t) { r.tile[t.key] = t; }); });
       return '<div class="sc" data-sales="' + id + '"><div class="sc-head"><h2>' + esc(title(v)) + '</h2><span class="small muted">' + esc(v.name) + " \u00b7 S$ without GST</span></div>" + control(v.p) +
-        tilesHtml(v) + chipsHtml(v) + '<div class="tbar' + (chart ? " xb-title" : "") + '"><h3>' + esc(v.name + ", " + words(v.p)) + '</h3><div class="tbar-r">' + bar + "</div></div>" + table(v) +
+        tilesHtml(v) + chipsHtml(v) + '<div class="tbar xb-title"><h3>' + esc(v.name + ", " + words(v.p)) + '</h3><div class="tbar-r">' + bar + "</div></div>" + table(v) +
         (chart ? '<div class="sc-charts">' + (id === "trend" ? "<h4>Net sales</h4>" : "") + salesLine(v) + salesChart(v) + (id === "trend" ? "<h4>Margin after fees, % of net sales</h4>" + marginLine(v) + marginChart(v) : "") + legend(v) + detail(v) + "</div>" : "") +
         how(v) + "</div>";
     }

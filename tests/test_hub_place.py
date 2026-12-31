@@ -440,7 +440,7 @@ function drawView() {
     '<div class="split"><h3>Short</h3><p>One line</p></div>' +
     '<div class="split"><h3>Two tables</h3>' + bar("", "", button("one", "Export one")) + table("one", "One", 30) + bar("", "", button("two", "Export two")) + table("two", "Two", 30) + "</div>" +
     '<details class="more"' + (S.more ? " open" : "") + "><summary>Fee lines</summary>" + table("fees", "Fee", 30) + '<div class="cols"><div><h3>Fees</h3>' + table("near", "Near", 20) + "</div><div><h3>Vouchers</h3>" + table("far", "Far", 40) + "</div></div></details></section>" +
-    '<div class="sz-two"><div><h3>Left</h3><div style="height: 900px">L</div></div><div><h3>Right</h3><div style="height: 900px">R</div></div></div><div style="height: 1500px">End</div>';
+    '<div class="xb-stack"><div><h3>Left</h3><div style="height: 900px">L</div></div><div><h3>Right</h3><div style="height: 900px">R</div></div></div><div style="height: 1500px">End</div>';
 }
 var FIT = XBHubFit.watch({ view: $("view") });
 var place = XBHubPlace.make({ view: $("view"), band: $("top"), tabs: $("tabs"), bar: $("ctrls"), root: root, settle: FIT, pages: function () { return []; }, now: function () { return {}; }, onPick: function () {} });
@@ -501,7 +501,7 @@ job("a part that is open", async function () { await into("details.more", 100); 
 // A phone moves the reader when the page gets wider than its screen, if only for a moment.
 job("a part is opened", async function () { var r = []; for (var px of [-60, -200, -380]) { await into("details.more", px); var s = el("details.more > summary"), was = [scrollY, top_(s)]; s.click(); for (var i = 0; i < 4; i++) await frame(); r.push([scrollY - was[0], top_(s) - was[1]]); s.click(); for (i = 0; i < 4; i++) await frame(); r.push([scrollY - was[0], top_(s) - was[1]]); } var w = root.scrollWidth, d = document.createElement("div"); d.style.cssText = "position: absolute; width: 5000px; height: 9px"; el(".hub-heads-at").appendChild(d); r.push(root.scrollWidth - w); d.remove(); return r; });
 job("nothing is left over", async function () { var n = function () { return [document.querySelectorAll(".hub-head").length, document.querySelectorAll(".hub-cols").length]; }, was = n(), r = []; for (var k of ["more", "before"]) { S[k] = true; place.hold(drawView); await frame(); r.push(n()[0] > was[0]); S[k] = false; place.hold(drawView); await frame(); r.push(String(n()) === String(was)); } return r; });
-job("side by side", async function () { await into(".sz-two", 300); return { heads: heads().map(function (h) { return h.title; }), left: seen(".hub-head").map(function (h) { return Math.round(box(h).left); }), own: Array.from(document.querySelectorAll(".sz-two > div")).map(function (d) { return Math.round(box(d).left); }) }; });
+job("under each other", async function () { await into(".xb-stack", 300); return { heads: heads().map(function (h) { return h.title; }), left: seen(".hub-head").map(function (h) { return Math.round(box(h).left); }), own: Array.from(document.querySelectorAll(".xb-stack > div")).map(function (d) { return Math.round(box(d).left); }) }; });
 job("side by side in a part", async function () { S.more = true; drawView(); await frame(); await into("[data-row=Far5]", 0); return { heads: heads().map(function (h) { return h.title; }), near: titlesOf("near").top - heads()[0].bottom }; });
 job("the keyboard", async function () {
   await into("[data-row=Style20]", -3); var row = el("[data-row=Style20]"); row.focus({ preventScroll: true }); for (var i = 0; i < 4; i++) await frame(); var r = { seen: row.matches(":focus-visible"), row: top_(row) - titlesOf("styles").bottom };
@@ -538,7 +538,7 @@ job("rows that get higher", async function () {
   // The list gets shorter, and the row that is read is its last one now: it stays, and the start is not shown.
   ACTS.size = function () { S.few = true; }; S.by = "colour"; drawView(); await frame(); b = el("#seasons").parentNode; b.scrollTop = 0; await intoWide(); name = "[data-row=Season19]"; b.scrollTop += top_(name) - titlesOf("seasons").bottom - 1; await frame(); await to(scrollY + top_(name) - titlesOf("seasons").bottom - 1); y = top_(name); r.first = name === first("seasons").slice(9) ? 0 : 99; await tap(inHead("Sizes")); r.shorter = top_(name) - y; S.few = false;
   // At the end of a section without a table: a press that changes nothing moves nothing.
-  el(".sz-two h3").insertAdjacentHTML("afterend", '<div class="seg"><button>Left only</button></div>'); el(".sz-two > div > div:last-child").style.height = "90px"; await frame(); await into(el(".sz-two h3"), 20); await to(scrollY + Math.round(box(".sz-two > div").bottom) - heads()[0].bottom - 4); y = scrollY; await tap(inHead("Left only")); r.last = scrollY - y;
+  el(".xb-stack h3").insertAdjacentHTML("afterend", '<div class="seg"><button>Left only</button></div>'); el(".xb-stack > div > div:last-child").style.height = "90px"; await frame(); await into(el(".xb-stack h3"), 20); await to(scrollY + Math.round(box(".xb-stack > div").bottom) - heads()[0].bottom - 4); y = scrollY; await tap(inHead("Left only")); r.last = scrollY - y;
   // The table's own titles in sight, and higher after the press: its rows stay.
   S.wide = false; drawView(); await frame(); await into(".tbar .linkbtn", 24); ACTS.sort2 = function () { S.tall = true; }; y = top_("[data-row=Style0]"); await tap(inHead("Newest styles first")); r.titles = top_("[data-row=Style0]") - y; S.tall = false;
   // Another order: the page stays, and shows what stands there now.
@@ -876,9 +876,9 @@ class HeadingsFollow(unittest.TestCase):
         for _, r in self.each("a part is opened"):
             self.assertEqual(r, [[0, 0]] * 6 + [0])
 
-    def test_sections_beside_each_other_keep_their_own(self):
-        r = self.got["laptop"]["side by side"]
-        self.assertEqual((r["heads"], r["left"]), (["Left", "Right"], r["own"]))
+    def test_sections_under_or_beside_each_other_keep_their_own(self):
+        r = self.got["laptop"]["under each other"]
+        self.assertEqual((r["heads"], set(r["left"])), (["Left"], set(r["own"])), "one at a time, where the section stands")
         for where in ("laptop", "low window"):
             r = self.got[where]["side by side in a part"]
             self.assertEqual(r["heads"], ["Fees", "Vouchers"])

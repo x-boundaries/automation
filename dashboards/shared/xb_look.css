@@ -133,9 +133,13 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
 .tbar-r { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
 /* Under a table: how it is worked out, and its file, in one line. */
 .xb-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; } .xb-end > details.how-t { margin: 0; } .xb-end > .tbar-r { margin-left: auto; }
-/* Two parts beside each other where both have room. */
+/* Parts under each other: never two tables side by side. */
 .tbar:not(:has(:not(span:empty, .tbar-r:empty))) { display: none; }
-.xb-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 500px), 1fr)); gap: 20px 28px; align-items: start; } .xb-two > * { min-width: 0; display: grid; gap: 10px; align-content: start; } @media (min-width: 641px) { .xb-two th { white-space: normal; } }
+.xb-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; } .xb-stack > * { min-width: 0; display: grid; gap: 10px; align-content: start; }
+/* A table is as wide as its card, and its last figures end at the card's right end. Where three columns share that width, they share it
+ * evenly. The column names alone say so, by their own place in the one row they stand in: a rule that asks each figure how many
+ * columns its table has (:has) makes a long table very slow. */
+@media (min-width: 641px) { .scroll > table > thead > tr:only-child > .n:is(:nth-child(2):nth-last-child(2), :nth-child(3):last-child) { width: 33.3%; } }
 th { white-space: nowrap; font-size: .84rem; text-transform: none; letter-spacing: 0; color: var(--muted); font-weight: 600; vertical-align: bottom; border-bottom-color: var(--line-strong); }
 th[data-mean] { text-decoration: underline dotted var(--line-strong); text-underline-offset: 4px; text-decoration-thickness: 1.5px; }
 th[data-mean]:hover, th.sort:hover { color: var(--ink); }

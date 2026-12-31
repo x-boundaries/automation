@@ -26,7 +26,8 @@
  * height of what stays.
  *
  * The headings (#292 row 172): while a section is on the screen, its title, its buttons and its column titles stand right under
- * the menu; then the next section's take their place. A table with its heading in its band (XBColumns) has only the band there. They are a second view of what is on the page,
+ * the menu; then the next section's take their place. A table with its heading in its band (XBColumns, or .xb-head on Home) has only the band there. A heading in a band (its own, .xb-title, or its table's)
+ * keeps the band, its size and the place of its buttons. They are a second view of what is on the page,
  * in a layer of their own: nothing in the view changes, a press there presses the real button, and a screen reader and the
  * keyboard have only the real ones. A button shows there once its own place is under the heading, so it never stands there twice. Where menu, heading and column titles would take more than HEAD
  * of the window, title and buttons share one row; and over HALF only the column titles follow. --head-h on a .scroll box is the height of the heading over it.
@@ -279,15 +280,18 @@
   function headings(view, page, menu, press) {
     var doc = view.ownerDocument, win = doc.defaultView, parts = [], PAD = 8;      // PAD: hub_place.css, over the title
     var TITLE = "h1, h2, h3, details.more > summary", BUTTON = ".tbar-r button, .seg button";
-    var BOX = "section, article, .split, .rtable, .wb, .sz-two > div, .cols > div, .pay-two > div";
+    var BOX = "section, article, .split, .rtable, .wb, .xb-stack > div, .cols > div";
     var layer = doc.createElement("div"), at = doc.createElement("div");
     layer.className = "hub-heads"; layer.setAttribute("aria-hidden", "true"); at.className = "hub-heads-at"; layer.appendChild(at);
     page.insertBefore(layer, page.firstChild);
     var list = function (l) { return Array.prototype.slice.call(l); };
     var words = function (e) { return e.textContent.replace(/\s+/g, " ").trim(); };
     var rect = function (e) { return e.getBoundingClientRect(); };
-    // A heading that stands in its table's band is read there (xb_headings.css).
-    function told(e) { var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
+    // A heading that stands in its table's band, in front of the first column's name or in its place, is read there (xb_headings.css).
+    var IN_BAND = ".xb-band, .xb-head";
+    function told(e) { if (e.matches(IN_BAND)) return true; var t = e.matches(".xb-told") ? e : e.matches(".tbar") && e.querySelector(".xb-told"); return !!t && win.getComputedStyle(t).position === "absolute"; }
+    // A heading over its table that the page draws on the table's band, by itself or with its row (xb_headings.css): it keeps the band when it follows.
+    function lit(t) { return [t, t.closest(".tbar")].some(function (e) { return e && ["", "::before"].some(function (p) { var s = win.getComputedStyle(e, p); return s.borderLeftStyle === "solid" && (!p || s.content !== "none"); }); }); }
     // Not what a pop-up holds, not what a closed part holds, not what an opened row or a picked line holds (that belongs to its own table or list), and not the table behind a chart.
     function shown(e) {
       var shut = e.closest("details:not([open])");
@@ -297,7 +301,7 @@
     // The view, read from top to bottom: a part starts at a title, or at the next table (or its row of buttons) under the same title.
     function find() {
       var got = [], last = null;
-      var start = function (title, from, box) { last = { title: title, from: from, box: box, buttons: [], table: null }; got.push(last); return last; };
+      var start = function (title, from, box) { var band = title && title.closest(".xb-title"); last = { title: title, band: !!band, from: band && band.contains(from) ? band : from, box: box, buttons: [], table: null }; got.push(last); return last; };
       var owner = function (e) {
         if (last && !last.table && last.box.contains(e)) return last;
         for (var i = got.length - 1; i >= 0; i--) if (got[i].box.contains(e)) return start(got[i].title, e, got[i].box);
@@ -309,9 +313,10 @@
           var part = e.tagName === "SUMMARY" ? e.parentNode : null;
           if (part && !part.open) return;
           start(e, e, part || e.closest(BOX) || view);
-        } else if (e.tagName === "TABLE") { var own = e.querySelector(".xb-band"); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
+        } else if (e.tagName === "TABLE") { var own = e.tHead && e.tHead.querySelector(IN_BAND); (!(own && own.getClientRects().length) && owner(e) || start(null, e, e.parentNode)).table = e; }      // a table without a title: only its column titles follow
         else if (e.matches(".tbar")) owner(e);
-        else if (last && !last.table && last.box.contains(e)) {
+        // The buttons that stand beside the title: not the ones under a chart or a table (Export to Excel).
+        else if (last && !last.table && (last.band ? last.from : last.box).contains(e)) {
           last.buttons.push(e);
         }
       });
@@ -328,7 +333,7 @@
         seg = own;
         html += '<button type="button" tabindex="-1" data-n="' + i + '" class="' + esc(b.className) + '"' + ["aria-pressed", "aria-disabled", "disabled"].map(function (n) { return b.hasAttribute(n) ? " " + n + '="' + esc(b.getAttribute(n)) + '"' : ""; }).join("") + ">" + esc(words(b)) + "</button>";
       });
-      return '<div class="hub-head-t"><b' + (/^H[12]$/.test(p.title.tagName) ? ' class="big"' : "") + ">" + esc(name(p)) + "</b></div>" + (html ? '<div class="hub-head-b tbar-r">' + html + (seg ? "</div>" : "") + "</div>" : "");
+      return '<div class="hub-head-t"><b>' + esc(name(p)) + "</b></div>" + (html ? '<div class="hub-head-b tbar-r">' + html + (seg ? "</div>" : "") + "</div>" : "");
     }
     // Column titles that the browser cannot hold there by itself: a table in a box that scrolls sideways, and any table on a narrow window.
     function colsHtml(p) {
@@ -369,7 +374,7 @@
         var of = th && getComputedStyle(th);
         p.own = !!th && of.position === "sticky" && of.top !== "auto" && !p.scroll.classList.contains("wide");      // the browser holds them
         p.left = b.left + parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft); p.right = b.right - parseFloat(css.borderRightWidth) - parseFloat(css.paddingRight);
-        p.head = put(was.head, "hub-head", headHtml(p));
+        p.head = put(was.head, "hub-head" + (p.band || p.table && p.title && lit(p.title) ? " xb-title" + (p.table ? " xb-joined" : "") : ""), headHtml(p));
         p.head.style.left = p.left - x0 + "px"; p.head.style.width = p.right - p.left + "px";
         p.cols = th && !p.own ? put(was.cols, "hub-cols " + p.scroll.className.replace(/\bscroll\b/, ""), colsHtml(p)) : null;
         if (!p.cols && was.cols) was.cols.remove();
@@ -399,7 +404,7 @@
     }
     function follow() {
       var top = menu(), done = parts.map(function (p, i) {
-        var end = endOf(i), y = Math.min(top, end - p.high), r = { head: p.high > 0 && rect(p.from).top < top + PAD - 1 && y + p.high > top, y: y };
+        var end = endOf(i), y = Math.min(top, end - p.high), r = { head: p.high > 0 && rect(p.from).top < top + (p.band ? 0 : PAD - 1) && y + p.high > top, y: y };
         // Buttons that still stand in the page under the heading are not shown in it a second time.
         r.twice = r.head && strip(p) ? list(strip(p).children).filter(function (k) { var b = rect(p.buttons[(k.matches("button") ? k : k.firstChild).getAttribute("data-n")]); return (b.top + b.bottom) / 2 > y + p.high; }) : [];
         if (p.cols) {

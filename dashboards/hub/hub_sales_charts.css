@@ -46,6 +46,7 @@
 .sc-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 @media (max-width: 640px) {
+  .xb-title > .sc-now { margin-right: auto; font-size: .78rem; }
   .sc-period { grid-template-columns: minmax(0, 1fr) auto; } .sc-top > .seg { grid-column: 2; } .sc-line, .sc-lists { grid-column: 1 / -1; grid-row: auto; }
   .sc-words b { font-size: 1rem; } .sc-words span { margin-left: 0; }
   .sc-lists > label { flex: 1 1 0; min-width: 0; } .sc-lists select { width: 100%; }
