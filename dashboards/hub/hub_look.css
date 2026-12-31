@@ -19,8 +19,6 @@
 .pair { display: grid; gap: 28px; } .pair > * { min-width: 0; }   /* a wide table slides in its own box, the page stays as wide as the screen */
 
 /* Sizes and colours */
-.sz-two { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 20px 40px; align-items: start; }
-.sz-two > div { min-width: 0; display: grid; gap: 10px; }
 .sz-run { display: grid; grid-template-columns: repeat(auto-fit, minmax(52px, 1fr)); gap: 16px 0; }
 .sz-c { border: 0; background: transparent; padding: 0 0 6px; display: grid; grid-template-rows: 150px auto auto; justify-items: center; min-width: 0; font-weight: 400; }
 .sz-c .plot { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 3px; border-bottom: 1px solid var(--line-strong); }
@@ -50,7 +48,7 @@ table tbody tr.book:hover td { background: var(--bg); }
 td .under { display: block; font-size: .8rem; color: var(--muted); font-weight: 400; } td .under.w { color: var(--warn); }
 .nmb { border: 0; background: none; padding: 0; min-height: 0; text-align: left; color: var(--accent); font-weight: 600; } .nmb:hover { text-decoration: underline; text-underline-offset: 3px; }
 @media (pointer: coarse) { .cl { min-height: 44px; } .nmb { min-height: 44px; } }
-@media (max-width: 760px) { .sz-two { grid-template-columns: minmax(0, 1fr); } .sz-c { grid-template-rows: 110px auto auto; } .cl { grid-template-columns: minmax(0, 7rem) minmax(0, 1fr) 3.1rem 3rem; gap: 8px; } }
+@media (max-width: 760px) { .sz-c { grid-template-rows: 110px auto auto; } .cl { grid-template-columns: minmax(0, 7rem) minmax(0, 1fr) 3.1rem 3rem; gap: 8px; } }
 footer details summary { cursor: pointer; color: var(--accent); font-weight: 600; } footer details > div { margin-top: 6px; max-width: 90ch; }
 .picks { display: flex; flex-wrap: wrap; gap: 10px; }
 .deeper .dgl { font-size: .82rem; letter-spacing: 0; text-transform: none; }
@@ -81,21 +79,19 @@ tr.item, tr.ord { cursor: pointer; } tr.item:hover > td, tr.ord:hover > td { bac
 table tbody tr.opened > td, table tbody tr.opened:hover > td, table.pin1 > tbody > tr.opened > td { position: static; padding: 0; color: inherit; background: var(--bg); box-shadow: none; max-width: none; white-space: normal; text-align: left; }
 .inrow { position: sticky; left: 0; width: 100cqw; box-sizing: border-box; padding: 12px 16px 18px 26px; display: grid; gap: 10px; } .inrow > * { min-width: 0; } .inrow h4, .guide h4 { margin: 0; font-size: .92rem; } .inrow p { margin: 0; }
 .inrow .inrow { padding-left: 12px; } .order { display: grid; gap: 8px; } .order h4, .order p { margin: 0; } #subview > .order { margin-top: 18px; }
-table.in { width: auto; min-width: min(100%, 420px); font-size: .86rem; } table.in > thead th, table.in > tbody > tr > * { padding: 4px 12px 4px 0; } table.in > tbody > tr > *:not(:first-child), table.in > thead th:not(:first-child) { padding-left: 12px; }
-table.in tr > :first-child:not([colspan]) { position: static; min-width: 0; max-width: none; padding-left: 0; background: transparent; box-shadow: none; }
+table.in { font-size: .86rem; } table.in > thead th, table.in > tbody > tr > * { padding: 4px 12px; }
+table.in tr > :first-child:not([colspan]) { position: static; min-width: 0; max-width: none; } table.in > tbody > tr > :first-child:not([colspan]) { background: transparent; box-shadow: none; }
 table.in th[scope="row"] { border-bottom-color: var(--line); text-align: left; font-weight: 400; color: inherit; white-space: nowrap; } table.in tr.key > * { font-weight: 600; border-top: 1px solid var(--line-strong); } table.in td.how { color: var(--muted); font-weight: 400; white-space: nowrap; }
 table.card .name { display: block; max-width: 170px; margin-left: auto; white-space: normal; overflow-wrap: anywhere; }
 /* SiteGiant's payment reports: from payout to margin, and the report's columns */
-.scroll:has(> table.pay) { max-width: 860px; } table.pay { width: 100%; } table.pay td .under { padding-left: 1.3em; } table.pay tr.sum > td { font-weight: 600; border-top: 1px solid var(--line-strong); } table.pay tr.pstep > td:first-child { padding-left: 30px; } table.pay td:first-child { white-space: normal; }
-.pay-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 24px 40px; align-items: start; } .pay-two > div { min-width: 0; display: grid; gap: 8px; align-content: start; }
+table.pay td .under { padding-left: 1.3em; } table.pay tr.sum > td { font-weight: 600; border-top: 1px solid var(--line-strong); } table.pay tr.pstep > td:first-child { padding-left: 30px; } table.pay td:first-child { white-space: normal; }
 @media (max-width: 640px) {
   table.pay { table-layout: fixed; font-size: .86rem; } table.pay > thead th.n { width: 84px; } table.pay > tbody > tr.ord > td:first-child { white-space: normal; } table.pay > * > tr:not(.opened) > * { padding-inline: 4px; } table.pay td:has(> .under) { min-width: 0; } table.pay tr.pstep > td:first-child { padding-left: 16px; } table.pay tr.pstep .under { padding-left: 0; }
-  table.pay table.in { width: 100%; min-width: 0; } table.pay table.in td.how, .pay-two table.in > tbody > tr.ord > td:first-child { white-space: normal; }
+  table.pay table.in td.how, .xb-stack table.in > tbody > tr.ord > td:first-child { white-space: normal; }
   .seg button[data-nettab] { flex: 1 1 100%; text-align: left; } }
 /* The page's own rules for wide tables paint what stays in view white; inside an opened row it has the panel's colour, and titles do not stay. */
 #view :is(.inrow, .xbc-panel) .scroll > table > thead > tr > th { position: static; }
 #view .inrow .scroll.wide > table:not(.pin2) > * > tr > :first-child:not([colspan]) { background: var(--bg); }
-.under-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 6px; }
 @media (max-width: 640px) {
   .phone { display: contents; } .cx:not(.more-on) .px { display: none; }
   .cx:not(.more-on) > table.full > thead th.n { max-width: 46px; } .cx:not(.more-on) > table.full { font-size: .76rem; } .cx:not(.more-on) > table.full > * > tr:not(.opened) > * { padding-inline: 2px; } .cx:not(.more-on) > table.full tr.total > td { font-size: .7rem; } .cx:not(.more-on) > table.full > tbody > tr:not(.opened) > td:first-child { min-width: 110px; max-width: 110px; overflow-wrap: anywhere; }
@@ -163,10 +159,11 @@ table.from > tbody > tr:has(+ .total) > * { border-bottom-color: var(--line-stro
   #view .scroll.wide { scroll-snap-type: x proximity; scroll-padding-left: var(--name, 104px); }
   #view .scroll.wide > table > thead > tr > th { scroll-snap-align: start; }
   #view .scroll.wide::before { content: "Swipe sideways for more columns"; display: block; position: sticky; left: 0; width: max-content; font-size: .78rem; color: var(--muted); padding-bottom: 4px; }
-  #view .tbar:has(:is(h2, h3, h4)) + .scroll.wide::before { width: auto; background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); padding: 0 10px 2px 12px; }
+  #view :is(.tbar, .xb-title):has(:is(h2, h3, h4)) + .scroll.wide::before { width: auto; background: var(--accent-soft); box-shadow: inset 4px 0 0 var(--accent); padding: 0 10px 2px 12px; }
 }
 /* The names under the band's edge keep clear of it, and the rows line up with them, also in the narrow tables of a phone. */
 #view .scroll > table:not(.pin2) > thead > tr > :first-child, #view .scroll > table:not(.pin2, .in) > tbody > tr:not(.opened, .prod, .sku, .pstep, .sub) > :first-child { padding-left: 10px; }
+.xb-title { padding-left: 6px; }
 
 /* On a phone the way to the report has a line of its own, so its height does not push the sentence apart. */
 @media (max-width: 640px) { [data-endline] button { display: block; } }

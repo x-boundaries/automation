@@ -297,7 +297,7 @@
   // The orders behind a line, the largest first. at = the line's key; open = what a pressed order shows, card() when it is not given.
   function orderList(p, rows, at, head, sel, ui, open) {
     var id = "pay|" + at + "|" + p.platform, all = ui.isAll(id), sorted = rows.slice().sort(function (a, b) { return Math.abs(b.cents) - Math.abs(a.cents) || (a.order.day < b.order.day ? -1 : a.order.day > b.order.day ? 1 : 0); });
-    return '<div><div class="under-head"><h4>' + ui.esc(p.platform + ": " + many(rows.length, "order")) + "</h4>" + (rows.length > LATEST ? ui.allBtn(id, rows.length, "orders") : "") + "</div>" + inner("payOrders", p.platform + " orders", ui) +
+    return '<div><div class="tbar xb-title"><h4>' + ui.esc(p.platform + ": " + many(rows.length, "order")) + '</h4><div class="tbar-r">' + (rows.length > LATEST ? ui.allBtn(id, rows.length, "orders") : "") + "</div></div>" + inner("payOrders", p.platform + " orders", ui) +
       '<thead><tr><th data-nosort>Order</th><th class="n" data-nosort>' + ui.esc(head) + "</th></tr></thead><tbody>" + sorted.slice(0, all ? sorted.length : LATEST).map(function (x) {
         var o = x.order, key = "o|" + at + "|" + p.platform + "|" + o.number + (o.second ? "|2" : ""), on = !o.plain && !!sel.open[key];
         var cells = "<td data-raw>" + (o.plain ? "" : mark(on)) + ui.esc(o.number) + '<div class="muted small">' + ui.esc(dayText(o.day) + " \u00b7 " + o.status + (o.second ? " \u00b7 second row" : o.waits ? " \u00b7 no payout yet" : "")) + "</div></td>" + figure(money(x.cents));
@@ -305,7 +305,7 @@
       }).join("") + "</tbody></table></div></div>";
   }
   function behindHtml(v, l, sel, ui) {
-    return '<div class="pay-two">' + v.parts.map(function (p, i) {
+    return '<div class="xb-stack">' + v.parts.map(function (p, i) {
       if (!l.behind[i].length) return "";
       var made = l.made ? '<p class="small muted">' + ui.esc("Columns: " + l.made[i].map(function (c) { return c.name; }).join(", ") + ".") + "</p>" : "";
       return "<div>" + made + orderList(p, l.behind[i], l.key, "S$", sel, ui) + "</div>";
@@ -345,8 +345,8 @@
         '<p class="note">' + ui.esc((p.platform === "Shopee" ? NO_MINUS : "A to Z, because the report puts them in another order every month.") + (p.zero.length ? " No amount this month: " + p.zero.join(", ") + "." : "")) + "</p></div>";
     }).join("");
     var found = v.parts.map(function (p) { return { part: p, rows: q ? p.orders.concat(p.twice).filter(function (o) { return o.number.toLowerCase().indexOf(q) >= 0; }).map(function (o) { return { order: o, cents: o.payout }; }) : [] }; }).filter(function (x) { return x.rows.length; });
-    return '<div class="pay-two">' + tables + "</div>" + "<h3>One order</h3>" + ui.search(sel.query || "") +
-      (!q ? "" : found.length ? '<div class="pay-two">' + found.map(function (x) { return orderList(x.part, x.rows, "find", "Payout, S$", sel, ui); }).join("") + "</div>" : '<p class="empty">No order of ' + ui.esc(v.label) + " matches.</p>");
+    return '<div class="xb-stack">' + tables + "</div>" + '<h3 class="xb-title">One order</h3>' + ui.search(sel.query || "") +
+      (!q ? "" : found.length ? '<div class="xb-stack">' + found.map(function (x) { return orderList(x.part, x.rows, "find", "Payout, S$", sel, ui); }).join("") + "</div>" : '<p class="empty">No order of ' + ui.esc(v.label) + " matches.</p>");
   }
   // The other months without lines, one after the other.
   function elsewhere(v) {

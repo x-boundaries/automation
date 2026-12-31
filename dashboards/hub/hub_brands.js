@@ -658,7 +658,8 @@
         (note ? '<div class="small">' + ui.esc(note) + "</div>" : "") + "</td>") + "</tr>" + (on ? wide(cols.length, itemPanel(v, i, sel, ui), n >= LONG ? " older" : "") : "");
     }
     return '<p class="facts">' + list.length.toLocaleString("en-SG") + " of " + many(all, whole ? "product" : "item", whole ? "products" : "items") + (whole ? ". " + ui.words.whole : ".") + " Press one for its sizes, steps and orders.</p>" + (drawn ? '<p class="facts">' + ui.words.sizes + "</p>" : "") + (alone ? '<p class="facts">' + ui.words.alone(alone) + "</p>" : "") +
-      (drawn ? '<p class="say">' + chart.says + "</p>" + itemsBeside(v, list, chart.items, sel, ui) : "") + ui.tbar("", drawn ? "" : (list.length > LONG ? ui.allBtn("items", list.length, whole ? "products" : "items") : "") + (more ? '<span class="phone">' + ui.moreBtn("itemSteps") + "</span>" : "")) +
+      ui.tbar(whole ? "Products" : "Single items", (drawn ? "" : (list.length > LONG ? ui.allBtn("items", list.length, whole ? "products" : "items") : "") + (more ? '<span class="phone">' + ui.moreBtn("itemSteps") + "</span>" : "")) + (chart.items.length ? ui.charts.viewSwitch(CHARTS.lines) : "")) +
+      (drawn ? '<p class="say">' + chart.says + "</p>" + itemsBeside(v, list, chart.items, sel, ui) : "") +
       '<div class="scroll cx' + ui.moreCls("itemSteps") + ui.shortCls("items") + (drawn ? ui.charts.away(CHARTS.lines) : "") + '"><table id="items" class="pin1 full"' + BOX + ' data-ttitle="' + (whole ? "Products" : "Items") + " on " + ui.esc(v.channelLabel) + ", " + ui.esc(v.label) + '"><thead><tr>' + cols.map(function (c) {
         var on = key === c[0];
         return '<th class="sort' + (c[2] === "item" ? "" : " n") + (c[3] ? "" : " px") + '" data-key="' + ui.esc(c[0]) + '" tabindex="0" aria-sort="' + (on ? (dir < 0 ? "descending" : "ascending") : "none") + '">' + ui.esc(whole && c[2] === "item" ? "Product" : c[1]) + (on ? (dir < 0 ? " \u2193" : " \u2191") : "") + "</th>";
@@ -694,7 +695,7 @@
   function steps(cols, ui) {
     if (!cols.length) return "";
     var XC = ui.charts, drawn = XC.view(CHARTS.steps) === "chart";
-    return '<div class="under-head"><h4>From price to margin, S$ without GST</h4>' + XC.viewSwitch(CHARTS.steps) + "</div>" + (drawn ? stepBars(cols, XC) : "") + stepTable(cols, ui, XC.away(CHARTS.steps));
+    return '<div class="tbar xb-title"><h4>From price to margin, S$ without GST</h4><div class="tbar-r">' + XC.viewSwitch(CHARTS.steps) + "</div></div>" + (drawn ? stepBars(cols, XC) : "") + stepTable(cols, ui, XC.away(CHARTS.steps));
   }
   function stepTable(cols, ui, away) {
     var list = STEPS.filter(function (s) { return cols.some(function (c) { return c.sum[s[0]] !== null || (s[0] === "cost" && c.sum.without); }); });
@@ -718,7 +719,7 @@
     if (!list.length) return says;
     list.sort(function (a, b) { return b.day - a.day; });       // of one day: in the order they came in
     var fees = list.some(function (t) { return !other(r, t.order); });
-    return '<div class="under-head"><h4>Orders</h4>' + (list.length > LATEST ? ui.allBtn(id, list.length, "orders") : "") + "</div>" + says + table("itemOrders", "Orders") + '<thead><tr><th class="px" data-nosort>Day</th><th data-nosort>Order</th><th class="n px" data-nosort>Units</th><th class="n" data-nosort>Net sale</th><th class="n" data-nosort>Profit</th><th class="n" data-nosort>Margin ' + (fees ? "after" : "before") + ' fees</th></tr></thead><tbody>' +
+    return '<div class="tbar xb-title"><h4>Orders</h4><div class="tbar-r">' + (list.length > LATEST ? ui.allBtn(id, list.length, "orders") : "") + "</div></div>" + says + table("itemOrders", "Orders") + '<thead><tr><th class="px" data-nosort>Day</th><th data-nosort>Order</th><th class="n px" data-nosort>Units</th><th class="n" data-nosort>Net sale</th><th class="n" data-nosort>Profit</th><th class="n" data-nosort>Margin ' + (fees ? "after" : "before") + ' fees</th></tr></thead><tbody>' +
       list.slice(0, all ? list.length : LATEST).map(function (t) {
         var x = other(r, t.order) || sh.orders[t.order], day = dayText(HM.dayIso(t.day)), on = String(o.order) === String(t.order);
         finish(t, true);
@@ -908,7 +909,7 @@
     }
     if (tab === "brands") facts = Object.assign({}, facts, { leftOut: leftOut(v, null) });
     if (picked) facts = Object.assign({}, facts, { whole: null });
-    return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + '</h2></div><div class="picks">' + ui.seg("data-itab", TABS, tab, "Show") + (tab !== "brands" && itemRows(v, sel).some(function (i) { return i.net > 0; }) ? ui.charts.viewSwitch(CHARTS.lines) : "") + "</div></div>" +
+    return '<div class="panel-head"><div><h2>Items and brands, ' + ui.esc(v.label) + " \u00b7 " + ui.esc(v.channelLabel) + '</h2></div><div class="picks">' + ui.seg("data-itab", TABS, tab, "Show") + "</div></div>" +
       noted(v, tab).map(function (n) { return n.fault ? kept([n.text], ui.esc) : '<p class="facts">' + ui.esc(n.text) + "</p>"; }).join("") + '<div data-ipanel="' + tab + '">' + body + under(facts, ui) + "</div>" + ui.guide();
   }
   // The brands without a cost, which the tables of brands leave out of their margins; all: no item of another brand is without one.

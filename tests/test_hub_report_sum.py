@@ -22,6 +22,7 @@ from tests.test_xb_dash_top import run_chrome  # noqa: E402
 
 ROWS, SHOP, LAZ = fees.ROWS, fees.SHOP, fees.LAZ
 MONTHS = ["2026-08"] + list(figures.MONTHS)
+HM_LABEL = {"2026-08": "Aug 2026", "2026-09": "Sep 2026", "2026-10": "Oct 2026", "2026-11": "Nov 2026"}
 END, AFTER = "Profit after fees and marketing", "Profit after fees, before marketing"
 
 
@@ -42,7 +43,7 @@ def table_rows(page, key):
     out = {}
     for row in re.findall(r"<tr[^>]*>(<td.*?)</tr>", body, re.S):
         tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-        out[words(tds[0].split('<span class="says"')[0])] = [words(x) for x in tds[1:]]
+        out[words(tds[0].split('<span class="says"')[0])] = [words(re.sub(r'<span class="rs-name".*?</span>', "", x)) for x in tds[1:]]      # a phone's name of the figure is the column's own
     return out
 
 
@@ -100,7 +101,7 @@ class NoFigureIsLost(Case):
                 self.assertEqual(box["Marketing"]["whole"][0], spent[2], at)
                 self.assertEqual([x[:2] for x in box[END]["each"]], list(zip((SHOP, LAZ), end[0])), at)
                 self.assertEqual([x[2] for x in box[END]["each"]], [c if c != "not in yet" else "" for c in end[1][:2]], at)
-                self.assertEqual(box[END]["whole"], (end[0][2], end[1][2]) if end[0][2] != "not in yet" else ("open", ""), at)
+                self.assertEqual(box[END]["whole"], (end[0][2], end[1][2]) if end[0][2] != "not in yet" else ("not in yet", ""), at)
             else:
                 self.assertIn(html_lib.escape(next(t for t in v["tables"] if t["key"] == "marketing")["text"], quote=False), page.replace("&#39;", "'").replace("&quot;", '"'), at)
             # Top brands, top items and the targets are as they were.
@@ -120,15 +121,28 @@ class NoFigureIsLost(Case):
             self.assertRegex(words(box), r"^(How this is worked out|Earlier versions)")
 
     def test_the_months_show_what_is_left_and_each_cost_by_its_name(self):
-        page = words(self.page("2026-10").split("<h2>Month by month</h2>")[1].split("</ul>")[0])
-        for part in ("Oct 2026 Not final yet 2,503.50 marketing 1,335.00 Shopee marketing 1,290.00 (Shopee ads 90.00, Shopee campaign packages 1,200.00) \u00b7 Lazada marketing 45.00 (Lazada's programme fee)",
-                     "Sep 2026 Final ", "Shopee marketing 120.50 (Shopee ads 120.50, Shopee campaign packages 0.00) \u00b7 Lazada marketing 80.00",
-                     "Shopee marketing 10.00 (Shopee ads 10.00, Shopee campaign packages 0.00) \u00b7 Lazada marketing not in yet"):
-            self.assertIn(part, page)
-        self.assertRegex(page, r"Nov 2026 Not final yet open [\d.,-]+ before marketing")
-        self.assertRegex(page, r"Aug 2026 Not in yet open [\d.,-]+ before marketing", "a month without any cost says so, and is open, not 0")
-        self.assertLess(page.index("Nov 2026"), page.index("Oct 2026"), "the newest first")
-        self.assertEqual(self.page("2026-10").count('aria-current="true"'), 1)
+        page = self.page("2026-10")
+        rows = table_rows(page, "months")
+        self.assertEqual(rows["Oct 2026 Not final yet"], ["Shopee 1,290.00 (ads 90.00, campaign packages 1,200.00) \u00b7 Lazada 45.00 (programme fee)", "3,838.50", "1,335.00", "2,503.50"])
+        self.assertEqual(rows["Sep 2026 Final"], ["Shopee 120.50 (ads 120.50, campaign packages 0.00) \u00b7 Lazada 80.00 (programme fee)", "4,335.58", "200.50", "4,135.08"])
+        self.assertEqual(rows["Nov 2026 Not final yet"], ["Shopee 10.00 (ads 10.00, campaign packages 0.00) \u00b7 Lazada not in yet Not all marketing costs of Nov 2026 are in yet.", "4.50", "not in yet", "not in yet"])
+        self.assertEqual(rows["Aug 2026 Not in yet"], ["The marketing costs of Aug 2026 are not in yet.", "12.50", "not in yet", "not in yet"], "a month without any cost says so, and is not 0")
+        self.assertEqual(list(rows)[:2], ["Nov 2026 Not final yet", "Oct 2026 Not final yet"], "the newest first")
+        self.assertEqual(page.count('aria-current="true"'), 1)
+        self.assertNotRegex(words(page), r"\bopen\b(?! until)", "no figure is called open")
+
+    def test_the_months_are_one_table_with_three_named_figures(self):
+        head = re.findall(r"<th[^>]*>(.*?)</th>", self.page("2026-10").split('data-tkey="rpt-months"')[1].split("</thead>")[0], re.S)
+        self.assertEqual([words(h) for h in head], ["Month", "Marketing by platform", "Profit after fees", "Marketing", "Left after marketing"])
+
+    def test_the_three_figures_of_a_month_are_the_ones_of_its_own_report(self):
+        for month in MONTHS:
+            row = next(v for k, v in table_rows(self.page(month), "months").items() if k.startswith(HM_LABEL[month]))
+            box = boxes(self.page(month))
+            self.assertEqual(row[1:], [box[AFTER]["whole"][0], box["Marketing"]["whole"][0], box[END]["whole"][0]], month)
+            if row[3] != "not in yet":
+                after, spent, left = (round(float(x.replace(",", "")) * 100) for x in row[1:])
+                self.assertEqual(after - spent, left, month)
 
     def test_a_month_picked_far_back_is_drawn_too(self):
         months = [{"month": "20%02d-%02d" % (25 + i // 12, i % 12 + 1), "view": dict(self.view("2026-09"), month="20%02d-%02d" % (25 + i // 12, i % 12 + 1))} for i in range(9)]
@@ -195,7 +209,7 @@ class TheSum(Case):
             o, page = got["sum"], self.page(month, rows=rows)
             self.assertEqual((o["done"], o["end"]["cells"][2], o["spend"]["cells"][2], o["main"]["name"]), (False, "not in yet", "not in yet", AFTER))
             self.assertIn("profit after fees, before marketing</h2>", page)
-            self.assertEqual((boxes(page)[END]["whole"][0], boxes(page)["Marketing"]["whole"][0]), ("open", "not in yet"))
+            self.assertEqual((boxes(page)[END]["whole"][0], boxes(page)["Marketing"]["whole"][0]), ("not in yet", "not in yet"))
             self.assertEqual([p["name"] for p in got["hundred"]], ["Cost of the goods", "Platform fees", "Left before marketing"])
             self.assertIn("profit after fees, before marketing", got["line"])
             self.assertIn("The marketing costs are not in yet.", got["line"])
@@ -240,7 +254,7 @@ class TheSum(Case):
         rows = [[c if c != "1,200.00" else "9,200.00" for c in r] for r in ROWS]
         page, got = self.page("2026-10", rows=rows), fees.one(fn="sum", view=self.view(rows=rows))
         self.assertIn('<p class="rs-big">-S$5,496.50 ', page)
-        self.assertIn('<b class="neg">-5,496.50</b>', page)
+        self.assertRegex(page, r'<td class="n neg" role="cell">(?:<span class="rs-name".*?</span>)?-5,496\.50</td>')
         self.assertNotIn("S$-", words(page))
         self.assertEqual(got["line"], "Oct 2026, Shopee and Lazada: -S$5,496.50 profit after fees and marketing, -51.70% of sales.")
 
@@ -346,15 +360,29 @@ class OnScreen(Case):
         <script>(async () => { while (!frameElement.style.width) await new Promise((r) => setTimeout(r, 20));
         const d = document, box = (n) => n.getBoundingClientRect(), all = (s) => [].slice.call(d.querySelectorAll(s));
         window.__xbt_result = { wide: d.documentElement.scrollWidth, tables: all('.scroll').map((n) => n.scrollWidth - n.clientWidth), tops: all('.rs-box').map((n) => Math.round(box(n).top)), cut: all('.rs-of > *, .rs-n b').filter((n) => n.scrollWidth > n.clientWidth + 1).length,
+          months: all('.rs-months tbody tr').map((r) => { const b = box(r.querySelector('.rs-bar')); return { bar: [b.left, b.right, b.bottom], says: box(r.querySelector('.rs-b p')).top, status: box(r.querySelector('.rs-m')).left, figures: [].map.call(r.querySelectorAll('td.n'), (c) => ({ left: box(c).left, right: box(c).right, top: box(c).top, text: c.innerText.replace(/\\s+/g, ' ').trim() })) }; }), names: all('.rs-months thead th.n').map((n) => [box(n).left, box(n).right]), band: getComputedStyle(all('.rs-months thead th.n')[0]).backgroundColor, soft: getComputedStyle(d.querySelector('.rs-lines thead th')).backgroundColor,
+          full: all('.rs-lines .scroll, .rs-lines table').map((n) => Math.round(box(n).width)), room: Math.round(box(d.querySelector('.rs-lines')).width),
           lines: all('.rs-lines table').map((n) => Math.round(box(n).left)), down: all('.rs-lines table').map((n) => [n.dataset.tkey, Math.round(box(n).top)]), bars: all('.rs-bar i').map((n) => Math.round(box(n).width)), big: parseFloat(getComputedStyle(d.querySelector('.rs-big')).fontSize) };
         window.__xbt_done = true; })();</script></body></html>""" % (tokens, css, self.page("2026-09"))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             wide, phone = (r["result"] for r in run_chrome(page, tmp, [("wide", 1280, 900), ("phone", 375, 800)], "report"))
         self.assertEqual(len(set(wide["tops"])), 1, "the four boxes stand in one line")
         self.assertEqual(phone["tops"], sorted(set(phone["tops"])), "and under each other on a phone")
-        self.assertEqual((len(set(wide["lines"])), len(set(phone["lines"]))), (2, 1), "the lines in two columns, in one on a phone")
-        self.assertEqual([k for k, _ in sorted(phone["down"], key=lambda x: x[1])], ["rpt-before", "rpt-expenses", "rpt-marketing"], "on a phone in the order of the sum")
-        self.assertLess(wide["down"][2][1] - wide["down"][0][1], 400, "on a computer the marketing costs follow under the first part")
+        for got in (wide, phone):                 # table below table, each as wide as the card (#292 rows 297 and 298)
+            self.assertEqual(len(set(got["lines"])), 1)
+            self.assertEqual([k for k, _ in sorted(got["down"], key=lambda x: x[1])], ["rpt-before", "rpt-expenses", "rpt-marketing"], "in the order of the sum")
+            self.assertEqual(set(got["full"]), {got["room"]})
+            self.assertTrue(all(m["says"] >= m["bar"][2] for m in got["months"]), "the marketing by platform stands under the bar")
+        self.assertEqual(wide["band"], wide["soft"], "the months have the band of every other table")
+        for m in wide["months"]:                  # on a computer beside the bar, each under its own name
+            self.assertTrue(all(f["left"] >= m["bar"][1] for f in m["figures"]), m)
+            self.assertTrue(all(abs(f["right"] - n[1]) < 1 for f, n in zip(m["figures"], wide["names"])), (m, wide["names"]))
+        for m in phone["months"]:                 # on a phone under it, each with its own name
+            self.assertTrue(all(f["top"] >= m["says"] for f in m["figures"]), m)
+            self.assertEqual(len({round(f["top"]) for f in m["figures"]}), 1, "in one line")
+            for f, name in zip(m["figures"], ("Profit after fees ", "Marketing ", "Left after marketing ")):
+                self.assertTrue(f["text"].startswith(name), f)
+                self.assertLessEqual(f["right"], 375)
         for got, width in ((wide, 1280), (phone, 375)):
             self.assertLessEqual(got["wide"], width)
             self.assertTrue(all(x <= 0 for x in got["tables"]), got["tables"])

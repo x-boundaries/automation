@@ -125,14 +125,20 @@ button.xbc-m { cursor: pointer; }
 .xbc-turn { width: 9px; height: 9px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); } [aria-expanded="true"] > .xbc-turn { transform: rotate(45deg); border-color: var(--accent); }
 .xbc-extra.bad, .xbc-row .bad small, .xbc-legend .bad { color: var(--crit); }
 .xbc-detail { display: grid; gap: 10px; padding: 12px 14px 14px; background: var(--surface); border-top: 1px solid var(--line); } .xbc-detail > * { min-width: 0; }
-.xbc-split { container-type: inline-size; position: relative; display: grid; gap: 6px; } .xbc-parts { position: relative; display: flex; gap: 2px; height: 22px; }
-.xbc-parts span { display: none; } .xbc-parts i { overflow: hidden; color: var(--surface); font-style: normal; font-size: .82rem; line-height: 1.3; white-space: nowrap; } .xbc-parts i.ink { color: var(--ink); } .xbc-parts b { display: block; font-size: .95rem; font-weight: 700; }
-/* The name and the figure of each part stand in it, where all have room for them (roomy in xb_charts.js); else under the bar. */
-@container (min-width: 640px) { .xbc-split.w > .xbc-parts { height: 48px; } .xbc-split.w > .xbc-parts span { display: block; padding: 6px 8px; } .xbc-split.w > .xbc-legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
-@container (300px <= width < 640px) { .xbc-split.n > .xbc-parts { height: 46px; } .xbc-split.n > .xbc-parts span { display: block; padding: 6px; font-size: .76rem; } .xbc-split.n > .xbc-legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
- .xbc-parts i { flex: 0 1 auto; min-width: 3px; } .xbc-parts .xbc-none { position: static; }
+.xbc-split { container-type: inline-size; position: relative; overflow-x: clip; } .xbc-parts { position: relative; display: flex; gap: 2px; height: 46px; }
+.xbc-parts i { overflow: hidden; color: var(--surface); font-style: normal; font-size: .78rem; line-height: 1.3; white-space: nowrap; } .xbc-parts i.ink { color: var(--ink); } .xbc-parts b { display: block; font-size: .95rem; font-weight: 700; }
+/* One height, always. The name and the figure of a part stand in it where it has room for them (--s: its share of the bar, --need: the
+ * width of its words, xb_charts.js), and under the bar where it has none: --in is 1000 times the room, so more than enough or below 0.
+ * A name that stands in the bar takes no room under it, and a screen reader still reads it there. */
+.xbc-parts > i, .xbc-out { --in: calc((var(--s) * 100cqw - 2px - var(--need)) * 1000); }
+.xbc-parts span { display: block; box-sizing: border-box; max-height: clamp(0px, var(--in), 46px); overflow: hidden; padding: 5px 6px 0; }
+.xbc-split > .xbc-legend { gap: 0; margin-right: -16px; } .xbc-split > .xbc-legend > span { margin: 6px 16px 0 0; }
+.xbc-split > .xbc-legend > .xbc-out { max-width: clamp(0px, -1 * var(--in), 100%); max-height: clamp(0px, -1 * var(--in), 3rem); margin: clamp(0px, -1 * var(--in), 6px) clamp(0px, -1 * var(--in), 16px) 0 0; overflow: hidden; }
+.xbc-parts .xbc-none { color: var(--ink); } .xbc-parts i { flex: 0 1 auto; min-width: 3px; } .xbc-parts .xbc-none { position: static; }
 .xbc-parts .xbc-mark { position: absolute; min-width: 0; } .xbc-split b { font-weight: 600; }
 .xbc-panel > .xbc-folds { padding: 0 14px 6px; } .xbc-folds { display: flex; flex-wrap: wrap; gap: 0 22px; } .xbc-folds > .xbc-link { padding: 0; } .xbc-fold > .xbc-link { padding: 0; } .xbc-more { display: grid; gap: 10px; }
+/* An opened one is as wide as the part it stands in, with a short table too. */
+.xbc-fold:has(> .xbc-more) { flex: 0 0 100%; min-width: 0; } .xbc-more > * { min-width: 0; }
 .xbc-big { flex: none; text-align: right; } .xbc-big b { display: block; font-size: 1.15rem; } .xbc-big span { font-size: .85rem; color: var(--muted); } .xbc-big .bad { color: var(--crit); } .xbc-fold > .xbc-link::before { content: "+ "; } .xbc-fold > .xbc-link[aria-expanded="true"]::before { content: "\2212  "; }
 .xbc-sizes { overflow-x: auto; } .xbc-sizes table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 .xbc-sizes :is(th, td) { min-width: 46px; padding: 4px 6px; text-align: center; vertical-align: middle; line-height: 1.25; } .xbc-sizes tbody > tr > * { border-bottom: 1px solid var(--line); } .xbc-sizes :is(b, small) { display: block; } .xbc-sizes small { font-size: .8rem; color: var(--muted); white-space: nowrap; }

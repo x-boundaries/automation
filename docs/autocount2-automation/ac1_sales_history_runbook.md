@@ -2,7 +2,7 @@
 
 One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
 
-- **Units** (default): units per item per month, for questions about past sales, published to the stock folder. No page of the Hub reads it since the owner's decision of Dec 2026 (built 31 Dec 2026, live once published).
+- **Units** (default): units per item per month, for questions about past sales, published to the stock folder. No page of the Hub reads it since the owner's decision of Dec 2026 (live since 31 Dec 2026).
 - **Money** (`--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the Hub's view Before August 2026, which shows its sales, units and brands. **Finance folder only.** See [Money build](#money-build).
 
 Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_ac1_sales_history_build.py` (synthetic workbooks only).

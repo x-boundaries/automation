@@ -302,6 +302,24 @@ class StockAndOrderTests(unittest.TestCase):
             self.assertEqual((targets["defaultTarget"], order["target"]), (opens, opens), why)
             self.assertIn(opens, targets["list"], why)
 
+    def test_an_order_starts_from_the_days_that_the_sales_and_the_stock_file_both_hold(self):
+        """#292 row 292: the stock file can end some days before the sales. A day without a stock file is not a day in stock, so
+        neither that day nor what was sold on it is in the base."""
+        def behind(close, sales_to, sold_after=0):
+            raw = self.held_to(close)
+            days = raw["item_days"]
+            days["data_to"] = sales_to
+            days["rows"].append([(date.fromisoformat(sales_to) - date.fromisoformat(days["data_from"])).days] + [0, 0, sold_after] + [0] * 8)
+            return raw
+        even, late = self.held_to("2026-11-20"), behind("2026-11-20", "2026-11-30", 40)
+        a, b = (self.order({"target": "27FW", "channels": None}, raw=raw) for raw in (even, late))
+        self.assertEqual((b["salesTo"], b["closeDay"]), ("2026-11-30", "2026-11-20"))
+        self.assertEqual((b["base"]["season"], b["base"]["from"], b["base"]["to"], b["base"]["heldDays"]), ("26FW", "2026-08-01", "2026-11-20", 112))
+        self.assertEqual((b["base"], b["styles"], b["rows"]), (a["base"], a["styles"], a["rows"]), "the 40 units of the days without a stock file change nothing")
+        # Half of 26FW is held on 31 October: by both files, not by the sales alone.
+        for close, ready in (("2026-10-30", False), ("2026-10-31", True)):
+            self.assertEqual(self.order({"target": "27FW", "channels": None}, raw=behind(close, "2026-11-06"))["available"], ready, close)
+
     def test_an_order_without_a_season_is_the_order_of_the_season_it_opens_on(self):
         for fn in ("order", "draft"):
             opened, named = self.call({"fn": fn, "title": "x"}, {"fn": fn, "opts": {"target": "27FW"}, "title": "x"}, raw=self.raw)
