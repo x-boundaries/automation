@@ -1106,6 +1106,7 @@ REPORT_BUILDERS = {
     "marketplace_net_sales_alert": ["NET-SALES"], "member_pos_exceptions_alert": ["MEMBER-POS"],
     "member_sync_error_alert": ["MEMBER-SYNC"], "xb_daily_health": ["HEALTH"], "item_results_mail": [], "xb_kit_retagger": ["KIT-RETAG"],
     "xb_website_checks_orders_checkouts": ["WEBSITE"], "xb_website_checks_product_prices": ["WEBSITE"], "xb_website_checks_same_day": ["WEBSITE"],
+    "xb_website_checks_site_up": ["WEBSITE"],
     "xt_till_status_alert": ["XT-TILL"], "xt_trip_discount_codes": ["XT-CODES"]}
 REPORT_SYSTEMS = {system for systems in REPORT_BUILDERS.values() for system in systems}
 

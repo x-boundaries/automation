@@ -215,6 +215,10 @@ ALERT_TITLES = {
         "Prices that clash with the member discount": "[ Website Checks ] Prices That Clash with the Member Discount",
         "Big markdowns on some sizes only": "[ Website Checks ] Big Markdowns on Some Sizes Only",
         "Small markdown check did not run": "[ Website Checks ] Small Markdown Check Did Not Run",
+        "Website is down": "[ Website Checks ] Website Is Down",
+        "Website is partly down": "[ Website Checks ] Website Is Partly Down",
+        "Website is back": "[ Website Checks ] Website Is Back",
+        "Site check did not run": "[ Website Checks ] Site Check Did Not Run",
     },
 }
 
