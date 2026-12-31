@@ -66,6 +66,9 @@ REASONS = {
     "duplicate_in_sheet": "The same item code is on more than one row of the sheet.",
     "like_an_older_row": "The code is nearly the same as that of a row from before the start. Correct it, or have that row taken off the list of older rows.",
     "same_item": "This item is there already, under the code {field}.",  # the run says where, and its stock
+    "not_certain": "This item may be there already, under the code {field}.",  # the same, where no other line of the item stands
+    "near_class": "The style number is new, and nearly the same as {field}.",  # the run says which one, and where the other is
+    "class_without_digit": "The style number {field} has no digit in it, and AutoCount does not know it.",
     "barcode_clash": "Another item in AutoCount has this code as its barcode, or has nearly the same code.",
     "not_a_number": "{field} is not a plain number.",
     "zero": "{field} is 0.",
@@ -75,10 +78,17 @@ REASONS = {
     "too_long": "{field} is longer than AutoCount allows. It is never cut.",
     # no reason to hold: the item is made, and its line says so
     "code_changed": "The sheet had this item as {field} before.",
+    "new_class": "The style number {field} is new. AutoCount gets it together with this item.",
+    # about a style number that this tool added
+    "class_made": "AutoCount has the new style number {field} now.",
+    "class_without_item": "Its item is not in AutoCount yet.",
     # after a try to create it
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
     "save_failed": "The item could not be saved this time. The next run tries again, three times in all.",
     "refused_by_autocount": "AutoCount refused this item. Correct the row; a changed row is tried again.",
+    "new_class_refused": "AutoCount refused the new style number {field}. Correct it, or add it in AutoCount by hand.",
+    "new_class_right": "The tool's AutoCount user may not add a new style number: it lacks the right {field}.",
+    "class_saved_but_not_found": "AutoCount saved the new style number {field}, but its list does not have it. A person must look: it may be in another book.",
     "saved_but_not_found": "AutoCount saved an item, but no item has this code. A person must look for it: it may be there under another code, or in another book.",
     "also_under_another_code": "AutoCount has this item, and one more item appeared under another code at the same time. A person must compare that one with the sheet.",
     "not_taken": "AutoCount did not take {field}, so nothing was saved.",
@@ -88,6 +98,7 @@ REASONS = {
     "differs": "AutoCount holds another {field} than the sheet. This version changes nothing in it.",
     "older_row": "The row is from before the start, so no item is made of it.",
     "reads_back_different": "The item was created, but AutoCount holds another {field} than the sheet.",
+    "setting_different": "The item was created, but AutoCount did not keep its setting {field} as the import sets it.",
 }
 
 
@@ -229,12 +240,27 @@ def mark_of(values: Mapping[str, Any]) -> str:
     text = {h: " ".join(unicodedata.normalize("NFKC", str(values[h] if values[h] is not None else "")).split()).casefold() for h in ("Description", *ITEM_IS)}
     if any(SHEET_ERROR_RE.match(str(values[h] or "").strip()) for h in text):
         return ""
-    parts = [text[h] for h in ITEM_IS]
+    parts = ["" if text[h] in NO_VALUE.get(h, ()) else text[h] for h in ITEM_IS]  # DEFAULT and an empty field both say none
     if any(text[h] in none for h, none in NO_VALUE.items()):
         if not text["Description"]:
             return ""
         parts.append(text["Description"])
     return ap.sha256_hex(json.dumps(parts).encode("ascii"))[:20]
+
+
+@dataclass(frozen=True)
+class Style:
+    """A style number, and what an item or a line of the sheet says about it."""
+
+    code: str
+    brand: str = ""
+    name: str = ""
+    gender: str = ""
+    row: int = 0  # the line of the sheet; 0: an item, or AutoCount's list of style numbers
+
+    @staticmethod
+    def of(values: Mapping[str, Any], row: int = 0) -> Style:
+        return Style(*(str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender")), row)
 
 
 @dataclass
@@ -247,6 +273,7 @@ class BookFacts:
     lengths: Mapping[str, int]  # heading -> most characters; no entry: no limit
     marks: Mapping[str, str] = field(default_factory=dict)  # database key -> what the item is
     inactive: frozenset[str] = frozenset()  # database keys
+    styles: frozenset[Style] = frozenset()  # every style number that an item has
     _near: set[str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -264,7 +291,7 @@ class BookFacts:
 class RowRules:
     book: BookFacts
     may_be_empty: frozenset[str] = frozenset()
-    send_new_class: bool = False  # True: a style number AutoCount does not know is sent all the same
+    send_new_class: bool = False  # True: a style number AutoCount does not know may be added together with the item
     live: bool = False
 
     def problems(self, row: SheetRow) -> tuple[list[str], list[str]]:
@@ -310,6 +337,11 @@ class RowRules:
         limit = self.book.lengths.get(name)
         return ["too_long:" + name] if limit is not None and len(value.encode("utf-16-le")) // 2 > limit else []
 
+    def new_class(self, row: SheetRow) -> str:
+        """The row's style number, when AutoCount does not know it and the settings let the tool add it. Empty: nothing to add."""
+        style = row.values["ItemClass"]
+        return style if self.send_new_class and style and not SHEET_ERROR_RE.match(style) and ip._key(style) not in self.book.known["ItemClass"] else ""
+
     def first_good(self, name: str) -> str | None:
         """The first code of that AutoCount list which a row may carry as it stands. None: the list has none."""
         return next((c for c in sorted(self.book.known[name].values()) if c == c.strip() and not SHEET_ERROR_RE.match(c) and not self._value(name, c)), None)
@@ -322,6 +354,69 @@ class RowRules:
 def twice_in_sheet(rows: Iterable[SheetRow]) -> set[str]:
     """The match_key of every code that is on more than one row."""
     return {key for key, n in Counter(match_key(r.code) for r in rows).items() if n > 1}
+
+
+# --------------------------------------------------------------------------
+# A new style number that may be a typing mistake (row 123)
+# --------------------------------------------------------------------------
+
+LOOK_ALIKE = str.maketrans("oil", "011")
+
+
+def _plain(text: str) -> str:
+    """Letters and digits only, in small letters."""
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def look(style: str) -> str:
+    """The one form of style numbers that look the same: capitals, blanks and signs make no difference, nor do O and 0, or I, L and 1."""
+    return _plain(style).translate(LOOK_ALIKE)
+
+
+def one_slip(a: str, b: str) -> bool:
+    """One typing mistake apart: a character is another one, is missing or too many, or two neighbours changed places."""
+    if len(a) == len(b):
+        off = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        return len(off) == 1 or len(off) == 2 and off[1] == off[0] + 1 and a[off[0]] == b[off[1]] and a[off[1]] == b[off[0]]
+    short, long = sorted((a, b), key=len)
+    return len(long) == len(short) + 1 and any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+class NearStyles:
+    """Whether a new style number is nearly the same as another one of its brand, by what AutoCount and the sheet hold already; nobody
+    keeps a list. Vendors number their styles one after the other, so a number that is one digit away is mostly another style. But who
+    mistypes a number still writes the right brand, name and gender. So two numbers are nearly the same when they
+    - look the same (`look`), whatever the name; or
+    - are one typing mistake apart, and have the same style name and no other gender.
+    What is empty could be anything, so it counts as the same: an item without a brand or a name, a style number that no item has."""
+
+    def __init__(self, book: BookFacts, lines: Iterable[SheetRow]):
+        self._look: dict[str, list[Style]] = {}
+        self._name: dict[str, list[Style]] = {}  # by the style name, as letters and digits
+        in_use = {ip._key(s.code) for s in book.styles}
+        unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
+        on_sheet = (Style.of(line.values, line.row) for line in lines)
+        for style in (*sorted(book.styles, key=lambda s: (s.code, s.brand, s.name, s.gender)), *on_sheet):
+            if style.code and not SHEET_ERROR_RE.match(style.code):
+                self._look.setdefault(look(style.code), []).append(style)
+                self._name.setdefault(_plain(style.name), []).append(style)
+        for style in unused:  # nothing says what they are, so only the look of the number counts
+            self._look.setdefault(look(style.code), []).append(style)
+
+    def of(self, row: SheetRow) -> Style | None:
+        """The other one, AutoCount's first; None: there is none."""
+        new = Style.of(row.values, row.row)
+        mine, name = look(new.code), _plain(new.name)
+        by_name = [s for n in {name, ""} for s in self._name.get(n, ())] if name else [s for same in self._name.values() for s in same]
+        for found in (self._look.get(mine, ()), (s for s in by_name if one_slip(mine, look(s.code)) and self._may_equal(s.gender, new.gender))):
+            others = [s for s in found if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
+            if others:
+                return min(others, key=lambda s: (s.row > 0, s.code, s.row))
+        return None
+
+    @staticmethod
+    def _may_equal(a: str, b: str) -> bool:
+        return not a or not b or _plain(a) == _plain(b)
 
 
 # --------------------------------------------------------------------------
@@ -381,11 +476,12 @@ class SameItems:
         self.many_lost = {went for went, count in lost.items() if count > MANY_ROWS_GONE}
 
     def _went_last(self, line: SheetRow) -> tuple[list[str], str]:
-        """The codes of the item that went last, all in one reading, and when. None as long as another line of the item stands."""
+        """The codes of the item that went last, all in one reading, and when. None as long as another line of the item stands: one that
+        says so itself, or one whose code AutoCount has as this item, whatever its words say."""
         key = ip._key(line.code)
         mark = self.sheet[key][1]
         gone = self.gone.get(mark, [])
-        if not gone or self.standing[mark] != [key]:
+        if not gone or self.standing[mark] != [key] or any(k in self.lines for k in self.in_book.get(mark, ()) if k != key):
             return [], ""
         last = max(self.sheet[k][2] for k in gone)
         return [k for k in gone if self.sheet[k][2] == last], last
@@ -436,10 +532,13 @@ def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[t
                        "LeadTime": "EXAMPLE", "StockControl": "T", "Rate": "1", "Price": f"{100 + n}.9", "Cost": f"{40 + n}.25", "UDF_StockColour": "ExampleColour",
                        "UDF_StockSize": "L", "UDF_StockGender": "M", "UDF_UOM_AutoSync": "T", **over}
 
-    rows = [make(n) for n in range(good)]
+    rows = [make(n) for n in range(good)]  # NEW-CLASS below is held whatever new_item_class says: it has no digit
     bad = ({"Price": "0"}, {"Cost": ""}, {"ItemGroup": "NO-SUCH-GROUP"}, {"ItemClass": "NEW-CLASS"}, {"Description": "X" * 101}, {"Rate": "2"})
     rows += [make(good + i, **over) for i, over in enumerate(bad)]
     twice = make(good + len(bad))
     rows += [twice, (twice[0] + 1, twice[1])]
     same = [make(n, Desc2="Item poster test, one item on two lines") for n in (len(rows), len(rows) + 1)]
-    return rows + same + [make(len(rows) + 2, ItemCode=WRONG_DIGIT_EXAMPLE)]
+    rows += [*same, make(len(rows) + 2, ItemCode=WRONG_DIGIT_EXAMPLE)]
+    # Two items of one new style number, which `send` adds once.
+    style = {"ItemClass": f"XBPROBE-{first % 10**12:012d}", "Desc2": f"Item poster test, new style of {first}"}
+    return rows + [make(len(rows) + i, UDF_StockSize=size, **style) for i, size in enumerate(("M", "L"))]

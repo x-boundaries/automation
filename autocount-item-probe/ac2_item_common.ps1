@@ -165,9 +165,11 @@ function Get-XbItemCalls {
 }
 
 function Get-XbItemAccessType {
-    # ItemDataAccess from the loaded files, or $null. The login loads files
-    # whose hash nobody checked, so the class counts only from a pinned one.
-    $type = Find-XbApType -Name $script:XbItemAccessType
+    # ItemDataAccess (or another AutoCount class the item bridges call) from the
+    # loaded files, or $null. The login loads files whose hash nobody checked,
+    # so the class counts only from a pinned one.
+    param([string]$Name = $script:XbItemAccessType)
+    $type = Find-XbApType -Name $Name
     if ($null -eq $type) { return $null }
     $pinned = @($script:XbApAssemblies | ForEach-Object { [System.IO.Path]::GetFullPath((Join-Path $AcRoot $_)) })
     if ($pinned -notcontains $type.Assembly.Location) { throw "sdk_surface_item_unpinned" }
@@ -187,18 +189,24 @@ function New-XbItemAccess {
     $calls = Get-XbItemCalls -Type $type
     foreach ($name in @("Create", "NewItem", "SaveData")) { if ($null -eq $calls[$name]) { throw "sdk_surface_item_unknown" } }
     $access = Invoke-XbApVendor -Stage "before_save" -CallName "ItemDataAccess.Create" -VendorBlock { $calls.Create.Invoke($null, [object[]]@($real.UserSession, $real.DBSetting)) }
-    return @{ Access = $access; Calls = $calls }
+    return @{ Access = $access; Calls = $calls; Session = $real }
 }
 
-function Save-XbItemEntity {
-    # The only call to SaveData: the item must hold the asked code at that
-    # moment, whatever its setters did. Then the claim (once per process).
-    param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Entity, [Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$ClaimPath)
-    $access = $Item.Access
-    $save = $Item.Calls.SaveData
+function Open-XbItemClaim {
+    # Before the first save of this process: the item must hold the asked code
+    # at that moment, whatever its setters did. Then the claim, once.
+    param([Parameter(Mandatory)]$Entity, [Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$ClaimPath)
     $property = Get-XbItemProperty -Type $Entity.GetType() -Name "ItemCode"
     if ($null -eq $property -or -not (Test-XbApOrdinal ([string]$property.GetValue($Entity, $null)).Trim() $Code)) { throw "item_not_ours" }
     if (-not $script:XbItemClaimed) { New-XbApClaim -ClaimPath $ClaimPath; $script:XbItemClaimed = $true }
+}
+
+function Save-XbItemEntity {
+    # The only call to SaveData.
+    param([Parameter(Mandatory)]$Item, [Parameter(Mandatory)]$Entity, [Parameter(Mandatory)][string]$Code, [Parameter(Mandatory)][string]$ClaimPath)
+    $access = $Item.Access
+    $save = $Item.Calls.SaveData
+    Open-XbItemClaim -Entity $Entity -Code $Code -ClaimPath $ClaimPath
     Write-XbApStep -Name "ItemDataAccess.SaveData"
     try { [void]$save.Invoke($access, [object[]]@($Entity)) }
     catch { return (Get-XbItemRefusal -Exception $_.Exception -CallName "ItemDataAccess.SaveData") }

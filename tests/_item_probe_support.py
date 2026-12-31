@@ -202,7 +202,8 @@ class StandInCase(unittest.TestCase):
 
 # The stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields and the
 # barcode and has a read-only LeadTime, "no-delete" lacks Delete, "moved" has the item types in a file that the
-# login loads and nobody hashes, and "pointed" is the same with a type forward to that file in AutoCount.Accounting.dll. As in the installed build (2.2.0.0), the item types are in
+# login loads and nobody hashes, "no-class" lacks the class that adds a style number, "nullable" has a yes or no that can be empty,
+# "no-table" does not show the item's own table, and "pointed" is the same with a type forward to that file in AutoCount.Accounting.dll. As in the installed build (2.2.0.0), the item types are in
 # AutoCount.Accounting.dll and in no other file of the first three. Member names follow AutoCount's Stock Item v2 page; the user
 # fields, the barcode and the refusals are assumptions the test-book run is there to check.
 STAND_IN = r"""
@@ -223,6 +224,7 @@ namespace AutoCount {
   public class AppException : Exception { public AppException(string message) : base(message) {} }
 }
 namespace AutoCount.Data {
+  public class ForeignKeyException : Exception { public ForeignKeyException(string message) : base(message) {} }
   // AutoCount's own string type: plain text reaches it only through its implicit conversion.
   public struct DBString {
     private string text;
@@ -239,6 +241,7 @@ namespace AutoCount.Data {
   }
 }
 namespace AutoCount.Authentication {
+  public class AccessRightException : Exception { public AccessRightException(string message) : base(message) {} }
   public class UserSession {
     public UserSession(AutoCount.Data.DBSetting dbSetting) {}
     public static void Authenticate(AutoCount.Data.DBSetting dbSetting, string userID, string password) {}
@@ -247,6 +250,31 @@ namespace AutoCount.Authentication {
       return userID == "ITEMTEST" && password == "example-only";
     }
     public void SetAsCurrent() {}
+  }
+}
+'@
+# The list of style numbers (AutoCount.StockMaint.dll). Its members are the ones the installed 2.2.0.0 file names; that a value is a
+# plain object is so for its sister classes in AutoCount 1.8.
+$class = @'
+using System;
+using System.IO;
+namespace AutoCount.Stock.ItemClass {
+  public class ItemClassEntity { public object ItemClass { get; set; } }
+  public class ItemClassCommand {
+    private static string Mode { get { return Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE"); } }
+    public static ItemClassCommand Create(AutoCount.Authentication.UserSession userSession, AutoCount.Data.DBSetting dbSetting) { return new ItemClassCommand(); }
+    public ItemClassEntity NewItemClass() {
+      if (Mode == "class_no_right") { throw new AutoCount.Authentication.AccessRightException("vendor text: you may not."); }
+      return Mode == "class_null" ? null : new ItemClassEntity();
+    }
+    public void SaveItemClass(ItemClassEntity entity) {
+      if (Mode == "class_refused") { throw new AutoCount.AppException("vendor text: not this one."); }
+      if (!(entity.ItemClass is string)) { throw new ArgumentException("vendor text: no text"); }
+      string path = Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), entity.ItemClass + ".class");
+      if (File.Exists(path)) { throw new AutoCount.AppException("vendor text: already exists."); }
+      File.WriteAllText(path, "");
+      if (Mode == "stops_after_class") { System.Diagnostics.Process.GetCurrentProcess().Kill(); }
+    }
   }
 }
 '@
@@ -303,6 +331,26 @@ namespace AutoCount.Stock.Item {
     public string ItemClass { get; set; }
     public bool StockControl { get; set; }
     public bool IsActive { get; set; }
+    // As in AutoCount 1.8: an item made one by one starts with yes, and a plain yes or no cannot be empty. The item's own table can.
+    private System.Data.DataTable table;
+    public ItemEntity() {
+      table = new System.Data.DataTable("Item");
+      table.Columns.Add("IsCalcBonusPoint", typeof(string)); table.Columns.Add("AutoUOMConversion", typeof(string));
+      table.Rows.Add("T", "T");
+    }
+    internal object Setting(string name) { return table.Rows[0][name] is DBNull ? null : table.Rows[0][name]; }
+    public bool IsCalcBonusPoint { get { return (string)Setting("IsCalcBonusPoint") == "T"; } set { table.Rows[0]["IsCalcBonusPoint"] = value ? "T" : "F"; } }
+#if NULLABLE
+    public bool? AutoUOMConversion {
+      get { return Setting("AutoUOMConversion") == null ? (bool?)null : (string)Setting("AutoUOMConversion") == "T"; }
+      set { table.Rows[0]["AutoUOMConversion"] = value == null ? (object)DBNull.Value : value.Value ? "T" : "F"; }
+    }
+#else
+    public bool AutoUOMConversion { get { return (string)Setting("AutoUOMConversion") == "T"; } set { table.Rows[0]["AutoUOMConversion"] = value ? "T" : "F"; } }
+#if !NOTABLE
+    public System.Data.DataTable ItemTable { get { return table; } }
+#endif
+#endif
     private ItemUomEntity unit = new ItemUomEntity { Uom = "UNIT", Rate = 1m };
     public ItemUomEntity BaseUomRecord { get { return unit; } }
 #if FULL
@@ -347,6 +395,10 @@ namespace AutoCount.Stock.Item {
       if (File.Exists(path)) { throw new AppException("vendor text: Item Code " + item.ItemCode + " already exists."); }
       if (Mode == "null_refused" && string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new System.Data.NoNullAllowedException("vendor text: Column 'ItemGroup' does not allow nulls."); }
       if (string.IsNullOrEmpty(item.ItemGroup.ToString())) { throw new AppException("vendor text: Item Group cannot be empty."); }
+      if (!string.IsNullOrEmpty(item.ItemClass) && item.ItemClass != "CLASS-EX" && !File.Exists(Path.Combine(Path.GetDirectoryName(path), item.ItemClass + ".class"))) {
+        throw new ForeignKeyException("vendor text: the class is not in the list.");
+      }
+      if (Mode == "refused_after_class") { throw new AppException("vendor text: not this one."); }
       if (Mode == "ignores_sent") { FillLast(item); }
       if (Mode == "reuses_last") { File.WriteAllLines(LastPath, new[] { item.ItemGroup.ToString(), item.ItemType.ToString(), item.BaseUomRecord.Uom }); }
       List<string> lines = new List<string>();
@@ -358,6 +410,7 @@ namespace AutoCount.Stock.Item {
       put("Item", "ItemCategory", item.ItemCategory); put("Item", "ItemClass", item.ItemClass); put("Item", "LeadTime", item.LeadTime);
       put("Item", "StockControl", item.StockControl); put("Item", "IsActive", item.IsActive); put("Item", "CostingMethod", 1);
       put("Item", "BaseUOM", item.BaseUomRecord.Uom);
+      put("Item", "IsCalcBonusPoint", item.Setting("IsCalcBonusPoint")); put("Item", "AutoUOMConversion", item.Setting("AutoUOMConversion"));
       put("ItemUOM", "ItemCode", item.ItemCode); put("ItemUOM", "UOM", item.BaseUomRecord.Uom); put("ItemUOM", "Rate", item.BaseUomRecord.Rate);
       put("ItemUOM", "Price", item.BaseUomRecord.StandardSellingPrice); put("ItemUOM", "Cost", item.BaseUomRecord.StandardCost);
 #if FULL
@@ -384,8 +437,12 @@ Build-XbStandIn -Out $dll -Source $core
 foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint", "Accounting") {
     Build-XbStandIn -Out (Join-Path $full "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
 }
-foreach ($name in "bare", "no-delete", "moved", "pointed") { Copy-Item -Recurse $full (Join-Path $Root $name) }
-$builds = @{ "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
+Copy-Item -Recurse $full (Join-Path $Root "no-class")
+$file = Join-Path $full "AutoCount.StockMaint.dll"
+Remove-Item $file
+Build-XbStandIn -Out $file -References $dll -Source $class
+foreach ($name in "bare", "no-delete", "moved", "pointed", "nullable", "no-table") { Copy-Item -Recurse $full (Join-Path $Root $name) }
+$builds = @{ "no-class" = "#define FULL`n"; "nullable" = "#define FULL`n#define NULLABLE`n"; "no-table" = "#define FULL`n#define NOTABLE`n"; "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
 foreach ($name in $builds.Keys) {
     $file = Join-Path $Root $(if ($name -in "moved", "pointed") { "$name\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
     Remove-Item $file
