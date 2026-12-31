@@ -399,7 +399,7 @@
     // ---- The button, what was sent, and how to get the files
     function guideHtml(g) {
       if (!g.files.length) return "";
-      return '<details class="how-t how-box in-guide" data-title="How to get the files for ' + g.name + '"><summary>How to get the files</summary><p>Sign in with your own login. Set the days, then download. <b>Do not open and save a file in Excel:</b> it changes the long numbers.</p><ol>' +
+      return '<details class="how-t how-box in-guide"><summary data-title="How to get the files for ' + g.name + '">How to get the files</summary><p>Sign in with your own login. Set the days, then download. <b>Do not open and save a file in Excel:</b> it changes the long numbers.</p><ol>' +
         g.files.map(function (f) { return "<li><b>" + esc(f.name) + "</b><span>" + esc(f.path) + '</span><span>Days: <b class="in-dates">' + esc(f.choose) + "</b></span>" + link(opens(f.address, f.platform), "Open " + f.platform, true, "guide " + f.kind) + "</li>"; }).join("") +
         "</ol><p>Then press Import files and pick them, one by one or all at once. Any name is fine.</p></details>";
     }

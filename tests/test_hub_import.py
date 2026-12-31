@@ -217,7 +217,7 @@ class OnThePage(unittest.TestCase):
 
     def test_the_guide_beside_the_button(self):
         """Which files, where to click and for which days: all of it out of the list, for the oldest month with something to do."""
-        steps = """    const g = view.querySelector("details.in-guide"); g.open = true; await settle(); out.guide = { line: words(g.querySelector("summary")), title: g.dataset.title, items: all("li", g).map(words), links: all("a", g).map((a) => a.getAttribute("href")), box: g.className }; out.open = look();"""
+        steps = """    const g = view.querySelector("details.in-guide"); g.open = true; await settle(); out.guide = { line: words(g.querySelector("summary")), title: g.querySelector("summary").dataset.title, items: all("li", g).map(words), links: all("a", g).map((a) => a.getAttribute("href")), box: g.className }; out.open = look();"""
         for width, got in on_the_page(steps, [*SCREENS, WIDE]).items():
             jan = LIST["months"][4]["files"]
             asked = [f for f in jan if f["path"] and f["choose"]]

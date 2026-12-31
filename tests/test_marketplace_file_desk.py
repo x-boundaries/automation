@@ -755,6 +755,14 @@ class PartsTest(DeskCase):
         self.assertEqual(send("return M.partName(x.name, 'ab'.repeat(32), 0, 1, 1);", name=emoji), desk.part_name(emoji, "ab" * 32, datetime(1970, 1, 1, 8, 0), 1, 1))
         self.assertEqual([send("return M.partOf(x.name);", name=name) for name in ("Order details.csv", f"a.csv.{'ab' * 32}.20270104-090000.3-of-2.xbpart", f"a.csv.{'AB' * 32}.20270104-090000.1-of-2.xbpart")], [None] * 3)
 
+    def test_the_guide_beside_the_button_names_all_five_files(self):
+        """Also the ones that are in: where to click and which days are written for every kind, out of one table."""
+        self.filed(REPORT)
+        self.desk()
+        got = js("return I.guide(I.read(x), '2027-01-04T10:01:00+08:00');", self.list())
+        self.assertEqual((got["name"], sorted(f["kind"] for f in got["files"])), ("December 2026", sorted(kind.code for kind in kinds.FILES)))
+        self.assertTrue(all(f["path"].strip() and f["choose"].strip() and f["address"] for f in got["files"]))
+
     def test_from_the_button_to_the_list(self):
         """The page's own code sends the bytes and the desk's own code files them. No name, form or sum is said twice here."""
         saved = datetime(2027, 1, 3, 21, 5, 7)
