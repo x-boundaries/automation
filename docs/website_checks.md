@@ -32,10 +32,12 @@ More checks follow one by one.
 **Prices that clash with the member discount:** one email each morning while a product is wrong. The column "Lowered by" says what to do:
 
 - **It shows a percentage:**
-  1. In Shopify, set each lowered price back to the old price.
-  2. Empty "Compare-at price" on every size. An old price that stays there keeps members from their discount, also when it is the same as the price.
-  3. Make the markdown an automatic discount on those sizes, with "combine with product discounts" on. [The sale label](#the-sale-label) comes before this step.
+  1. In Shopify, set each price that is lowered by less than 20% back to the old price.
+  2. Empty "Compare-at price" on every size, except where 20% or more is off. An old price that stays there keeps members from their discount, also when it is the same as the price.
+  3. Make no automatic discount yet. It waits for [the sale label](#the-sale-label).
 - **It shows "not lowered":** only empty "Compare-at price" on every size. Leave the price as it is.
+
+**Big markdowns on some sizes only:** nothing to do. A markdown of 20% or more stays as it is. The email says that members get nothing off the other sizes of that product. Each product is told once, and again when its sizes or prices change.
 
 See [small markdowns](#small-markdowns).
 
@@ -104,7 +106,7 @@ The n8n workflow is `XB Website Checks - Orders And Checkouts` ([`xb_website_che
 
 The n8n workflow is `XB Website Checks - Product Prices` ([`xb_website_checks_product_prices.workflow.json`](../n8n-workflows/xb_website_checks_product_prices.workflow.json)). It runs once a day, at 07:10.
 
-**The rule (owner, 24 Dec 2026):** a markdown under 20% is made as an automatic discount in Shopify, not as a lowered price. A product with one lowered size gets no online member discount at all (15%, and 20% in the birthday month). So a small lowered price makes members pay too much.
+**The rule (owner, 24 Dec 2026):** a markdown under 20% is made as an automatic discount in Shopify, not as a lowered price; a bigger one stays. That discount waits for [the sale label](#the-sale-label). A product with one lowered size gets no online member discount at all (15%, and 20% in the birthday month). So a small lowered price makes members pay too much.
 
 **An old price that was left behind does the same harm:** the shop leaves a product out of the member discounts as soon as one of its sizes has an old price ("compare-at price"), however high that is.
 
@@ -114,17 +116,21 @@ The check reads every active product with the price and the old price of each si
 | --- | --- |
 | Less than 15% lower | `Members pay too much` |
 | 15% to under 20% lower | `Birthday members pay too much` |
-| Some sizes lowered, by however much, and others not | `2 sizes are at full price, and members get nothing off` |
+| Some sizes lowered by less than 20%, and others not lowered | Also `2 sizes are at full price, and members get nothing off` |
+| Some sizes lowered, each by 20% or more, and others not lowered | An email of its own, once: `Big markdowns on some sizes only` |
 | 20% lower or more, on every size | Not named: the lowered price is at least as good as the member price |
 | No size lowered, but one or more with an old price that is the same as the price or lower, 0.00 too | `An old price is still filled in, so members get nothing off` |
 | No old price on any size | Not named |
 
 - **To the cent:** a price that Shopify rounded up to a cent still counts as 15% or 20%. A whole cent more does not.
-- **The email** has one row for each product: those under 15% first, the ones that are not lowered last. It counts both kinds, names up to 24 products, and names the rest when the first ones are right. For a long list at once: a product export from Shopify shows every "Compare-at price".
+- **The daily email** has one row for each product: those under 15% first, the ones that are not lowered last. It counts both kinds, names up to 24 products, and names the rest when the first ones are right. For a long list at once: a product export from Shopify shows every "Compare-at price".
+- **A product with both kinds,** a size lowered by less than 20% and another one by more, comes in the daily email. When the small one is put right and the big one stays, the product is told once as a big markdown.
+- **Big markdowns are told once.** The row of each run keeps, in the column `told`, the big markdowns that were told and still stand; the next run reads it first. Another size, price or old price on the product makes it a new one, and so does a markdown that ended and came back. One email names 15 at most, the rest follow the next morning. An email that did not leave does not count as told. When the row of the last run cannot be read, they are told once more, and the run says `told_not_read`.
 - **Nothing is missed in silence:** Shopify's own count of active products, and of the sizes of each, must agree with what was read. If not, the check did not run (`answer_cut`).
 - It changes no price, discount or product, and reads nothing about buyers or orders.
 - **A workflow of its own**, because it runs once a day and needs only the right to read products. So it can start before the trials of the other checks are done.
 - **When the low price comes back after it was put right:** the price sync may have written it again. Put it right where the price comes from too.
+- **The daily health check** says when this check is switched off, missed a morning or could not look (from step P4).
 - **Not built yet:** a lowered price under a running sale, and a sale that does not combine. That needs the right to read discounts, and belongs in this workflow.
 
 ### The sale label
@@ -133,13 +139,15 @@ A Shopify automatic discount shows no crossed-out price on the product page by i
 
 **It is not live yet.** Until it is, step P4 says what to do instead. **From the day it is live,** a small markdown takes these steps, after the price is back and "Compare-at price" is empty:
 
-1. Put the sale on the list of the sale label: which items, the percentage, the start and the end.
-2. Make the automatic discount with the same four, and "combine with product discounts" on. The label only shows a price and the discount charges it, so the two must be the same.
+1. Make the automatic discount, with "combine with product discounts" on: which items, the percentage, the start and the end.
+2. Then put the sale on the list of the sale label: the same four. The label only shows a price and the discount charges it, so the two must be the same. An entry on the list shows at once; the other way round, the page would show a price that the cart does not give.
 3. Put one of the items in the cart. The cart must show the price that the product page shows.
+
+On that day the email of this check, step P4 and [the part for the owner](#for-the-owner) change too: they all say that there is no automatic discount yet.
 
 ## When a check did not run
 
-Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the checks of the second workflow also as `off` (switched off in `Run Settings`). A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again; the small-markdown check looks again the next morning. An email that the sender held back as a repeat counts as not sent (`emailed` is `false`), so a fault that begins just before midnight still gives the new day its own email. When n8n's own note of that email cannot be read (the table of runs, or for the second workflow the sender's log), it leaves at 09:20 or 09:40 only, so that it never comes every hour; the daily health check says the same at 07:30.
+Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the checks of the second workflow also as `off` (switched off in `Run Settings`). A refusal, a busy shop, an answer with an error inside or with a part missing, and a step that n8n could not run are all `did_not_run`, never `ok`. The first such run of a day sends one email. The next hour tries again; the small-markdown check looks again the next morning. An email that the sender held back as a repeat counts as not sent (`emailed` is `false`), so a fault that begins just before midnight still gives the new day its own email. When n8n's own note of that email cannot be read (the table of runs, or for the second workflow the sender's log), the email of an hourly check leaves at 09:20 or 09:40 only, so that it never comes every hour; the daily health check says the same at 07:30.
 
 | Code | What happened | First look |
 | --- | --- | --- |
@@ -155,7 +163,7 @@ Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the
 | `no_orders_14_days` | Shopify showed no order at all for 14 days, which cannot be right | The app's right `read_orders` and the shop name in `Run Settings` |
 | `order_not_read` | Shopify gave no answer that fits an order; the others were handled. The email names it | The order in Shopify |
 | `list_not_read` | The table `xb_orders_no_stock` could not be read | The table and its ID in `Read No-Stock List` |
-| `told_not_read` | The log of sent emails could not be read, so nobody knows what was told. No email about an order or a checkout leaves until it can | The table `xb_alert_email_log` and its ID in `Read Told Emails` |
+| `told_not_read` | The log of sent emails could not be read, so nobody knows what was told. No email about an order or a checkout leaves until it can | The table `xb_alert_email_log` and its ID in `Read Told Emails`. Small markdowns: what could not be read is the row of the last run, so the emails did leave, and a big markdown may be told twice. Look at the table `xb_website_check_runs`, its column `told` and its ID in `Read Last Look` |
 | `list_not_saved` | An order could not be written in that table | The table's columns, and n8n's space for tables |
 | `email_not_sent` | An email did not leave | The newest `WEBSITE` rows in `xb_alert_email_log` |
 | `step_not_run` | n8n could not run a Code step and handed on its input | n8n's task runner; restart n8n with the owner's OK |
@@ -174,10 +182,11 @@ Both are n8n data tables. The second and the third workflow need only the first 
 | `ran_at` | string | When the run started (UTC) |
 | `day` | string | The day in Singapore, `YYYY-MM-DD` |
 | `result` | string | `ok`, `found`, `did_not_run` or `off` |
-| `found` | number | What needs a person, told before or not. No stock: orders told for the first time, still offered, or not readable. High risk: orders. Checkouts: lines over a limit in the last three days. Small markdowns: the products in the email |
+| `found` | number | What needs a person, told before or not. No stock: orders told for the first time, still offered, or not readable. High risk: orders. Checkouts: lines over a limit in the last three days. Small markdowns: the products in the daily email, and all big markdowns on some sizes only, told before or not |
 | `looked_at` | number | Orders that Shopify returned; for `checkouts` the days, for `small_markdowns` all active products |
 | `code` | string | The code above, or empty |
 | `emailed` | boolean | This run's "did not run" email left. `false` when there was none, or the sender held it back or could not send it |
+| `told` | string | Small markdowns only: the big markdowns that were told and still stand, each as the product's number and a sum of its sizes and prices. Empty for the other checks |
 
 **`xb_orders_no_stock`**: the one list of orders cancelled without stock.
 
@@ -262,10 +271,10 @@ Done before the online member discounts are switched on.
 
 | # | Step | Undo |
 | --- | --- | --- |
-| P1 | **Import, switched off.** Needs W1, W2, W4 and the table `xb_website_check_runs` of W5; not W3, because it reads no order. Bind the credential of W4 on `Get Shopify Access Token` only. Set `SHOP_DOMAIN`, the ID of `xb_website_check_runs` in `Save This Run`, and the ID of `XB Ops Alert Email`. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
+| P1 | **Import, switched off.** Needs W1, W2, W4 and the table `xb_website_check_runs` of W5; not W3, because it reads no order. Bind the credential of W4 on `Get Shopify Access Token` only. Set `SHOP_DOMAIN`, the ID of `xb_website_check_runs` in `Read Last Look` and in `Save This Run`, and the ID of `XB Ops Alert Email`. When that table was made from an older version of this page, add its column `told` (string) first. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
 | P2 | **The trial, read only.** `DRY_RUN` `true`, run by hand (it can take some minutes: 100 sizes every four seconds). In the output of `Find Small Markdowns`, `looked_at` must be the number of active products that Shopify's product page shows, and the products named must be exactly those that the rule above gives on a product export from Shopify of the same hour. The names stay private; the public record gets the counts and a yes or no | Nothing was written |
-| P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, and one email when the trial named a product. Run once more within the hour: a second row and no second email | `DRY_RUN` `true`; delete the rows |
-| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision | Deactivate the workflow |
+| P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, one email when the trial named a product to put right, and one when it named a big markdown on some sizes only. Run once more within the hour: a second row and no second email | `DRY_RUN` `true`; delete the rows |
+| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. The same day step HW4 of the [daily health check](daily_health_check.md#website-checks), so that somebody is told when this check stops. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision. **A markdown of 20% or more on some sizes only stays as it is.** The other sizes get no member discount until the label is live, and the check tells such a product once | Undo HW4, then deactivate the workflow |
 
 ## What is proven, and what only the trial proves
 
@@ -304,7 +313,7 @@ Done before the online member discounts are switched on.
 - **An order or a country is told again every hour while the sender cannot write its log**, a high-risk order for up to 14 days and a country for up to four. The email leaves, but nothing says so. When n8n's tables are full, the rows of the runs fail as well, and the daily health check sees that.
 - **Small markdowns are seen once a day**, at 07:10. A price lowered at 08:00 is told the next morning.
 - **The small-markdown check does not know why a price is low**, and does not look at running sales yet.
-- **Nobody is told when the small-markdown check itself stops** (switched off, or its row could not be written): the daily health check does not watch it yet. Until it does, look for its newest row in `xb_website_check_runs`.
+- **When the small-markdown check itself stops** (switched off, or its row could not be written), the daily health check says so at 07:30, but only from step P4 on. Before that, look for its newest row in `xb_website_check_runs`.
 - **A bot that never reaches the checkout page is not seen**, nor one that Shopify does not count at all.
 
 ## Changing it
