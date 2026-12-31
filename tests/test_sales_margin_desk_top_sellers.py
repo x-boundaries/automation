@@ -651,8 +651,8 @@ class AskEveryTabFakeFeedTest(unittest.TestCase):
 
     def test_every_tab_has_a_label_and_top_sellers_is_one_of_them(self):
         labels = run_node({"itemDays": make_item_days(), "calls": [{"fn": "labels"}]})[0]
-        self.assertEqual(labels, {"overview": "Trend and fees", "top": "Top sellers", "items": "Items and brands",
-                                  "orders": "Order drill-down", "stores": "Stores", "issues": "Data issues"})
+        self.assertEqual(labels, {"overview": "Summary", "top": "Top sellers", "items": "Items and brands",
+                                  "orders": "Order lookup", "stores": "Stores", "issues": "Data issues"})
 
     def test_no_tab_sends_orders_documents_or_customers(self):
         for tab in FEED_TABS:
@@ -662,7 +662,7 @@ class AskEveryTabFakeFeedTest(unittest.TestCase):
     def test_month_summary_follows_the_platform_picker(self):
         s_all = self.snap("orders")
         self.assertEqual(set(s_all), {"view", "month_summary", "orders_tab"})
-        self.assertEqual(s_all["view"], {"tab": "Order drill-down", "month": "Nov 2026", "platform": "All platforms",
+        self.assertEqual(s_all["view"], {"tab": "Order lookup", "month": "Nov 2026", "platform": "All platforms",
                                          "data_as_of": "2026-12-01T09:00:00"})
         self.assertEqual([c["card"] for c in s_all["month_summary"]], ["Shopee", "Lazada", "Whole month"])
         shopee, lazada, whole = s_all["month_summary"]

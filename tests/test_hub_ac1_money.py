@@ -3,8 +3,7 @@
 The logic lives in dashboards/hub/hub_metrics.js; the private Hub page embeds that file unchanged. Node runs the
 real module here. The AC1 money file is the real one-off builder's output (scripts/ac1_sales_history_build.py
 --money) over fake workbooks written in a temp folder, so the parser is proven against what the writer really
-produces: a gap month, a partial month, an item with no brand or category, a negative row and costs with
-fractions of a cent. The AC2 side is the Hub fixture's fake item days file (Oct-Nov 2026).
+produces: a gap month, a partial month, an item with no brand and a negative row.
 
 No Google Drive, Claude, AutoCount or network access. A missing Node runtime fails the tests.
 """
@@ -25,12 +24,11 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT))
 
 import test_ac1_sales_history_build as ac1t  # noqa: E402
-from test_hub_metrics import check_how, fc, fp, load_fixture  # noqa: E402
 from scripts import ac1_sales_history_build as builder  # noqa: E402
 
 MODULE = ROOT / "dashboards" / "hub" / "hub_metrics.js"
 WORDS = ROOT / "dashboards" / "hub" / "hub_words.js"
-OLD_BOOK = "The old book: the shops only"
+OLD_BOOK = "Old AutoCount, all sales in the report"
 
 DRIVER = r"""
 const H = require(process.argv[1]);
@@ -42,8 +40,7 @@ process.stdin.on('end', () => {
     try {
       switch (c.fn) {
         case 'parse': return H.parseAc1Money(c.money);
-        case 'history': return H.ac1History(H.parseAc1Money(c.money), c.opts);
-        case 'side': return H.ac1BesideAc2(H.parseAc1Money(c.money), H.parseItemDays(c.itemDays));
+        case 'history': return H.ac1History(H.parseAc1Money(c.money), c.year);
         case 'feed': return H.feedSource(c.manifest);
         default: return { error: 'unknown call' };
       }
@@ -98,17 +95,10 @@ def cents(rows, k):
     return round(sum(r[k] for r in rows) * 100)
 
 
-def cost_cents(rows):
-    """Costs are kept to 4 decimals; a figure is their exact sum rounded half-up to the cent once."""
-    t = sum(round(r[3] * 10000) for r in rows)
-    return (1 if t >= 0 else -1) * ((abs(t) + 50) // 100)
-
-
 class Ac1MoneyCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.money = build_money()
-        cls.item_days = load_fixture()["main"]["item_days"]
 
     def call(self, **c):
         out = run_node([c])[0]
@@ -139,13 +129,22 @@ class ParseTests(Ac1MoneyCase):
         self.assertNotIn("2025-12", p["months"])
         oct25 = p["months"].index("2025-10")
         self.assertEqual(p["monthSales"][oct25], cents(MONTHS["2025-10"], 2))
-        self.assertEqual(p["monthCost"][oct25], cost_cents(MONTHS["2025-10"]))
         years = {y["year"]: y for y in p["years"]}
         self.assertEqual(sorted(years), ["2025", "2026"])
         rows26 = [r for m, rs in MONTHS.items() if m.startswith("2026") for r in rs]
         self.assertEqual(years["2026"]["sales"], cents(rows26, 2))
-        self.assertEqual(years["2026"]["cost"], cost_cents(rows26))
         self.assertEqual(years["2026"]["months"], 10)
+
+    def test_the_cost_in_the_file_is_not_read(self):
+        """#292 row 265: no cost, profit or margin of the old AutoCount reaches a page, a file or Ask Claude."""
+        def other(m):
+            m["columns"]["cost"] = [None] * len(m["columns"]["cost"])
+            m["month_cost"] = []
+            m["fields"] = [f for f in m["fields"] if f != "cost"]
+        plain = self.call(fn="parse", money=self.money)
+        self.assertEqual(self.call(fn="parse", money=self.mutated(other)), plain)
+        for got in (plain, self.call(fn="history", money=self.money)):
+            self.assertEqual(re.findall(r'"\w*(?:cost|profit|group|categor)\w*":', json.dumps(got), re.I), [])
 
     def test_a_newer_major_version_or_another_schema_is_refused(self):
         self.assertEqual(self.error(fn="parse", money=self.mutated(lambda m: m.update(schema_version=2))), "ac1_money_version")
@@ -157,7 +156,7 @@ class ParseTests(Ac1MoneyCase):
         self.assertEqual(self.call(fn="parse", money=self.mutated(swap))["monthSales"], self.call(fn="parse", money=self.money)["monthSales"])
 
         def drop(m):
-            m["fields"] = ["item", "month", "sold", "subtotal"]
+            m["fields"] = ["item", "month", "sold", "cost"]
         self.assertEqual(self.error(fn="parse", money=self.mutated(drop)), "shape")
 
 
@@ -170,39 +169,26 @@ class TieTests(Ac1MoneyCase):
         self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent")
 
     def test_one_cent_off_a_month_total_throws(self):
-        for key in ("month_subtotal", "month_cost"):
-            def bump(m, key=key):
-                m[key][1] = round(m[key][1] + 0.01, 2)
-            self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent", key)
-
-    def test_one_cent_off_a_year_total_throws(self):
-        for key in ("subtotal", "cost"):
-            def bump(m, key=key):
-                m["year_totals"][0][key] = round(m["year_totals"][0][key] + 0.01, 2)
-            self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent", key)
-
-    def test_a_ten_thousandth_of_cost_that_moves_the_rounded_month_throws(self):
-        # Jan 2026's one row costs 12.0050, which the builder rounds half-up to a month cost of 12.01. At 12.0049
-        # the month would be 12.00: the file's 12.01 no longer ties.
         def bump(m):
-            i = m["columns"]["month"].index(m["months"].index("2026-01"))
-            m["columns"]["cost"][i] = round(m["columns"]["cost"][i] - 0.0001, 4)
+            m["month_subtotal"][1] = round(m["month_subtotal"][1] + 0.01, 2)
         self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent")
 
-    def test_a_cost_that_is_a_half_cent_rounds_half_up_as_the_builder_does(self):
-        p = self.call(fn="parse", money=self.money)
-        self.assertEqual(p["monthCost"][p["months"].index("2026-01")], 1201)
-        self.assertEqual(p["monthCost"][p["months"].index("2026-10")], 12050)
+    def test_one_unit_off_a_month_total_throws(self):
+        def bump(m):
+            m["month_units"][1] += 1
+        self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent")
+
+    def test_one_cent_off_a_year_total_throws(self):
+        def bump(m):
+            m["year_totals"][0]["subtotal"] = round(m["year_totals"][0]["subtotal"] + 0.01, 2)
+        self.assertEqual(self.error(fn="parse", money=self.mutated(bump)), "ac1_money_inconsistent")
 
     def test_a_missing_or_extra_year_throws(self):
         self.assertEqual(self.error(fn="parse", money=self.mutated(lambda m: m["year_totals"].pop())), "ac1_money_inconsistent")
 
-    def test_more_than_four_decimals_of_cost_or_two_of_sales_throws(self):
-        def cost5(m):
-            m["columns"]["cost"][0] = 40.12341
+    def test_more_than_two_decimals_of_sales_throws(self):
         def sub3(m):
             m["columns"]["subtotal"][0] = 100.001
-        self.assertEqual(self.error(fn="parse", money=self.mutated(cost5)), "money")
         self.assertEqual(self.error(fn="parse", money=self.mutated(sub3)), "money")
 
     def test_a_gap_month_that_also_has_figures_throws(self):
@@ -217,53 +203,42 @@ class TieTests(Ac1MoneyCase):
 
 
 class HistoryTests(Ac1MoneyCase):
-    def test_years_show_the_files_own_year_totals_with_their_how(self):
-        h = self.call(fn="history", money=self.money, opts={"view": "years"})
-        self.assertEqual(h["label"], OLD_BOOK)
-        years = {r["key"]: r for r in h["rows"]}
-        rows25 = MONTHS["2025-10"] + MONTHS["2025-11"]
-        self.assertEqual(years["2025"]["sales"], cents(rows25, 2))
-        self.assertEqual(years["2025"]["cost"], cost_cents(rows25))
-        self.assertEqual(years["2025"]["gaps"], ["2025-12"])
-        self.assertEqual(years["2026"]["partial"], ["2026-01"])
-        for r in h["rows"] + [h["total"]]:
-            check_how(self, r["how"], r["key"])
-            self.assertIn(fc(r["sales"] - r["cost"]), r["how"])
-            self.assertIn(fp(r["margin"]), r["how"])
-        self.assertIn(" + ".join(fc(r["sales"]) for r in h["rows"]) + " = " + fc(h["total"]["sales"]), h["total"]["how"])
+    def history(self, year=""):
+        return self.call(fn="history", money=self.money, year=year)
 
-    def test_every_view_says_the_shops_only_and_without_gst(self):
-        """#292 row 135: the page's own words, whatever name the file on Drive still carries."""
+    def test_years_show_the_files_own_year_totals(self):
+        h = self.history()
+        self.assertEqual(h["label"], OLD_BOOK)
+        years = {r["key"]: r for r in h["years"]}
+        rows25 = MONTHS["2025-10"] + MONTHS["2025-11"]
+        self.assertEqual((years["2025"]["sales"], years["2025"]["units"]), (cents(rows25, 2), sum(r[1] for r in rows25)))
+        self.assertEqual((years["2025"]["gaps"], years["2026"]["partial"]), (["2025-12"], ["2026-01"]))
+        self.assertEqual((h["total"]["sales"], h["total"]["units"]), tuple(sum(y[k] for y in h["years"]) for k in ("sales", "units")))
+
+    def test_it_says_what_it_is_whatever_name_the_file_still_carries(self):
+        """#292 rows 135 and 265: all sales, with no shop named and the reason why there is no margin."""
         old = self.mutated(lambda m: m.update(label="AC1 history (channel mix unconfirmed)"))
-        for view in ("years", "months", "brands", "categories"):
-            h = self.call(fn="history", money=old, opts={"view": view})
-            said = " ".join([h["label"], *h["notes"]])
-            self.assertEqual(h["label"], OLD_BOOK, view)
-            self.assertIn("The MG and JBM stores together, up to Oct 2026. Sales without GST.", said, view)
-            self.assertNotIn("channel mix", json.dumps(h), view)
+        for year in ("", "2026"):
+            h = self.call(fn="history", money=old, year=year)
+            self.assertEqual(h["why"], "Shops and channels cannot be told apart in these figures, so no margin is shown.")
+            self.assertIn("Sales without GST, up to Oct 2026. They are never added to the later months, nor compared with them.", h["notes"])
+            self.assertEqual(re.findall(r"channel mix|\bMG\b|\bJBM\b|old book|AC1|AC2", json.dumps(h)), [])
 
     def test_months_show_a_gap_as_a_gap_never_zero(self):
-        h = self.call(fn="history", money=self.money, opts={"view": "months", "year": "2025"})
-        self.assertEqual([r["key"] for r in h["rows"]], ["2025-10", "2025-11", "2025-12"])
-        gap = h["rows"][2]
+        h = self.history("2025")
+        self.assertEqual([r["key"] for r in h["months"]], ["2025-10", "2025-11", "2025-12"])
+        gap = h["months"][2]
         self.assertTrue(gap["gap"])
-        for k in ("sales", "cost", "margin", "units"):
-            self.assertIsNone(gap[k], k)
-        self.assertNotIn("how", gap)
+        self.assertEqual((gap["sales"], gap["units"]), (None, None))
         self.assertIn("gap", h["notes"][0].lower())
 
     def test_the_partial_month_is_marked_and_not_compared(self):
-        h = self.call(fn="history", money=self.money, opts={"view": "months", "year": "2026"})
-        jan = [r for r in h["rows"] if r["key"] == "2026-01"][0]
-        self.assertTrue(jan["partial"])
-        self.assertEqual(jan["sales"], 3000)
-        self.assertIsNone(jan["change"])
-        oct26 = [r for r in h["rows"] if r["key"] == "2026-10"][0]
+        months = {r["key"]: r for r in self.history()["months"]}
+        jan, oct26 = months["2026-01"], months["2026-10"]
+        self.assertEqual((jan["partial"], jan["sales"], jan["change"]), (True, 3000, None))
         self.assertEqual(oct26["yearBefore"], cents(MONTHS["2025-10"], 2))
         self.assertAlmostEqual(oct26["change"], (oct26["sales"] - oct26["yearBefore"]) / oct26["yearBefore"])
-        check_how(self, oct26["how"], "2026-10")
-        nov25 = [r for r in self.call(fn="history", money=self.money, opts={"view": "months", "year": "2025"})["rows"] if r["key"] == "2025-11"][0]
-        self.assertIsNone(nov25["yearBefore"])   # no AC1 month a year before: no change, never against 0
+        self.assertIsNone(months["2025-11"]["yearBefore"])   # no month a year before: no change, never against 0
 
     def test_a_brand_spelt_two_ways_is_one_row(self):
         """#292 row 143: in other capitals, or cut after 8 characters by the old book."""
@@ -271,19 +246,19 @@ class HistoryTests(Ac1MoneyCase):
         def history(*names):  # noqa: E306
             spelt = dict(zip(("FAKE-BRAND-A", "FAKE-BRAND-B"), names))
             money = self.mutated(lambda m: m.update(types=[spelt.get(t, t) for t in types]))
-            return {r["label"]: r for r in self.call(fn="history", money=money, opts={"view": "brands"})["rows"]}
+            return {r["label"]: r for r in self.call(fn="history", money=money)["brands"]}
         plain, both = history("Alpha", "Beta"), [r for rows in MONTHS.values() for r in rows if r[5]]
         for names, label in ((("ALPINEWO", "ALPINEWOOL"), "ALPINEWOOL"), (("Alpine W", "Alpine Wool"), "Alpine Wool"), (("Alpine Wool", "ALPINE W"), "Alpine Wool"), (("ALPINE", "Alpine"), "ALPINE")):
             with self.subTest(names):
                 rows = history(*names)
-                self.assertEqual(set(rows), {label, "No brand in AC1"}, "the whole name, else the spelling that sold most")
+                self.assertEqual(set(rows), {label, "No brand in the old AutoCount"}, "the whole name, else the spelling that sold most")
                 one, other = rows[label], names[1] if label == names[0] else names[0]
-                self.assertEqual((one["sales"], one["cost"], one["units"]), (cents(both, 2), cost_cents(both), sum(r[1] for r in both)))
+                self.assertEqual(one["sales"], cents(both, 2))
                 self.assertAlmostEqual(one["share"], plain["Alpha"]["share"] + plain["Beta"]["share"])
-                self.assertIn("Also spelt %s in AC1." % other, one["how"])
+                self.assertEqual(one["also"], [other])
         for names in (("ALPINE", "ALPINEWOOL"), ("ALPINE-W", "ALPINEWOOL"), ("Alpine", "Alpina")):
             with self.subTest(names):
-                self.assertEqual(set(history(*names)), {*names, "No brand in AC1"}, "a shorter name is another brand, unless it was cut")
+                self.assertEqual(set(history(*names)), {*names, "No brand in the old AutoCount"}, "a shorter name is another brand, unless it was cut")
 
     def test_a_cut_name_that_fits_two_brands_stays_by_itself(self):
         money = self.mutated(lambda m: None)
@@ -292,77 +267,20 @@ class HistoryTests(Ac1MoneyCase):
         money["types"] = kept + extra
         for item, name in enumerate(extra):
             money["item_type"][item] = len(kept) + item
-        rows = self.call(fn="history", money=money, opts={"view": "brands"})["rows"]
+        rows = self.call(fn="history", money=money)["brands"]
         self.assertTrue(set(extra) <= {r["label"] for r in rows})
 
-    def test_brands_and_categories_add_up_to_the_period_and_name_blanks(self):
-        for view, blank in (("brands", "No brand in AC1"), ("categories", "No category in AC1")):
-            h = self.call(fn="history", money=self.money, opts={"view": view, "year": "2025"})
-            self.assertEqual(sum(r["sales"] for r in h["rows"]), h["total"]["sales"], view)
-            self.assertEqual(h["total"]["sales"], cents(MONTHS["2025-10"] + MONTHS["2025-11"], 2))
-            self.assertIn(blank, [r["label"] for r in h["rows"]], view)
-            sales = [r["sales"] for r in h["rows"]]
-            self.assertEqual(sales, sorted(sales, reverse=True))
-            for r in h["rows"] + [h["total"]]:
-                check_how(self, r["how"], view + " " + r["key"])
-        brands = {r["label"]: r for r in self.call(fn="history", money=self.money, opts={"view": "brands", "year": "2025"})["rows"]}
-        a = [r for r in MONTHS["2025-10"] + MONTHS["2025-11"] if r[5] == "FAKE-BRAND-A"]
-        self.assertEqual(brands["FAKE-BRAND-A"]["sales"], cents(a, 2))
-        self.assertEqual(brands["FAKE-BRAND-A"]["cost"], cost_cents(a))
-        self.assertEqual(brands["FAKE-BRAND-A"]["units"], sum(r[1] for r in a))
+    def test_brands_add_up_to_the_years_picked_and_name_blanks(self):
+        for year in ("", "2025"):
+            h, rows = self.history(year), [r for m, v in MONTHS.items() if m.startswith(year) for r in v]
+            sales = [b["sales"] for b in h["brands"]]
+            self.assertEqual((sum(sales), sales), (h["total"]["sales"], sorted(sales, reverse=True)))
+            self.assertEqual({b["label"]: b["sales"] for b in h["brands"]}["FAKE-BRAND-A"], cents([r for r in rows if r[5] == "FAKE-BRAND-A"], 2))
+            self.assertIn("No brand in the old AutoCount", [b["label"] for b in h["brands"]])
+            self.assertAlmostEqual(sum(b["share"] for b in h["brands"]), 1)
 
-    def test_an_unknown_view_or_year_throws(self):
-        self.assertEqual(self.error(fn="history", money=self.money, opts={"view": "days"}), "selection_unknown")
-        self.assertEqual(self.error(fn="history", money=self.money, opts={"view": "months", "year": "2019"}), "selection_unknown")
-
-
-class BesideAc2Tests(Ac1MoneyCase):
-    def test_ac1_and_ac2_are_side_by_side_and_never_added(self):
-        s = self.call(fn="side", money=self.money, itemDays=self.item_days)
-        months = {r["month"]: r for r in s["months"]}
-        # Oct 2026: AC1's last month. The AC2 file has Oct sales too, but the month comes from AC1 only.
-        self.assertEqual(months["2026-10"]["ac1"]["sales"], cents(MONTHS["2026-10"], 2))
-        self.assertIsNone(months["2026-10"]["ac2"])
-        self.assertIsNone(months["2026-11"]["ac1"])
-        self.assertIsNotNone(months["2026-11"]["ac2"])
-        self.assertTrue(months["2025-12"]["ac1Gap"])
-        self.assertIsNone(months["2025-12"]["ac1"])
-        years = {y["year"]: y for y in s["years"]}
-        self.assertEqual(years["2026"]["ac1"]["sales"], sum(months[m]["ac1"]["sales"] for m in months if m.startswith("2026") and months[m]["ac1"]))
-        self.assertEqual(years["2026"]["ac2"]["sales"], months["2026-11"]["ac2"]["sales"])
-        flat = json.dumps(s)
-        for word in ('"total"', '"combined"', '"both"'):
-            self.assertNotIn(word, flat)
-        self.assertIn("never added", s["note"])
-
-    def with_jbm_from(self, *days):
-        """The made-up day file, where the JBM till has a receipt on each of these days of the file and no other."""
-        d = copy.deepcopy(self.item_days)
-        jbm = [c["name"] for c in d["channels"]].index("jbm_pos")
-        like = [r for r in d["rows"] if r[1] == jbm][0]
-        d["rows"] = sorted([r for r in d["rows"] if r[1] != jbm] + [[day] + like[1:] for day in days], key=lambda r: r[0])
-        return d
-
-    def test_the_old_book_stands_beside_the_two_stores_only(self):
-        """#292 row 135: it holds the shops only, so beside all channels it looked as if sales had jumped."""
-        days = self.with_jbm_from(37)
-        names, start = [c["name"] for c in days["channels"]], 31   # 1 Nov 2026, the new book's first month here
-        nov = {n: [r for r in days["rows"] if r[0] >= start and names[r[1]] == n] for n in names}
-        self.assertTrue(all(nov[n] for n in names), "every channel sells in the month, so a wrong pick shows")
-        stores = nov["mg_pos"] + nov["jbm_pos"]
-        s = self.call(fn="side", money=self.money, itemDays=days)
-        got = {r["month"]: r for r in s["months"]}["2026-11"]["ac2"]
-        self.assertEqual((got["sales"], got["cost"], got["units"]), tuple(sum(r[days["row_fields"].index(k)] for r in stores) for k in ("net_sale", "cost", "units")))
-        self.assertEqual({y["year"]: y for y in s["years"]}["2026"]["ac2"]["sales"], got["sales"])
-        self.assertIn("never beside all channels", s["note"])
-
-    def test_it_says_from_which_day_jbm_has_receipts(self):
-        for days, said in (((37, 39), "JBM store has receipts in the new book since 7 Nov 2026."), ((), "JBM store has no receipts in the new book yet."), ((31,), None), ((20, 39), None)):
-            note = self.call(fn="side", money=self.money, itemDays=self.with_jbm_from(*days))["note"]
-            if said:
-                self.assertIn(said, note)
-            else:
-                self.assertNotIn("receipts", note, "it had receipts from the first day compared")
+    def test_an_unknown_year_throws(self):
+        self.assertEqual(self.error(fn="history", money=self.money, year="2019"), "selection_unknown")
 
 
 class TillDayTests(unittest.TestCase):
@@ -405,22 +323,24 @@ def rules_blocks(md):
 
 
 def ac1_rules_problems(blocks):
-    """What the Hub's Ask rules must say about AC1 money history (PR 493 G2 L1 and L2). Each check names the
-    wrong answer it prevents: AC2-only sourcing hides AC1 figures' source, a year-on-year answer over part years
-    compares unlike periods, and an AC1 margin read as after fees is set against the wrong AC2 margin. The shops beside
-    all channels read as growth (#292 row 135), and a till day read as the counter's day finds empty days (row 137)."""
+    """What the Hub's Ask rules must say about the old AutoCount (AC1). Each check names the wrong answer it prevents: AC2-only
+    sourcing hides where these figures come from, a year-on-year answer over part years compares unlike periods, and the rest of
+    the old book (a shop, a channel, a cost or a margin of it) is shown nowhere (#292 row 265). A till day read as the counter's
+    day finds empty days (row 137)."""
     skeleton, hub = blocks.get("skeleton", ""), blocks.get("page_hub", "")
     out = []
     if not re.search(r"\bAC1\b", skeleton):
         out.append("skeleton: name AC1 history as a source as well as AC2")
     if not re.search(r"AC1 years[^\n]*month for month", hub) or not re.search(r"month counts", hub):
         out.append("page_hub: compare AC1 years month for month, or name each year's month counts")
-    if not re.search(r"AC1 margin[^\n.]*before any fees", hub):
-        out.append("page_hub: AC1 margin is before any fees")
-    if not re.search(r"AC1[^\n]*shops only", hub) or not re.search(r"AC1[^\n]*never with all channels", hub):
-        out.append("page_hub: AC1 holds the shops only: compare it with the two stores, never with all channels")
-    if not re.search(r"AC1[^\n]*without GST", hub) or "does not say whether" in hub or "channel mix" in hub:
+    if not re.search(r"AC1 has no cost, no profit and no margin", hub):
+        out.append("page_hub: AC1 has no cost, no profit and no margin here")
+    if "Old AutoCount, all sales in the report" not in hub or not re.search(r"[Nn]ever set AC1 beside a shop or a channel", hub):
+        out.append("page_hub: name AC1 as all sales in the report, never beside a shop or a channel")
+    if not re.search(r"AC1[^\n]*without GST", hub):
         out.append("page_hub: AC1 sales are without GST")
+    if re.search(r"(?i)shops only|MG and JBM stores together|two stores in AC2|AC1 margin|channel mix|History \(AC1\)", hub):
+        out.append("page_hub: words of the time when AC1 had shops and margins")
     if not re.search(r"till sale counts on the day it was rung up[^\n]*months follow AutoCount", hub):
         out.append("page_hub: a till sale counts on the day it was rung up, months follow AutoCount")
     return out
@@ -434,15 +354,14 @@ class AskRulesTests(unittest.TestCase):
         self.assertEqual(ac1_rules_problems(rules_blocks(FAKE_RULES.read_text(encoding="utf-8"))), [])
 
     def test_rules_without_the_ac1_lines_are_caught(self):
-        # The v7 shape: AC2-only skeleton, part-year AC1 years not flagged, no fee basis for AC1 margin.
         old = {"skeleton": "The figures come from AutoCount (AC2) export files.",
-               "page_hub": "AC1 history has sales, cost and margin. Jan 2025 is partial: never compare it with another month."}
-        self.assertEqual(len(ac1_rules_problems(old)), 6)
+               "page_hub": "AC1 holds the shops only: compare it with the two stores. AC1 margin is Subtotal minus Total Cost, before any fees."}
+        self.assertEqual(len(ac1_rules_problems(old)), 7)
         fixed = {"skeleton": "AC2 and AC1 history exports.",
-                 "page_hub": "AC1 holds the shops only: compare it with the two stores, never with all channels. AC1 sales are without GST. AC1 margin is Subtotal minus Total Cost, before any fees. "
+                 "page_hub": "AC1 is \"Old AutoCount, all sales in the report\", without GST. Never set AC1 beside a shop or a channel. AC1 has no cost, no profit and no margin here. "
                              "Compare AC1 years month for month, or name each year's month counts.\nA till sale counts on the day it was rung up; months follow AutoCount."}
         self.assertEqual(ac1_rules_problems(fixed), [])
-        for wrong in ("The export does not say whether Subtotal includes GST.", 'Label "AC1 history (channel mix unconfirmed)".'):
+        for wrong in ("AC1 holds the shops only.", "AC1 margin is before any fees."):
             self.assertEqual(len(ac1_rules_problems(dict(fixed, page_hub=fixed["page_hub"] + "\n" + wrong))), 1, wrong)
 
     def test_the_private_rules_carry_the_ac1_lines(self):

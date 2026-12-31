@@ -17,7 +17,7 @@
  *     gives for that month and only when the manifest lists each path with its sha256 (#292 row 18).
  *   - finance/ac1_sales_monthly_money.json.gz  xb.ac1.sales_monthly_money v1 (#246 Hub H5): the one-off AC1
  *     sales and cost history per item and month (Feb 2023 to Jul 2026). parseAc1Money ties it to the cent;
- *     ac1History and ac1BesideAc2 show it as its own series, never added to AC2 figures.
+ *     ac1History gives its sales and units in a view of their own, never added to AC2 figures. Its cost is not read.
  *   - Sales targets: typed on the page's Sales targets tab and kept in one Google Sheet (#292 row 183).
  *     hub_targets.js reads the Sheet and gives them as `supplied`, with their source label. With none, the
  *     pace says "No target typed yet"; with some months missing it names them. Never invented.
@@ -1568,25 +1568,12 @@
     return { rows: out, total: tot, label: "Suggestion" };
   }
 
-  // ---- AC1 money history (#246 Hub H5): the one-off file ac1_sales_monthly_money.json.gz in the finance folder.
-  // Sales (Subtotal) to the cent and cost (Total Cost) to 4 decimals per item and month, Feb 2023 to Jul 2026,
-  // from the old AutoCount 1 reports. Its own series: shown beside AC2 figures, never added to them. A gap month
-  // has no figure (never 0); a partial month is marked and never compared.
+  // ---- The sales of the old AutoCount (#292 row 265): the one-off file ac1_sales_monthly_money.json.gz in the finance folder, sales
+  // (Subtotal) to the cent and units per item and month, Feb 2023 to Jul 2026. Its reports hold all sales and tell no shop or channel
+  // apart, so nothing here names one, and the cost in the file is not read: without a channel its margin says nothing. Never added to
+  // nor compared with the figures of the new AutoCount. A gap month has no figure (never 0); a partial month is marked and never compared.
   var AC1_MONEY_SCHEMA = "xb.ac1.sales_monthly_money", AC1_MONEY_MAJOR = 1;
-  var AC1_VIEWS = ["years", "months", "brands", "categories"];
-  var AC1_BLANK = { brands: "No brand in AC1", categories: "No category in AC1" };
-  // What the old book holds (#292 row 135; the proof is in AC2_DATA_GUIDE.md). The page uses this name, not the file's own.
-  var OLD_BOOK = "The old book: the shops only", OLD_BOOK_STORES = ["mg", "jbm"];
-  var AC1_COST_RULE = "Sales and cost are AC1's Subtotal and Total Cost as exported; costs are kept to 4 decimals and rounded to the cent once per figure.";
-  // Cost in ten-thousandths of a dollar, as the builder keeps it (4 decimals).
-  function costUnits(v, what) {
-    if (typeof v !== "number" || !isFinite(v)) throw fail("money", what + " missing");
-    var u = Math.round(v * 10000);
-    if (Math.abs(v * 10000 - u) > 1e-3) throw fail("money", what + " has more than 4 decimals");
-    return u;
-  }
-  // Ten-thousandths to cents, half-up away from zero (the builder's Decimal ROUND_HALF_UP).
-  function unitsToCents(u) { return (u < 0 ? -1 : 1) * Math.floor((Math.abs(u) + 50) / 100); }
+  var OLD_BOOK = "Old AutoCount, all sales in the report", OLD_NO_BRAND = "No brand in the old AutoCount";
   function monthSeq(first, last) { var out = []; for (var ym = first; ym <= last; ym = addMonths(ym, 1)) out.push(ym); return out; }
   function strList(v, what) {
     if (!Array.isArray(v)) throw fail("shape", what + " missing");
@@ -1602,13 +1589,12 @@
   }
   function inconsistent(detail) { return fail("ac1_money_inconsistent", detail); }
 
-  /* parseAc1Money(raw) -> the file checked to the cent: every row read by field name, each month's rows tie to
-   * month_subtotal and month_cost, months tie to year_totals. Any mismatch throws (no figure rather than a
-   * wrong one). Money out in integer cents; cost also kept exact (cost4, ten-thousandths of a dollar). */
+  /* parseAc1Money(raw) -> the file checked to the cent: every row read by field name, each month's rows tie to month_subtotal and
+   * month_units, months tie to year_totals. Any mismatch throws (no figure rather than a wrong one). Money out in integer cents. */
   function parseAc1Money(raw) {
     if (!raw || raw.schema !== AC1_MONEY_SCHEMA) throw fail("ac1_money_schema");
     if (parseInt(raw.schema_version, 10) !== AC1_MONEY_MAJOR) throw fail("ac1_money_version");
-    fieldMap(raw.fields, ["item", "month", "sold", "subtotal", "cost"], "ac1 money");
+    fieldMap(raw.fields, ["item", "month", "sold", "subtotal"], "ac1 money");
     if (!str(raw.label).trim()) throw fail("shape", "ac1 money label missing");
     var months = strList(raw.months, "ac1 money months").map(checkMonth);
     if (!months.length) throw fail("shape", "ac1 money has no months");
@@ -1622,33 +1608,30 @@
     gaps.forEach(function (g) { if (months.indexOf(g) >= 0) throw inconsistent(g + " is a gap and also has figures"); });
     if (seq.length !== months.length + gaps.length || seq.some(function (m) { return months.indexOf(m) < 0 && gaps.indexOf(m) < 0; })) throw inconsistent("months and gaps do not cover first to last month");
     partial.forEach(function (p) { if (months.indexOf(p) < 0) throw inconsistent(p + " is partial but has no figures"); });
-    var items = strList(raw.items, "ac1 money items"), groups = strList(raw.groups, "ac1 money groups"), types = strList(raw.types, "ac1 money types");
-    var itemGroup = indexList(raw.item_group, items.length, groups.length, "ac1 money item_group");
+    var items = strList(raw.items, "ac1 money items"), types = strList(raw.types, "ac1 money types");
     var itemType = indexList(raw.item_type, items.length, types.length, "ac1 money item_type");
     var c = raw.columns && typeof raw.columns === "object" ? raw.columns : {};
-    var ci = c.item, cm = c.month, cs = c.sold, cu = c.subtotal, cc = c.cost;
-    if (![ci, cm, cs, cu, cc].every(Array.isArray)) throw fail("shape", "ac1 money columns missing");
-    if ([cm, cs, cu, cc].some(function (a) { return a.length !== ci.length; })) throw fail("shape", "ac1 money columns differ in length");
-    var mSales = months.map(function () { return 0; }), mCost4 = mSales.slice(), mUnits = mSales.slice();
+    var ci = c.item, cm = c.month, cs = c.sold, cu = c.subtotal;
+    if (![ci, cm, cs, cu].every(Array.isArray)) throw fail("shape", "ac1 money columns missing");
+    if ([cm, cs, cu].some(function (a) { return a.length !== ci.length; })) throw fail("shape", "ac1 money columns differ in length");
+    var mSales = months.map(function () { return 0; }), mUnits = mSales.slice();
     var rows = ci.map(function (it, k) {
       var mi = cm[k], what = "ac1 money row " + k;
       if (typeof it !== "number" || items[it] === undefined || typeof mi !== "number" || months[mi] === undefined) throw fail("shape", what + " points outside items or months");
-      var r = { item: it, month: mi, sold: number(cs[k], what + " sold"), sales: toCents(cu[k], what + " subtotal"), cost4: costUnits(cc[k], what + " cost") };
-      mSales[mi] += r.sales; mCost4[mi] += r.cost4; mUnits[mi] += r.sold;
+      var r = { item: it, month: mi, sold: number(cs[k], what + " sold"), sales: toCents(cu[k], what + " subtotal") };
+      mSales[mi] += r.sales; mUnits[mi] += r.sold;
       return r;
     });
-    var fileSales = raw.month_subtotal, fileCost = raw.month_cost, fileUnits = raw.month_units;
-    if (![fileSales, fileCost, fileUnits].every(function (a) { return Array.isArray(a) && a.length === months.length; })) throw fail("shape", "ac1 money month totals are not one per month");
-    var mCost = mCost4.map(unitsToCents);
+    var fileSales = raw.month_subtotal, fileUnits = raw.month_units;
+    if (![fileSales, fileUnits].every(function (a) { return Array.isArray(a) && a.length === months.length; })) throw fail("shape", "ac1 money month totals are not one per month");
     months.forEach(function (m, i) {
       if (toCents(fileSales[i], m + " month_subtotal") !== mSales[i]) throw inconsistent(m + " rows do not add up to month_subtotal");
-      if (toCents(fileCost[i], m + " month_cost") !== mCost[i]) throw inconsistent(m + " rows do not add up to month_cost");
       if (Math.abs(number(fileUnits[i], m + " month_units") - mUnits[i]) > 1e-6) throw inconsistent(m + " rows do not add up to month_units");
     });
     var byYear = {};
     months.forEach(function (m, i) {
-      var y = byYear[m.slice(0, 4)] = byYear[m.slice(0, 4)] || { year: m.slice(0, 4), months: 0, sold: 0, sales: 0, cost4: 0 };
-      y.months += 1; y.sold += mUnits[i]; y.sales += mSales[i]; y.cost4 += mCost4[i];
+      var y = byYear[m.slice(0, 4)] = byYear[m.slice(0, 4)] || { year: m.slice(0, 4), months: 0, sold: 0, sales: 0 };
+      y.months += 1; y.sold += mUnits[i]; y.sales += mSales[i];
     });
     if (!Array.isArray(raw.year_totals)) throw fail("shape", "ac1 money year_totals missing");
     var seen = {};
@@ -1658,32 +1641,19 @@
       seen[y.year] = true;
       if (number(yt.months, y.year + " months") !== y.months || Math.abs(number(yt.sold, y.year + " sold") - y.sold) > 1e-6) throw inconsistent(y.year + " months or units do not add up");
       if (toCents(yt.subtotal, y.year + " subtotal") !== y.sales) throw inconsistent(y.year + " months do not add up to its subtotal");
-      if (toCents(yt.cost, y.year + " cost") !== unitsToCents(y.cost4)) throw inconsistent(y.year + " months do not add up to its cost");
     });
-    var years = Object.keys(byYear).sort().map(function (k) { var y = byYear[k]; y.cost = unitsToCents(y.cost4); return y; });
+    var years = Object.keys(byYear).sort().map(function (k) { return byYear[k]; });
     if (years.some(function (y) { return !seen[y.year]; })) throw inconsistent("year_totals leaves out a year");
     return {
       firstMonth: months[0], lastMonth: months[months.length - 1], ac2FromMonth: ac2From,
-      months: months, gaps: gaps, partial: partial, items: items, groups: groups, types: types, itemGroup: itemGroup, itemType: itemType,
-      rows: rows, monthSales: mSales, monthCost: mCost, monthCost4: mCost4, monthUnits: mUnits, years: years
+      months: months, gaps: gaps, partial: partial, items: items, types: types, itemType: itemType,
+      rows: rows, monthSales: mSales, monthUnits: mUnits, years: years
     };
   }
 
-  function ac1Figures(key, label, sales, cost4, units) {
-    var cost = unitsToCents(cost4), profit = sales - cost, margin = ratio(profit, sales);
-    return { key: key, label: label, sales: sales, cost: cost, profit: profit, margin: margin, units: units };
-  }
-  function marginSegs(f) {
-    return ["margin " + tc(f.sales) + " - " + tc(f.cost) + " = " + formatCents(f.profit), pctSeg("% of sales", f.profit, f.sales, f.margin)];
-  }
   function monthNames(list) { return list.map(monthLabel).join(", "); }
 
-  /* ac1History(money, opts) -> one view of the AC1 money history, labelled OLD_BOOK.
-   * opts.view: "years" (each year, from the file's year totals), "months" (each month with the same month a
-   * year before), "brands" (AC1 Item Type) or "categories" (AC1 Item Group); opts.year: "2025" for one year,
-   * empty for every year. Rows carry sales, cost, profit and margin (cents, ratio) and a how text; a gap month
-   * is a row with no figures. total = the rows added together (sales exact; cost rounded once). */
-  // The old book cut some brand names after 8 characters and spelt others in two kinds of capitals. brandNames(money) -> for each
+  // The old AutoCount cut some brand names after 8 characters and spelt others in two kinds of capitals. brandNames(money) -> for each
   // of its names the one the page uses: the whole name for a cut one (when it fits one brand only), else the spelling that sold most.
   var AC1_CUT = 8;
   function brandNames(money) {
@@ -1698,109 +1668,40 @@
     return out;
   }
 
-  function ac1History(money, opts) {
-    opts = opts || {};
-    var view = str(opts.view || "years"), year = str(opts.year || "");
-    if (AC1_VIEWS.indexOf(view) < 0) throw fail("selection_unknown", view);
+  /* ac1History(money, year) -> { label, why, year, months, years, brands, total, notes }, for one year ("2025") or, with none, all of them.
+   * why: the line that says what is not here. months: { key, label, gap, partial, sales, units, yearBefore, change }, with the same
+   * month a year before when both are whole. years: { key, label, months, gaps, partial, sales, units }. brands: { key, label, sales,
+   * share, also: its other spellings }, the largest first. total: all of them together. Money in cents. */
+  function ac1History(money, year) {
+    year = str(year || "");
     if (year && !money.years.some(function (y) { return y.year === year; })) throw fail("selection_unknown", year);
-    var inYear = function (ym) { return !year || ym.slice(0, 4) === year; };
-    var monthIx = {};
-    money.months.forEach(function (m, i) { monthIx[m] = i; });
-    var gaps = money.gaps.filter(inYear), partial = money.partial.filter(inYear);
-    var notes = [];
-    if (gaps.length) notes.push(monthNames(gaps) + (gaps.length > 1 ? " are gaps" : " is a gap") + ": the old book has no report for " + (gaps.length > 1 ? "them" : "it") + ", so there is no figure (never 0).");
-    if (partial.length) notes.push(monthNames(partial) + (partial.length > 1 ? " are" : " is") + " only partly in the old book's reports: shown, but never compared with another month.");
-    notes.push("The MG and JBM stores together, up to " + monthLabel(money.lastMonth) + ". Sales without GST. Never added to the new book.");
-    var rows;
-    if (view === "years") {
-      rows = money.years.filter(function (y) { return inYear(y.year + "-01"); }).map(function (y) {
-        var yGaps = money.gaps.filter(function (g) { return g.slice(0, 4) === y.year; }), yPart = money.partial.filter(function (p) { return p.slice(0, 4) === y.year; });
-        var inY = money.months.filter(function (m) { return m.slice(0, 4) === y.year; });
-        var r = ac1Figures(y.year, y.year + " (" + monthLabel(inY[0]).slice(0, 3) + "-" + monthLabel(inY[inY.length - 1]).slice(0, 3) + ")", y.sales, y.cost4, y.sold);
-        r.months = y.months; r.gaps = yGaps; r.partial = yPart;
-        r.how = how("Margin = sales - cost; % = margin / sales. " + AC1_COST_RULE, marginSegs(r));
-        return r;
-      });
-    } else if (view === "months") {
-      rows = monthSeq(money.firstMonth, money.lastMonth).filter(inYear).map(function (ym) {
-        var i = monthIx[ym];
-        if (i === undefined) return { key: ym, label: monthLabel(ym), gap: true, partial: false, sales: null, cost: null, profit: null, margin: null, units: null, yearBefore: null, change: null };
-        var r = ac1Figures(ym, monthLabel(ym), money.monthSales[i], money.monthCost4[i], money.monthUnits[i]);
-        var before = addMonths(ym, -12), bi = monthIx[before], isPart = money.partial.indexOf(ym) >= 0;
-        r.gap = false; r.partial = isPart;
-        r.yearBefore = !isPart && bi !== undefined && money.partial.indexOf(before) < 0 ? money.monthSales[bi] : null;
-        r.change = r.yearBefore === null ? null : change(r.sales, r.yearBefore);
-        r.how = how("Margin = sales - cost; % = margin / sales. Change = against the same month a year before, when both months are whole AC1 months. " + AC1_COST_RULE,
-          marginSegs(r).concat(r.yearBefore === null ? [] : [changeSeg(r.sales, r.yearBefore, r.change)]));
-        return r;
-      });
-    } else {
-      var byType = view === "brands", names = byType ? money.types : money.groups, of = byType ? money.itemType : money.itemGroup, acc = {}, called = byType ? brandNames(money) : null, also = {};
-      money.rows.forEach(function (row) {
-        if (!inYear(money.months[row.month])) return;
-        var ix = of[row.item], key = ix === null ? "" : names[ix];
-        if (called && key && called[key] !== key) { (also[called[key]] = also[called[key]] || {})[key] = 1; key = called[key]; }
-        var a = acc[key] = acc[key] || { sales: 0, cost4: 0, units: 0 };
-        a.sales += row.sales; a.cost4 += row.cost4; a.units += row.sold;
-      });
-      var periodSales = Object.keys(acc).reduce(function (n, k) { return n + acc[k].sales; }, 0);
-      rows = Object.keys(acc).map(function (k) {
-        var r = ac1Figures(k, k || AC1_BLANK[view], acc[k].sales, acc[k].cost4, acc[k].units);
-        r.share = ratio(r.sales, periodSales);
-        r.how = how("Margin = sales - cost; % = margin / sales; share = this " + (byType ? "brand" : "category") + "'s sales / the period's sales. " + AC1_COST_RULE,
-          marginSegs(r).concat([pctSeg("share", r.sales, periodSales, r.share)])) + (also[k] ? " Also spelt " + Object.keys(also[k]).sort().join(", ") + " in AC1." : "");
-        return r;
-      }).sort(function (a, b) { return b.sales - a.sales || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0); });
-    }
-    var shown = rows.filter(function (r) { return !r.gap; });
-    var tSales = shown.reduce(function (n, r) { return n + r.sales; }, 0), tUnits = shown.reduce(function (n, r) { return n + r.units; }, 0);
-    var tCost4 = money.months.reduce(function (n, m, i) { return inYear(m) ? n + money.monthCost4[i] : n; }, 0);
-    var total = ac1Figures("all", year ? "All of " + year + " in the old book" : "All months of the old book", tSales, tCost4, tUnits);
-    total.how = how("Total = the rows above added together; margin = sales - cost; % = margin / sales. " + AC1_COST_RULE,
-      [sumSeg("sales", shown.map(function (r) { return r.sales; }), tSales)].concat(marginSegs(total)));
-    return { label: OLD_BOOK, view: view, year: year, rows: rows, total: total, notes: notes };
-  }
-
-  /* ac1BesideAc2(money, model) -> month by month and year by year, AC1 (to its last month) beside AC2 (the
-   * MG and JBM stores only, as in AC1, from AC1's ac2_from_month), never added together: a month AC1 covers is AC1 only, even
-   * when the AC2 file has sales in it. AC2 figures are net sales and cost from the item days file (cents). */
-  function ac1BesideAc2(money, model) {
-    var ac2First = monthOf(model.dataFrom), ac2Last = monthOf(model.dataTo), monthIx = {};
-    money.months.forEach(function (m, i) { monthIx[m] = i; });
-    var last = ac2Last > money.lastMonth ? ac2Last : money.lastMonth;
-    var ac2Of = function (ym) {
-      if (ym < money.ac2FromMonth || ym < ac2First || ym > ac2Last) return null;
-      var p = monthPeriod(model, ym), t = totals(model, p.from, p.to, OLD_BOOK_STORES);
-      return { sales: t.sales, cost: t.cost, profit: t.profitBeforeFees, margin: t.marginBeforeFees, units: t.units, partial: p.partial || p.startsLate, from: dayIso(p.from), to: dayIso(p.to) };
-    };
-    var months = monthSeq(money.firstMonth, last).map(function (ym) {
-      var i = monthIx[ym], f = i === undefined ? null : ac1Figures(ym, monthLabel(ym), money.monthSales[i], money.monthCost4[i], money.monthUnits[i]);
-      var a1 = f ? { sales: f.sales, cost: f.cost, profit: f.profit, margin: f.margin, units: f.units, partial: money.partial.indexOf(ym) >= 0 } : null;
-      return { month: ym, label: monthLabel(ym), ac1: a1, ac1Gap: money.gaps.indexOf(ym) >= 0, ac2: ac2Of(ym) };
+    var inYear = function (ym) { return !year || ym.slice(0, 4) === year; }, ix = {}, isPart = function (ym) { return money.partial.indexOf(ym) >= 0; };
+    money.months.forEach(function (m, i) { ix[m] = i; });
+    var gaps = money.gaps.filter(inYear), partial = money.partial.filter(inYear), notes = [];
+    if (gaps.length) notes.push(monthNames(gaps) + (gaps.length > 1 ? " are gaps" : " is a gap") + ": the old AutoCount has no report for " + (gaps.length > 1 ? "them" : "it") + ", so there is no figure (never 0).");
+    if (partial.length) notes.push(monthNames(partial) + (partial.length > 1 ? " are" : " is") + " only partly in the old reports: shown, but never compared with another month.");
+    notes.push("Sales without GST, up to " + monthLabel(money.lastMonth) + ". They are never added to the later months, nor compared with them.");
+    var months = monthSeq(money.firstMonth, money.lastMonth).filter(inYear).map(function (ym) {
+      var i = ix[ym], before = addMonths(ym, -12), bi = ix[before];
+      if (i === undefined) return { key: ym, label: monthLabel(ym), gap: true, partial: false, sales: null, units: null, yearBefore: null, change: null };
+      var was = !isPart(ym) && bi !== undefined && !isPart(before) ? money.monthSales[bi] : null;
+      return { key: ym, label: monthLabel(ym), gap: false, partial: isPart(ym), sales: money.monthSales[i], units: money.monthUnits[i], yearBefore: was, change: was === null ? null : change(money.monthSales[i], was) };
     });
-    var years = [];
-    months.forEach(function (r) {
-      var y = r.month.slice(0, 4), row = years.filter(function (x) { return x.year === y; })[0];
-      if (!row) { row = { year: y, ac1: null, ac2: null, a1cost4: 0 }; years.push(row); }
-      if (r.ac1) {
-        row.ac1 = row.ac1 || { months: 0, sales: 0, units: 0 };
-        row.ac1.months += 1; row.ac1.sales += r.ac1.sales; row.ac1.units += r.ac1.units; row.a1cost4 += money.monthCost4[monthIx[r.month]];
-      }
-      if (r.ac2) {
-        row.ac2 = row.ac2 || { months: 0, sales: 0, cost: 0, units: 0, partial: false };
-        row.ac2.months += 1; row.ac2.sales += r.ac2.sales; row.ac2.cost += r.ac2.cost; row.ac2.units += r.ac2.units; row.ac2.partial = row.ac2.partial || r.ac2.partial;
-      }
+    var years = money.years.filter(function (y) { return !year || y.year === year; }).map(function (y) {
+      var own = function (ym) { return ym.slice(0, 4) === y.year; }, inY = money.months.filter(own);
+      return { key: y.year, label: y.year + " (" + monthLabel(inY[0]).slice(0, 3) + "-" + monthLabel(inY[inY.length - 1]).slice(0, 3) + ")", months: y.months, gaps: money.gaps.filter(own), partial: money.partial.filter(own), sales: y.sales, units: y.sold };
     });
-    years.forEach(function (y) {
-      if (y.ac1) { y.ac1.cost = unitsToCents(y.a1cost4); y.ac1.profit = y.ac1.sales - y.ac1.cost; y.ac1.margin = ratio(y.ac1.profit, y.ac1.sales); }
-      if (y.ac2) { y.ac2.profit = y.ac2.sales - y.ac2.cost; y.ac2.margin = ratio(y.ac2.profit, y.ac2.sales); }
-      delete y.a1cost4;
+    var total = { label: year ? "All of " + year : "All months", sales: years.reduce(function (n, y) { return n + y.sales; }, 0), units: years.reduce(function (n, y) { return n + y.units; }, 0) };
+    var called = brandNames(money), acc = {}, also = {};
+    money.rows.forEach(function (row) {
+      if (!inYear(money.months[row.month])) return;
+      var t = money.itemType[row.item], name = t === null ? "" : money.types[t], key = name && called[name];
+      if (key !== name) (also[key] = also[key] || {})[name] = 1;
+      acc[key] = (acc[key] || 0) + row.sales;
     });
-    // JBM's till came into the new book later than MG's: the days before are MG alone.
-    var jbm = model.rows.reduce(function (n, r) { return r.group === "jbm" && r.day < n ? r.day : n; }, Infinity);
-    return { label: OLD_BOOK, ac1Last: money.lastMonth, ac2From: money.ac2FromMonth, months: months, years: years,
-      note: "The old book holds the MG and JBM stores together, up to " + monthLabel(money.lastMonth) + ". So the same two stores stand beside it from " + monthLabel(money.ac2FromMonth) + ", never beside all channels. The two books are never added together." +
-        (jbm === Infinity ? " JBM store has no receipts in the new book yet." : jbm > monthStart(money.ac2FromMonth) ? " JBM store has receipts in the new book since " + dayLabel(jbm) + "." : "") };
+    var brands = Object.keys(acc).map(function (k) { return { key: k, label: k || OLD_NO_BRAND, sales: acc[k], share: ratio(acc[k], total.sales), also: Object.keys(also[k] || {}).sort() }; })
+      .sort(function (a, b) { return b.sales - a.sales || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0); });
+    return { label: OLD_BOOK, why: "Shops and channels cannot be told apart in these figures, so no margin is shown.", year: year, months: months, years: years, brands: brands, total: total, notes: notes };
   }
 
   // ---- Margin feed: read the gzipped copy first when the finance folder's latest_manifest.json lists it (with
@@ -1875,7 +1776,7 @@
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, sellerStock: sellerStock, soldOut: soldOut, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
-    parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
+    parseAc1Money: parseAc1Money, ac1History: ac1History, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff,
     formatCents: formatCents, wholeDollars: wholeDollars, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };

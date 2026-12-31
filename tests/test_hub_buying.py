@@ -27,7 +27,7 @@ const ui = { esc, cls: (v) => (v < 0 ? ' neg' : ''), pct: (v, n) => (v * 100).to
 let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   const job = JSON.parse(s), raw = job.raw, model = B.parseItemDays(raw.item_days);
   let state = B.parseStockState(raw.state); if (state.adjustFields) state = B.applyAdjustRule(state, model);
-  const d = { btModel: model, btIndex: B.parseItemIndex(raw.index), stockState: state, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '', ac1: B.parseAc1(raw.ac1) };
+  const d = { btModel: model, btIndex: B.parseItemIndex(raw.index), stockState: state, purchasing: B.parsePurchasing(raw.purchasing), purchasingNote: '' };
   const view = V.make(ui), base = { period: '', size: '', colour: '', hist: 'size', brand: '', gender: '', category: '', style: '', channels: null, channelLabel: 'All channels', level: 'style', sort: 'speed', showAll: {} };
   Promise.all(job.calls.map((c) => {
     try {
@@ -46,8 +46,8 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
         return tool.execute({ view: c.view }).then((r) => ({ bytes: new TextEncoder().encode(JSON.stringify(r)).length, max: A.RESULT_MAX_BYTES, r }), (e) => ({ error: e.code || String(e) }));
       }
       if (c.fn === 'order_list') { const r = V.askOrder(c.r, c.level); return { r, bytes: new TextEncoder().encode(JSON.stringify(r)).length }; }
-      if (c.fn === 'order_words') return V.orderWords(B.orderSuggestion(model, d.ac1, d.btIndex, state, c.noPo ? null : d.purchasing, c.opts));
-      if (c.fn === 'order') return B.orderSuggestion(model, d.ac1, d.btIndex, state, d.purchasing, c.opts);
+      if (c.fn === 'order_words') return V.orderWords(B.orderSuggestion(model, d.btIndex, state, c.noPo ? null : d.purchasing, c.opts));
+      if (c.fn === 'order') return B.orderSuggestion(model, d.btIndex, state, d.purchasing, c.opts);
       if (c.fn === 'order_styles') return V.orderStyles(c.styles);
       if (c.fn === 'rows') return view.sizeRows(d, pick, c.by, {}, V.period(V.sizePeriods(d), pick.period));
       return { error: 'unknown call' };
@@ -61,9 +61,7 @@ def words(h):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
 
 
-# The page's channel pick "Both stores": the only one the old AutoCount, and so an order for 27SS, can be worked out for (#292 row 136).
-SHOPS = ["mg_pos", "jbm_pos"]
-SHOPS_LINE = "This is the shops' order only, from their sales in 26SS. The online shops sell from the same stock and open orders, so all channels together may need more."
+NOT_PROVEN = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet."
 FEW_DAYS = r"^This figure is worked out in a new way that still has to be checked against the sales of later weeks\. Do not order from it yet\. \d+ items? here (was|were) in stock for 1 to 30 days in 26FW\. (It is|They are) [\d,]+ of the [\d,]+ units this order starts from, and that part can still be too high\. Check (it|them) first, in Base by style\.$"
 
 
@@ -89,10 +87,12 @@ class BuyingViews(unittest.TestCase):
         out = self.run_(dict(fn="periods"))[0]
         self.assertEqual((out["speed"][0]["value"], out["speed"][0]["a"], out["speed"][0]["b"]), ("all", self.held["from"], self.held["to"]))
         for p in out["speed"]:
-            self.assertNotIn("season", p, "the old book has no stock history")
             self.assertTrue(self.held["from"] <= p["a"] <= p["b"] <= self.held["to"], p)
         self.assertEqual(len({(p["a"], p["b"]) for p in out["speed"]}), len(out["speed"]))
-        self.assertTrue([p for p in out["sizes"] if "season" in p], "Sizes and colours still has the old seasons")
+        for name in ("sizes", "speed"):     # #292 row 265: no season of the old AutoCount, also not from a kept pick
+            self.assertFalse([p for p in out[name] if "season" in p or p["value"].startswith("s|")], name)
+        kept, first = self.run_(dict(fn="sizes", s={"period": "s|25FW"}), dict(fn="sizes", s={"period": out["sizes"][0]["value"]}))
+        self.assertEqual(kept, first, "a link to an old season opens the first period")
 
     def test_periods_stay_inside_the_data_and_count_their_days(self):
         # Sales from 10 Aug to 18 Nov; the stock file starts on 20 Aug.
@@ -105,7 +105,7 @@ class BuyingViews(unittest.TestCase):
         out = self.run_(dict(fn="periods"), raw=raw)[0]
         self.assertEqual(out["held"], {"from": "2026-08-10", "to": "2026-11-18"})
         for name in ("sizes", "speed"):
-            got = {p["label"]: (p["a"], p["b"]) for p in out[name] if "season" not in p}
+            got = {p["label"]: (p["a"], p["b"]) for p in out[name]}
             self.assertEqual((got["Last 30 days"], got["Last 90 days"]), (("2026-10-20", "2026-11-18"), ("2026-08-21", "2026-11-18")), name)
             self.assertEqual((got["Aug 2026"], got["Nov 2026"], got["Oct 2026"]), (("2026-08-10", "2026-08-31"), ("2026-11-01", "2026-11-18"), ("2026-10-01", "2026-10-31")), name)
             self.assertTrue(all("2026-08-10" <= a <= b <= "2026-11-18" for a, b in got.values()), name)
@@ -114,7 +114,7 @@ class BuyingViews(unittest.TestCase):
         held = self.run_(dict(fn="periods"), raw=late)[0]
         self.assertEqual(held["held"], {"from": "2026-08-20", "to": "2026-11-18"}, "the first day both files hold")
         self.assertEqual(min(p["a"] for p in held["speed"]), "2026-08-20")
-        self.assertEqual(min(p["a"] for p in held["sizes"] if "a" in p), "2026-08-10", "Sizes and colours needs no stock")
+        self.assertEqual(min(p["a"] for p in held["sizes"]), "2026-08-10", "Sizes and colours needs no stock")
 
     def test_a_size_bar_is_as_tall_as_its_share_of_the_biggest(self):
         """#292 row 130: a bar carries its share, not a height in pixels, so the shorter chart on a phone cannot cut it."""
@@ -240,10 +240,10 @@ class BuyingViews(unittest.TestCase):
         views = self.run_(*[dict(fn="sizes", s={"period": p["value"], "hist": hist}) for p in periods for hist in ("size", "colour")])
         totals = self.run_(*[dict(fn="rows", by="item", s={"period": p["value"]}) for p in periods for _ in (1, 2)])
         grids = 0
-        for p, h, t in zip([p for p in periods for _ in (1, 2)], views, totals):
+        for h, t in zip(views, totals):
             self.assertIsInstance(h, str, h)
             self.assertNotRegex(h, r"undefined|NaN|Infinity")
-            self.assertIn(("%s units sold" if "season" in p else "%s units without free gifts") % format(round(t["total"]), ","), words(h))
+            self.assertIn("%s units without free gifts" % format(round(t["total"]), ","), words(h))
             grid = re.search(r'<table id="szGrid".*?</table>', h, re.S)
             if grid:
                 grids += 1
@@ -251,14 +251,19 @@ class BuyingViews(unittest.TestCase):
 
         self.assertGreater(grids, 2)
 
-    def test_an_old_season_says_it_has_no_channel(self):
-        old = [p for p in self.run_(dict(fn="periods"))[0]["sizes"] if "season" in p][0]
-        h = words(self.run_(dict(fn="sizes", s={"period": old["value"], "channels": ["mg_pos"], "channelLabel": "MG store"}))[0])
-        self.assertIn("the shops only (the old AutoCount holds no online or wholesale sales)", h)
-        self.assertIn("Old AutoCount before that, the shops only.", h)
-        self.assertIn("Units = pieces as sold in the old AutoCount (AC1), for the shops only.", h)
-        self.assertNotIn("all channels", h)
-        self.assertIn("MG store", h, "the new book's seasons still follow the channel")
+    def test_seasons_and_the_size_split_start_with_the_hub(self):
+        """#292 row 265: the seasons follow the picked channel, and a size split without a whole season says why, open on the page."""
+        h = self.run_(dict(fn="sizes", s={"channels": ["mg_pos"], "channelLabel": "MG store"}))[0]
+        table = re.search(r'<table id="szSeasons".*?</table>', h, re.S).group(0)
+        self.assertEqual(len(re.findall("<tr>", table.split("<tbody>")[1])), 1)
+        self.assertRegex(words(table), r"26FW so far, to 30 Nov 2026 ")
+        self.assertIn("The Hub's sales by size start on 1 August 2026.", words(h))
+        self.assertRegex(h, r'<p class="note" data-keep>No size split yet: it needs a whole season of sales\.')
+        self.assertNotRegex(words(h), "(?i)old autocount|AC1|AC2|the shops only")
+        whole = self.run_(dict(fn="sizes", s={}), raw=l3.longer(self.raw))[0]
+        self.assertIn('<table id="bSplit">', whole)
+        self.assertNotIn("No size split", whole)
+        self.assertEqual(len(re.findall("<tr>", re.search(r'<table id="szSeasons".*?</table>', whole, re.S).group(0).split("<tbody>")[1])), 4)
 
     def test_a_long_list_of_sizes_starts_short_and_says_what_is_left_out(self):
         rows = [{"key": "S%02d" % i, "need": (i * 7) % 25} for i in range(25)]      # 0 to 24, each once
@@ -273,7 +278,7 @@ class BuyingViews(unittest.TestCase):
     def full_size(self):
         """All brands as they are on the real page: 130 sizes, 1,560 styles of 12 brands with long names, sold in every season."""
         raw = json.loads(json.dumps(self.raw))
-        f, days, ac1, ledger = raw["index"]["item_fields"], raw["item_days"], raw["ac1"], raw["stock_ledger"]
+        f, days, earlier, ledger = raw["index"]["item_fields"], raw["item_days"], raw["earlier_sales"], raw["stock_ledger"]
         col = {k: days["row_fields"].index(k) for k in ("day", "channel", "item", "units")}
         for n in range(1560):
             code, size = "BIG%04d-COL-%03d" % (n, n % 130), "%dCM" % (30 + n % 130)
@@ -284,19 +289,19 @@ class BuyingViews(unittest.TestCase):
             row = [0] * len(days["row_fields"])
             row[col["day"]], row[col["channel"]], row[col["item"]], row[col["units"]] = n % 100, 0, len(days["items"]) - 1, 1 + n % 9
             days["rows"].append(row)
-            ac1["items"].append(code)
-            ac1["item_mapped"].append(True)
-            for month in ("2025-04", "2025-09", "2026-03"):
-                for k, v in zip(ac1["fields"], (len(ac1["items"]) - 1, ac1["months"].index(month), 3 + n % 11)):
-                    ac1["columns"][k].append(v)
+            earlier += [[code, month + "-15", 3 + n % 11] for month in ("2025-04", "2025-09", "2026-03")]
             ledger["moves"].append(["2026-08-10", code, "ES1", 5 + n % 13, "GR"])
         raw["state"] = l3.build_state(days, ledger)
         return raw
 
+    def whole_seasons(self):
+        """The same, with three whole seasons before the running one: an order for 27SS starts from 26SS."""
+        return l3.longer(self.full_size())
+
     def test_ask_claude_can_read_all_four_views_as_they_open(self):
-        raw, order = self.full_size(), {"target": "27SS", "growthPct": 0}
+        raw, order = self.whole_seasons(), {"target": "27SS", "growthPct": 0}
         views = ("seasons", "speed", "stock", "forecast")
-        got = dict(zip(views, self.run_(*[dict(fn="ask", view=v, order=order, s={"channels": SHOPS} if v == "forecast" else {}) for v in views], raw=raw)))
+        got = dict(zip(views, self.run_(*[dict(fn="ask", view=v, order=order, s={}) for v in views], raw=raw)))
         for v, g in got.items():
             self.assertNotIn("error", g, v)
             self.assertLessEqual(g["bytes"], g["max"], v)
@@ -313,7 +318,7 @@ class BuyingViews(unittest.TestCase):
         self.assertAlmostEqual(sum(x["need"] for x in styles["styles"]) + styles["styles_left_out"]["need"], styles["totals"]["need"], delta=0.02, msg="the styles add up to the order")
         self.assertEqual(styles["mix"]["of"], "brands", "Claude reads that the figure is every brand added up")
         self.assertNotIn("too low to order", json.dumps(styles))
-        self.assertEqual((styles["base"]["source"], styles["baseNote"]), ("AC1", SHOPS_LINE), "Claude reads the card's words")
+        self.assertEqual((styles["base"]["season"], styles["baseNote"]), ("26SS", NOT_PROVEN), "Claude reads the card's words")
         seasons = got["seasons"]["r"]
         for s in seasons["season_history"]["seasons"]:
             self.assertAlmostEqual(sum(x["units"] for x in s["rows"]) + (s["sizes_left_out"] or {"units": 0})["units"], s["total"], delta=0.02)
@@ -325,7 +330,7 @@ class BuyingViews(unittest.TestCase):
         got = self.run_(dict(fn="ask", view="forecast", order={"target": "27SS", "growthPct": 0}), raw=self.full_size())[0]
         o = got["r"]["order_suggestion"]
         self.assertFalse(o["available"])
-        self.assertTrue(o["reason"].startswith("No order figure for 27SS with this channel pick. "), o["reason"])
+        self.assertTrue(o["reason"].startswith("No order figure for 27SS. It would start from the sales of 26SS"), o["reason"])
         self.assertEqual((o["rows"], o["styles"], o["sizes_left_out"], o["styles_left_out"]), ([], [], None, None))
         for k in ("totals", "demand", "mix", "spare", "base"):
             self.assertNotIn(k, o)
@@ -335,23 +340,22 @@ class BuyingViews(unittest.TestCase):
 
     def test_ask_claude_reads_how_much_of_an_order_comes_from_items_with_few_days_in_stock(self):
         o = self.run_(dict(fn="ask", view="forecast", order={"target": "27FW", "growthPct": 0}), raw=self.full_size())[0]["r"]["order_suggestion"]
-        self.assertEqual(o["base"]["source"], "AC2")
         self.assertRegex(o["baseNote"], FEW_DAYS)
         self.assertIn(o["baseNote"], o["notes"])
         self.assertTrue(all("fewDays" in s for s in o["styles"]), "so Claude can name the styles")
 
     def test_the_excel_files_of_an_order_say_what_the_card_says(self):
         # The page puts these words on the card, and over the rows of its two Excel files (by size, by style).
-        one, old = {"brand": "FAKEBRAND"}, {"target": "27SS", "channels": SHOPS}
+        one, old = {"brand": "FAKEBRAND"}, {"target": "27SS"}
         every, brand, no_po, newer = self.run_(dict(fn="order_words", opts=old), dict(fn="order_words", opts=dict(old, filter=one)),
-                                               dict(fn="order_words", noPo=True, opts=dict(old, filter=one)), dict(fn="order_words", opts={"target": "27FW", "filter": {"brand": "MADE-UP BRAND 01"}}), raw=self.full_size())
+                                               dict(fn="order_words", noPo=True, opts=dict(old, filter=one)), dict(fn="order_words", opts={"target": "27FW", "filter": {"brand": "MADE-UP BRAND 01"}}), raw=self.whole_seasons())
         for got in (every, brand, no_po, newer):
             self.assertNotIn("error", got)
         self.assertTrue(every["lead"].startswith("All brands together: "), every)
-        self.assertEqual((len(every["notes"]), every["notes"][0]), (2, SHOPS_LINE), "the sum of the brands is still explained, after it")
+        self.assertEqual((len(every["notes"]), every["notes"][0]), (2, NOT_PROVEN), "the sum of the brands is still explained, after it")
         self.assertRegex(brand["lead"], r"^Order [\d,]+ units for 27SS$")
         self.assertRegex(no_po["lead"], r"^Target demand [\d,]+ units for 27SS$")
-        for got, target, line in ((every, "27SS", SHOPS_LINE), (brand, "27SS", SHOPS_LINE), (no_po, "27SS", SHOPS_LINE), (newer, "27FW", newer["notes"][0])):
+        for got, target, line in ((every, "27SS", NOT_PROVEN), (brand, "27SS", NOT_PROVEN), (no_po, "27SS", NOT_PROVEN), (newer, "27FW", newer["notes"][0])):
             self.assertEqual(got["notes"][0], line)
             self.assertEqual(got["sizesFile"], {"title": got["lead"], "lines": got["notes"]}, "the file by size says what the card says")
             self.assertEqual((got["stylesFile"]["title"], got["stylesFile"]["lines"][0]), ("Order for %s, by style" % target, line))
@@ -360,8 +364,8 @@ class BuyingViews(unittest.TestCase):
 
     def test_the_excel_file_by_style_says_what_is_not_in_it(self):
         # Row 145: it holds the 30 styles on the screen, so its order column does not add up to the order by itself.
-        opts = {"target": "27SS", "channels": SHOPS}
-        said, r, no_po = self.run_(dict(fn="order_words", opts=opts), dict(fn="order", opts=opts), dict(fn="order_words", noPo=True, opts=opts), raw=self.full_size())
+        opts = {"target": "27SS"}
+        said, r, no_po = self.run_(dict(fn="order_words", opts=opts), dict(fn="order", opts=opts), dict(fn="order_words", noPo=True, opts=opts), raw=self.whole_seasons())
         line = said["stylesFile"]["lines"][1]
         m = re.fullmatch(r"This file holds the 30 styles with the most to order\. The other ([\d,]+) styles come to ([\d,]+) units to order\.", line)
         self.assertTrue(m, line)
@@ -401,7 +405,7 @@ class BuyingViews(unittest.TestCase):
 
     def test_ask_claude_reads_a_short_list_whole(self):
         order = {"target": "27SS", "growthPct": 0}
-        stock, forecast, seasons, low = self.run_(*[dict(fn="ask", view=v, order=order, s={"brand": "FAKEBRAND", "channels": SHOPS}, **k) for v, k in (("stock", {}), ("forecast", {}), ("seasons", {}), ("forecast", {"level": 3}))])
+        stock, forecast, seasons, low = self.run_(*[dict(fn="ask", view=v, order=order, s={"brand": "FAKEBRAND"}, **k) for v, k in (("stock", {}), ("forecast", {}), ("seasons", {}), ("forecast", {"level": 3}))], raw=l3.longer(self.raw))
         self.assertIsNone(stock["r"]["stock_and_pos"]["sizes_left_out"])
         o = forecast["r"]["order_suggestion"]
         self.assertEqual((o["sizes_left_out"], o["styles_left_out"]), (None, None))

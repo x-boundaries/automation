@@ -98,7 +98,7 @@
   function keepsLast(error, had) { return !!had && LASTING.indexOf((error && error.code) || "unknown") < 0; }
   // Purchase orders, marketplace net sales and the orders behind the items are not here: the views that show them carry on
   // without them and say so in a line. Nor are the sales targets on the Marketplace report.
-  var NEEDS = { "sales history": ["ac1Money"], "buying speed": ["state"], "buying seasons": ["state", "ac1"], "buying stock": ["state"], "buying forecast": ["state", "ac1"], consign: ["consignment"], "sales targets": ["targets"] };
+  var NEEDS = { "sales history": ["ac1Money"], "buying speed": ["state"], "buying seasons": ["state"], "buying stock": ["state"], "buying forecast": ["state"], consign: ["consignment"], "sales targets": ["targets"] };
   function needs(view) { return NEEDS[view] || []; }
   return { folderLister: folderLister, later: later, SIDE: SIDE, side: side, keepsLast: keepsLast, needs: needs };
 });

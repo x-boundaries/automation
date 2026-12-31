@@ -12,8 +12,7 @@
  *              marks: [{ at, look }], look "pace" for the dotted one,
  *              from: for steps, where its one seg begins instead of at zero: a slice taken off what is left
  *     columns: figure (over the bar, where there is room), under: the year the bar belongs to, for every bar: it is written
- *              once, under the first name of that year that is shown, so a year never stands under a name of another one,
- *              cut: true for a line before this bar, where the figures come from another book }
+ *              once, under the first name of that year that is shown, so a year never stands under a name of another one }
  *   c is a name out of COLOURS. A bar starts at zero; a loss goes to the left, or down. A small amount keeps 3px, a zero has no bar.
  * dots({ id, label, items, xName, yName, xAxis, yAxis, line: { y, text } })   a dot for each item: x across, y up. x is over zero and
  *                                           its scale goes in steps of ten times, so small and large ones both have room; line: a
@@ -129,7 +128,7 @@
           base[k] += s.v;
           return '<i class="xbc-bar ' + k + (inner ? " inner" : "") + (it.part ? " part" : "") + '" style="' + (up ? "bottom:" + at(from) : "top:" + pct(1 - (from - low) / span)) + ";height:" + pct(Math.abs(s.v) / span) + ";" + colour(s.c) + '"></i>';
         }).join("");
-        return mark(chart, it, !i, "xbc-col", (it.cut ? '<i class="xbc-cut"></i>' : "") + '<span class="xbc-plot">' + (it.none ? '<i class="xbc-none" style="bottom:' + at(0) + '"></i>' : bars) +
+        return mark(chart, it, !i, "xbc-col", '<span class="xbc-plot">' + (it.none ? '<i class="xbc-none" style="bottom:' + at(0) + '"></i>' : bars) +
           '<em class="xbc-cap' + (keeps(i) ? " keep" : "") + (i !== best && last - best < 10 ? " near" : "") + '" style="bottom:' + (it.none ? "calc(" + at(0) + " + 46px)" : at(all[i].up)) + '">' + esc(it.none || it.figure) + "</em></span>" + '<span class="xbc-short' + names(i) + '">' + esc(it.name) + "</span>" + (chart.items.some(function (x) { return x.under; }) ? '<span class="xbc-under' + years(i) + '">' + esc(it.under) + "</span>" : ""));
       }).join("")) + "</div>";
   }

@@ -20,7 +20,6 @@
     "Item": "The item code, with its name under it.",
     "Units": "Pieces sold, after returns. Free gifts are counted too.",
     "Units without free gifts": "Pieces sold in the period, after returns. Free gifts are left out, so it can be lower than Units in Top sellers.",
-    "Units, old AutoCount": "Pieces sold in the shops, as the old AutoCount has them.",
     "Qty": "Pieces sold, after returns. Free gifts are counted too.",
     "Net sale": "What the customers paid for the goods. " + NOGST,
     "Net sales": "What the customers paid for the goods. " + NOGST,
@@ -56,11 +55,7 @@
     "Still open": "Orders whose figure can still change.",
     "Waiting for": "What has to arrive before the order's figure is final.",
     "AutoCount margin": "Margin as AutoCount shows it, before vouchers and fees.",
-    "Units before": "Pieces sold in the month before.",
-    "Old book: sales": "Sales of the two stores in the old AutoCount book, before Aug 2026. S$ without GST.",
-    "Old book: margin %": "Margin of the two stores in the old AutoCount book.",
-    "MG and JBM stores now: net sales": "Sales of the two stores in the new AutoCount book, since Aug 2026. Never added to the old book. " + NOGST,
-    "MG and JBM stores now: margin %": "Margin of the two stores in the new AutoCount book."
+    "Units before": "Pieces sold in the month before."
   };
   var CONS = {
     say: "How many units each vendor's items moved this month. No prices.",
@@ -148,7 +143,7 @@
       steps: [["Payout", "what Shopee and Lazada pay us for the month's orders, by the day of the order."],
         ["Sale in SiteGiant's report", "the payout, with the fees and shipping that came off added back."],
         ["What we count in another way", "orders where SiteGiant's report is behind, such as a refund after the payout. Each line has its reason and its orders."],
-        ["Net sales", "the same without GST. Home, Trend and the Marketplace report have this figure, plus AutoCount's sale of orders that SiteGiant has no payout for yet."],
+        ["Net sales", "the same without GST. Home, Summary and the Marketplace report have this figure, plus AutoCount's sale of orders that SiteGiant has no payout for yet."],
         ["Margin after fees", "net sales, less the fees without GST, less AutoCount's cost, as a % of net sales. It is the margin of the other pages, to the cent."]],
       example: { title: "An example: one order", cols: ["Order"], key: ["Sale in SiteGiant's report", "Net sales", "Profit after fees", "Margin after fees"],
         rows: [["Payout in SiteGiant's report", "97.01"], ["Fees and shipping", "+11.99"], ["Sale in SiteGiant's report", "109.00"], ["GST", "-9.00"], ["Net sales", "100.00"], ["Fees and shipping, without GST", "-11.00"], ["Cost of the goods", "-50.00"], ["Profit after fees", "39.00"], ["Margin after fees", "39.0%"]],

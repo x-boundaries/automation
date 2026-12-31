@@ -23,14 +23,14 @@
  *     Pools may overlap (one place can sit in several), so units are only ever added over the pools
  *     oncePerPlace picks, never over every pool in use.
  *   - analysis_purchasing.json.gz       xb.ac2.analysis_purchasing v1: open PO units per item.
- *   - ac1_sales_monthly.json.gz         xb.ac1.sales_monthly v1: sales before go-live, units per item
- *     and month. It holds the two shops together and nothing else (OLD_BOOK_CHANNELS). Never added to AC2 figures.
+ * The sales from before August 2026 (the old AutoCount) are in no tool here: they cannot be split by shop or channel
+ * (#292 row 265). So a season, a size split and an order start from the Hub's own first day of sales.
  *
  * Tools (each returns plain data the page shows and Ask Claude reads):
  *   salesClearSpeed  units sold per day in stock, sell-out time, days out, lost demand, sell-through,
  *                    ranked; style level by default, with colour, size and item drill-downs
  *   salesByAttribute units by brand, gender, category, style, colour, size or item
- *   seasonHistory    units by season (FW = Aug-Jan, SS = Feb-Jul) and attribute, AC1 and AC2 apart
+ *   seasonHistory    units by season (FW = Aug-Jan, SS = Feb-Jul) and attribute
  *   openPoBySize     ordered, received and open PO units by attribute
  *   sizeSplit        suggested size split: weighted share of the last complete seasons, labelled
  *   stockBySize      stock now and open PO units by size (or another attribute), at the places in use
@@ -72,10 +72,6 @@
     jbm_pos: ["retail_network", "outlets"],
     other: []
   };
-  /* What the old book (AC1) holds: the two shops, added together. Never online or wholesale, and never one shop apart
-   * (#292 row 136: Lazada's own statement of a whole season does not fit in it, and July 2026 is the shops' stock movements).
-   * So it is the base of an order only when exactly these channels are picked. */
-  var OLD_BOOK_CHANNELS = ["mg_pos", "jbm_pos"];
   var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   var NOTE_ADJUST = "Days in stock come from stock balances, which include manual adjustments and stock takes.";
   var NOTE_ADJUST_EX = "Days in stock leave out manual adjustments and stock takes.";
@@ -283,22 +279,6 @@
     // How the file has worked `open` out, for the notes. A file from before the field counts such goods as still open.
     var rule = "ordered - received on each PO line, never below 0" + (F.arrived_unlinked === undefined ? "" : ", less units that arrived without an order link. They come off the oldest open order of the same item and vendor") + ".";
     return { lines: lines, openByItem: openByItem, openRule: rule };
-  }
-
-  function parseAc1(raw) {
-    checkSchema(raw, "xb.ac1.sales_monthly", "schema_version", 1, "ac1");
-    fieldMap(raw.fields, ["item", "month", "sold"], "ac1");
-    var c = raw.columns || {}, items = (raw.items || []).map(str), months = (raw.months || []).map(str);
-    var ci = c.item || [], cm = c.month || [], cs = c.sold || [];
-    if (ci.length !== cm.length || ci.length !== cs.length) throw fail("shape", "ac1 columns differ in length");
-    var rows = ci.map(function (it, k) {
-      if (items[it] === undefined || months[cm[k]] === undefined) throw fail("shape", "ac1 row points outside items or months");
-      return { item: items[it], month: months[cm[k]], sold: num(cs[k]) };
-    });
-    return {
-      months: months, gaps: (raw.gaps || []).map(str), partial: (raw.partial_months || []).map(str),
-      firstMonth: str(raw.first_month), lastMonth: str(raw.last_month), rows: rows
-    };
   }
 
   // ---- Attributes and filters
@@ -675,77 +655,41 @@
     return { by: by, period: { from: dayIso(from), to: dayIso(to) }, channels: channels, rows: rows, totals: tot, notes: [NOTE_DEMAND].concat(whoseNote(model), leftOutNote(model, from, to, channels)) };
   }
 
-  // ---- Tool: season history. AC1 (before go-live) and AC2 rows are kept apart, even for the same
-  // season, and never added together. A gap month has no figure (null), never 0.
-  function seasonHistory(model, ac1, index, opts) {
+  // ---- Tool: season history, over the days the sales file holds.
+  function seasonHistory(model, index, opts) {
     opts = opts || {};
-    var by = opts.by || "size";
-    var entries = {}, unmapped = 0;
-    function entry(season, source) {
-      var k = season + " " + source;
-      return entries[k] = entries[k] || { season: season, source: source, monthUnits: {}, units: {}, labels: {}, total: 0 };
-    }
-    function add(E, month, g, q) {
-      E.monthUnits[month] = (E.monthUnits[month] || 0) + q;
-      E.units[g.key] = (E.units[g.key] || 0) + q;
+    var by = opts.by || "size", entries = {}, channels = channelSet(model, opts.channels);
+    function entry(season) { return entries[season] = entries[season] || { monthUnits: {}, units: {}, labels: {}, total: 0 }; }
+    model.rows.forEach(function (r) {
+      if (channels.indexOf(r.channel) < 0) return;
+      var a = attrsOf(index, r.item);
+      if (!passes(opts.filter, a)) return;
+      var month = monthOf(r.day), E = entry(seasonOf(month)), g = attrGroup(by, r.item, a);
+      E.monthUnits[month] = (E.monthUnits[month] || 0) + r.demand;
+      E.units[g.key] = (E.units[g.key] || 0) + r.demand;
       E.labels[g.key] = g.label;
-      E.total += q;
-    }
-    if (ac1) {
-      ac1.rows.forEach(function (r) {
-        var a = attrsOf(index, r.item);
-        if (!a) unmapped += r.sold;
-        if (!passes(opts.filter, a)) return;
-        add(entry(seasonOf(r.month), "AC1"), r.month, attrGroup(by, r.item, a), r.sold);
-      });
-      // Seasons with held months but no matching rows still appear (all zero months are real zeros).
-      ac1.months.concat(ac1.gaps).forEach(function (m) { entry(seasonOf(m), "AC1"); });
-    }
-    var channels = model ? channelSet(model, opts.channels) : [];
-    if (model) {
-      model.rows.forEach(function (r) {
-        if (channels.indexOf(r.channel) < 0) return;
-        var a = attrsOf(index, r.item);
-        if (!passes(opts.filter, a)) return;
-        add(entry(seasonOf(monthOf(r.day)), "AC2"), monthOf(r.day), attrGroup(by, r.item, a), r.demand);
-      });
-      for (var ym = monthOf(model.dataFrom); ym <= monthOf(model.dataTo); ym = addMonths(ym, 1)) entry(seasonOf(ym), "AC2");
-    }
-    var seasons = Object.keys(entries).map(function (k) {
-      var E = entries[k], months = [], complete = true;
-      seasonMonths(E.season).forEach(function (m) {
-        var held, gap = false, partial = false;
-        if (E.source === "AC1") {
-          gap = ac1.gaps.indexOf(m) >= 0;
-          held = gap || ac1.months.indexOf(m) >= 0;
-          partial = ac1.partial.indexOf(m) >= 0;
-        } else {
-          held = monthEnd(m) >= model.dataFrom && monthStart(m) <= model.dataTo;
-          partial = held && (monthStart(m) < model.dataFrom || monthEnd(m) > model.dataTo);
-        }
-        if (!held || gap || partial) complete = false;
-        if (!held) return;
-        months.push({ month: m, units: gap ? null : E.monthUnits[m] || 0, gap: gap, partial: partial });
+      E.total += r.demand;
+    });
+    // A season with held months but no matching rows still appears: its zeros are real.
+    for (var ym = monthOf(model.dataFrom); ym <= monthOf(model.dataTo); ym = addMonths(ym, 1)) entry(seasonOf(ym));
+    var seasons = Object.keys(entries).map(function (season) {
+      var E = entries[season], months = [], complete = true;
+      seasonMonths(season).forEach(function (m) {
+        var held = monthEnd(m) >= model.dataFrom && monthStart(m) <= model.dataTo;
+        var partial = held && (monthStart(m) < model.dataFrom || monthEnd(m) > model.dataTo);
+        if (!held || partial) complete = false;
+        if (held) months.push({ month: m, units: E.monthUnits[m] || 0, partial: partial });
       });
       var rows = Object.keys(E.units).map(function (key) { return { key: key, label: E.labels[key], units: E.units[key] }; });
       if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return b.units - a.units || (a.key < b.key ? -1 : 1); });
-      return {
-        // firstMonth: what a table sorts the season by (#292 row 11), since "25FW" before "25SS" as text is wrong.
-        season: E.season, firstMonth: seasonMonths(E.season)[0], source: E.source, complete: complete, months: months, rows: rows, total: E.total,
-        note: E.source === "AC1" ? "Before go-live; the shops only; no stock-out correction possible." : "Sales since go-live (" + channels.join(", ") + ")."
-      };
+      // firstMonth: what a table sorts the season by (#292 row 11), since "25FW" before "25SS" as text is wrong.
+      return { season: season, firstMonth: seasonMonths(season)[0], complete: complete, months: months, rows: rows, total: E.total };
     });
-    var order = function (s) { return +s.season.slice(0, 2) * 2 + (s.season.slice(2) === "FW" ? 1 : 0); };
-    seasons.sort(function (a, b) { return order(a) - order(b) || (a.source < b.source ? -1 : 1); });
-    var notes = ["FW = Aug to Jan, SS = Feb to Jul. AC1 and AC2 figures are shown apart and never added together.", "A gap month has no figure, never 0."];
-    if (unmapped) {
-      notes.push(activeFilterKeys(opts.filter).length
-        ? unmapped + " AC1 units could not be matched to today's item list, so filtered views leave them out."
-        : unmapped + " AC1 units are on items not in today's item list.");
-    }
-    if (model) notes = notes.concat(whoseNote(model), leftOutNote(model, model.dataFrom, model.dataTo, channels));
-    return { by: by, seasons: seasons, notes: notes };
+    seasons.sort(function (a, b) { return seasonIdx(a.season) - seasonIdx(b.season); });
+    return { by: by, seasons: seasons, notes: ["FW = Aug to Jan, SS = Feb to Jul. " + salesStart(model)].concat(whoseNote(model), leftOutNote(model, model.dataFrom, model.dataTo, channels)) };
   }
+  // Where every season, split and order starts.
+  function salesStart(model) { return "The Hub's sales by size start on " + dayWords(model.dataFrom) + "."; }
 
   // ---- Tool: open PO units by attribute (default size). No money, no PO number.
   function openPoBySize(purchasing, index, opts) {
@@ -779,29 +723,26 @@
   }
 
   // ---- Tool: suggested size split (labelled "Suggestion"; the decision stays with the viewer).
-  // Weighted share of the last N complete seasons. AC2 seasons are corrected for stock-outs per item
-  // (units / days in stock x season days) when stock data is given; AC1 seasons cannot be.
+  // Weighted share of the last N complete seasons, corrected for stock-outs per item (units / days in stock x season
+  // days) when stock data is given. Without a complete season there are no rows, and result.reason says why.
   // Percentages are rounded to 0.1 and always sum to exactly 100.
-  function sizeSplit(model, ac1, index, state, opts) {
+  function sizeSplit(model, index, state, opts) {
     opts = opts || {};
     var by = opts.by || "size";
     var n = opts.seasons || DEFAULTS.splitSeasons, weights = opts.weights || DEFAULTS.splitWeights;
     var minDays = opts.minDays === undefined ? DEFAULTS.minDays : opts.minDays;
     ruleReady(state);
-    var hist = seasonHistory(model, ac1, index, opts);
-    var picked = [], seen = {};
-    hist.seasons.filter(function (s) { return s.complete && s.total > 0; }).reverse().forEach(function (s) {
-      if (picked.length < n && !seen[s.season]) { seen[s.season] = 1; picked.push(s); }
-    });
+    var hist = seasonHistory(model, index, opts);
+    var picked = hist.seasons.filter(function (s) { return s.complete && s.total > 0; }).reverse().slice(0, n);
     var notes = [], inputs = [];
     if (picked.length < n) notes.push("Only " + picked.length + " complete season" + (picked.length === 1 ? "" : "s") + " with sales; " + n + " were asked for.");
-    var channels = model ? channelSet(model, opts.channels) : [];
+    var channels = channelSet(model, opts.channels);
     var pools = state ? poolsFor(channels, state, opts.pools) : [];
     var labels = {}, share = {}, wsum = 0;
     picked.forEach(function (s, i) {
       var w = weights[i] === undefined ? 1 : weights[i], units = {}, used = {}, corrected = false;
       s.rows.forEach(function (r) { units[r.key] = r.units; labels[r.key] = r.label; used[r.key] = r.units; });
-      if (s.source === "AC2" && state) {
+      if (state) {
         // Per item: units / days in stock x season days, when the item was out part of the season.
         var months = seasonMonths(s.season), from = monthStart(months[0]), to = monthEnd(months[5]);
         var perItem = {};
@@ -832,25 +773,30 @@
         if (units[k]) left.push(units[k] + " units " + (k === BLANK ? "with no " + by : "not in today's item list"));
         delete used[k];
       });
-      if (left.length) notes.push(s.season + " " + s.source + ": " + left.join(" and ") + " left out of the split.");
+      if (left.length) notes.push(s.season + ": " + left.join(" and ") + " left out of the split.");
       var total = 0;
       Object.keys(used).forEach(function (k) { if (used[k] > 0) total += used[k]; });
       if (total <= 0) return;
       Object.keys(used).forEach(function (k) { if (used[k] > 0) share[k] = (share[k] || 0) + w * used[k] / total; });
       wsum += w;
-      inputs.push({ season: s.season, source: s.source, weight: w, units: units, used: used, total: total, corrected: corrected, note: s.note });
+      inputs.push({ season: s.season, weight: w, units: units, used: used, total: total, corrected: corrected });
     });
     var tenths = pctTenths(share, wsum), keys = Object.keys(tenths);
     var rows = keys.map(function (k) { return { key: k, label: labels[k], pct: tenths[k] / 10 }; });
     if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return b.pct - a.pct || (a.key < b.key ? -1 : 1); });
     var method = "Suggestion. Size split = weighted share of the last " + inputs.length + " complete season" + (inputs.length === 1 ? "" : "s") +
-      (inputs.length ? " (" + inputs.map(function (x) { return x.season + " " + x.source + " x" + x.weight; }).join(", ") + ")" : "") +
-      ". AC2 seasons are corrected for stock-outs (units per day in stock x season days) where stock data allows; AC1 seasons cannot be (no stock data before go-live; the shops only). Rounded to 0.1%; the decision stays with the buyer.";
-    hist.seasons.forEach(function (s) {
-      var gaps = s.months.filter(function (m) { return m.gap; }).map(function (m) { return m.month; });
-      if (gaps.length) notes.push(s.season + " " + s.source + " has a gap (" + gaps.join(", ") + ") and is left out.");
-    });
-    return { label: "Suggestion", by: by, rows: rows, method: method, inputs: inputs, notes: notes };
+      (inputs.length ? " (" + inputs.map(function (x) { return x.season + " x" + x.weight; }).join(", ") + ")" : "") +
+      ". Seasons are corrected for stock-outs (units per day in stock x season days) where stock data allows. Rounded to 0.1%; the decision stays with the buyer.";
+    return { label: "Suggestion", by: by, rows: rows, method: method, inputs: inputs, notes: notes,
+      reason: rows.length ? null : noSplitReason(model, hist.seasons) };
+  }
+  /* Why there is no size split: no whole season is held yet, and when the first one is; or nothing sold in those held. */
+  function noSplitReason(model, seasons) {
+    if (seasons.some(function (s) { return s.complete; })) return "No size split: none of these items sold in a whole season the Hub holds.";
+    var i = seasonIdx(seasonOf(monthOf(model.dataFrom)));
+    if (seasonSpan(seasonAt(i)).from < model.dataFrom) i++;
+    var first = seasonAt(i);
+    return "No size split yet: it needs a whole season of sales. " + salesStart(model) + " The first whole season is " + first + ", which ends on " + dayWords(seasonSpan(first).to) + ".";
   }
 
   // ---- Seasons as numbers (two per year), for the target-season picker and the base-season search.
@@ -942,12 +888,10 @@
   // ---- Tool: suggested order for a target season (labelled "Suggestion", owner ruling R1, 8 Dec 2026;
   // G0 r2 section 11). The decision stays with the buyer; every input and assumption is returned.
   //   Base:  the same half-season one year before the target (or the latest older one with data):
-  //          an AC2 season = per item, units as sold plus the days without stock or still to come at a mixed speed (wholeSeason; an item
-  //          with no day in stock on record is scaled by the days held only);
-  //          an AC1 season = units as sold (no stock data before go-live: no correction), and only when the picked
-  //          channels are the ones it holds, the two shops together. For any other pick the search passes over it.
-  //          With no base left there is no figure, and result.reason says why.
-  //          A running AC2 season is a base only when held for baseMinShare of its days.
+  //          per item, units as sold plus the days without stock or still to come at a mixed speed (wholeSeason; an item
+  //          with no day in stock on record is scaled by the days held only).
+  //          A running season is a base only when held for baseMinShare of its days.
+  //          With no base there is no figure, and result.reason says why and when there will be one.
   //   Growth: a % the viewer types (no inputs sheet; default 0).
   //   Target demand = base x (1 + growth), shared over the sizes of each style: sizeSplit of that style (weights 3:2:1,
   //          its last complete seasons with sales), else the base season's own size shares.
@@ -1039,24 +983,19 @@
     return name(a) + (a.slice(0, 4) === b.slice(0, 4) ? "" : " " + a.slice(0, 4)) + " to " + name(b) + " " + b.slice(0, 4);
   }
   function dayWords(day) { var d = dayIso(day); return +d.slice(8) + " " + MONTHS[+d.slice(5, 7) - 1] + " " + d.slice(0, 4); }
-  /* Why there is no figure when only the old book holds a base season and the pick is not what it holds. oneShop: only
-   * shops are picked, not all of them. readyOn: the first day the new book holds enough of a newer season, or null. */
-  function oldBookReason(model, target, season, oneShop, readyOn) {
-    var of = season + " (" + seasonWords(season) + ")", from = dayIso(model.dataFrom);
-    return (oneShop
-      ? "No order figure for one shop. The sales of " + of + " are held for the two shops together. Pick Both stores."
-      : "No order figure for " + target + " with this channel pick. It would start from the sales of " + of + ", and for those months we hold the shops only. " +
-        "Shopee, Lazada, Shopify and wholesale are held from " + MONTHS[+from.slice(5, 7) - 1] + " " + from.slice(0, 4) + ". Pick Both stores to see what the shops need.") +
-      (readyOn === null ? "" : " From about " + dayWords(readyOn) + " this page gives " + target + " for every channel by itself.");
+  /* Why there is no figure for a target: no season to start from is in the files for enough of its days. season: the one a
+   * year before it; readyOn: the first day the files hold enough of one, or null. */
+  function noBaseReason(model, target, season, readyOn) {
+    return "No order figure for " + target + ". It would start from the sales of " + season + " (" + seasonWords(season) + "). " + salesStart(model) +
+      (readyOn === null ? "" : " From about " + dayWords(readyOn) + " this page gives " + target + " by itself.");
   }
   /* The line right under the figure, about the sales it starts from. The card shows it; it is also in the copied draft,
-   * both Excel files and what Ask Claude reads. The new book: not to order from it yet, because the check on weeks that played
+   * both Excel files and what Ask Claude reads. Not to order from it yet, because the check on weeks that played
    * no part in choosing the rule did not prove it (#292 row 175); that part goes when a later check does. Then how much of
    * the base comes from items with few days in stock, the group the tests put furthest above its later sales. An item
    * with no day in stock on record is not one of them: a few days did not stretch it.
    * few: { items, units } of them; units: the whole base. */
   function baseLine(base, few, units) {
-    if (base.source === "AC1") return "This is the shops' order only, from their sales in " + base.season + ". The online shops sell from the same stock and open orders, so all channels together may need more.";
     var open = "This figure is worked out in a new way that still has to be checked against the sales of later weeks. Do not order from it yet.";
     if (!few.items) return open;
     var one = few.items === 1, n = function (v) { return Math.round(v).toLocaleString("en-SG"); };
@@ -1091,7 +1030,7 @@
     Object.keys(sums).forEach(function (g) { usual[g] = sums[g].sold / sums[g].days; });
     return { days: days, usual: usual };
   }
-  function orderSuggestion(model, ac1, index, state, purchasing, opts) {
+  function orderSuggestion(model, index, state, purchasing, opts) {
     opts = opts || {};
     if (!model) throw fail("item_days_missing");
     if (!state) throw fail("stock_state_missing");
@@ -1112,39 +1051,18 @@
     };
 
     // Base season: the same half one, two, three, four years back; the first with usable data.
-    var base = null, skipped = [], oldOnly = null, readyOn = null;
-    var shops = OLD_BOOK_CHANNELS.filter(function (c) { return model.channels.indexOf(c) >= 0; });
-    var onlyShops = channels.every(function (c) { return shops.indexOf(c) >= 0; });
-    var oldHolds = onlyShops && shops.every(function (c) { return channels.indexOf(c) >= 0; });
-    function ac1Usable(season) {
-      if (!ac1) return null;
-      var ms = seasonMonths(season), partial = [];
-      for (var k = 0; k < ms.length; k++) {
-        if (ac1.gaps.indexOf(ms[k]) >= 0 || ac1.months.indexOf(ms[k]) < 0) return null;
-        if (ac1.partial.indexOf(ms[k]) >= 0) partial.push(ms[k]);
-      }
-      return partial;
-    }
+    var base = null, readyOn = null;
     for (var bi = ti - 2; bi >= ti - 8 && !base; bi -= 2) {
       var bs = seasonAt(bi), sp2 = seasonSpan(bs), span = sp2.to - sp2.from + 1;
       var lo = Math.max(sp2.from, model.dataFrom, state.day0), hi = Math.min(sp2.to, model.dataTo, state.closeDay), held = hi >= lo ? hi - lo + 1 : 0;
-      var a1 = ac1Usable(bs), half = Math.max(sp2.from, model.dataFrom, state.day0) + Math.ceil(minShare * span) - 1;
-      if (held === span) base = { season: bs, source: "AC2", from: lo, to: hi, span: span, held: held, running: false };
-      else if (a1 && oldHolds) base = { season: bs, source: "AC1", from: sp2.from, to: sp2.to, span: span, held: span, partialMonths: a1 };
-      else if (held > 0 && held >= minShare * span) base = { season: bs, source: "AC2", from: lo, to: hi, span: span, held: held, running: true };
-      else if (a1) oldOnly = oldOnly || bs;
-      else skipped.push(bs + (held ? " (AC2 holds " + held + " of " + span + " days)" : " (no AC2 days" + (ac1 ? ", AC1 incomplete or missing" : ", AC1 not loaded") + ")"));
-      // Not a base yet, but the new book will hold enough of it. The seasons go back in time, so the last day found is the first to come.
+      var half = Math.max(sp2.from, model.dataFrom, state.day0) + Math.ceil(minShare * span) - 1;
+      if (held > 0 && held >= minShare * span) base = { season: bs, from: lo, to: hi, span: span, held: held, running: held < span };
+      // Not a base yet, but the files will hold enough of it. The seasons go back in time, so the last day found is the first to come.
       if (!base && half > Math.min(model.dataTo, state.closeDay) && half <= sp2.to) readyOn = half;
     }
-    if (!base && oldOnly) {
-      // A pick without a stock place (wholesale, #292 row 138) gets no order on that day either, so no day is named.
-      result.reason = oldBookReason(model, target, oldOnly, onlyShops, sp.counted ? readyOn : null);
-      return result;
-    }
-    if (skipped.length) result.notes.push("Base seasons passed over: " + skipped.join("; ") + ".");
     if (!base) {
-      result.reason = "No base season with data for " + target + ": the same half-season in the four years before it is not in the files.";
+      // A pick without a stock place (wholesale, #292 row 138) gets no order on that day either, so no day is named.
+      result.reason = noBaseReason(model, target, seasonAt(ti - 2), sp.counted ? readyOn : null);
       return result;
     }
 
@@ -1158,30 +1076,21 @@
       var k = codeKey(code);
       return perItem[k] = perItem[k] || { code: code, a: attrsOf(index, code), sold: 0, base: 0, fewDays: false };
     }
-    if (base.source === "AC2") {
-      model.rows.forEach(function (r) {
-        if (r.day < base.from || r.day > base.to || channels.indexOf(r.channel) < 0) return;
-        if (!passes(whole, attrsOf(index, r.item))) return;
-        itemEntry(r.item).sold += r.demand;
-      });
-      var speeds = seasonSpeeds(model, index, state, base, channels, sp.pools);
-      Object.keys(perItem).forEach(function (k) {
-        var e = perItem[k], days = speeds.days[k];
-        if (e.sold <= 0) return;
-        e.base = days ? wholeSeason(e.sold, days, base.span, speeds.usual[speedGroup(e.a)], mixDays) : e.sold / base.held * base.span;
-        e.fewDays = days <= DEFAULTS.baseFewDays;
-        if (!picked(e.a)) return;
-        if (days) corrected++; else scaled++;
-        if (e.fewDays) { few.items++; few.units += e.base; }
-      });
-    } else {
-      var bm = seasonMonths(base.season);
-      ac1.rows.forEach(function (r) {
-        if (bm.indexOf(r.month) < 0 || !passes(whole, attrsOf(index, r.item))) return;
-        itemEntry(r.item).sold += r.sold;
-      });
-      Object.keys(perItem).forEach(function (k) { perItem[k].base = Math.max(perItem[k].sold, 0); });
-    }
+    model.rows.forEach(function (r) {
+      if (r.day < base.from || r.day > base.to || channels.indexOf(r.channel) < 0) return;
+      if (!passes(whole, attrsOf(index, r.item))) return;
+      itemEntry(r.item).sold += r.demand;
+    });
+    var speeds = seasonSpeeds(model, index, state, base, channels, sp.pools);
+    Object.keys(perItem).forEach(function (k) {
+      var e = perItem[k], days = speeds.days[k];
+      if (e.sold <= 0) return;
+      e.base = days ? wholeSeason(e.sold, days, base.span, speeds.usual[speedGroup(e.a)], mixDays) : e.sold / base.held * base.span;
+      e.fewDays = days <= DEFAULTS.baseFewDays;
+      if (!picked(e.a)) return;
+      if (days) corrected++; else scaled++;
+      if (e.fewDays) { few.items++; few.units += e.base; }
+    });
 
     // Stock now and open POs per item. Without stock now (no pool for the picked channels) or without the purchasing
     // file, no need is worked out (n/a, never 0).
@@ -1204,14 +1113,11 @@
     stock.rows.forEach(function (r) { var x = item(r.key, r.label.item, attrsOf(index, r.key)); x.stock = r.stock || 0; x.open = r.open || 0; });
 
     // The past seasons of one style, all its colours together: its own rows only, put aside once for all styles.
-    var past = { ac1: {}, ac2: {} };
-    function byItem(into, rows) { rows.forEach(function (r) { var k = codeKey(r.item); (into[k] = into[k] || []).push(r); }); }
-    if (ac1) byItem(past.ac1, ac1.rows);
-    byItem(past.ac2, model.rows);
-    function rowsOf(from, codes) { return codes.reduce(function (l, c) { return from[c] ? l.concat(from[c]) : l; }, []); }
+    var past = {};
+    model.rows.forEach(function (r) { var k = codeKey(r.item); (past[k] = past[k] || []).push(r); });
+    function rowsOf(codes) { return codes.reduce(function (l, c) { return past[c] ? l.concat(past[c]) : l; }, []); }
     var units = orderUnits(index, Object.keys(items).map(function (k) { return items[k]; }), function (style, codes) {
-      var split = sizeSplit(Object.assign({}, model, { rows: rowsOf(past.ac2, codes) }), ac1 ? Object.assign({}, ac1, { rows: rowsOf(past.ac1, codes) }) : null, index, state,
-        { by: "size", channels: opts.channels, seasons: opts.seasons, weights: opts.weights }), out = {};
+      var split = sizeSplit(Object.assign({}, model, { rows: rowsOf(codes) }), index, state, { by: "size", channels: opts.channels, seasons: opts.seasons, weights: opts.weights }), out = {};
       split.rows.forEach(function (r) { out[r.key] = r.pct; });
       return out;
     });
@@ -1246,10 +1152,6 @@
     var rows = Object.keys(sizes).map(function (k) { return sizes[k]; }).sort(bySizeThenKey);
     var baseTotal = rows.reduce(function (n, r) { return n + r.share; }, 0), demand = baseTotal * (1 + growth / 100), shares = {};
     rows.forEach(function (r) { if (r.share > 0) shares[r.key] = r.share; });
-    if (base.source === "AC1" && baseTotal <= 0) {
-      result.reason = "No order figure: none of these items sold in the shops in " + base.season + ", so there is nothing to start from.";
-      return result;
-    }
     var pct = baseTotal > 0 ? pctTenths(shares, baseTotal) : {};
     var tot = { pct: baseTotal > 0 ? 100 : 0, baseSold: baseSold, base: baseTotal, demand: demand, stock: counted ? 0 : null, open: purchasing ? 0 : null, need: needOk ? 0 : null };
     rows = rows.map(function (r) {
@@ -1267,16 +1169,12 @@
     var ageMonths = monthsBetween(seasonSpan(base.season).last, tSpan.first) - 1;
     var leadMonths = monthsBetween(monthOf(model.dataTo), tSpan.first);
     var sel = activeFilterKeys(opts.filter).map(function (k) { return k + " " + opts.filter[k]; }).join(", ") || "every item";
-    var baseWords = base.source === "AC2"
-      ? (base.running ? "sales since go-live, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "sales since go-live, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")")
-      : "AC1 history, " + base.season + " (" + seasonMonths(base.season)[0] + " to " + seasonMonths(base.season)[5] + ")";
-    var methodWords = base.source === "AC2"
-      ? "units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
-        scaled + " with no day in stock on record " + (scaled === 1 ? "is" : "are") + " scaled by the days held only)"
-      : "units as sold; no stock-out correction is possible before go-live";
+    var baseWords = base.running ? "sales since go-live, " + base.season + " so far (" + dayIso(base.from) + " to " + dayIso(base.to) + ", " + base.held + " of " + base.span + " days)" : "sales since go-live, " + base.season + " (" + dayIso(base.from) + " to " + dayIso(base.to) + ")";
+    var methodWords = "units as sold; for the days of the season without stock or still to come, sales are added at the item's own speed, mixed with " + mixDays + " days at the usual speed of its brand and category (" + corrected + " item" + (corrected === 1 ? "" : "s") + "; " +
+        scaled + " with no day in stock on record " + (scaled === 1 ? "is" : "are") + " scaled by the days held only)";
     result.available = true;
-    result.base = { season: base.season, source: base.source, from: dayIso(base.from), to: dayIso(base.to), seasonDays: base.span, heldDays: base.held, running: !!base.running,
-      partialMonths: base.partialMonths || [], soldUnits: baseSold, units: baseTotal, corrected: corrected, scaled: scaled };
+    result.base = { season: base.season, from: dayIso(base.from), to: dayIso(base.to), seasonDays: base.span, heldDays: base.held, running: base.running,
+      soldUnits: baseSold, units: baseTotal, corrected: corrected, scaled: scaled };
     result.demand = demand;
     result.split = { from: from, method: splitWords(from, base) };
     result.spare = needOk ? Math.round(spare) : null;
@@ -1298,7 +1196,7 @@
     result.inputs = [
       { name: "Target season", value: target + " (" + tSpan.first + " to " + tSpan.last + ")" },
       { name: "Items", value: sel },
-      { name: "Channels", value: base.source === "AC1" ? "both stores together (the old AutoCount holds the shops only)" : sp.all ? "all channels" : channels.join(", ") },
+      { name: "Channels", value: sp.all ? "all channels" : channels.join(", ") },
       { name: "Base season", value: baseWords },
       { name: "Sold in the base season (actual)", value: baseSold + " units" },
       { name: "Base for a full season", value: r1(baseTotal) + " units: " + methodWords },
@@ -1314,7 +1212,7 @@
       { name: "Data as of", value: "sales to " + dayIso(model.dataTo) + "; stock close " + dayIso(state.closeDay) }
     ];
     result.assumptions = [
-      base.source === "AC1" ? "Demand is the old AutoCount's units (the shops only), as sold before go-live; never stock movements." : [NOTE_DEMAND].concat(model.whose || []).join(" "),
+      [NOTE_DEMAND].concat(model.whose || []).join(" "),
       "The target season sells like the base season, times the growth you type.",
       "A colour that sold in the base season is counted as needed again, even if it is no longer made.",
       "Stock now and open PO units are all still on hand for the target season; nothing sells or arrives before it starts.",
@@ -1322,10 +1220,6 @@
       "Orders go to suppliers about 18 months ahead; the target starts " + leadMonths + " month" + (leadMonths === 1 ? "" : "s") + " after the last sales day."
     ];
     if (result.baseNote) result.notes.push(result.baseNote);
-    if (base.source === "AC1") {
-      result.notes.push("The base is AC1 history: no stock-out correction is possible.");
-      if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
-    }
     if (base.running) result.notes.push(base.season + " is still running: sales are added for its days still to come.");
     if (leadMonths < 18) result.notes.push("The target starts in " + leadMonths + " months, inside the usual 18-month order lead time: an in-season or late order.");
     if (needOk && spare >= 0.5) result.notes.push(Math.round(spare).toLocaleString("en-SG") + " units in stock or on open POs are more than their own style, colour and size is expected to sell, so they are taken off nothing else.");
@@ -1336,8 +1230,8 @@
     var negative = stock.rows.reduce(function (n, r) { return picked(attrsOf(index, r.key)) ? n + r.negative : n; }, 0);
     if (counted && negative < 0) result.notes.push("Stock now includes negative balances (" + negative + " units). They never add to the order: check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
-    result.standIn = base.source === "AC2" ? model.standIn : "";
-    if (base.source === "AC2") result.notes = result.notes.concat(result.standIn || [], leftOutNote(model, base.from, base.to, channels));
+    result.standIn = model.standIn;
+    result.notes = result.notes.concat(result.standIn || [], leftOutNote(model, base.from, base.to, channels));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
     if (needOk && tot.need === 0 && demand > 0) {
       var left = units.reduce(function (n, u) { var l = unitLeft(u, 1 + growth / 100); return n + Object.keys(l).filter(shown).reduce(function (m, z) { return m + l[z]; }, 0); }, 0);
@@ -1348,9 +1242,8 @@
 
   // How the demand of each style was shared over its sizes, in words. from: how many colours of a style by each way.
   function splitWords(from, base) {
-    var season = base.season + " " + base.source;
     return "Suggestion. Each style is shared over its sizes as it sold in its own last complete seasons (the newest counts most: see Suggested size split), " +
-      "over the sizes the colour is made in. " + from.seasons + " colour" + (from.seasons === 1 ? "" : "s") + " of a style that way; " + from.base + " by the sizes sold in " + season + "; " + from.none + " with items that have no size.";
+      "over the sizes the colour is made in. " + from.seasons + " colour" + (from.seasons === 1 ? "" : "s") + " of a style that way; " + from.base + " by the sizes sold in " + base.season + "; " + from.none + " with items that have no size.";
   }
 
   // Owner UAT 11 Dec 2026: a 0 order says why and, when the page's growth range can reach one, the smallest whole growth %
@@ -1392,7 +1285,7 @@
     DEFAULTS: DEFAULTS, CHANNEL_POOLS: CHANNEL_POOLS,
     dayNum: dayNum, dayIso: dayIso, seasonOf: seasonOf, seasonMonths: seasonMonths,
     parseItemDays: parseItemDays, parseItemIndex: parseItemIndex, parseStockState: parseStockState,
-    parsePurchasing: parsePurchasing, parseAc1: parseAc1, applyAdjustRule: applyAdjustRule,
+    parsePurchasing: parsePurchasing, applyAdjustRule: applyAdjustRule,
     salesClearSpeed: salesClearSpeed, salesByAttribute: salesByAttribute, seasonHistory: seasonHistory,
     openPoBySize: openPoBySize, sizeSplit: sizeSplit,
     targetSeasons: targetSeasons, stockBySize: stockBySize, orderSuggestion: orderSuggestion, orderDraftText: orderDraftText

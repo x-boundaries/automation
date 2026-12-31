@@ -193,6 +193,23 @@
             changesHtml(v.after, i ? nameOf(r.list[i - 1], r.list) : "") + "</li>";
         }).join("") + "</ol>" + (shown.length < r.list.length ? '<button type="button" class="link" data-allvers>Show all ' + r.list.length + " versions</button>" : "") + "</details>";
     }
+    /* What else the month's figures hold, for the reader who wants it: the orders and the vouchers and discounts of each platform. On screen and in a
+     * table of its own only: the report's tables, its email, its files and its kept versions stay as they are.
+     * m: the month of the figures on screen { platforms: { name: { orders } }, whole, discount_items: [{ name, by_platform }], held_orders, sitegiant }. */
+    function moreHtml(m, label) {
+      var ps = Object.keys(m.platforms), minus = function (c) { return c < 0 ? " neg" : ""; }, cents = function (v) { return Math.round((v || 0) * 100); };
+      var table = function (key, title, first, rows) {
+        return "<h3>" + esc(title) + '</h3><div class="scroll"><table data-tkey="' + key + '" data-ttitle="' + esc(title) + '"><thead><tr><th>' + first + "</th>" + ps.map(function (n) { return '<th class="n">' + esc(n) + "</th>"; }).join("") + '<th class="n">Total</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+      };
+      var money = function (name, vals, total) { return "<tr" + (total ? ' class="total"' : "") + "><td>" + esc(name) + "</td>" + vals.concat(vals.reduce(function (a, b) { return a + b; }, 0)).map(function (c) { return '<td class="n' + minus(c) + '">' + HM.formatCents(c) + "</td>"; }).join("") + "</tr>"; };
+      var count = function (n) { return '<td class="n">' + (n === null || n === undefined ? "n/a" : n.toLocaleString("en-SG")) + "</td>"; }, list = m.discount_items || [];
+      var held = ps.filter(function (n) { return (m.sitegiant || []).indexOf(n) < 0 && (m.held_orders || {})[n]; }).map(function (n) { return '<p class="note">' + esc(n + ": " + m.held_orders[n].text) + "</p>"; }).join("");
+      return '<details class="more"><summary>Orders, vouchers and discounts, ' + esc(label) + '</summary><div class="more-body stack">' +
+        table("rpt-orders", "Orders, " + label, "Shopee and Lazada", "<tr><td>Orders</td>" + ps.map(function (n) { return count(m.platforms[n].orders); }).join("") + count(m.whole && m.whole.orders) + "</tr>") + held +
+        (list.length ? table("rpt-vouchers", "Vouchers and discounts, " + label, "Voucher or discount", list.map(function (d) { return money(d.name, ps.map(function (n) { return cents(d.by_platform[n]); })); }).join("") +
+          money("Total", ps.map(function (n) { return list.reduce(function (a, d) { return a + cents(d.by_platform[n]); }, 0); }), true)) + '<p class="note">S$ without GST. These are inside sales already: sales are after vouchers and discounts.</p>'
+          : "<h3>" + esc("Vouchers and discounts, " + label) + '</h3><p class="empty">None this month.</p>') + "</div></details>";
+    }
     function heading(r) { return r.old ? "Version of " + nameOf(r.old, r.list) + ", not the latest" : r.own && r.own.length ? "From " + r.own.join(" and ") + ", AutoCount's figures of " + env.timeOf(r.asOf) : r.readOn ? "SiteGiant's figures of " + env.dayOf(r.readOn) + ", AutoCount's of " + env.timeOf(r.asOf) : "AutoCount sales as of " + env.timeOf(r.asOf); }
     // Months whose latest figures could not be stored, whatever month or version is on screen.
     function notKeptHtml(failed) {
@@ -201,20 +218,24 @@
       return '<div class="banner" role="status">The latest figures of ' + esc(ms.map(HM.monthLabel).join(" and ")) + " could not be kept as a version. The report itself is not affected. Press Reload to try again. Reference: " +
         esc(ms.map(function (m) { return env.refCode("keep_" + failed[m]); }).filter(function (c, i, a) { return a.indexOf(c) === i; }).join(", ")) + ".</div>";
     }
-    /* html({ view, old (the version on screen, or null), list (versions()), days ("1 to 29 Dec" of a month that still runs), asOf, readOn (the day of SiteGiant's figures, or none), own (the platforms' own files that the month is from, or none), faults (what is missing in the figures of the month, a sentence each: they stand under the state), moved { platform: [ISO] }, ready, canRead,
-     * trouble (code), open, all, notKept (keeper's failed()), months: [{ month, view }] or none }) -> the page's parts, one after the other: the sum, the months, the lists.
+    /* html({ view, old (the version on screen, or null), list (versions()), days ("1 to 29 Dec" of a month that still runs), asOf, readOn (the day of SiteGiant's figures, or none), own (the platforms' own files that the month is from, or none), moved { platform: [ISO] }, ready, canRead,
+     * trouble (code), open, all, notKept (keeper's failed()), months: [{ month, view }] or none, more: the month of the figures (moreHtml) or none, books: true with a button to its monthly workbooks }) -> the page's parts, one after the other: the sum, the months, the lists.
      * A kept version without the tables of the sum shows the tables it has. */
     function html(r) {
-      var v = RO.layout(r.view, false, r.old ? "" : r.days, r.old ? [] : r.faults), behind = ["before", "expenses", "marketing"];
+      var v = RO.layout(r.view, false, r.old ? "" : r.days), behind = ["before", "expenses", "marketing"];
       var said = (r.old ? '<div class="banner verbar" role="status"><span>You are reading the version of ' + esc(nameOf(r.old, r.list)) + ', not the latest figures.</span><button type="button" data-ver="">Back to the latest</button></div>' : "") + notKeptHtml(r.notKept);
       if (!v.sum) {
         v.tables[0].how = v.notes.concat(v.tables[0].how);   // one box, under the first table
         return ['<div class="panel-head"><div class="rhead"><h2>' + esc(v.title) + '</h2><span class="small muted">' + esc(v.unit + " \u00b7 " + heading(r)) + "</span></div></div>" +
-          '<div class="report-state">' + statusHtml(r) + versionsHtml(r) + "</div>" + said + '<div class="report-body">' + v.tables.map(function (t) { return tableHtml(t); }).join("") + "</div>"];
+          '<div class="report-state">' + statusHtml(r) + versionsHtml(r) + "</div>" + said + '<div class="report-body">' + v.tables.map(function (t) { return tableHtml(t); }).join("") + "</div>" + afterHtml(r)];
       }
       var lists = v.tables.filter(function (t) { return behind.indexOf(t.key) < 0; });
       return [said + topHtml(r, v) + hundredHtml(v.sum) + boxesHtml(v.sum) + linesHtml(v) + env.howBox(v.notes.concat(v.how))]
-        .concat(r.months && !r.old ? [monthsHtml(r.months, r.view.month)] : [], ['<div class="report-body">' + lists.map(function (t) { return tableHtml(t); }).join("") + "</div>"]);
+        .concat(r.months && !r.old ? [monthsHtml(r.months, r.view.month)] : [], ['<div class="report-body">' + lists.map(function (t) { return tableHtml(t); }).join("") + "</div>" + afterHtml(r)]);
+    }
+    function afterHtml(r) {
+      var label = HM.monthLabel(r.view.month);
+      return (r.more && !r.old ? moreHtml(r.more, label) : "") + (r.books ? '<p class="note"><button type="button" class="linkbtn" data-books="' + esc(r.view.month) + '">Monthly workbooks of ' + esc(label) + "</button></p>" : "");
     }
     function fileName(r, ext) { return ("Esales report " + HM.monthLabel(r.view.month) + (r.old ? " (version of " + nameOf(r.old, r.list) + ")" : "")).replace(/[:,]/g, "") + "." + ext; }
     return { html: html, heading: heading, fileName: fileName };

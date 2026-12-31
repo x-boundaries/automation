@@ -66,12 +66,11 @@ class Words(unittest.TestCase):
         missing = [p for p, m in zip(pairs, self.meanings(pairs)) if not m and p[1] not in ("Style", "Size")]
         self.assertEqual(missing, [])
 
-    def test_the_old_book_beside_the_two_stores_has_words(self):
-        # The page draws this table itself (History), so its titles stand here: another title there or here leaves a column without words.
-        got = self.meanings([["sideTable", t] for t in ("Old book: sales", "Old book: margin %", "MG and JBM stores now: net sales", "MG and JBM stores now: margin %")])
-        for words, book in zip(got, ("old", "old", "new", "new")):
-            self.assertIn("of the two stores in the %s AutoCount book" % book, words or "")
-        self.assertFalse(self.meanings([["sideTable", "AC2 net sales (all channels)"]])[0])
+    def test_the_sales_before_the_hub_have_words_and_no_shop(self):
+        # #292 row 265: the view Before August 2026 is drawn by hub_old_sales.js; no title of a shop or a margin of that time is left.
+        pairs = [("old-sales", t) for t in ("Sales", "Units", "Same month a year before", "Change")] + [("old-years", "Units"), ("old-brands", "Share")]
+        self.assertEqual([p for p, m in zip(pairs, self.meanings(pairs)) if not m], [])
+        self.assertNotRegex((ROOT / "dashboards/hub/hub_words.js").read_text(encoding="utf-8"), "(?i)old book|two stores")
 
     def test_the_order_columns_give_the_rule_the_page_follows(self):
         # The private page draws these two tables, so their titles are named here (PR 678 review, M1).

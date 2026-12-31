@@ -556,6 +556,10 @@
       setMeta: function (text) { meta.textContent = text || ""; meta.hidden = !text; },
       setTitle: function (text) { title.textContent = text; },
       setCurrent: setCurrent,
+      // The tabs with these ids are taken away, every other one stands there. The current tab always does.
+      setHidden: function (ids) {
+        tabEls().forEach(function (b) { b.hidden = ids.indexOf(b.getAttribute("data-xbt-tab")) >= 0 && b.getAttribute("aria-current") !== "page"; });
+      },
       current: function () {
         var on = root.querySelector('[data-xbt-tab][aria-current="page"]');
         return on ? on.getAttribute("data-xbt-tab") : null;

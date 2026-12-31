@@ -2,18 +2,20 @@
 no total, a list cut short. The page puts the text that explains into the box "How this is worked out" (hub_notes.js, tuck); these lines
 report, so they stay open, each a line of its own.
 
-One test for each fault: the real modules draw it from made-up files, and headless Chrome tidies it as the page does. The old book in the
-charts of sales has its test in test_hub_sales_charts.py; the words of tuck() itself are tested in test_hub_notes.py. No network."""
+One test for each fault: the real modules draw it from made-up files, and headless Chrome tidies it as the page does. The words of tuck() itself are tested in test_hub_notes.py. No network."""
 
 import copy
+import html as html_lib
 import json
+import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-from tests import (test_hub_brands as brands, test_hub_buying as speed, test_hub_buying_units as buying, test_hub_exports as exports,  # noqa: E402
+from tests import (test_hub_brands as brands, test_hub_buying as speed, test_hub_buying_units as buying, test_hub_exports as exports, test_hub_fees_marketing as fees,  # noqa: E402
                    test_hub_figures as figures, test_hub_payments as payments, test_hub_shopify as shopify, test_hub_stores as stores)
 from tests.test_hub_notes import on_a_page  # noqa: E402
 
@@ -45,6 +47,8 @@ def drawn():
     own = figures.WhenTheWeeklyFileCannotBeUsed      # the nightly files as the builder makes them
     own.setUpClass()
     out["report"] = figures.run(own.days, own.feed, "missing", {"fn": "page", "month": OCT}, real=True)[0] + BOX
+    # The same version, kept and opened when the weekly file is back: the figures of today have no such fault.
+    out["report, a kept version"] = figures.run(own.days, own.feed, "missing", {"fn": "page", "month": OCT, "old": {"byHand": True, "view": {"savedAt": "2026-10-12"}, "after": {"same": True}}}, real=True)[0] + BOX
     lacks = figures.Files().from_own_files()
     lacks.invoice(LAZ, "LACKED", "IV-LACKED", "2026-08-22", [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, 0, -2.5, 0]])
     out["order not in the platform's file"] = ask(lacks, lacks.net, ("2026-08",))
@@ -55,6 +59,7 @@ def drawn():
     line = {"fn": "line", "month": "2026-11", "channels": ["shopify"]}
     out["Shopify check missing"], out["Shopify check not loaded"] = (night.hub(line, listed=how)[0] + BOX for how in ("missing", "failed"))
     out["Shopify, nothing wrong"] = night.hub(line)[0] + BOX
+    out["all channels, both files missing"] = night.hub({"fn": "line", "month": "2026-11", "channels": []}, listed="missing")[0] + BOX
 
     stock = buying.Buying()
     for n in range(101):
@@ -92,7 +97,8 @@ def drawn():
 class InPlainSight(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.page = on_a_page(drawn())
+        cls.drawn = drawn()
+        cls.page = on_a_page(cls.drawn)
 
     def says(self, view, text, line=True):
         """The words stand open and not in a box; as a rule at the start of a line of their own."""
@@ -102,7 +108,7 @@ class InPlainSight(unittest.TestCase):
         self.assertNotIn(text, " ".join(v["boxes"]), view + ": also behind a press")
         self.assertLessEqual(len(got[0]), 230, "a short line: " + got[0])
 
-    # The figures of Home, Trend and the report.
+    # The figures of Home, Summary and the report.
     def test_the_weekly_file_is_missing(self):
         self.says("weekly file missing", WEEKLY + "vouchers and fees until it is there.")
 
@@ -121,6 +127,19 @@ class InPlainSight(unittest.TestCase):
     def test_the_check_against_shopify_is_missing_or_not_loaded(self):
         self.says("Shopify check missing", "The nightly check against Shopify is not in the folder.")
         self.says("Shopify check not loaded", "The nightly check against Shopify could not be loaded.")
+
+    def test_home_and_summary_say_both_when_both_are_missing(self):
+        """All channels together: the line about Shopify does not get lost beside the one about Shopee and Lazada."""
+        self.says("all channels, both files missing", WEEKLY + "vouchers and fees until it is there.")
+        self.says("all channels, both files missing", "The nightly check against Shopify is not in the folder.")
+
+    def test_a_kept_version_of_the_report_shows_its_own_warning(self):
+        self.says("report, a kept version", WEEKLY + "vouchers and fees until it is there.")
+        self.assertIn("You are reading the version of", self.drawn["report, a kept version"])
+
+    def test_the_report_says_its_warning_once(self):
+        for view in ("report", "report, a kept version"):
+            self.assertEqual(self.drawn[view].count("was not found"), 1, view + ": open, and not in the box as well")
 
     def test_a_line_without_a_fault_goes_into_the_box(self):
         for view in ("line, nothing wrong", "Shopify, nothing wrong"):
@@ -189,6 +208,47 @@ class TheStores(unittest.TestCase):
         self.assertFalse(any("weekly file" in t for t in good["faults"]))
         for w in (good, bad):
             self.assertEqual(sorted(w["note"].split()), sorted(" ".join(w["faults"] + [w["rest"]]).split()), "together they are the whole note")
+
+    def test_the_missing_check_against_shopify_is_a_fault_of_the_stores_page(self):
+        w = stores.Books().out()["words"]                # its nightly list is not there
+        self.assertTrue(any(t.startswith("The nightly check against Shopify is not in the folder.") for t in w["faults"]), w)
+        self.assertNotIn("check against Shopify", w["rest"])
+
+
+class TheFilesOfTheReport(unittest.TestCase):
+    """The email copy, the PDF and Excel say what is missing under their first title, as the page does, and once."""
+
+    def test_each_file_says_it_on_top(self):
+        own = figures.WhenTheWeeklyFileCannotBeUsed
+        own.setUpClass()
+        view = figures.run(own.days, own.feed, "missing", {"fn": "report", "month": OCT}, real=True)[0]
+        line = WEEKLY + "vouchers and fees until it is there."
+        laid, mail, book, pdf = fees.node(*[{"fn": fn, "view": view, "file": True} for fn in ("layout", "email", "book", "pdf")])
+        self.assertEqual(laid["faults"], [line])
+        self.assertIn(line, laid["tables"][0]["note"])
+        self.assertNotIn(line, " ".join(laid["notes"]))
+        for name, text in (("email", mail["plain"]), ("email, drawn", html_lib.unescape(mail["html"])), ("Excel", json.dumps(book["sheets"][0], ensure_ascii=False))):
+            self.assertEqual(text.count(line), 1, name)
+        for name, text in (("email", mail["plain"]), ("email, drawn", html_lib.unescape(mail["html"]))):
+            self.assertLess(text.index(line), text.index("Platform fees together"), name)
+        self.assertIn("The weekly file with SiteGiant's figures was not found.", " ".join(re.findall(r"\(((?:\\.|[^\\)])*)\) Tj", pdf)).split("Platform fees together")[0])
+
+
+class ItsOwnWords(unittest.TestCase):
+    """HB.faultsIn(text) finds in a text the sentences that basis() wrote there as faults, each kind of them, and no other."""
+
+    def test_every_kind_of_missing_figures_is_found_again(self):
+        own = {"market": True, "monthOrders": 0, "lackOrders": 0, "monthsGone": [], "lacks": [], "newOrders": 0, "oldOrders": 0, "first": "2026-09"}
+        kinds = [dict(own, why=w) for w in ("missing", "failed", "absent", "refused")] + [dict(own, why="refused", ref="MADE-UP-1"), dict(own, monthOrders=1, monthsGone=["Oct 2026"]), dict(own, monthOrders=1204, monthsGone=["Sep 2026", "Oct 2026"]),
+                 dict(own, lackOrders=1, lacks=["Lazada's income report"]), dict(own, lackOrders=3, lacks=["Shopee's income file", "Lazada's income report"]), dict(own, monthOrders=2, monthsGone=["Oct 2026"], lackOrders=2, lacks=["Shopee's income file"])]
+        code = """const HB = require(process.argv[1]); let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => process.stdout.write(JSON.stringify(JSON.parse(s).map((f) => {
+          const said = HB.standsIn(f), wait = HB.autocounts(Object.assign({}, f, { newOrders: 4, oldOrders: 2 })).slice(said.length);
+          return [said, HB.faultsIn(['S$ ex-GST. Margins and expenses are % of sales. Before ads.'].concat(said, wait).join(' ')), HB.faultsIn(wait.join(' ')), wait.length]; }))));"""
+        p = subprocess.run(["node", "-e", code, str(ROOT / "dashboards/hub/hub_brands.js")], input=json.dumps(kinds), capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr[-1500:])
+        for said, found, waits, n in json.loads(p.stdout):
+            self.assertTrue(said)
+            self.assertEqual((found, waits, n), (said, [], 2))
 
 
 if __name__ == "__main__":
