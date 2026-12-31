@@ -524,19 +524,32 @@ Live since 27 Dec 2026. Tab **Sales targets** under Inputs, until that is publis
 
 ### Monthly files on the Hub
 
-Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** holds everything that people fill in for the Hub: **Monthly files** (`#inputs-files`) and **Sales targets** (`#inputs-targets`). Logic and look: `hub_inputs.js`, `hub_inputs.css`.
+Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** holds everything that people fill in for the Hub: **Monthly files** (`#inputs-files`) and **Sales targets** (`#inputs-targets`). Logic and look: `hub_inputs.js`, `hub_inputs.css`, and `hub_import.js` for sending files.
 
-- **What it is for:** the files that people download from Shopee and Lazada each month ([the five files](../marketplace_month_files.md)). The page says which are missing, which days to choose, where to download and where to upload, and what waits for each file. The page itself changes nothing in Google Drive.
+- **What it is for:** the files that people download from Shopee and Lazada each month ([the five files](../marketplace_month_files.md)). The page says which are missing, which days to choose, where to download, and what waits for each file. With **Import files** the reader sends the files. That is the only thing that the page adds to Google Drive.
+- **Import files** (built 31 Dec 2026, not switched on yet): the reader picks one or more files under any name. The page sends them one after the other into the upload folder, in parts of at most 720 KB, and the file desk joins, recognises, names and files them.
+  - **What it says:** "Sent, being checked" once Google Drive has confirmed every part. That a file is in, it says only when the list does. While an answer is missing it reads the list again each minute, for 45 minutes.
+  - **Nothing goes twice:** before it sends, it looks into the folder and at the list. A file that is in is not sent, and of a file whose import broke off only the missing parts go.
+  - **When Google Drive does not answer,** the page looks into the folder. A part that is not there is not sent again by itself: the line says "Not sure", and **Try again** sends what is missing. Each press asks Google Drive anew.
+  - **What it does not send:** a file with another ending than the list names, an empty one, one over 25 MB, or a download that was not finished.
+  - **How to get the files** beside the button names the files of the month, where to click and which days. All of it comes from the list. **Open the folder** is the second way: a file can still be put there by hand.
 - **Where it comes from:** the list `marketplace_files.json` (`xb.marketplace_files.v1`) in the Hub's data folder. The head of `hub_inputs.js` gives its exact form, and `tests/fixtures/hub_month_files.fake.fixture` is a made-up one. The [file desk](../marketplace_month_files.md#part-4-the-file-desk) writes it (built 31 Dec 2026, not switched on yet): until the list is there, the page says "This list is not switched on yet" and never that the files are in.
 - **Order:** months with something to do first, and in a month the files with something to do first. A month that is not due yet and a finished month are one line each, which opens at a press.
-- **Look again** reads the list and the upload folder again. The page also does it by itself when it is opened again or left open. Each time the reader comes back to the window or tab, it reads the folder again, also within a minute of the last look, so a file that was uploaded in between shows at once; the list waits until the last look is a minute old. A list that got too old loses its green before that look, and a look without an answer from Google Drive ends after one minute. A file that came after the server PC last looked shows as "Arrived, being checked".
+- **Look again** reads the list and the upload folder again. The page also does it by itself when it is opened again or left open. Each time the reader comes back to the window or tab, it reads the folder again, also within a minute of the last look, so a file that was put there in between shows at once; the list waits until the last look is a minute old. A list that got too old loses its green before that look, and a look without an answer from Google Drive ends after one minute. A file that came after the server PC last looked shows as "Arrived, being checked".
 - **Which file is which:** the list has Google Drive's own id of each file in the upload folder and the time of its last change. A reason such as "You can delete it" stands beside a file only when both are still the same. Names are not compared: the server PC sees some files under another name, and people use a name again. The rule is at the head of `hub_inputs.js`. A list that names one id twice contradicts itself and is refused. The ids are private: they stand in the list only, never on the page or in a message.
-- **Buttons** open Shopee's seller centre, Lazada's seller centre and the upload folder in Google Drive, nothing else: an address on any other site gives no button. The upload folder's address is in the page's private settings.
+- **Links** open Shopee's seller centre, Lazada's seller centre and the upload folder in Google Drive, nothing else: an address on any other site gives no button. The upload folder's address is in the page's private settings.
+- **Files that are in and cannot be read** have a part of their own on the page, also one that somebody put there by hand and that no month names.
+- **Switch on the import button (live steps):**
+  - [ ] The file desk runs and writes the list. Without a list the page has no button.
+  - [ ] Add the Google Drive tool `create_file` to what the Hub's page may use. **This needs the owner's OK:** the page can then add files to Google Drive in the name of the person who presses the button. Undo: take the tool out again.
+  - [ ] Publish the page with `hub_import.js`, `hub_inputs.js` and `hub_inputs.css`, after that. The other way round, a press would say "This page may not add files to Google Drive for you". Undo: publish the version before.
+  - [ ] Import one made-up file. Claude asks once per person at the first press: "Allow". The file must stand on the list as "Not used" at the next look. Take its part out of the upload folder by hand.
+  - [ ] Whoever presses "Decline" can lose the Hub's reading of Google Drive too, until they allow it again in the page's permissions. Nobody has tried that yet, so tell the people before the first press.
 - **Elsewhere on the Hub:** Home has one line while a file is missing, and while the list is old or does not have a finished month. The Marketplace report names what waits for a file of its month, and a missing sales target, each with a button to the place to fill it in.
 
 | What the reader sees | What it means | What to do |
 | --- | --- | --- |
-| This list is not switched on yet | There is no list in the folder | Nothing. The files can still be uploaded |
+| This list is not switched on yet | There is no list in the folder | Nothing. The files can still be put into the folder by hand |
 | The server PC last looked on ... | The page has just read the list, and the list is more than 2 hours old. Nothing is shown green | Check that the server PC is on |
 | This list is from ... | The list is old, and the page is reading it again or could not | Wait a minute; if it stays, check the connection to Google Drive |
 | The list has a time that is still to come | A clock is wrong | Check the clock of the server PC, then of this computer |
@@ -546,10 +559,16 @@ Built 29 Dec 2026, live once the page is published. The menu entry **Inputs** ho
 | A month "Not on the list" | A finished month is not in the list, so nothing is known about its files | Look at the job that writes the list |
 | A file "Not on the list" | It was in the upload folder well before the server PC looked, and the list does not name it | If it stays for an hour, look at the job that writes the list |
 | A file "Arrived, being checked" | It is new, or it has changed since the server PC looked at it | Nothing. If it stays for an hour, look at the job that writes the list |
-| A file "Cannot be told" | The server PC had no id of it yet, two files have the same name and time and not the same reason, the folder has 100 files or more, or it was not read. The line says which | Keep the file until the next list |
+| A file "Cannot be told" | The server PC had no id of it yet, two files have the same name and time and not the same reason, the folder has more files than the page reads (ten pages of Google Drive), or it was not read. The line says which | Keep the file until the next list |
 | "This is the one last changed ..." | Several files have this name, and the reason is for the one with this time | Look at the time in Google Drive before anything is deleted |
 | Not found in the folder | A file of the list is not in the upload folder now | Nothing, when somebody deleted or moved it |
-| Your Google account cannot open the upload folder | The reader has no right to the folder. The Upload buttons are left out | The owner shares the folder |
+| Your Google account cannot open the upload folder | The reader has no right to the folder. The import button is left out | The owner shares the folder with the right to add files |
+| Google Drive refused it | The reader can probably open the folder and may not add files to it | The owner gives them the right to add files |
+| Sent, being checked | Google Drive has every part, and the server PC has not looked since | Nothing. If it stays for an hour, look at the job that writes the list |
+| Not sure | Google Drive did not answer, so nobody knows whether the last part is there | Press Try again. It looks first |
+| Parts missing | An import broke off, for example because the tab was closed | Import the same file again: only the missing parts are sent |
+| Not known yet | The file desk does not know this kind of file yet, which is so for Lazada's My Balance | [Teach it the kind](../marketplace_month_files.md#when-lazadas-my-balance-is-known-4-january-2027) |
+| In, not checked | A file that is in could not be opened in that look, or a check has no result | Nothing. If it stays, look at the job that writes the list |
 
 ### Fee names on the Hub
 

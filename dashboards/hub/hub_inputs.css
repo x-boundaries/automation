@@ -11,6 +11,8 @@
 .in-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; } .in-line > .pill { margin-left: auto; } .in-month .in-line > b { min-width: 9em; } .in-month .in-line > .pill { margin-left: 0; margin-right: auto; }
 .in-month + .in-month { border-top: 1px solid var(--line); padding-top: 10px; }
 .in-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; } .in-files li { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 4px 14px; align-items: start; } .in-files .pill { justify-self: start; } .in-files b { overflow-wrap: anywhere; }
+.in-page [data-insent]:empty, .in-page [data-insaid]:empty { display: none; } .in-page [data-insent] { display: grid; gap: 12px; } .in-page [data-incard="import"] > .in-acts { margin-top: 0; }
+.in-guide p { margin: 0 0 10px; max-width: 72ch; } .in-guide ol { margin: 0 0 12px; padding-left: 1.4em; display: grid; gap: 14px; } .in-guide li > * { display: block; } .in-guide li b.in-dates, .in-guide li span b { display: inline; } .in-guide li .in-btn { display: inline-flex; margin-top: 6px; }
 
 /* The list: a table on a computer, one block for each file where it is narrow. */
 table.in-list { table-layout: fixed; } .in-list th:nth-child(1) { width: 19%; } .in-list th:nth-child(2) { width: 24%; } .in-list th:nth-child(4) { width: 21%; }
