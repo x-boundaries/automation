@@ -301,6 +301,17 @@ class NothingToAskForTest(JobCase):
         self.put("january.xlsx", self.make(lambda: self.save_lazada(more=("x",)))[MY_BALANCE], datetime(2027, 2, 4, 9, 0))
         self.assertEqual(self.sent(2, datetime(2027, 2, 4, 13, 0)), 0)
 
+    def test_one_my_balance_counts_for_one_month_that_was_over_when_it_was_saved(self):
+        self.all_filed()
+        others = [f"2027-01 {kind.code}" for kind in kinds.FILES if kind is not kinds.MY_BALANCE]
+        there = self.put("one.xlsx", self.made[MY_BALANCE], datetime(2027, 2, 4, 9, 0))
+        for saved, left_out in ((datetime(2027, 2, 4, 9, 0), others), (datetime(2027, 1, 31, 23, 0), [*others, "2026-12 lazada_balance"])):
+            with self.subTest(saved=saved):
+                os.utime(there, (desk_tests.clock(saved),) * 2)
+                self.settings["left_out"] = left_out
+                self.assertEqual(self.sent(1, saved.replace(month=2, day=5 + len(left_out), hour=13)), 1)
+                self.assertEqual([month["month"] for month in self.posts[-1]["months"]], ["2027-01"])
+
     def test_a_file_of_a_known_form_that_cannot_be_read_is_asked_for_every_day(self):
         """Downloading it again helps."""
         self.all_filed()
