@@ -14,7 +14,8 @@ Commands (on the AutoCount server):
   compare        --rows <file> --since <date>: for the items made since then, what this tool would have written beside what AutoCount
                  holds. Reads only; the details stay in the state folder, the screen shows counts
   resolve        --item-code: a person has looked at this item; go on
-  example-rows   test book only: writes made-up rows for the proof; with --again, the same rows as a second reading
+  example-rows   test book only: writes made-up rows for the proof; with --again, the same rows as a second reading; with
+                 --changed, the same rows with another code on the first one
 
 Safety, in order:
   - a dry run (the default) reads no password and opens no AutoCount session;
@@ -22,6 +23,7 @@ Safety, in order:
   - the book is AED_TESTINGAPI, or the live book only with live_ok; sa and administrators are refused, the user's rights must be
     exactly the expected ones, and the AutoCount files must match their pinned hashes;
   - a row must read the same in two readings of the sheet, and rows from before the start are never created;
+  - a row that is an item under another code is held, unless its code was changed on the sheet (INT-AUT546-18 and -20);
   - every item is looked up by SQL right before its save and read back after it. The save goes through AutoCount's own API, one item
     per process (ac2_item_poster_bridge.ps1); SQL only ever reads;
   - a line is written to audit.jsonl before every save, so a run that stops halfway makes no second item: SQL says what happened;
@@ -175,17 +177,20 @@ def _columns(table: str) -> tuple[str, ...]:
 
 class ItemReader(ap.SqlReader):
     app = "xb_item_poster"
-    required_columns = {"Item": _columns("Item"), "ItemUOM": _columns("ItemUOM"), **{t: (t,) for t in ip.MASTERS},
+    required_columns = {"Item": _columns("Item"), "ItemUOM": _columns("ItemUOM"), "ItemBatchBalQty": ("ItemCode", "UOM", "BalQty"), **{t: (t,) for t in ip.MASTERS},
                         "UsersGroup": ("UserID", "UserGroupID"), "AccessRight": ("CmdID", "UserID")}
     texts = {
         **{name: ap.SQL[name] for name in ("identity", "user_admin", "user_groups", "user_rights")},
         "columns": "SELECT TABLE_NAME AS t, COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS size FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN (%s)"
-                   % ", ".join("'%s'" % t for t in ("Item", "ItemUOM", *ip.MASTERS, "UsersGroup", "AccessRight")),
+                   % ", ".join("'%s'" % t for t in ("Item", "ItemUOM", "ItemBatchBalQty", *ip.MASTERS, "UsersGroup", "AccessRight")),
         "item": "SELECT %s FROM Item WHERE ItemCode = ?" % ", ".join(_columns("Item")),
         "units": "SELECT %s FROM ItemUOM WHERE ItemCode = ?" % ", ".join(_columns("ItemUOM")),
         "items_since": "SELECT %s FROM Item WHERE CreatedTimeStamp >= ? ORDER BY ItemCode" % ", ".join(_columns("Item")),
         "units_since": "SELECT %s FROM ItemUOM WHERE ItemCode IN (SELECT ItemCode FROM Item WHERE CreatedTimeStamp >= ?)" % ", ".join(_columns("ItemUOM")),
-        "all_items": "SELECT ItemCode AS code FROM Item",
+        # Every item, inactive ones too: a code that AutoCount has is never made, whatever its state.
+        "all_items": "SELECT ItemCode AS code, IsActive, %s FROM Item" % ", ".join(ip.FIELDS[h].column for h in rows.KNOWN_HEADINGS if h != "ItemCode"),
+        # All places together, in the item's smallest unit.
+        "stock": "SELECT SUM(b.BalQty * COALESCE(u.Rate, 1)) AS qty FROM ItemBatchBalQty b LEFT JOIN ItemUOM u ON u.ItemCode = b.ItemCode AND u.UOM = b.UOM WHERE b.ItemCode = ?",
         "made_by": "SELECT ItemCode AS code FROM Item WHERE CreatedUserID = ?",
         "all_barcodes": "SELECT DISTINCT BarCode AS code FROM ItemUOM WHERE BarCode <> ''",
         "known_UOM": "SELECT DISTINCT UOM AS code FROM ItemUOM WHERE UOM <> ''",
@@ -201,7 +206,16 @@ class ItemReader(ap.SqlReader):
     def facts(self) -> rows.BookFacts:
         sizes = {(r["t"], r["c"]): r["size"] for r in self._rows("columns")}
         lengths = {h: int(size) for h in rows.HEADINGS if (size := sizes.get((ip.FIELDS[h].table, ip.FIELDS[h].column))) and int(size) > 0}
-        return rows.BookFacts(self._codes("all_items"), self._codes("all_barcodes").values(), {n: self._codes("known_" + n) for n in rows.KNOWN_IN_BOOK}, lengths)
+        items = {ip._key(r["code"]): r for r in self._rows("all_items")}
+        return rows.BookFacts(
+            {key: str(r["code"]).rstrip(" ") for key, r in items.items()}, self._codes("all_barcodes").values(), {n: self._codes("known_" + n) for n in rows.KNOWN_IN_BOOK}, lengths,
+            {key: rows.look_of({h: r[ip.FIELDS[h].column] for h in rows.KNOWN_HEADINGS if h != "ItemCode"}) for key, r in items.items()},
+            frozenset(key for key, r in items.items() if ip._flag(r["IsActive"]) == "F"))
+
+    def stock(self, code: str) -> str:
+        """How many pieces AutoCount holds of an item, as text."""
+        (found,) = self._rows("stock", code)
+        return number_text(found["qty"] or 0)
 
     def item(self, code: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         found = self._rows("item", code)
@@ -212,6 +226,12 @@ class ItemReader(ap.SqlReader):
         for unit in self._rows("units_since", since):
             units.setdefault(ip._key(unit["ItemCode"]), []).append(unit)
         return [(item, units.get(ip._key(item["ItemCode"]), [])) for item in self._rows("items_since", since)]
+
+
+def number_text(value: Any) -> str:
+    """A number without zeros at its end and without an exponent."""
+    text = f"{Decimal(str(value)):f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def differences(wanted: Mapping[str, str], item: Mapping[str, Any], units: list[dict[str, Any]]) -> list[str]:
@@ -230,8 +250,7 @@ def held_values(item: Mapping[str, Any], units: list[dict[str, Any]]) -> dict[st
         value = ip._cell(heading, item, units[0] if len(units) == 1 else {})
         if heading in ip.NUMBER_FIELDS and value is not None:
             try:
-                number = f"{Decimal(str(value)):f}"
-                return number.rstrip("0").rstrip(".") if "." in number else number
+                return number_text(value)
             except InvalidOperation:  # shown as it is: this runs right after a save and must never fail
                 pass
         return ip._flag(value)
@@ -285,6 +304,8 @@ class Made:
     said_saved: bool = False  # AutoCount's own answer to the save
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
+    old_code: str = ""  # the code that the row had on the sheet before
+    old_stock: str = ""  # what AutoCount held under that code right before the save
 
 
 class Audit:
@@ -336,7 +357,7 @@ class Audit:
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
             self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
-                                  others=frozenset(ip._key(c) for c in e["others"]))
+                                  old_code=e["old_code"], old_stock=e["old_stock"], others=frozenset(ip._key(c) for c in e["others"]))
         elif kind == "said_saved":
             self.made[key].said_saved = True
         elif kind == "saved_but_not_found":
@@ -362,12 +383,13 @@ class Audit:
 
 
 class Memory:
-    """Owns state.json: since when each row reads the same, and what a person was told. Losing it is safe: every row waits for two
-    readings again, and the events start a new series, which tells the items of the last 14 days again."""
+    """Owns state.json: since when each row reads the same, what each line of the sheet was, and what a person was told. Losing it is
+    safe: every row waits for two readings again, a code that is changed right then is held instead of made, and the events start a
+    new series, which tells the items of the last 14 days again."""
 
     def __init__(self, path: Path):
         self.path = path
-        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "held": {}, "told": {}, "events": []}
+        self.value: dict[str, Any] = {"schema": STATE_SCHEMA, "series": secrets.token_hex(6), "last_no": 0, "read_at": None, "seen": {}, "sheet": {}, "before": {}, "held": {}, "told": {}, "events": []}
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(value, dict) and value.get("schema") == STATE_SCHEMA and set(value) == set(self.value):
@@ -393,6 +415,9 @@ class Memory:
             key: {"digest": digest, "since": old["since"] if (old := before.get(key, {})).get("digest") == digest else at,
                   "missing_since": (old.get("missing_since") or at) if missing else None}
             for key, (digest, missing) in now_seen.items()}
+
+    def see_sheet(self, lines: Iterable[rows.SheetRow]) -> None:
+        self.value["sheet"], self.value["before"] = rows.remember_sheet(self.value["sheet"], self.value["before"], lines)
 
     def tell(self, key: str, what: str | None, event: Mapping[str, Any] | None = None) -> None:
         """An event, once for as long as `what` stays the same. None: there is nothing to tell any more."""
@@ -445,6 +470,15 @@ class Verdict:
     reasons: list[str] = field(default_factory=list)
     since: str = ""
     fields: list[dict[str, str | None]] = field(default_factory=list)
+    words: Mapping[str, str] = field(default_factory=dict)  # reason -> its sentence, where the run knows more than REASONS says
+
+
+def old_code_words(code: str, stock: str) -> tuple[list[str], dict[str, str]]:
+    """The reason, and its sentence, of a line whose code was changed on the sheet. Both empty: it was not."""
+    if not code:
+        return [], {}
+    reason = "code_changed:" + code
+    return [reason], {reason: rows.message(reason) + f" AutoCount still has {stock} in stock under it."}
 
 
 class Poster:
@@ -509,6 +543,8 @@ class Poster:
         reading, book = self.reading(), self.reader.facts()
         rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
         self._rules, self.in_book = rules, set(book.items)
+        self.memory.see_sheet(reading.sheet)
+        self._same = rows.SameItems(book, reading.sheet, self.memory.value["sheet"], self.memory.value["before"])
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
@@ -535,16 +571,35 @@ class Poster:
             return Verdict(row, HELD, ["made_before_and_gone"])
         if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
-        if missing:
-            late = self.read_at - datetime.fromisoformat(seen["missing_since"]) >= self.settings.wait
-            return Verdict(row, HELD if late else WAITING, missing + (wrong if late else []))
-        if self.read_at - datetime.fromisoformat(since) < self.settings.settle:
+        if missing and self.read_at - datetime.fromisoformat(seen["missing_since"]) < self.settings.wait:
+            return Verdict(row, WAITING, missing)
+        if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
-        if wrong:
-            return Verdict(row, HELD, wrong)
+        # Only now, for a line that would become an item: items that share a description already are left in peace.
+        old = self._same.old_code(row)
+        others = [] if old else self._same.others(row)
+        if missing or wrong or others:
+            words = {"same_item:" + o.code: self._other_words(o, others) for o in others}
+            if old:
+                words["wrong_check_digit"] = f"{rows.message('wrong_check_digit')} {rows.message('code_changed:' + old)}"
+            return Verdict(row, HELD, [*missing, *wrong, *("same_item:" + o.code for o in others)], words=words)
         if made and made.digest == digest and self._given_up(made):
             return Verdict(row, HELD, made.reasons)
-        return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, since=since, fields=side_by_side(self._rules.to_write(row), None))
+        reasons, words = old_code_words(old, self.reader.stock(old)) if old else ([], {})
+        return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, reasons, since, side_by_side(self._rules.to_write(row), None), words)
+
+    def _other_words(self, other: rows.Other, others: list[rows.Other]) -> str:
+        """Where the same item is, for the email: within the 105 characters that the email shows, for a code as long as a barcode."""
+        if not other.in_book:
+            return f"Same item as {other.code} in row {other.row} of the sheet, which AutoCount lacks too."
+        code = other.code + (" (inactive)" if ip._key(other.code) in self._rules.book.inactive else "")
+        stock = self.reader.stock(other.code)
+        if other.row:
+            return f"Same item as {code} in row {other.row} of the sheet, {stock} in stock."
+        if other.maybe_before:
+            return f"This line may have had the code {code} before, {stock} in stock. That is not certain."
+        known = any(o.row for o in others)  # then this line repeats that one, whatever it was before
+        return f"AutoCount has this item as {code}, {stock} in stock." + ("" if known else " Not certain if its code was changed.")
 
     def _already_there(self, row: rows.SheetRow, code: str) -> Verdict | None:
         """AutoCount has the item: the same as the row, or which fields differ. An empty cell is no difference: it never empties a field.
@@ -559,12 +614,17 @@ class Poster:
             return Verdict(row, DIFFERS, ["differs:" + h for h in differ], fields=side_by_side(sheet, holds, differ))
         made = self.audit.made.get(ip._key(row.code))
         if made and made.status == "created":
-            return Verdict(row, CREATED, fields=side_by_side(sheet, holds))
+            return self._made(row, CREATED, made, [], side_by_side(sheet, holds))
         return Verdict(row, EXISTS, ["already_there"])
 
     @staticmethod
-    def _check(row: rows.SheetRow, made: Made) -> Verdict:
-        return Verdict(row, CHECK, made.reasons, fields=side_by_side(made.fields, made.holds))
+    def _made(row: rows.SheetRow, status: str, made: Made, reasons: list[str], fields: list[dict[str, str | None]] | None = None) -> Verdict:
+        """An item that this tool made, with the code that its line had before."""
+        old, words = old_code_words(made.old_code, made.old_stock)
+        return Verdict(row, status, [*reasons, *old], fields=side_by_side(made.fields, made.holds) if fields is None else fields, words=words)
+
+    def _check(self, row: rows.SheetRow, made: Made) -> Verdict:
+        return self._made(row, CHECK, made, made.reasons)
 
     @staticmethod
     def _given_up(made: Made) -> bool:
@@ -616,7 +676,8 @@ class Poster:
             return True
         fields = self._rules.to_write(row)
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
-        self.audit.append("create_intent", item_code=row.code, kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
+        old = self._same.old_code(row) or ""
+        self.audit.append("create_intent", item_code=row.code, old_code=old, old_stock=self.reader.stock(old) if old else "", kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
                           fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
@@ -633,7 +694,7 @@ class Poster:
         if made is None:  # somebody else made it at the same moment
             self._now(verdict, self._already_there(row, row.code) or Verdict(row, WAITING, ["save_failed"]))
         elif made.status == "created":
-            self._now(verdict, Verdict(row, CREATED, fields=side_by_side(made.fields, made.holds)))
+            self._now(verdict, self._made(row, CREATED, made, []))
         elif made.status == "check":
             self._now(verdict, self._check(row, made))
         elif made.status == "failed" and self._given_up(made):
@@ -646,7 +707,7 @@ class Poster:
 
     @staticmethod
     def _now(verdict: Verdict, outcome: Verdict) -> None:
-        verdict.status, verdict.reasons, verdict.fields = outcome.status, outcome.reasons, outcome.fields
+        verdict.status, verdict.reasons, verdict.fields, verdict.words = outcome.status, outcome.reasons, outcome.fields, outcome.words
 
     def _not_ours(self, user: str) -> dict[str, str]:
         """Items that carry the tool's AutoCount user, but no code the tool ever saved."""
@@ -725,7 +786,7 @@ class Poster:
             if made.saved_at and now - datetime.fromisoformat(made.saved_at) <= KEEP_EVENTS:
                 key = "made:" + key
                 told.add(key)
-                verdict = Verdict(rows.SheetRow(made.row, made.fields, made.kind), CREATED, made.reasons, fields=side_by_side(made.fields, made.holds))
+                verdict = self._made(rows.SheetRow(made.row, made.fields, made.kind), CREATED, made, made.reasons)
                 memory.tell(key, made.saved_at, {**at, "event": "check" if made.status == "check" else "created", **self._line(verdict)})
         for key in [k for k in memory.value["told"] if k not in told and k.startswith("made:")]:
             memory.tell(key, None)
@@ -756,7 +817,7 @@ class Poster:
     @staticmethod
     def _line(v: Verdict, copy: int = 1) -> dict[str, Any]:
         return {"row": v.row.row, "kind": v.row.kind, "item_code": v.row.code, "copy": copy, "description": v.row.values["Description"], "reasons": v.reasons,
-                "message": " ".join(rows.message(r) for r in v.reasons), "fields": v.fields}
+                "message": " ".join(v.words.get(r) or rows.message(r) for r in v.reasons), "fields": v.fields}
 
     # commands beside the run ---------------------------------------------
 
@@ -790,7 +851,7 @@ class Poster:
         """For every item made since then: what this tool would have written beside what AutoCount holds, and what the rules would have said."""
 
         reading, book = rows.read_rows(path, rows.SCOPE_ALL), self.reader.facts()
-        rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
+        rules, twice, same_items = self.rules(book), rows.twice_in_sheet(reading.rows), rows.SameItems(book, reading.sheet, {}, {})
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             by_key.setdefault(ip._key(row.code), []).append(row)
@@ -807,10 +868,10 @@ class Poster:
                 continue
             row = same[0]
             missing, wrong = rules.problems(row)
-            reasons = missing + (["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []) + wrong
+            reasons = missing + (["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []) + wrong + ["same_item:" + o.code for o in same_items.others(row)]
             wanted = rules.to_write(row)
             fields = differences(wanted, item, units)
-            held.update(reasons)
+            held.update({"same_item" if r.startswith("same_item:") else r for r in reasons})  # the screen shows no code
             differ.update(fields)
             equal += not fields
             if fields or reasons:
@@ -823,17 +884,18 @@ class Poster:
                                     "not_in_sheet": not_in_sheet, "items": details}, ensure_ascii=False, indent=1), encoding="utf-8")
         return {**counts, "details_file": path.name}
 
-    def example_rows(self, again: bool) -> dict[str, Any]:
+    def example_rows(self, again: bool, changed: bool) -> dict[str, Any]:
         """Test book only. Writes the sheet reader's file itself, so that the proof does not wait for the sheet reader. A test book has no
         rows from before the start, so that list begins empty."""
 
         if self.settings.book != ap.TEST_BOOK:
             raise ap.PosterError("example_rows_test_book_only")
         target = self.settings.queue_root / ROWS_FILE
-        if again:
-            made = [(r.row, r.values) for r in rows.read_rows(target, rows.SCOPE_NEW).rows]
-            if not all(ip.ITEM_CODE_RE.match(values["ItemCode"]) for _row, values in made):
+        if again or changed:
+            made = [(r.row, dict(r.values)) for r in rows.read_rows(target, rows.SCOPE_NEW).rows]
+            if not made or not all(rows.is_example_code(values["ItemCode"]) for _row, values in made):
                 raise ap.PosterError("rows_file_is_not_the_example")
+            made = rows.changed_example(made) if changed else made
         else:
             rules = self.rules(self.reader.facts())
             known = {name: rules.first_good(name) for name in rows.KNOWN_IN_BOOK}
@@ -866,6 +928,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
     parser.add_argument("--since", help="compare: items made on or after this date, such as 2026-08-01")
     parser.add_argument("--item-code", help="resolve: the item a person has looked at")
     parser.add_argument("--again", action="store_true", help="example-rows: the same rows as a second reading")
+    parser.add_argument("--changed", action="store_true", help="example-rows: the same rows, the first one with another item code")
     args = parser.parse_args(argv)
     now = clock or (lambda: datetime.now(SGT))
 
@@ -903,7 +966,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
             if args.command == "run":
                 return emit(*poster.run())
             answer = {"older-rows": lambda: poster.older_rows(args.write, args.release), "resolve": lambda: poster.resolve(args.item_code),
-                      "compare": lambda: poster.compare(Path(args.rows), since), "example-rows": lambda: poster.example_rows(args.again)}[args.command]()
+                      "compare": lambda: poster.compare(Path(args.rows), since), "example-rows": lambda: poster.example_rows(args.again, args.changed)}[args.command]()
             return emit(ap.EXIT_OK, {"ok": True, **answer})
     except ap.PosterError as exc:
         return emit(ap.EXIT_LOCKED if exc.code == "poster_already_running" else ap.EXIT_ATTENTION, {"ok": False, "error": exc.code})

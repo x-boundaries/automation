@@ -17,6 +17,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -43,17 +44,21 @@ GOOD = {"Description": "EX_1234_Example Jacket_M_L_Blue", "Desc2": "Example Jack
 
 
 def code(n: int) -> str:
-    """A made-up 13-digit code."""
-    return f"20000000{n:05d}"
+    """A made-up 13-digit barcode with a right check digit."""
+    digits = f"2000000{n:05d}"
+    return digits + str(-sum(int(d) * (1 if i % 2 else 3) for i, d in enumerate(reversed(digits))) % 10)
 
 
 def row(n: int, **over: str) -> dict[str, str]:
-    return {"ItemCode": code(n), **GOOD, **over}
+    """A finished line of the sheet. Another n is another code and another style name, so another item."""
+    return {"ItemCode": code(n), **GOOD, "Desc2": f"Example Jacket {n}", **over}
 
 
-def rows_file(items: list[dict[str, str]], read_at: datetime, scope: str = "new", **over) -> dict:
-    payload = {"read_at": read_at.isoformat(timespec="seconds"), "scope": scope, "headings": list(rows.HEADINGS),
-               "rows": [{"row": 100 + i, "kind": "new", "values": [item[h] for h in rows.HEADINGS]} for i, item in enumerate(items)], **over}
+def rows_file(items: list[dict[str, str]], read_at: datetime, scope: str = "new", known: Iterable[dict[str, str]] = (), **over) -> dict:
+    """`items` stand in the sheet from row 100 on, `known` (lines whose code AutoCount has) from row 500 on."""
+    payload = {"read_at": read_at.isoformat(timespec="seconds"), "scope": scope, "headings": list(rows.HEADINGS), "known_headings": list(rows.KNOWN_HEADINGS),
+               "rows": [{"row": 100 + i, "kind": "new", "values": [item[h] for h in rows.HEADINGS]} for i, item in enumerate(items)],
+               "known": [[500 + i, *(item[h] for h in rows.KNOWN_HEADINGS)] for i, item in enumerate(known)], **over}
     return {"schema": rows.ROWS_SCHEMA, "payload": payload, "payload_sha256": ap.sha256_hex(ap.canonical_bytes(payload))}
 
 
@@ -69,6 +74,13 @@ class Book(probe.Book):
         for column, length in LENGTHS.items():
             self.conn.execute("UPDATE INFORMATION_SCHEMA.COLUMNS SET CHARACTER_MAXIMUM_LENGTH = ? WHERE COLUMN_NAME = ? AND TABLE_NAME IN ('Item', 'ItemUOM')",
                               (length, column))
+        self.conn.execute("CREATE TABLE ItemBatchBalQty (ItemCode TEXT COLLATE NOCASE, UOM, Location, BalQty)")
+        self.conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS (TABLE_NAME, COLUMN_NAME) VALUES ('ItemBatchBalQty', ?)", [("ItemCode",), ("UOM",), ("BalQty",)])
+
+    def stock(self, item_code: str, *quantities: float, uom: str = "UNIT") -> None:
+        """What each place holds of an item."""
+        for place, quantity in enumerate(quantities):
+            self.conn.execute("INSERT INTO ItemBatchBalQty VALUES (?, ?, ?, ?)", (item_code, uom, f"PLACE-{place}", quantity))
 
     def add(self, fields: dict[str, str], by: str = OTHER_USER, at: datetime = NOW, **over) -> None:
         """An item with these sheet fields, as AutoCount would hold it. `over` changes single columns."""
@@ -135,6 +147,7 @@ class PosterCase(unittest.TestCase):
         self.book = self.new_book()
         self.bridge = FakeBridge(self.book)
         self.over: dict = {}
+        self.known: tuple = ()  # the sheet's lines whose code AutoCount has
         self.sessions = 0
         self.user = USER
 
@@ -164,7 +177,7 @@ class PosterCase(unittest.TestCase):
         return self.bridge
 
     def put(self, *items: dict[str, str], read_at: datetime | None = None, name: str = "item_rows.json", **over) -> None:
-        text = json.dumps(rows_file(list(items), read_at or self.now - timedelta(minutes=2), **over))
+        text = json.dumps(rows_file(list(items), read_at or self.now - timedelta(minutes=2), **{"known": self.known, **over}))
         (self.tmp / "queue" / "rows" / name).write_text(text, encoding="utf-8")
 
     def later(self, minutes: float = 15) -> None:

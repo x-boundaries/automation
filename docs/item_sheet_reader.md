@@ -22,6 +22,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 2. It reads those 18 columns and nothing else, and checks their headings again. A sheet with headings and not a single item code stops the run too: it must not look like a day without new products.
 3. It leaves out every code that AutoCount has. That list is `stock_item_index.json.gz`, which the stock export writes every hour. An older list does no harm: the poster sees by itself that an item is there.
 4. It writes `item_rows.json` in the poster's `rows` folder. Unfinished, doubled and wrong rows are in it too: the poster judges them.
+   - The sheet's other rows go along in short: code, description, brand, style number, style name, size, colour and gender, without price and cost. With them the poster sees that a new row is [an item under another code](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code). With about 15,000 rows the file is about 3 MB.
 
 **A row that is still being typed waits.** The poster takes a row only when two readings, at least 10 minutes apart, show the same values. So a new row becomes an item about half an hour after the last change.
 
@@ -34,6 +35,11 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 - every new item, with its brand and retail price;
 - items that were created but need a look in AutoCount;
 - the held lines, with their row in the sheet and what to correct. Newly held lines are all there (up to 300); of the older ones at most 25, as far as the last part has room. The rest is counted.
+
+**When a line is an item under another code** ([the rules](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code)):
+
+- **The code was changed on its line:** the new item is made. It has a list of its own, `New items: the code was changed in the sheet`, with the old code and the stock that still stands under it.
+- **A second line for the same item, or a wrong last digit in a barcode:** the line is held. The email names the other code with its row in the sheet and its stock, and says what to do.
 
 **A held line is emailed also when nothing was imported** (owner decision INT-AUT546-9, 30 Dec 2026), so that nobody waits for an item that will not come. A run with nothing new to say sends no email.
 

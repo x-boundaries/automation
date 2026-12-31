@@ -43,6 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import barcodes  # noqa: E402
 import marketplace_statements as ms  # noqa: E402  (the Excel reader)
 import restock_list as rl  # noqa: E402  (the item list reader)
 from sales_margin_xlsx import Style, Workbook  # noqa: E402
@@ -310,11 +311,6 @@ def tidy(value):
     return value.quantize(Decimal(1)) if value == value.to_integral_value() else value
 
 
-def _check_digit_ok(digits):
-    """The check digit of an EAN or UPC barcode."""
-    return sum(int(d) * (3 if n % 2 else 1) for n, d in enumerate(reversed(digits))) % 10 == 0
-
-
 def code_text(raw):
     """(the code as text, True when Excel shortened it). Excel stores a barcode typed as a number as 2.000000000015E12,
     which still has every digit; 2E+12 in a text cell has lost them."""
@@ -324,14 +320,13 @@ def code_text(raw):
     if re.fullmatch(r"\d(?:\.\d+)?[eE]\+?\d{1,2}", text, re.ASCII):
         value = Decimal(text)
         digits = format(value, "f").split(".")[0]
-        return (digits, False) if value == int(digits) and _check_digit_ok(digits) else (text, True)
+        return (digits, False) if value == int(digits) and barcodes.check_digit_ok(digits) else (text, True)
     return (text if text.isdigit() else raw), False
 
 
 def _is_barcode(text):
     """Whether the cell holds a whole barcode of 12 to 14 digits with a right check digit."""
-    digits = code_text(text)[0]
-    return re.fullmatch(r"\d{12,14}", digits, re.ASCII) is not None and _check_digit_ok(digits)
+    return barcodes.is_barcode(code_text(text)[0])
 
 
 class _OrderWorkbook(ms._Workbook):
