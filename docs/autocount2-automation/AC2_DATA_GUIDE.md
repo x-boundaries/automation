@@ -248,7 +248,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 ## 5. AC1 sales history (one-off, #292)
 
-**Answers:** units sold per item per month **before** AC2 go-live, for size mix and seasonality.
+**Answers:** units sold per item per month **before** AC2 go-live. No page of the Hub reads this file (built 31 Dec 2026, live once published); it is for questions only.
 
 **Where:** `ac1_sales_monthly.json.gz` and `ac1_sales_monthly_manifest.json` at the top level of `AC2 Stock Balance (daily)`.
 
@@ -258,7 +258,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Traps:**
 
-- **Call it "The old book: the shops only".** The file itself still says "AC1 history (channel mix unconfirmed)": that label is older than what we know now, and goes with the next build. It has no location, day or channel. Show it as its own series; **never add it into AC2 channel totals.**
+- **Call it "Old AutoCount, all sales in the report"**, as the Hub does. The file itself still says "AC1 history (channel mix unconfirmed)": that label is older than what we know now, and goes with the next build. It has no location, day or channel. Show it as its own series; **never add it into AC2 channel totals.**
 - **It holds the shops only:** the MG and JBM stores together, with no split between them. Its July 2026 matches the shops' stock movements for most items, and Lazada's own statement of a whole season (Feb to Jul 2026) does not fit in it in any month. For Shopee, Shopify and wholesale the direct proof is July 2026 alone. Compare it with the two stores, never with all channels, and never use it as the past sales of an online or wholesale order.
 - **One source per month:** AC1 up to and including Jul 2026, AC2 from Aug 2026.
 - **Gaps are gaps, not zero.** Read `gaps` (at least one month is missing) and `partial_months` (a short export, flagged).
@@ -283,7 +283,8 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Traps:**
 
-- **The same name and rules as the units file:** "The old book: the shops only"; one source per month (AC1 to Jul 2026, AC2 from Aug 2026); gaps are gaps; its own series, **never added into AC2 channel totals**.
+- **On the Hub** it stands in one view of its own, Summary > Before August 2026: sales and units per month and year, and sales per brand. Its cost and margin are on no page, and no other view, chart or file has any of it (built 31 Dec 2026, live once published).
+- **The same name and rules as the units file:** "Old AutoCount, all sales in the report"; one source per month (AC1 to Jul 2026, AC2 from Aug 2026); gaps are gaps; its own series, **never added into AC2 channel totals**.
 - **The shops only,** like the units file. Do not call it "all sales". Compare it with the MG and JBM stores in AC2 (`mg_pos` and `jbm_pos`), never with AC2's all-channel totals. JBM store has receipts in AC2 since 26 Aug 2026; before that day AC2's two stores are MG alone.
 - **Without GST.** The export does not say so itself; most lines of one unit come to a round shop price once GST is added (checked Dec 2026).
 - **AC1 brand is not AC2's brand rule.** AC1's Item Type can differ from AC2's item brand: say which you used.
