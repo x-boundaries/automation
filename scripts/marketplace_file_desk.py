@@ -6,6 +6,8 @@ does it, and writes the list that the Hub shows. See docs/marketplace_month_file
     python scripts/marketplace_file_desk.py look --settings C:/private/marketplace_file_desk.json
     python scripts/marketplace_file_desk.py run --settings C:/private/marketplace_file_desk.json
 
+marketplace_month_job.py runs it on a schedule, and sends the reminder email.
+
 What always holds:
 
 - A person's file is moved once, from the upload folder to Shopee or Lazada, or not touched. Nothing is deleted or written over.
@@ -14,7 +16,8 @@ What always holds:
 - A look works on its own copies of the files that are in, and compares the folders with them again before each move and before
   the list. When one that is in cannot be opened, changed or went away, nothing of its kind is filed or judged in that look.
 - A file from the Hub's page comes in parts (`part_name`), a small one as part 1 of 1. The desk joins them, checks the sha256 of the
-  whole, files the file, and then moves the parts into the folder "Joined parts" beside the upload folder.
+  whole, files the file, and then moves the parts into the folder "Joined parts" beside the upload folder. The parts of a file that does
+  not count, and that nobody needs any more (NOT_KEPT), go there after SHOWN_FOR: until then the page says beside them what was wrong.
 - No buyer, order, account number or amount is in the list, the log or on the screen. Google Drive's id of a file is in the list only.
 
 Exit codes: 0 done, 1 a person has to look at a file, 2 stopped, or something went wrong on this PC.
@@ -50,6 +53,7 @@ SETTINGS_SCHEMA, LIST_SCHEMA = "xb.marketplace_file_desk.settings.v1", "xb.marke
 LIST_FILE, LOG_FILE, AWAY = "marketplace_files.json", "file_desk_log.csv", "Joined parts"
 MOST_COPIES = 99
 PARTS_WAIT, UNFINISHED_WAIT = timedelta(minutes=15), timedelta(hours=1)
+SHOWN_FOR = timedelta(days=7)  # so long the parts of a file that does not count stay in the upload folder
 MISSING_FROM = 3  # the day of the next month from which a file counts as missing: Lazada pays for the last day one day later
 NOT_OURS = re.compile(r"desktop\.ini|thumbs\.db|\.ds_store|~\$.*|\.~lock\..*", re.I)
 UNFINISHED = (".tmp", ".crdownload", ".part", ".partial", ".download", ".opdownload")
@@ -193,9 +197,10 @@ def _windows_says(path):
 
 class Settings:
     KEYS = {"schema", "marketplace_folder", "upload_folder", "hub_file", "work_folder", "shopee_shop", "first_month", "left_out", "folder_link"}
+    MAY = {"notes", "reminder"}  # reminder: the email of marketplace_month_job.py, which checks it
 
     def __init__(self, raw):
-        for key in sorted(self.KEYS ^ (set(raw) - {"notes"})):
+        for key in sorted(self.KEYS ^ (set(raw) - self.MAY)):
             self._need(False, key)
         self._need(raw["schema"] == SETTINGS_SCHEMA, "schema")
         self.folder, self.upload, self.hub_file, self.work = (self._path(raw, key) for key in ("marketplace_folder", "upload_folder", "hub_file", "work_folder"))
@@ -215,6 +220,7 @@ class Settings:
         left_out = raw["left_out"]
         self._need(isinstance(left_out, list) and all(isinstance(text, str) and re.fullmatch(rf"\d{{4}}-(?:0[1-9]|1[0-2]) (?:{codes})", text) for text in left_out), "left_out")
         self.left_out = {tuple(text.split(" ")) for text in left_out}
+        self.reminder = raw.get("reminder")
 
     @classmethod
     def load(cls, path):
@@ -305,14 +311,14 @@ class PartSet:
     def __init__(self, sha, of, away):
         self.sha, self.of, self.name, self._away = sha, of, "", away
         self.seen, self._paths = [], {}  # number -> its files, as (when the file was saved, path): Google Drive can keep two of one name
-        self._came = datetime.min
+        self.came = datetime.min  # when the newest part came
 
     def add(self, path, name, saved, n, stat):
         self.name = self.name or name
         self.seen.append(Seen(path, stat))
         came = self.seen[-1].saved
         self._paths.setdefault(n, []).append((min(saved, came), path))
-        self._came = max(self._came, came)
+        self.came = max(self.came, came)
 
     @property
     def saved(self):
@@ -328,7 +334,7 @@ class PartSet:
     def take(self, scratch, now):
         """Put the whole file into `scratch`, a folder on this PC, or say why that is not possible."""
         if len(self._paths) < self.of:
-            raise Refused(Why.PARTS_ARRIVING if now - self._came < PARTS_WAIT else Why.PARTS_MISSING, **self.parts)
+            raise Refused(Why.PARTS_ARRIVING if now - self.came < PARTS_WAIT else Why.PARTS_MISSING, **self.parts)
         newest = [max(self._paths[n])[1] for n in range(1, self.of + 1)]  # of the download that was saved last: an older one can be damaged
         if sum(path.stat().st_size for path in newest) > kinds.MOST_BYTES:
             raise Refused(Why.TOO_LARGE)
@@ -555,7 +561,12 @@ class Filed:
         if self.is_unsure(kind):
             return []
         return sorted({file.sha for file in self._of(kind) if file.has_its_name and file.days[0] <= month.last and file.days[1] >= month.first
-                       and self._is_of_use(kind, file.content)})
+                       and self._is_in(kind, file.content) and not self._is_hidden(kind, month, month)})
+
+    def last_line(self, kind, month):
+        """The last day of the month that a filed file has a line of, or None."""
+        days = [day for file in self._newest(kind) if file.has_its_name for day in file.content.days if Month.of(day) == month]
+        return max(days, default=None)
 
     def names_of(self, kind, month):
         """The names of a kind and month, also of files that could not be read."""
@@ -571,10 +582,9 @@ class Filed:
             here.setdefault(file.days, {})[file.copy] = file
         return [same_days[month_files.by_age(same_days)[-1]] for same_days in here.values()]
 
-    def _is_hidden(self, kind, content):
-        """Whether the readers cannot use a month of this content, because of one file: they take all files of the month together."""
-        first, last = Month.of(content.first).first, Month.of(content.last).last
-        taken = [file for file in self._newest(kind) if file.days[0] <= last and file.days[1] >= first]
+    def _is_hidden(self, kind, first, last):
+        """Whether the readers cannot use the months from `first` to `last`, because of one file: they take all files of a month together."""
+        taken = [file for file in self._newest(kind) if file.days[0] <= last.last and file.days[1] >= first.first]
         try:
             kind.look.read_together([file.copy for file in taken])
         except ms.StatementError:
@@ -596,7 +606,7 @@ class Filed:
 
     def _is_of_use(self, kind, content):
         """Whether all of it counts, and no damaged file keeps the readers from the month."""
-        return self._is_in(kind, content) and not self._is_hidden(kind, content)
+        return self._is_in(kind, content) and not self._is_hidden(kind, *kind.months_of(content))
 
     def has(self, sha):
         """The kind of the filed file with exactly this content, when all that is in it counts and can be read. Else None."""
@@ -616,7 +626,7 @@ class Filed:
         kind, new, days = told.kind, told.content, told.kind.named_days(told.content)
         self._must_be_sure(kind)
         here, is_in = self._of(kind), self._is_in(kind, new)
-        if is_in and self._is_hidden(kind, new):
+        if is_in and self._is_hidden(kind, *kind.months_of(new)):
             raise Refused(Why.HIDDEN)
         if is_in and kind is kinds.STATEMENT:
             raise Refused(Why.IS_IN)
@@ -684,6 +694,7 @@ class Desk:
         self._settings, self._now, self._scratch, self._log = settings, now, scratch, log
         self.filed = Filed(settings.folder, scratch)
         self.placed = []  # (name, place)
+        self.put_away = []  # names of files that did not count, whose parts left the upload folder
         folder = UploadFolder(settings.upload, settings.folder / AWAY, now, settle)
         self.loose = folder.stays  # (Entry or PartSet, Refused)
         fits = [(file, told) for n, file in enumerate(folder.files) if (told := self._try(file, lambda file=file, n=n: self._tell(file, n)))]
@@ -691,7 +702,7 @@ class Desk:
         for file, told in sorted(fits, key=lambda pair: (-pair[1].content.lines.total(), pair[0].name)):
             self._try(file, lambda file=file, told=told: self._file(file, told))
         self.filed.finish()
-        self.loose = [row for file, why in self.loose if (row := self._still(file, why))]
+        self.loose = [row for file, why in self.loose if (row := self._still(file, why)) and not self._leaves(*row)]
 
     def _still(self, file, why):
         """A reason counts only for the files that were looked at: one that somebody replaced since is on its way again."""
@@ -702,6 +713,18 @@ class Desk:
         if any(look == "changed" for _, look in looks):
             return file, Refused(Why.ARRIVING)
         return file, Refused(Why.NOT_SURE) if why.why in SAYS_WHAT_IS_IN and self.filed.is_unsure(why.kind) else why
+
+    def _leaves(self, file, why):
+        """Whether the parts of a file that does not count go now. A part that cannot be moved stays, and is on the list as before."""
+        if not isinstance(file, PartSet) or why.why not in kinds.NOT_KEPT or self._now - file.came < SHOWN_FOR:
+            return False
+        if self._log:
+            try:
+                file.after()
+            except OSError:
+                return False
+        self.put_away.append(file.name)
+        return True
 
     def _try(self, file, action):
         """An error while a file is looked at means that it is not moved, and that it is on the list."""
@@ -781,6 +804,11 @@ class Desk:
             raise Refused(Why.PARTS_LEFT_OVER if why is Why.IN_USE else why, kind) from None
 
     @property
+    def not_known_yet(self):
+        """[(code of the kind, day it was saved)] of the files in the upload folder that wait until the job knows their form."""
+        return [(why.kind.code, file.saved.date()) for file, why in self.loose if why.why is Why.NOT_KNOWN_YET]
+
+    @property
     def exit_code(self):
         loose, filed = {why.why for _, why in self.loose}, {why for *_, why in self.filed.not_readable}
         return 2 if WRONG_ON_THE_PC & (loose | filed) else 1 if loose - NOTHING_TO_DO or filed else 0
@@ -821,11 +849,20 @@ def _which(seen):
     return {"id": seen.id, "changed": f"{seen.saved:%Y-%m-%dT%H:%M:%S}+08:00" if seen.id else ""}
 
 
+def _words(file, why):
+    """The reason for a person. The parts of a file have long names that nobody should look for: they go by themselves."""
+    if not file.parts or why.why not in kinds.NOT_KEPT - {Why.PARTS_MISSING, Why.CHECKSUM_WRONG}:  # of those two the file has to be sent again
+        return why.words
+    said = " ".join(text for text in re.split(r"(?<=\.) ", why.words) if "delete" not in text)
+    return f"{said} You need not delete it: it leaves this folder by itself after {SHOWN_FOR.days} days."
+
+
 class MonthRows:
     """The five files of one month as the Hub shows them. The checks are those of marketplace_month_files.py."""
 
     def __init__(self, month, settings, today, loose, filed):
-        """`loose`: the desk's list. The wrong file that a row names is taken out of it, because the page wants each file once."""
+        """`loose`: the desk's list. The wrong file that a row names is taken out of it, because the page wants each file once. One in parts
+        is many files, so its parts stay in it, and the row says only whose parts they are."""
         self._month, self._settings, self._today, self._loose, self._filed = month, settings, today, loose, filed
         self._folder = month_files.MonthFolder(filed.copies, month)
         self._data = self._folder.read()
@@ -854,15 +891,19 @@ class MonthRows:
                "sha256": self._filed.shas_of(kind, self._month) if names else []}
         if wrong:
             file, why = wrong
-            row.update(file=shown(file.name), why=f"{shown(file.name)}: {why.words}", **_which(file.seen[0]))
+            row.update(file=shown(file.name), why=f"{shown(file.name)}: {_words(file, why)}", **(_whose(file) if file.parts else _which(file.seen[0])))
+        elif status == WAITS and kind is kinds.REPORT and (last := self._filed.last_line(kind, self._month)) and last < self._month.last:
+            # Nobody can tell an early export that was saved again from a month without a line on its last days, before My Balance is in.
+            row["why"] = f"Its last line is of {kinds.text_of(last)}. If Lazada paid something after that day, export the whole month again."
         return row
 
     def _take_wrong(self, kind):
-        """A file of this kind and month in the upload folder that cannot count. One in parts is many files, so it stays in the other list."""
+        """A file of this kind and month in the upload folder that cannot count."""
         for row in self._loose:
             file, why = row
-            if why.kind and why.kind.code == kind.code and why.first and why.first <= self._month.last and why.last >= self._month.first and not file.parts:
-                self._loose.remove(row)
+            if why.kind and why.kind.code == kind.code and why.first and why.first <= self._month.last and why.last >= self._month.first:
+                if not file.parts:
+                    self._loose.remove(row)
                 return row
         return None
 
@@ -916,12 +957,17 @@ class MonthRows:
         return any(Month.of(line.day) == self._month for line in getattr(data, "unknown", ()))
 
 
+def _whose(file):
+    """The parts of one file: how many are here, and of which file. No id, as each part has its own."""
+    return {"id": "", "changed": "", "parts": {**file.parts, "sha256": file.sha}}
+
+
 def _loose_rows(loose):
     """One line for each file in the upload folder that is on no row of a month, so also for each part."""
     for file, why in loose:
         for seen in file.seen:
-            row = {"name": shown(file.name), "code": why.why.state.value, "words": why.words, **_which(seen), "reason": why.why.code}
-            yield {**row, "parts": {**file.parts, "sha256": file.sha}} if file.parts else row
+            row = {"name": shown(file.name), "code": why.why.state.value, "words": _words(file, why), **(_whose(file) if file.parts else {}), **_which(seen), "reason": why.why.code}
+            yield row
 
 
 def file_list(settings, now, desk):
@@ -971,8 +1017,10 @@ def write_list(path, raw):
 def _screen(desk, raw, acts):
     for name, place in desk.placed:
         yield f"  {'FILED' if acts else 'WOULD FILE'}  {shown(name)} -> {place}"
+    for name in desk.put_away:
+        yield f"  {'PUT AWAY' if acts else 'WOULD PUT AWAY'}  {shown(name)}: it did not count, and has been here for {SHOWN_FOR.days} days"
     for file, why in sorted(desk.loose, key=lambda row: row[0].name):
-        yield f"  STAYS       {shown(file.name)}: {why.words}"
+        yield f"  STAYS       {shown(file.name)}: {_words(file, why)}"
     for row in raw["not_readable"]:
         yield f"  NOT READ    {row['platform']}/{row['name'] or 'the income files together'}: {row['words']}"
     for month in raw["months"][::-1]:
@@ -984,7 +1032,9 @@ def _screen(desk, raw, acts):
 
 
 def _say(line, stream):
-    """Print a line also where its letters do not exist: a file name can be in any language."""
+    """Print a line also where its letters do not exist: a file name can be in any language. A program without a window has no stream."""
+    if stream is None:
+        return
     encoding = stream.encoding or "utf-8"
     print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
@@ -1007,7 +1057,8 @@ def _working_copies(settings, acts):
         yield Path(scratch)
 
 
-def _work(settings, now, settle, acts):
+def one_look(settings, now, settle, acts):
+    """(the Desk, the list for the Hub). The caller holds the RunLock when it acts."""
     settings.check_first_month(now.date())
     if not ms._pdf_program():  # else a good statement would be called one that cannot be read
         raise Stopped("the program pdftotext is not on this PC. It comes with Git for Windows")
@@ -1018,10 +1069,15 @@ def _work(settings, now, settle, acts):
         _say(line, sys.stdout)
     if acts:
         write_list(settings.hub_file, raw)
-    return desk.exit_code
+    return desk, raw
 
 
-def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=lambda: time.sleep(2)):
+def settle():
+    """The time between the two readings of the upload folder that tell a file that still grows."""
+    time.sleep(2)
+
+
+def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=settle):
     parser = argparse.ArgumentParser(description="Tell, name and file the monthly files of Shopee and Lazada.")
     parser.add_argument("command", choices=("look", "run"), help="look: only say what would be done; run: do it and write the list for the Hub")
     parser.add_argument("--settings", required=True, help="the private settings file")
@@ -1029,11 +1085,11 @@ def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=l
     try:
         settings = Settings.load(args.settings)
         if args.command == "look":
-            return _work(settings, now(), settle, acts=False)
+            return one_look(settings, now(), settle, acts=False)[0].exit_code
         if not settings.work.is_dir():
             raise Stopped("the work folder is not there")
         with RunLock(settings.work):
-            return _work(settings, now(), settle, acts=True)
+            return one_look(settings, now(), settle, acts=True)[0].exit_code
     except (Stopped, ms.StatementError) as error:
         _say(f"Stopped: {error}", sys.stderr)
     except JobError:

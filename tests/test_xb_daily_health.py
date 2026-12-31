@@ -56,6 +56,7 @@ def raw_settings(tmp, **overrides):
                courier_folder=str(Path(tmp) / "courier" / "state"),
                marketplace_folder=str(Path(tmp) / "marketplace" / "daily"),
                sales_checks_folder=str(Path(tmp) / "sales_checks"),
+               monthly_files_folder=str(Path(tmp) / "monthly_files"),
                ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"),
                item_poster_folder=str(Path(tmp) / "drive" / "item_queue" / "status"),
                auto_sync_folder=str(Path(tmp) / "drive" / "auto_sync"), mirror_log_dir=str(Path(tmp) / "mirror"),
@@ -122,6 +123,7 @@ def healthy_obs():
         "marketplace_net_sales_status": marketplace_status(),
         # The sales checks' status file after this morning's 05:45 run.
         "sales_checks_status": sales_checks_status(),
+        "monthly_files_status": monthly_files_status(),
         # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
         "ap_poster_status": poster_status(),
         # The item poster's status file after its 07:27 run (the shared fixture).
@@ -179,6 +181,13 @@ def sales_checks_status(**changes):
 
     return {"schema": "xb.sales_checks.status.v1", "finished_at": "2026-11-19T05:45:00+08:00", "code": "done", "exit": 0, "list_of": "2026-11-19",
             "no_list_since": None, "orders": 12, "to_put_right": 9, "new_to_put_right": 0, "not_explained": 0, "new_not_explained": 0, "lines_without_cost": 1, **changes}
+
+
+def monthly_files_status(**changes):
+    """What scripts/marketplace_month_job.py writes on a morning with two files missing, before the email of the day."""
+
+    return {"schema": "xb.marketplace_month_job.status.v1", "finished_at": "2026-11-19T07:25:12+08:00", "code": "done", "exit": 0,
+            "files_to_do": 2, "reminder": "not_yet", "unsent_of": None, **changes}
 
 
 def courier_status(**changes):
@@ -311,12 +320,12 @@ class RuleTests(unittest.TestCase):
         # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
         # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49), plus the item
         # poster and the item import workflows (#546 row 64), plus the auto-sync list (#546 rows 3, 82 and 85), plus the
-        # weekly member check (#268 rows 145 and 185): 33 jobs.
+        # weekly member check (#268 rows 145 and 185), plus the month job (#520 row 224): 34 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "member_watch", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
             "sitegiant_orders", "ap_poster", "item_poster", "auto_sync_list", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
-            "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "sales_checks", "monthly_files", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "item_import", "website_checks", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -325,7 +334,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "member_watch",
-                                "simba_intake", "item_import", "item_poster", "auto_sync_list", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
+                                "simba_intake", "item_import", "item_poster", "auto_sync_list", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks", "monthly_files",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -523,7 +532,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 33)
+        self.assertEqual(len(jobs), 34)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1473,6 +1482,53 @@ class SalesChecksTests(unittest.TestCase):
 
         for code in checks.CODES:
             self.assertTrue(health.is_detail_code(code) and health.SalesChecksRules.code_re.fullmatch(code), code)
+
+
+class MonthlyFilesTests(unittest.TestCase):
+    """#520 row 224: the month job, from its own status file."""
+
+    def shown(self, status, now=NOW):
+        obs = dict(healthy_obs(), monthly_files_status=status)
+        e = entry(judge(obs, now=now, expected=dict(settings()["expected"], monthly_files="on")), "monthly_files")
+        return e["verdict"], e["reasons"], e["detail"]
+
+    def test_a_missing_file_is_no_problem_of_the_job(self):
+        """Its own email asks for the file, so the health email does not."""
+        for changes in ({}, {"files_to_do": 0, "reminder": "nothing_missing"}, {"reminder": "sent", "exit": 1}, {"reminder": "off"}):
+            self.assertEqual(self.shown(monthly_files_status(**changes)), ("OK", [], None), changes)
+
+    def test_each_thing_that_is_wrong(self):
+        for changes, verdict, reasons, detail in (
+                *(({"code": code, "exit": 2, "files_to_do": None}, "WARN", ["run_failed"], code) for code in ("stopped", "pc_problem", "internal_error")),
+                ({"unsent_of": "2026-11-18"}, "WARN", ["alert_send_failed"], None),
+                ({"finished_at": "2026-11-19T06:20:00+08:00"}, "WARN", ["last_run_old"], None),
+                ({"finished_at": "2026-11-18T05:20:00+08:00"}, "FAIL", ["last_run_too_old"], None)):
+            self.assertEqual(self.shown(monthly_files_status(**changes)), (verdict, reasons, detail), changes)
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        for bad in (None, [], {}, {**monthly_files_status(), "file": "x"}, *(monthly_files_status(**change) for change in (
+                {"schema": "x"}, {"finished_at": "2026-11-19T07:25:12"}, {"code": "other"}, {"code": "other", "exit": 2}, {"code": None}, {"exit": 3}, {"exit": 2}, {"code": "stopped"}, {"exit": True},
+                {"files_to_do": -1}, {"files_to_do": "2"}, {"reminder": "x"}, {"unsent_of": "2026-02-30"}, {"unsent_of": 1}))):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_job_writes_what_is_read_here(self):
+        """The real file of the real job: a good look, an email that n8n did not take, and a look that stopped."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import marketplace_month_job as job  # noqa: E402
+        import test_marketplace_month_job as own  # noqa: E402
+
+        case = own.JobCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        now = own.MONDAY.replace(tzinfo=SGT)
+        self.assertEqual(self.shown(case.job(), now), ("OK", [], None))
+        case.answers = [502]
+        self.assertEqual(self.shown(case.job(own.MONDAY + timedelta(days=1)), now + timedelta(days=1)), ("WARN", ["alert_send_failed"], None))
+        case.upload.rename(case.dir / "away")
+        self.assertEqual(self.shown(case.job(own.MONDAY + timedelta(days=1), expect=2), now + timedelta(days=1)), ("WARN", ["run_failed", "alert_send_failed"], "stopped"))
+        rules = health.MonthlyFilesRules
+        self.assertEqual((set(rules.codes), set(rules.reminders)), ({job.DONE, job.STOPPED, job.PC_PROBLEM, job.INTERNAL_ERROR}, {job.OFF, job.NOTHING_MISSING, job.NOT_YET, job.SENT, job.FAILED}))
 
 
 class ItemPosterTests(unittest.TestCase):

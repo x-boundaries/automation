@@ -208,6 +208,11 @@ ALERT_TITLES = {
         "List of goods received not used": "[ Marketplace Net Sales ] List of Goods Received Not Used",
         "SiteGiant needs you to sign in again": "[ Marketplace Net Sales ] SiteGiant Needs You to Sign in Again",
         "Job stopped": "[ Marketplace Net Sales ] Job Stopped",
+        "1 monthly file to do for Dec 2026": "[ Marketplace Net Sales ] 1 Monthly File to Do for Dec 2026",
+        "5 monthly files to do for Dec 2026": "[ Marketplace Net Sales ] 5 Monthly Files to Do for Dec 2026",
+        "Monthly files to do for 2 months": "[ Marketplace Net Sales ] Monthly Files to Do for 2 Months",
+        "1 monthly file to check for Dec 2026": "[ Marketplace Net Sales ] 1 Monthly File to Check for Dec 2026",
+        "Monthly files to check for 2 months": "[ Marketplace Net Sales ] Monthly Files to Check for 2 Months",
         "Test, nothing to do: Confirmed figure changed": "[ Marketplace Net Sales ] Test, Nothing to Do: Confirmed Figure Changed",
     },
     "WEBSITE": {
