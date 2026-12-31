@@ -436,5 +436,25 @@ class InstallerTest(JobCase):
         self.assertNotIn("Dry run:", out)
 
 
+class RunbookTest(unittest.TestCase):
+    TEXT = (REPO / "docs" / "marketplace_month_files.md").read_text(encoding="utf-8")
+
+    def test_it_names_what_the_job_uses(self):
+        for word in ("XB-MonthlyFiles", INSTALLER.name, "marketplace_month_job.py", job.STATUS_FILE, job.STATE_FILE, job.SCREEN_FILE, "run.lock", *(f"`run_failed` (`{code}`)" for code in (job.STOPPED, job.PC_PROBLEM, job.INTERNAL_ERROR)),
+                     "from 07:00 to 22:55", f"after {job.REMIND_FROM:%H:%M}", f"until {job.NO_LONGER_WAIT:%H:%M} at most", f"from the {desk.MISSING_FROM}rd of the next month"):
+            self.assertIn(word, self.TEXT)
+
+    def test_the_live_steps_are_in_the_order_that_is_safe(self):
+        """The page reads before the desk writes, the old runs stop before the new ones start, and the old desk never meets the new block."""
+        steps = self.TEXT[self.TEXT.index("### Live steps"):self.TEXT.index("### Undo")]
+        rows = [line for line in steps.splitlines() if re.match(r"\| \d \|", line)]
+        at = {word: next(n for n, row in enumerate(rows) if word in row) for word in ("The Hub's page first", "-DryRun", "Stop the runs by hand", "Enable-ScheduledTask", "The email in n8n", "Add the block `reminder`", "The health row")}
+        self.assertEqual(list(at.values()), sorted(at.values()))
+        for row in rows:
+            cells = row.strip("| ").split(" | ")
+            self.assertEqual(len(cells), 4, row)
+            self.assertRegex(cells[2], r"^(No|\*\*Yes\*\*)")
+
+
 if __name__ == "__main__":
     unittest.main()

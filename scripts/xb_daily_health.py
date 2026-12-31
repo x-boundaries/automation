@@ -17,6 +17,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   into its local work folder on this PC (no order, figure or path in it);
 - the sales checks' codes-only ``last_run_status.json`` (#520), written every night by ``sales_checks_daily.py`` into
   its local work folder on this PC (no order number, amount or path in it);
+- the month job's codes-only ``last_run_status.json`` (#520), written every few minutes by ``marketplace_month_job.py``
+  into its local work folder on this PC (no file name, amount or path in it);
 - the AP poster's codes-only ``last_run_status.json`` (#117 AUTOPOST), written by each 15-minute run of its VM task
   into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the item poster's codes-only ``last_run_status.json`` (#546), written by each 15-minute run of its VM task into the
@@ -107,6 +109,7 @@ JOBS = (
     "restock_list",
     "marketplace_net_sales",
     "sales_checks",
+    "monthly_files",
     "energygrid_daily_bills",
     "energygrid_retention",
     "courier_statements",
@@ -212,6 +215,12 @@ REASONS: dict[str, dict[str, str]] = {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "list_too_old": FAIL,
         "last_run_old": WARN, "run_failed": WARN, "order_not_explained": WARN,
     },
+    # #520 row 224: the job that files the monthly files of Shopee and Lazada and asks for the missing ones, judged from
+    # its codes-only status file (see MonthlyFilesRules below). Its own email names the files, so this row never does.
+    "monthly_files": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL,
+        "last_run_old": WARN, "run_failed": WARN, "alert_send_failed": WARN,
+    },
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
         "task_query_failed": WARN, "task_result_nonzero": WARN, "last_run_old": WARN,
@@ -267,12 +276,12 @@ MAX_REASONS = 6
 # A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
 # the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`, or the
 # closed result code of a stopped courier run in lower case, for example `ll_layout_drift`, or the result code of
-# the last run of the marketplace job, the sales checks or the auto-sync list, for example `rows_differ`, or the first problem of the item
+# the last run of the marketplace job, the sales checks, the month job or the auto-sync list, for example `rows_differ`, or the first problem of the item
 # poster's last run, for example `rows_file_too_old`. Every other
 # entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
 # at most 80 characters and never a run of 4 digits (that could be part of a member number).
 DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped", "marketplace_net_sales": "run_failed",
-                  "sales_checks": "run_failed", "item_poster": "run_problem", "auto_sync_list": "run_failed"}
+                  "sales_checks": "run_failed", "monthly_files": "run_failed", "item_poster": "run_problem", "auto_sync_list": "run_failed"}
 DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 DIGITS_RE = re.compile(r"[0-9]{4}")
 
@@ -319,6 +328,10 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # The sales checks start at 05:45 every day: the same two ages.
     "sales_checks_warn_age": (24 * 60, 60, 7 * 1440),
     "sales_checks_fail_age": (48 * 60, 120, 14 * 1440),
+    # The month job runs every 5 minutes from 07:00: over 1 h without a run is a WARN. After a night that the PC was off
+    # the first run comes with the sign-in. Over 26 h (a whole day) is a FAIL.
+    "monthly_files_warn_age": (60, 20, 1440),
+    "monthly_files_fail_age": (26 * 60, 120, 7 * 1440),
     # The AP poster runs at :05, :20, :35 and :50 and writes its status file after every run: no new file for over
     # 45 min (three runs missed) is a WARN, over 2 h a FAIL.
     "ap_poster_warn_age": (45, 5, 600),
@@ -351,6 +364,7 @@ WARN_FAIL_PAIRS = (
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
     ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
     ("marketplace_warn_age", "marketplace_fail_age"), ("sales_checks_warn_age", "sales_checks_fail_age"),
+    ("monthly_files_warn_age", "monthly_files_fail_age"),
     ("ap_poster_warn_age", "ap_poster_fail_age"), ("item_poster_warn_age", "item_poster_fail_age"),
     ("auto_sync_warn_age", "auto_sync_fail_age"),
     ("member_sync_warn_age", "member_sync_fail_age"),
@@ -407,11 +421,11 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder",
+                 "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "monthly_files_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder",
                  "member_core_folder", "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder", "task_path",
                  "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
+               "courier_folder", "marketplace_folder", "sales_checks_folder", "monthly_files_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
                "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
@@ -1427,6 +1441,43 @@ class SalesChecksRules:
             "detail": status["code"], "count": None if status["list_of"] is None else min(count, COUNT_MAX)}
 
 
+class MonthlyFilesRules:
+    """The closed status file of the month job (``\\XB\\XB-MonthlyFiles`` on this PC, every 5 minutes by day and every hour
+    at night), written by ``scripts/marketplace_month_job.py`` after every run (schema
+    ``xb.marketplace_month_job.status.v1``). Default-deny: a file that is not exactly that shape is ``status_missing``.
+    Codes, a day and a count only."""
+
+    schema = "xb.marketplace_month_job.status.v1"
+    keys = {"schema", "finished_at", "code", "exit", "files_to_do", "reminder", "unsent_of"}
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    codes = ("done", "stopped", "pc_problem", "internal_error")
+    reminders = ("off", "nothing_missing", "not_yet", "sent", "failed")
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the job's own contract, else False."""
+
+        if not (isinstance(status, dict) and set(status) == self.keys and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])
+                and status["code"] in self.codes and status["reminder"] in self.reminders):
+            return False
+        if not (is_whole(status["exit"], 0, 2) and (status["code"] == "done") == (status["exit"] < 2)):
+            return False
+        if status["files_to_do"] is not None and not is_whole(status["files_to_do"], 0, 9999):
+            return False
+        day = status["unsent_of"]
+        try:
+            return day is None or date.fromisoformat(day).isoformat() == day
+        except (TypeError, ValueError):
+            return False
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons)."""
+
+        found = {"run_failed": status["code"] != "done", "alert_send_failed": status["unsent_of"] is not None}
+        return [reason for reason, holds in found.items() if holds], {"detail": status["code"]}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
@@ -1472,6 +1523,8 @@ STATUS_FILE_JOBS = (
                   MarketplaceNetSalesRules(), drive=False),
     StatusFileJob("sales_checks", "sales_checks_folder", "sales_checks_warn_age", "sales_checks_fail_age",
                   SalesChecksRules(), drive=False),
+    StatusFileJob("monthly_files", "monthly_files_folder", "monthly_files_warn_age", "monthly_files_fail_age",
+                  MonthlyFilesRules(), drive=False),
     StatusFileJob("ap_poster", "ap_poster_folder", "ap_poster_warn_age", "ap_poster_fail_age", ApPosterRules()),
     StatusFileJob("item_poster", "item_poster_folder", "item_poster_warn_age", "item_poster_fail_age", ItemPosterRules()),
     StatusFileJob("auto_sync_list", "auto_sync_folder", "auto_sync_warn_age", "auto_sync_fail_age", AutoSyncListRules()),

@@ -130,7 +130,7 @@ Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was c
 
 `scripts/marketplace_file_desk.py` takes the files that people send with the Hub's import button, or put by hand into `Automation Source Data/Marketplace/Upload here`, under any name. It tells each file by its content, gives it the name of part 1 and moves it to `Shopee` or `Lazada`. Then it writes the list that the Hub's page [Monthly files](autocount2-automation/sales_margin_runbook.md#monthly-files-on-the-hub) shows.
 
-**Built 31 Dec 2026, run by hand, not switched on.** It has no schedule and sends no email yet.
+**Built 31 Dec 2026.** Until the [live steps](#live-steps) are done it is run by hand. After them the [month job](#the-month-job) runs it on a schedule, and one email a day asks for the files that are missing.
 
 Only look, and change nothing:
 
@@ -159,6 +159,59 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | 0 | Done. Nothing waits for a person |
 | 1 | A person has to look at a file: read the list |
 | 2 | Stopped, or something is wrong on the PC. The screen says what. After a stop the list is the one from before |
+
+### The month job
+
+`scripts/marketplace_month_job.py` is one look of the file desk and then the reminder email. The Windows task `\XB\XB-MonthlyFiles` starts it.
+
+- **How often:** every 5 minutes from 07:00 to 22:55, and every hour at night. By day a person who has just sent a file waits for the answer: the page says "Sent, being checked" until the next look. A look takes well under a minute. At night the list only has to stay fresh, because the page calls it old after 2 hours.
+- **Never two at once:** a run takes the lock `run.lock` in the work folder. The file desk by hand takes the same lock. The second one says "another run is still going" and does nothing.
+- **What it uses:** the settings file and the work folder of the file desk, as they are.
+- **No window:** what the last run said is in `last_run.txt` in the work folder.
+
+```powershell
+python scripts\marketplace_month_job.py check-settings --settings C:\private\marketplace_file_desk.json
+python scripts\marketplace_month_job.py run --settings C:\private\marketplace_file_desk.json
+python scripts\marketplace_month_job.py send-test --settings C:\private\marketplace_file_desk.json
+```
+
+The exit codes are the ones above. `send-test` sends one made-up reminder, with `Test, Nothing to Do` in its subject.
+
+**The reminder**
+
+- **When:** once a day, also on a weekend, from the 3rd of the next month until all five files are in and good. It goes at the first look after 09:00. While a file is still arriving, it waits until 12:00 at most.
+- **What it says:** each file that is missing or not good, the days to choose, where to click, and the address of the Hub. Below that, each file that was sent and not used, or is in and cannot be read, with the reason. No amount, order number or person.
+- **What it does not ask for:** a file that is left out on purpose or waits for another one, and the month that is still running. A wrong file in the upload folder sends no email when nothing is missing; the page shows it.
+- **An email that n8n did not take** is tried again at every look of the day. The day is in the email's key, so n8n does not send a second one within the hour.
+- **Who gets it** is set in `XB Ops Alert Email` in n8n, never here.
+- **Off:** without the block `reminder` in the settings no email goes, and the file desk works as before.
+
+**In the daily health check**
+
+After every run the job writes `last_run_status.json` in the work folder: codes, a day and a count, no file name. The row "Monthly files" of the [daily health check](daily_health_check.md#monthly-files) reads it. `reminder_state.json` beside it holds the day of the last reminder: do not change it.
+
+| Code | What to do |
+| --- | --- |
+| `run_failed` (`stopped`) | A setting is wrong or a folder is not there, for example because Google Drive does not run. `last_run.txt` says which |
+| `run_failed` (`pc_problem`) | A file or folder could not be opened, or the list not written. The next look tries again. When it stays, read `last_run.txt` |
+| `run_failed` (`internal_error`) | Look at the job with `last_run.txt` |
+| `alert_send_failed` | n8n did not take the reminder. Look at the workflow `Marketplace Net Sales - Alert Email`, and that its address and secret are the ones in the settings |
+| `last_run_old`, `last_run_too_old`, `status_missing` | Look at the task: switched on, last result, and that its user is signed in |
+
+### Live steps
+
+In this order. Until step 5 the file desk goes on by hand.
+
+| # | Step | Owner's OK | Undo |
+| --- | --- | --- | --- |
+| 1 | **The Hub's page first:** publish it with this version of `hub_inputs.js` and `hub_import.js`. It reads the new `parts` on a row of a wrong file; the page from before would not show the reason there | No: an update of the page | Publish the version before |
+| 2 | **Pinned clone** of the merge commit, `C:\XB\golive\automation-month-job-<sha7>`. With the settings file as it is: `marketplace_month_job.py check-settings` (it says that the reminder is off), then `marketplace_file_desk.py look` | No: it only reads | Remove the clone |
+| 3 | **Dry run** of `install_marketplace_month_task.ps1` from the clone, with `-DryRun`, `-PythonExe`, `-UserId` (the user who is signed in to Google Drive) and `-ConfigPath` (the settings file). It must say `Pinned clone: yes` | No | Nothing to undo |
+| 4 | **Stop the runs by hand:** end the loop that starts the old file desk, and wait until `run.lock` is free. Then one `marketplace_month_job.py run` from the new clone. `last_run_status.json` says `done`, and the page shows the time of this look. Settings file, work folder, log and list stay where they are | No: the same work as by hand | Start the loop again from the old clone |
+| 5 | **The task:** the installer without `-DryRun`. It registers the task switched off. Add `XB-MonthlyFiles` to `known_tasks` of the daily health check the same day. Then `Enable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`. After 10 minutes `last_run_status.json` is new, no window opened, and the last result is 0 or 1 | **Yes** | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`, then the loop again. To remove it: `Unregister-ScheduledTask` |
+| 6 | **The email in n8n:** step B1 of [marketplace returns](marketplace_returns.md#switching-the-job-on-live-steps), with the export of this version or later. When B1 was done with an older one: backup, drift check, update the workflow, read `Validate Alert Event` back | **Yes**; the owner types the secret | As B1 |
+| 7 | **The reminder:** back up the settings file. Add the block `reminder` of `config/marketplace_file_desk.example.json`, with the webhook address, header name and Credential Manager entry of step 6. `check-settings` says that the reminder is on. Then `send-test`: one test email arrives. From the next look the real one goes when a file is missing | **Yes**: it emails people | Put the backup back. The file desk from before this version refuses the block, so do this too before going back to an old clone |
+| 8 | **The health row:** steps HF1 and HF2 of the [daily health check](daily_health_check.md#monthly-files) | **Yes** | As HF1 and HF2 |
 
 ### Undo
 
@@ -221,6 +274,7 @@ A call from the Hub's page to Google Drive holds 1 MiB, so the page sends every 
 - `<name>` is the first 40 characters of the file's own name: with more, Windows could not open the path. The sha256 is in small letters, and the first part is 1. At most 99 parts and 25 MB in all.
 - **When it was saved** is the time of the file on the person's computer, in Singapore. The desk judges and files the whole file by it, so an old file that is sent late does not count as the newest. A time after the arrival of a part is not believed: then the arrival counts. The same content can come again, saved later, for example when nothing was added to the month since an early download. Then the **latest** time counts, and the parts of that download are the ones that are joined. A file without a time stays, with the reason `no_date`.
 - The desk waits until all parts are there, joins them on the PC, and goes on only when the sha256 is right. Then it files the whole file and moves the parts to `Marketplace/Joined parts`. They can be deleted there at any time.
+- **The parts of a file that does not count,** for example of a wrong month, need no hand: after 7 days the desk moves them to `Joined parts` too, and the reason leaves the page. The parts of a file that waits for the owner stay.
 - When parts are still missing 15 minutes after the newest one came, the list says so. Importing the same file again sends only the missing ones. A new download of it, with another save time, goes in full.
 
 ### The list for the Hub
@@ -234,6 +288,7 @@ A call from the Hub's page to Google Drive holds 1 MiB, so the page sends every 
 | `sha256` of a row | Every file of the row of which all counts. The page says of a file that it is in only when its sha256 is here, and does not send it again |
 | `reason` of a file in `loose` | The exact reason of the table above |
 | `parts` of a file in `loose` | `have`, `of` and `sha256`: how many parts are here, how many there are, and of which file. Each part has its own line, and the page shows them as one |
+| `parts` of a row | On a row with the status `wrong_file`, when the wrong file came by the button: `have`, `of` and `sha256` as above. The page then shows the reason on the row, once |
 | `not_readable` | Every file in `Shopee` and `Lazada` that a check needs and cannot read, also one that somebody else put there: `platform`, `name`, `code`, `reason`, `words`. An empty `name` means that the income files of the platform contradict each other |
 
 - **Google Drive's id** of a file in `Upload here` is in the list, so that the page can put a reason beside the right file. It is private: it is not in the log or on the screen.
