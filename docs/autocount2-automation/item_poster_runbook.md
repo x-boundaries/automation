@@ -19,7 +19,7 @@ Every 15 minutes, on the AutoCount server:
 - **What it never does:** delete an item, write by SQL, write to the sheet, send an email, or make a purchase order.
 - **This version makes new items only.** An item AutoCount already has is not touched: it is listed as `EXISTS`, or as `DIFFERS` with each field that is not the same. The next version will also write those fields, and then the sheet always wins over a value changed directly in AutoCount.
 - **Barcodes:** the item code is the barcode here. AutoCount's separate barcode field stays empty, as on today's items.
-- **SiteGiant auto-sync stays a separate step.** The tool writes `UDF_UOM_AutoSync` as the sheet says. That field does **not** switch on SiteGiant's auto-sync for the item: somebody still has to do that in SiteGiant, as today.
+- **Auto-sync to the web shops stays a separate step.** The tool writes `UDF_UOM_AutoSync` as the sheet says. A change of Auto Sync on the item card (off to on, or a new item saved with it on) puts the item on the plugin's list. An import that brings it does not. This tool saves items without the plugin, so its items are not expected on that list either: somebody still ticks them in Unicart+, as today. The [auto-sync list](auto_sync_list_runbook.md) names those that wait.
 
 ## When a row becomes an item
 
