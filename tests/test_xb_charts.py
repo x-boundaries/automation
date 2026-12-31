@@ -421,7 +421,7 @@ class Files(unittest.TestCase):
 
     def test_the_part_is_small_and_asks_for_nothing_from_outside(self):
         text = JS.read_text(encoding="utf-8") + CSS.read_text(encoding="utf-8")
-        self.assertLess(len(text.encode("utf-8")), 59000)
+        self.assertLess(len(text.encode("utf-8")), 63000)
         self.assertEqual(re.findall(r"https?:|fetch\(|XMLHttpRequest|@import|url\(", text), [])
 
 

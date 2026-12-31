@@ -87,10 +87,11 @@ ENDS = r"""const ends = (t) => { const textEnd = (e) => { const r = document.cre
       return { of: t.dataset.tkey || t.id || t.className, heads: t.tHead.rows.length, wide: T.width, cols: [...head.cells].map((h, i) => ({ n: h.classList.contains("n") && !h.querySelector(".xb-band"), name: textEnd(h) - T.left, figure: Math.max(0, ...rows.map((r) => textEnd(r.cells[i]))) - T.left })) }; };"""
 
 
-def steady_page():
+def steady_page(fx=None, work=""):
+    """work: more of the page's script, for the tests of one part (test_hub_show_all.py)."""
     sales = {"days": MAIN["item_days"], "feed": MAIN["feed"]}
     extra = json.dumps({"sales": sales, "stores": STORES, "money": build_money()}).replace("</", "<\\/")
-    out = page(shop(), WORK.replace("__ENDS__", ENDS).replace("__EXTRA__", extra))
+    out = page(fx or shop(), WORK.replace("    window.PAGES = ", work + "    window.PAGES = ").replace("__ENDS__", ENDS).replace("__EXTRA__", extra))
     css = lambda *names: "".join((DASH / n).read_text(encoding="utf-8") for n in names)  # noqa: E731
     more = "".join("<script>%s</script>" % (DASH / n).read_text(encoding="utf-8") for n in ("hub/hub_place.js", "shared/xb_columns.js", "hub/hub_sales_charts.js", "hub/hub_old_sales.js"))
     home = (DASH / "hub/hub_home.js").read_text(encoding="utf-8")

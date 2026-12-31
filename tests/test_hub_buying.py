@@ -188,6 +188,16 @@ class BuyingViews(unittest.TestCase):
         self.assertRegex(stock, r'data-key="qtyNow"[^>]*aria-sort="descending"')
         self.assertNotIn("Fastest first.", stock, "a pressed column is the order")
 
+    def test_clear_speed_can_show_every_row_and_go_back(self):
+        s = {"level": "item"}
+        few, every = self.run_(*(dict(fn="speed", s=dict(s, **x)) for x in ({}, {"showAll": {"bSpeed": True}})), raw=self.many())
+        short, = self.run_(dict(fn="speed", s=s))
+        self.assertEqual([len(self.listed(h)[1]) for h in (few, every)], [100, 120])
+        for h in (few, every):
+            self.assertEqual(h.count('data-showall="bSpeed"'), 2, "over the list and under it")
+        self.assertIn("All 120 rows are listed.", words(every))
+        self.assertNotIn("data-showall", short, "a short list has none")
+
     def test_what_has_no_figure_stays_last_in_both_directions(self):
         raw = self.many()
         raw["item_days"]["items"].append(["NO-STOCK-1", "", "", "", ""])

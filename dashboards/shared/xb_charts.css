@@ -101,15 +101,17 @@ button.xbc-m { cursor: pointer; }
 .xbc-key.line, .xbc-key.pace { width: 0; height: 16px; background: transparent; border-left: 2px solid var(--ink); } .xbc-key.pace { border-left-style: dotted; }
 
 /* Side by side: the lines on the left stay in view while the page scrolls, the picked one's part stands on the right. The lines have one
- * height (--row), so each can hold its own place under the others: --n is its place, --of how many there are, --xbc-top what stands
+ * height (--row), so each can hold its own place under the others: --n is its place, --of how many there are, --all with the buttons under them, --xbc-top what stands
  * at the top of the window. The part comes right after its line in the page, so a phone shows it there. Another chart of lines that
  * stands in that part, or in a pop-up that opens from it, is a plain one: none of this is for it.
  * In a low window the lines get lower, down to what their words need (--least), so that all of them stay in view. Where even that does
  * not fit, --short takes their place far over the window: they go with the page, and each can be reached. */
 .xbc-beside { --row: 3.1rem; margin: 6px 0 10px; } .xbc-beside.stack { --row: 3rem; }
-.xbc-beside > .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--of), var(--row)) 1fr; gap: 0 18px; }
+.xbc-beside > .xbc-rows { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); grid-template-rows: repeat(var(--all), var(--row)) 1fr; gap: 0 18px; }
 .xbc-beside .xbc-row { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); } .xbc-beside { scroll-margin-top: calc(var(--xbc-top, 0px) + 8px); }
-.xbc-beside > .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--of) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
+.xbc-beside > .xbc-rows > .xbc-row { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; height: var(--row); min-height: 0; margin-bottom: calc((var(--all) - 1 - var(--n)) * var(--row)); grid-template-columns: 9.4rem minmax(0, 1fr) max-content; gap: 4px 10px; padding: 3px 8px; border-left: 3px solid transparent; }
+/* The buttons under the lines hold the place of one more line. In a low window they come into view at the end of the part. */
+.xbc-beside > .xbc-rows > .xbc-moreof { grid-column: 1; grid-row: calc(var(--n) + 1) / -1; align-self: start; display: flex; flex-wrap: wrap; align-items: center; height: var(--row); margin-left: -3px; }
 .xbc-beside > .xbc-rows > .xbc-row[aria-expanded="true"] { border-left-color: var(--accent); }
 .xbc-beside.stack > .xbc-rows > .xbc-row { grid-template-columns: minmax(0, 1fr) max-content; align-content: center; }
 .xbc-beside .xbc-name:where(:not(.xbc-panel .xbc-rows *)) > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .xbc-beside .xbc-row:where(:not(.xbc-panel .xbc-rows *)) small { margin-top: 0; }
@@ -120,7 +122,7 @@ button.xbc-m { cursor: pointer; }
 .xbc-panel { grid-column: 2; grid-row: 1 / -1; align-self: start; min-width: 0; border: 1px solid var(--accent); background: var(--surface); }
 .xbc-panel p { margin: 0; } .xbc-panel-head { display: flex; justify-content: space-between; align-items: center; gap: 4px 12px; padding: 10px 14px 8px; background: var(--cream); } .xbc-panel-head p { font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
 .xbc-link { border: 0; background: none; padding: 0 14px; min-height: 40px; color: var(--accent); font: inherit; font-weight: 600; text-align: left; cursor: pointer; } .xbc-link:hover { text-decoration: underline; text-underline-offset: 3px; } .xbc-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.xbc-panel-head .xbc-link { flex: none; padding: 0 4px; }
+.xbc-panel-head .xbc-link { flex: none; padding: 0 4px; } .tbar-r .xbc-link { min-height: 0; padding: 2px 0; font-size: .85rem; } .tbar-r .xbc-link + .xbc-link { margin-left: 14px; }
 .xbc-best .xbc-row { grid-template-columns: 16px minmax(0, 1fr) 4.6rem minmax(8.6rem, max-content); gap: 3px 10px; min-height: 52px; padding: 7px 14px; border-top: 1px solid var(--line); }
 .xbc-best .xbc-track { grid-column: 2 / -1; height: 7px; border-left: 0; }
 .xbc-turn { width: 9px; height: 9px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); } [aria-expanded="true"] > .xbc-turn { transform: rotate(45deg); border-color: var(--accent); }
@@ -149,17 +151,21 @@ button.xbc-m { cursor: pointer; }
 @media (min-width: 821px) and (min-height: 600px) {
   .xbc-beside { --least: 2.45rem; --room: calc(100vh - var(--xbc-top, 0px) - 16px); --row: max(var(--least), min(3.1rem, var(--room) / var(--of))); --short: calc(min(0px, var(--room) - var(--of) * var(--row)) * 1000); }
   .xbc-beside.stack { --least: 2.1rem; --row: max(var(--least), min(3rem, var(--room) / var(--of))); }
-  .xbc-beside > .xbc-rows > .xbc-row { position: sticky; top: calc(var(--xbc-top, 0px) + 8px + var(--n) * var(--row) + var(--short)); container-type: size; }
+  .xbc-beside > .xbc-rows > :is(.xbc-row, .xbc-moreof) { position: sticky; top: calc(var(--xbc-top, 0px) + 8px + var(--n) * var(--row) + var(--short)); } .xbc-beside > .xbc-rows > .xbc-row { container-type: size; }
   @container (height < 3.2rem) { .xbc-beside.stack > .xbc-rows > .xbc-row .xbc-name > span { -webkit-line-clamp: 1; } }
 }
+/* A list that was opened (Show all) goes with the page, and the picked one's part stays beside it, as high as the window. */
+.xbc-beside.long { --row: 3.1rem; } .xbc-beside.long > .xbc-rows > .xbc-row { grid-row: calc(var(--n) + 1); margin-bottom: 0; } .xbc-beside.long > .xbc-rows > :is(.xbc-row, .xbc-moreof) { position: static; }
+@media (min-width: 821px) { .xbc-beside.long > .xbc-rows > .xbc-panel { position: sticky; top: calc(var(--xbc-top, 0px) + 8px); max-height: calc(100vh - var(--xbc-top, 0px) - 24px); overflow: auto; overscroll-behavior: contain; } }
+@media print { .xbc-beside.long > .xbc-rows > .xbc-panel { position: static; max-height: none; } }
 @media (min-width: 821px) and (min-height: 600px) and (pointer: coarse) { .xbc-beside, .xbc-beside.stack { --least: 44px; } }
 @media (max-width: 820px) {
-  .xbc-beside > .xbc-rows { display: block; } .xbc-beside > .xbc-rows > .xbc-row { height: auto; min-height: 52px; margin: 0; grid-template-columns: minmax(0, 1fr) max-content; }
+  .xbc-beside > .xbc-rows { display: block; } .xbc-beside > .xbc-rows > .xbc-moreof { height: auto; } .xbc-beside > .xbc-rows > .xbc-row { height: auto; min-height: 52px; margin: 0; grid-template-columns: minmax(0, 1fr) max-content; }
   .xbc-beside > .xbc-rows > .xbc-row .xbc-track { grid-column: 1 / -1; grid-row: 2; height: 12px; }
   .xbc-link { min-height: 44px; } .xbc-panel-head, .xbc-detail { padding-inline: 8px; } .xbc-panel > :is(.xbc-link, .xbc-folds) { padding: 0 8px; } .xbc-beside > .xbc-rows > .xbc-row .xbc-name > span:has(+ small) { -webkit-line-clamp: 2; }
   .xbc-best .xbc-row { grid-template-columns: 14px minmax(0, 1fr) 3.9rem minmax(6.4rem, max-content); gap: 3px 8px; padding-inline: 8px; }
 }
-@media (pointer: coarse) { .xbc-link { min-height: 44px; } }
+@media (pointer: coarse) { .xbc-link, .tbar-r .xbc-link { min-height: 44px; } }
 
 /* The exact table behind the chart: laid out as on the screen, in a box of no height. The line about it goes with it. */
 .scroll.xbc-away { position: absolute; left: 0; right: 0; height: 0; overflow: hidden !important; visibility: hidden; }
