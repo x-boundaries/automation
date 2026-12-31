@@ -59,7 +59,7 @@ Some runbooks still quote the older style. No email has it any more, except the 
 | `[XB sales] Weekly sales ...`, `Monthly sales ...` | `[ Weekly Sales ] ...`, `[ Monthly Sales ] ...` |
 | (new) the monthly stock issue email, and its alert | `[ Monthly Stock Issues ] ...`, `[ Monthly Stock Issues ] Email Not Sent` |
 | (new) the marketplace job: a changed figure, files it could not use, or a stop | `[ Marketplace Net Sales ] ...` |
-| (new) the website checks: a web order cancelled without stock, a high-risk order, unusual checkouts, days without an order, prices that clash with the member discount, or a check that did not run | `[ Website Checks ] ...` |
+| (new) the website checks: a web order cancelled without stock, a high-risk order, unusual checkouts, days without an order, prices that clash with the member discount, big markdowns on some sizes only, or a check that did not run | `[ Website Checks ] ...` |
 | (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
 | (new) new stock items from the stock master sheet, and the alerts of that import (not live: [item_sheet_reader.md](item_sheet_reader.md#live-steps)) | `[ Item Import ] 2 New Items, 1 Held`, `[ Item Import ] ...` |
 

@@ -228,7 +228,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       return [copy(rows.at(-1))];
     }
     async send(step, request) {
-      if (this.senderDown === true || this.senderDown === step) throw new Error('the alert sender did not run');
+      if (this.senderDown === true || this.senderDown === step || (this.senderDrops || []).shift()) throw new Error('the alert sender did not run');
       const posted = this.mail.emails.length;
       const { answer } = await walker(this.senderFile, this.mail, {})('When Called By Another Workflow', [{ json: copy(request) }], '4321');
       this.sent.push({ step, request: copy(request), answer, emails: this.mail.emails.slice(posted) });
@@ -249,6 +249,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       } else if (what === 'product') world.products = world.products.filter((one) => one.number !== given.number).concat(given);
       else if (what === 'visits') world.visits = world.visits.filter((one) => one.day !== given[0].day).concat(given);
       else if (what === 'sender cannot log') world.mail.logDown = given;
+      else if (what === 'sender drops') world.senderDrops = given; // one entry per email from now on: null lets it through
       else if (what === 'gmail') Object.assign(world.mail, { faults: given, tries: 0 });
       else if (what === 'sender does not know WEBSITE') world.senderFile = JSON.parse(JSON.stringify(world.senderFile).replaceAll('WEBSITE', 'WEBSITE-OLD'));
       else if (what === 'log cleaned') { // rows sent before that time are gone; the table stays the same one
@@ -257,6 +258,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       } else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
       else if (what === 'set') Object.assign(world, given);
       else if (what === 'run') {
+        if (world.forgetTold) world.tables.runs.forEach((row) => { row.told = null; });
         const from = { sent: world.sent.length, requests: world.requests.length };
         world.codeRuns = {};
         const run = await walker(workflow, world, { ...story.settings, ...given })(story.start, [{ json: {} }], String(5000 + shots.length));
