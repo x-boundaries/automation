@@ -5,7 +5,11 @@
  *   The sales targets stood under Sales & margin until December 2026: their old address, #sales-targets, opens them where they are now.
  *
  * The server PC looks at the files and writes a list; this page shows it as a list to work through. The page checks no file itself
- * and has no list of kinds, dates or menu paths of its own: every one of them comes from the list, so they have one home.
+ * and has no list of kinds, dates or menu paths of its own: every one of them comes from the list, so they have one home. So does the short
+ * guide beside the button (guide): which files, where to click, for which days.
+ *
+ * "Import files": a person picks files under any name, and hub_import.js sends them into the upload folder. Whatever stands beside such a file is
+ * what was sent, and then what the list says about it (told): nothing is called in before the list does.
  *
  * What the page says about a file follows from a list that still counts, and what it cannot match or does not know, it says.
  *
@@ -13,9 +17,14 @@
  * right or contradicts itself; nothing of such a list is shown). Its form, all texts, times in Singapore:
  *   { schema: "xb.marketplace_files.v1", looked_at: "2027-02-05T10:20:00+08:00",
  *     folder: { id, name, link },                                   the upload folder; name is its title on Google Drive
+ *     takes: { endings: ["csv", ...], most_bytes },                 what the server PC takes: how a file can end, and how large it can be
  *     months: [{ month: "2027-01", files: [{ kind, name, platform ("Shopee" or "Lazada"), status (a key of STATUS), words (the status
- *       in words), why, choose (the days), address, path (the menu path), waits (what waits for this file), file }] }],
- *     loose: [{ name, code (a key of LOOSE), words, id, changed }] } files in the upload folder that are on no row
+ *       in words), why, choose (the days), address, path (the menu path), waits (what waits for this file), file,
+ *       sha256: [...] }] }],                                          of every file of the row of which all counts; of a held or damaged one it is not here
+ *     loose: [{ name, code (a key of LOOSE), reason, words, id, changed, parts }],   files in the upload folder that are on no row. reason says the code
+ *       exactly (REASON has those that need a line of their own); parts, of a part only: { have, of, sha256 }, how many are here and of which file
+ *     not_readable: [{ platform, name, code, reason, words }] }      files that are in and that a check cannot read. name "": the income files of the
+ *       platform together
  *   id, changed: which file in the upload folder it is: Google Drive's own id of it, and the time of its last change with seconds, as the
  *   server PC saw both. id is "" while the PC has none. A row has both keys when its file is in the upload folder, so always for "wrong_file".
  *   One id stands on the list once.
@@ -39,8 +48,11 @@
  *   - the folder was not read: "Cannot be told".
  *   Every file in the folder is shown, and every entry too, but for one that a file with "Cannot be told" stands for.
  *
- * model(list, { now, here, denied }) -> what the page shows. here: the files in the upload folder now, as Google Drive gives them (id, title,
- *   createdTime, modifiedTime, mimeType), or null while that is not known. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
+ * The parts of one file (partOf in hub_import.js) are one line, with the name that the person gave it. mine: those with a line of their own beside the
+ *   button stand only there.
+ *
+ * model(list, { now, here, more, denied, mine }) -> what the page shows. here: the files in the upload folder now, as Google Drive gives them (id, title,
+ *   createdTime, modifiedTime, mimeType), or null while that is not known. more: there are more than the page reads. A list older than STALE_MS, or a folder that the person cannot open, has nothing green.
  * alert(list, now, read) -> the line on Home (an item for XBHubMetrics.homeAttention), or null when there is nothing to do.
  *   read: "now" (the list was read just now), "old" (some time ago) or "lost" (it could not be read again). Only "now" blames the server PC.
  * waitsHtml(list, month, esc, now) -> the line on a page with that month's figures: what waits for a file, with the way to this page.
@@ -54,15 +66,16 @@
  *   source() -> { status: "loading", "failed" (text, ref), "absent", "newer" or "ready" (list), at: when it was read, link: the upload folder's address },
  *   again(still) -> Promise, reads the list again; it fails only when nothing new is known and the source stays as it was. A look that got no
  *     answer within LOOK_MS is over: still() is false from then on, and what comes later must not touch the source,
- *   folders(name) and files(folderId) -> Promise of Google Drive records, cause(error) -> "access", "connector" or "other",
+ *   folders(name) -> Promise of Google Drive records, files(folderId, token) -> Promise of { files, next }, one page of them and the token of the next
+ *     one or "", create(input) -> Promise of the answer to Google Drive's create_file, tried once, cause(error) -> "access", "connector" or "other",
  *   onScreen() -> "page" (this page is open), "line" (a page with a line from here) or "" }.
- * Tests: tests/test_hub_files.py. */
+ * Tests: tests/test_hub_files.py and tests/test_hub_import.py. */
 (function (root, factory) {
   "use strict";
-  var api = factory();
+  var node = typeof module === "object" && module.exports, api = factory(node ? require("./hub_import.js") : root.XBHubImport);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBHubInputs = api;
-})(typeof self !== "undefined" ? self : this, function () {
+})(typeof self !== "undefined" ? self : this, function (IM) {
   "use strict";
   var FORM = "xb.marketplace_files.v", VERSION = 1;
   var STALE_MS = 2 * 3600000;                       // the PC writes at least once an hour
@@ -70,7 +83,7 @@
   var LOOK_MS = 60000, CLICK_MS = 500;              // a look without an answer ends; how long after a finger its click can still come
   var SETTLE_MS = 30 * 60000, TICK_MS = 60000;      // a file this long in the folder when the list was written should be on it
   var SAME_MS = 2000, BACK_MS = 100;                // two readings of one time differ by less; a press comes this soon after the focus
-  var FEW = 3, FULL = 100, FOLDER = "application/vnd.google-apps.folder", IN_CHECKED = "In, checked", NOT_KNOWN = "Not known, being looked into", IF_STAYS = "If this stays, tell the owner.";
+  var FEW = 3, FULL = 100, PAGES = 10, FOLDER = "application/vnd.google-apps.folder", IN_CHECKED = "In, checked", NOT_KNOWN = "Not known, being looked into", IF_STAYS = "If this stays, tell the owner.";
   var HOSTS = { Shopee: "seller.shopee.sg", Lazada: "sellercenter.lazada.sg", Drive: "drive.google.com" };
   // tone: the colour of the status. todo: the person has something to do: the file is not there, or it has to be downloaded again.
   // isIn: counts as a file that is in. out: does not count at all. say: what stands under "What to do".
@@ -85,10 +98,13 @@
     cannot_read: { tone: "crit", todo: "again", isIn: true, say: "Download it again. Choose" },
     does_not_add_up: { tone: "crit", todo: "again", isIn: true, say: "Download it again. Choose", then: "Still the same after that? Tell the owner." },
     checked: { tone: "ok", isIn: true, say: "Nothing to do" },
+    not_checked: { tone: "info", isIn: true, say: "Nothing to do. The next look tries again. " + IF_STAYS },     // a file could not be opened just then
     "?": { tone: "info", say: "Nothing to do for you. It is looked into" }          // a status that this page does not know
   };
   var ARRIVED = "Arrived, being checked";
   var LOOSE = { arriving: ["info", ARRIVED], have_it: ["idle", "You have this one"], less: ["warn", "Not used"], wrong_days: ["warn", "Not used"], changed: ["warn", "Not used"], other_shop: ["warn", "Not used"], unknown: ["warn", "Not used"], cannot_tell: ["info", "Not used, being looked into"], "?": ["info", NOT_KNOWN] };
+  // The reasons whose code says too little, or something else than their words: what stands in front of those.
+  var REASON = { not_finished: ["warn", "Not finished"], parts_arriving: ["info", "Arriving"], parts_missing: ["warn", "Parts missing"], not_known_yet: ["info", "Not known yet"] };
   // What the page itself says of a file that has no reason of the list.
   var UNTOLD = "Cannot be told", SAY = {
     unread: "The upload folder has not been read yet, so keep this file.",
@@ -125,14 +141,24 @@
       return { id: id, changed: Date.parse(changed) };
     }
     function known(table, code) { return has(table, code) ? code : "?"; }
-    var ids = {}, form = String(thing(raw, "list").schema), v = form.indexOf(FORM) === 0 ? form.slice(FORM.length) : "";
+    function shas(o, what) { return list(o, "sha256", what, true).map(function (s) { if (!SHA.test(s)) throw bad(what + " sha256"); return s; }); }
+    function whole(o, k, what) { if (!Number.isInteger(o[k]) || o[k] < 1) throw bad(what + " " + k); return o[k]; }
+    function partsOf(o, what) {
+      if (!has(o, "parts")) return null;
+      var p = thing(o.parts, what + " parts"), have = whole(p, "have", what + " parts"), of = whole(p, "of", what + " parts");
+      if (have > of || !SHA.test(p.sha256)) throw bad(what + " parts");
+      return { have: have, of: of, sha: p.sha256 };
+    }
+    var SHA = /^[0-9a-f]{64}$/, takes, ids = {}, form = String(thing(raw, "list").schema), v = form.indexOf(FORM) === 0 ? form.slice(FORM.length) : "";
     if (!/^\d+$/.test(v) || +v < VERSION) throw bad("schema");
     if (+v > VERSION) throw fail("files_newer", form);
     var at = text(raw, "looked_at", "list"), f = thing(raw.folder, "folder"), seen = {};
     if (!moment(at)) throw bad("looked_at");
+    takes = thing(raw.takes, "takes");
     return {
       lookedAt: at,
       folder: { id: text(f, "id", "folder"), name: text(f, "name", "folder"), link: text(f, "link", "folder") },
+      takes: { endings: list(takes, "endings", "takes").map(function (e) { if (!/^[a-z0-9]+$/.test(e)) throw bad("takes endings"); return e; }), most: whole(takes, "most_bytes", "takes") },
       months: list(raw, "months", "list").map(function (m, i) {
         var ym = text(thing(m, "month " + i), "month", "month " + i), kinds = {};
         if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym) || seen[ym] || ym > at.slice(0, 7)) throw bad("month " + i);
@@ -145,12 +171,16 @@
           var none = code === "?", words = text(x, "words", what, none), file = text(x, "file", what, none || !STATUS[code].isIn && code !== "wrong_file");
           if (!none && ((code === "checked") !== (words === IN_CHECKED) || /^in,/i.test(words) && !STATUS[code].isIn || file && !STATUS[code].isIn && code !== "wrong_file")) throw bad(what + " contradicts itself");
           return { kind: kind, name: text(x, "name", what), platform: x.platform, status: code, words: none ? NOT_KNOWN : words, why: text(x, "why", what, code !== "wrong_file"),
-            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file, seen: fileOf(x, what, code !== "wrong_file") };
+            choose: text(x, "choose", what, !todo), address: text(x, "address", what, true), path: text(x, "path", what, !todo), waits: text(x, "waits", what), file: file, shas: shas(x, what), seen: fileOf(x, what, code !== "wrong_file") };
         }) };
       }),
       loose: list(raw, "loose", "list", true).map(function (x, i) {
         var what = "loose " + i, code = known(LOOSE, text(thing(x, what), "code", what));
-        return { name: text(x, "name", what), code: code, words: text(x, "words", what, code === "arriving" || code === "?"), seen: fileOf(x, what) };
+        return { name: text(x, "name", what), code: code, reason: text(x, "reason", what), words: text(x, "words", what, code === "arriving" || code === "?"), parts: partsOf(x, what), seen: fileOf(x, what) };
+      }),
+      notReadable: list(raw, "not_readable", "list", true).map(function (x, i) {
+        var what = "not_readable " + i, platform = text(thing(x, what), "platform", what);
+        return { platform: platform, name: text(x, "name", what, true), code: known(LOOSE, text(x, "code", what)), reason: text(x, "reason", what), words: text(x, "words", what) };
       })
     };
   }
@@ -202,26 +232,45 @@
         return { file: x.f, todo: s.todo || "", tone: s.tone === "ok" && calm ? "idle" : s.tone, say: s.say, then: s.then || "", address: s.todo ? opens(x.f.address, x.f.platform) : "" };
       }) };
   }
+  function pillOf(x) { return has(REASON, x.reason) ? REASON[x.reason] : LOOSE[x.code]; }
+  // What the list says about a file that was sent at `since` ("": whether it is in, no more), or null. Only a look after that can know its parts.
+  function told(list, sha, since, now) {
+    var hit = null, looked = Date.parse(list.lookedAt), sent = Date.parse(since), stale = isStale(list, now);
+    list.months.slice().sort(oldest).forEach(function (m) { m.files.forEach(function (f) {
+      if (f.shas.indexOf(sha) >= 0) hit = { isIn: true, tone: stale && STATUS[f.status].tone === "ok" ? "idle" : STATUS[f.status].tone, pill: f.words, words: "It is the " + monthName(m.month) + " file of: " + f.name + "." };
+    }); });
+    if (hit || !(looked > sent)) return hit;
+    var x = list.loose.filter(function (e) { return e.parts && e.parts.sha === sha; })[0];
+    if (x) return { isIn: false, tone: pillOf(x)[0], pill: pillOf(x)[1], words: x.words };
+    return looked - sent > SETTLE_MS ? { isIn: false, tone: "warn", pill: "Not on the list", words: "The server PC has looked since and does not name this file. Tell the owner." } : null;
+  }
+  // The five files of one month for somebody who gets them now: the oldest month with something to do, else the newest that is over.
+  function guide(list, now) {
+    var months = list.months.slice().sort(oldest), over = months.filter(function (m) { return m.month < clock(now).slice(0, 7); });
+    var m = months.filter(function (x) { return todo(x).length; })[0] || over[over.length - 1] || months[0];
+    return { name: monthName(m.month), files: m.files.filter(function (f) { return f.path && f.choose; }) };
+  }
   // ---- The files in the upload folder now, against what the list says of them. The rule is at the top (which file is which).
   // -> { files: what stands in the folder part, rows: [{ file, words }], what a row says of its file in the upload folder }
-  function folderView(list, here, now) {
+  function folderView(list, here, now, more, mine) {
     var at = Date.parse(list.lookedAt), arrived = isStale(list, now) ? "Arrived, not checked yet" : ARRIVED, shown = [], rest = [], rows = [];
     var files = (here || []).map(function (r) {
-      var f = { id: r.id, name: String(r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), isFolder: r.mimeType === FOLDER, state: "", why: "" };
+      var part = IM.partOf(r.title), f = { id: r.id, group: part && part.sha, name: String(part ? part.name : r.title).normalize("NFC").replace(/\s+/g, " ").trim(), came: Date.parse(r.createdTime || r.modifiedTime || ""), changed: Date.parse(r.modifiedTime || ""), isFolder: r.mimeType === FOLDER, state: "", why: "" };
       f.time = isNaN(f.changed) ? "" : when(new Date(f.changed).toISOString(), now);
       return f;
     });
-    function line(pill, name, words) { return { tone: pill[0], pill: pill[1], name: name, words: words }; }
-    var entries = list.loose.map(function (x) { return { seen: x.seen, name: x.name, why: x.words, pill: LOOSE[x.code] }; });
+    function line(pill, name, words, group) { return { tone: pill[0], pill: pill[1], name: name, words: words, group: group || "" }; }
+    var entries = list.loose.map(function (x) { return { seen: x.seen, name: x.name, why: x.words, pill: pillOf(x), group: x.parts && x.parts.sha }; });
     list.months.forEach(function (m) { m.files.forEach(function (f) { if (f.file && !STATUS[f.status].isIn) entries.push({ seen: f.seen, name: f.file, why: f.why, row: f }); }); });
     entries.forEach(function (e) {
       var f = e.file = files.filter(function (x) { return e.seen.id && x.id === e.seen.id; })[0];
-      e.state = !here ? "unread" : f ? (f.isFolder || Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : here.length < FULL ? "gone" : "unseen";
+      e.state = !here ? "unread" : f ? (f.isFolder || Math.abs(f.changed - e.seen.changed) < SAME_MS ? "sure" : "changed") : !e.seen.id ? "unsure" : !more ? "gone" : "unseen";
       if (f) { f.state = e.state; f.why += JSON.stringify([e.row ? "row" : e.pill, e.why]); }
     });
     // For the reader: files that have one name are told apart by their time.
     files.forEach(function (f) {
-      var alike = files.filter(function (x) { return x.name === f.name; }), same = alike.filter(function (x) { return x.time === f.time; });
+      if (f.group) { f.which = ""; f.twin = false; return; }       // its sha256 tells it apart
+      var alike = files.filter(function (x) { return !x.group && x.name === f.name; }), same = alike.filter(function (x) { return x.time === f.time; });
       f.which = alike.length < 2 ? "" : "There are " + alike.length + " files with this name." + (same.length === alike.length ? "" : (same.length > 1 ? " This is about the " + same.length : " This is the one") + " last changed " + f.time + ".");
       f.twin = same.some(function (x) { return x.state !== f.state || x.why !== f.why; });
     });
@@ -231,27 +280,37 @@
     files.forEach(function (f) {
       if (f.state === "sure" && !f.twin) return;        // it stands with its reason
       var came = isNaN(f.came) ? "" : when(new Date(f.came).toISOString(), now, true);
-      if (f.state === "changed") rest.push(line(["info", arrived], f.name, SAY.changed));
-      else if (f.twin || can.indexOf(f) >= 0) rest.push(line(["info", UNTOLD], f.name, SAY.unsure));
-      else if (f.came > at - SETTLE_MS) rest.push(line(["info", arrived], f.name, came));
-      else rest.push(line(["warn", "Not on the list"], f.name, "The list of " + when(list.lookedAt, now, true) + " does not name this file. " + (isStale(list, now) ? "" : "One that you just moved here is checked within about 15 minutes. ") + IF_STAYS));
+      if (f.state === "changed") rest.push(line(["info", arrived], f.name, SAY.changed, f.group));
+      else if (f.twin || can.indexOf(f) >= 0) rest.push(line(["info", UNTOLD], f.name, SAY.unsure, f.group));
+      else if (f.came > at - SETTLE_MS) rest.push(line(["info", arrived], f.name, came, f.group));
+      else rest.push(line(["warn", "Not on the list"], f.name, "The list of " + when(list.lookedAt, now, true) + " does not name this file. " + (isStale(list, now) ? "" : "One that you just moved here is checked within about 15 minutes. ") + IF_STAYS, f.group));
     });
     entries.forEach(function (e) {
       var sure = e.state === "sure";
       if (e.row) rows.push({ file: e.row, words: sure ? [e.file.name + (e.why.indexOf(e.name) ? ": " + e.why : e.why.slice(e.name.length)), e.file.which].filter(Boolean).join(" ") : SAY[e.state] });
-      else if (sure) shown.push(line(e.pill, e.file.name, [e.why, e.file.which].filter(Boolean).join(" ")));
-      else if (!e.file && !(e.state === "unsure" && can.length >= open.length)) shown.push(line(["idle", e.state === "gone" ? "Not found in the folder" : UNTOLD], e.name, SAY[e.state]));
+      else if (sure) shown.push(line(e.pill, e.file.name, [e.why, e.file.which].filter(Boolean).join(" "), e.group));
+      else if (!e.file && !(e.state === "unsure" && can.length >= open.length)) shown.push(line(["idle", e.state === "gone" ? "Not found in the folder" : UNTOLD], e.name, SAY[e.state], e.group));
     });
-    return { files: shown.concat(rest), rows: rows };
+    return { files: oneLineEach(shown.concat(rest), arrived).filter(function (l) { return !l.group || mine.indexOf(l.group) < 0; }), rows: rows };
+  }
+  // The parts of one file are one line. While they do not all say the same, some of them came or went since the look: then the file is on its way.
+  function oneLineEach(lines, arrived) {
+    var of = {};
+    return lines.filter(function (l) {
+      var first = l.group && of[l.group];
+      if (!l.group || !first) { if (l.group) of[l.group] = l; return true; }
+      if (first.pill !== l.pill) { first.tone = "info"; first.pill = arrived; first.words = ""; }
+      return false;
+    });
   }
   function model(list, o) {
     var stale = isStale(list, o.now), calm = stale || !!o.denied, months = list.months.map(function (m) { return monthView(m, calm); });
     var busy = list.months.filter(function (m) { return todo(m).length; }).sort(oldest), n = busy.reduce(function (s, m) { return s + todo(m).length; }, 0);
     var open = months.filter(function (m) { return !m.done; }).sort(function (a, b) { return !b.todo - !a.todo ? !a.todo - !b.todo : oldest(a, b); });
-    var lacks = absent(list, o.now), odd = [].concat.apply([], list.months.map(notKnown)).length, folder = folderView(list, o.here, o.now);
-    return { stale: stale, denied: !!o.denied, here: !!o.here, full: !!o.here && o.here.length >= FULL, todo: n, open: open, absent: lacks, folder: folder.files, rows: folder.rows, link: opens(list.folder.link, "Drive"),
+    var lacks = absent(list, o.now), odd = [].concat.apply([], list.months.map(notKnown)).length, folder = folderView(list, o.here, o.now, o.more, o.mine || []);
+    return { stale: stale, denied: !!o.denied, here: !!o.here, full: !!o.more, guide: guide(list, o.now), notReadable: list.notReadable, todo: n, open: open, absent: lacks, folder: folder.files, rows: folder.rows, link: opens(list.folder.link, "Drive"),
       finished: months.filter(function (m) { return m.done; }).sort(oldest).reverse(), looked: when(list.lookedAt, o.now),
-      lead: (n ? (busy.length === 1 ? count(n, "file") + " to do for " + monthName(busy[0].month) : n + " files to do: " + listed(perMonth(busy))) + "." + (o.denied ? "" : " Download a file, then upload it. Upload opens our folder in Google Drive. Drag the file into it. Any file name is fine: the file is recognised, checked and named for you.")
+      lead: (n ? (busy.length === 1 ? count(n, "file") + " to do for " + monthName(busy[0].month) : n + " files to do: " + listed(perMonth(busy))) + "." + (o.denied ? "" : " Download each file, then import it here.")
         : stale ? "This list has nothing to download, but it is old." : open.length || calm || lacks.length ? "Nothing to download now." : "Every file on the list is in, checked.") +
         (lacks.length ? " The list does not have " + listed(lacks.map(monthName)) + "." : "") + (odd ? " " + oddWords(odd) + "." : "") };
   }
@@ -337,13 +396,63 @@
       return card('<div class="in-head"><div><h2>Monthly files from Shopee and Lazada</h2>' + (lead ? '<p class="in-lead">' + esc(lead) + "</p>" : "") + (note ? '<p class="note">' + esc(note) + "</p>" : "") + "</div>" +
         (canLook ? button("look", canLook === "busy" ? "Looking\u2026" : "Look again", "", canLook === "busy") : "") + "</div>" + (banners || "") + '<p class="note in-said" role="status">' + esc(said) + "</p>", "head");
     }
+    // ---- The button, what was sent, and how to get the files
+    function guideHtml(g) {
+      if (!g.files.length) return "";
+      return '<details class="how-t how-box in-guide"><summary data-title="How to get the files for ' + g.name + '">How to get the files</summary><p>Sign in with your own login. Set the days, then download. <b>Do not open and save a file in Excel:</b> it changes the long numbers.</p><ol>' +
+        g.files.map(function (f) { return "<li><b>" + esc(f.name) + "</b><span>" + esc(f.path) + '</span><span>Days: <b class="in-dates">' + esc(f.choose) + "</b></span>" + link(opens(f.address, f.platform), "Open " + f.platform, true, "guide " + f.kind) + "</li>"; }).join("") +
+        "</ol><p>Then press Import files and pick them, one by one or all at once. Any name is fine.</p></details>";
+    }
+    function importCard(v) {
+      if (v.denied) return "";
+      return card('<h3>Import files</h3><p class="note">Any name is fine, and several at once. The server PC tells which file it is, checks it and names it.</p><div class="in-acts">' + '<button type="button" class="in-btn" data-in="import">Import files</button>' +
+        link(v.link, "Open the folder", true, "folder") + '</div><p class="note in-said" data-insaid role="status">' + esc(sender.said()) + '</p><div data-insent>' + sender.html() + "</div>" + guideHtml(v.guide), "import");
+    }
+    // While it sends, only these two places change: the rest of the page stays as it is.
+    function showSent() {
+      var box = root && root.querySelector(".in-page [data-insent]"), line = root && root.querySelector(".in-page [data-insaid]");
+      if (!box) return;
+      if (box.innerHTML !== sender.html()) box.innerHTML = sender.html();
+      if (line.textContent !== sender.said()) line.textContent = sender.said();
+    }
+    function theList() { var s = env.source(); return s.status === "ready" ? s.list : null; }
+    var picker = null, sender = IM.make({ esc: esc, now: env.now, create: env.create, changed: function () { whenFree(showSent); },
+      takes: function () { return theList().takes; },
+      told: function (sha, since) { var l = theList(); return l && told(l, sha, since, env.now()); },
+      folder: async function () {
+        var l = theList(), limit = timeLimit(), found;
+        if (!l) throw { code: "look" };
+        try {
+          found = await limit.of(env.folders(l.folder.name));
+          if (found.some(function (r) { return r.id === l.folder.id; })) return { id: l.folder.id, files: (await allFiles(l.folder.id, limit)).files };
+        } catch (e) { if (env.cause(e) !== "access") throw e; }
+        throw { code: "no_folder" };
+      },
+      done: function () { next = Math.max(next, FOLDER); if (env.onScreen() === "page" && !busy) look(false); } });
+    // The browser's own window for picking files. It stands outside the page's view, so that a drawing in between does not take it away.
+    function makePicker() {
+      picker = document.createElement("input");
+      picker.type = "file"; picker.multiple = true; picker.hidden = true;
+      picker.addEventListener("change", function () { var l = Array.from(picker.files); picker.value = ""; if (l.length && theList()) sender.add(l); });
+      document.body.appendChild(picker);
+    }
+    // Every page of a folder: Google Drive gives a few files at a time, and one of them can come twice.
+    async function allFiles(id, limit) {
+      var out = [], seenIds = {}, token = "", n = 0, page;
+      do {
+        page = await limit.of(env.files(id, token));
+        page.files.forEach(function (f) { if (!has(seenIds, f.id)) { seenIds[f.id] = true; out.push(f); } });
+        token = page.files.length ? page.next : "";
+      } while (token && ++n < PAGES);
+      return { files: out, more: !!token };
+    }
     // Each link has a mark of its own (data-inlink): by it hub_place.js finds the one with the keyboard focus again after a drawing.
     function todoCell(m, r, v) {
       var f = r.file, mark = " " + m.month + " " + f.kind;
       if (!r.todo) return '<span class="muted">' + esc(r.say) + "</span>";
       return "<span>" + esc(r.say) + ' <b class="in-dates">' + esc(f.choose) + '</b></span><span class="in-small">' + esc(f.path) + "</span>" + (r.then ? '<span class="in-small">' + esc(r.then) + "</span>" : "") +
         (r.address ? "" : '<span class="in-small">Open ' + f.platform + "\u2019s seller page yourself: the list has no address that this page may open.</span>") +
-        '<span class="in-acts">' + link(r.address, "Download from " + f.platform, false, "download" + mark) + (v.denied ? "" : link(v.link, "Upload the file", true, "upload" + mark)) + "</span>";
+        '<span class="in-acts">' + link(r.address, "Download from " + f.platform, false, "download" + mark) + "</span>";
     }
     function table(m, v) {
       var th = function (t) { return '<th scope="col" role="columnheader" data-nosort>' + t + "</th>"; }, td = function (cls, inner) { return '<td role="cell" class="' + cls + '">' + inner + "</td>"; };
@@ -358,6 +467,12 @@
       if (!v.folder.length) return "";
       return card("<h3>In the upload folder " + (v.here ? "now" : "when the server PC looked") + "</h3><ul class=\"in-files\">" + v.folder.map(function (x) { return "<li>" + pill(x.tone, x.pill) + "<span><b>" + esc(x.name) + "</b>" + (x.words ? '<span class="in-small">' + esc(x.words) + "</span>" : "") + "</span></li>"; }).join("") + "</ul>" +
         (v.full ? '<p class="note">The folder holds more files than fit here.</p>' : ""), "folder");
+    }
+    function notReadableCard(v) {
+      if (!v.notReadable.length) return "";
+      return card('<h3>In, but cannot be read</h3><ul class="in-files">' + v.notReadable.map(function (x) {
+        return "<li>" + pill(LOOSE[x.code][0], "Cannot be read") + "<span><b>" + esc(x.name || x.platform + "\u2019s income files together") + '</b><span class="in-small">' + esc((x.name ? x.platform + ". " : "") + x.words) + "</span></span></li>";
+      }).join("") + "</ul>", "unread");
     }
     // A month with nothing to do: one line, and its files on a press.
     function oneLine(m, v) {
@@ -378,12 +493,12 @@
         : banner("crit", "The list of files could not be loaded.", s.text + " No file is shown as in or missing until it is. Reference: " + s.ref), s.status === "loading" ? "" : busy ? "busy" : "look")) + "</div>";
     }
     function ready(s) {
-      var v = model(s.list, { now: env.now(), here: seen.list === s.list ? seen.here : null, denied: seen.denied });
+      var v = model(s.list, { now: env.now(), here: seen.list === s.list ? seen.here : null, more: seen.more, denied: seen.denied, mine: sender.shas() });
       var old = v.stale ? ageWords(s.list, env.now(), reading()) : null;
       return head(v.lead, v.stale ? "" : "Checked by the server PC " + v.looked + ". A new file is checked within about 15 minutes.",
         (old ? banner("warn", old[0], old[1]) : "") +
-        (v.denied ? banner("crit", "Your Google account cannot open the upload folder. Ask the owner.") : seen.trouble ? banner("warn", "The upload folder could not be read just now.", "A file that you just uploaded may not show here. Press Look again.") : ""), busy || seen.list !== s.list ? "busy" : "look") +
-        folderCard(v) + v.open.map(function (m) { return card(m.later ? oneLine(m, v) : '<div class="in-line"><h3>' + m.name + "</h3>" + pill(m.tone, m.words) + "</div>" + table(m, v), m.month); }).join("") +
+        (v.denied ? banner("crit", "Your Google account cannot open the upload folder. Ask the owner.") : seen.trouble ? banner("warn", "The upload folder could not be read just now.", "A new file may not show here. Press Look again.") : ""), busy || seen.list !== s.list ? "busy" : "look") +
+        importCard(v) + folderCard(v) + notReadableCard(v) + v.open.map(function (m) { return card(m.later ? oneLine(m, v) : '<div class="in-line"><h3>' + m.name + "</h3>" + pill(m.tone, m.words) + "</div>" + table(m, v), m.month); }).join("") +
         v.absent.map(function (ym) { return card('<div class="in-line"><h3>' + monthName(ym) + "</h3>" + pill("warn", "Not on the list") + '</div><p class="note">The server PC\u2019s list does not have this month, so nothing is known about its files. ' + IF_STAYS + "</p>", ym); }).join("") + finishedCard(v) +
         env.how([{ label: "Files in", text: "A file counts as in once the server PC has recognised it, also while it still waits for another file. \"In, checked\" means that every check that uses the file agrees." },
           { label: "Old list", text: "The server PC writes this list at least once an hour. After two hours without it nothing here is shown in green." }]);
@@ -396,12 +511,12 @@
     }
     // Is the folder there for this person, and what is in it now?
     async function folder(list, limit) {
-      var here = null, denied = false, trouble = false;
+      var here = null, more = false, denied = false, trouble = false;
       try {
         var found = await limit.of(env.folders(list.folder.name));
-        if (!found.some(function (r) { return r.id === list.folder.id; })) denied = true; else here = await limit.of(env.files(list.folder.id));
+        if (!found.some(function (r) { return r.id === list.folder.id; })) denied = true; else { found = await allFiles(list.folder.id, limit); here = found.files; more = found.more; }
       } catch (e) { if (env.cause(e) === "access") denied = true; else trouble = true; }
-      seen = { list: list, here: here, denied: denied, trouble: trouble };
+      seen = { list: list, here: here, more: more, denied: denied, trouble: trouble };
     }
     async function readList(limit) {
       try { await limit.of(env.again(limit.still)); lost = false; } catch (e) { lost = true; }
@@ -465,11 +580,14 @@
     function mount(view) {
       root = view;
       watchPresses();
+      makePicker();
       root.addEventListener("click", function (e) {
         var b = e.target.closest && e.target.closest(".in-page [data-in]"), act = b && b.getAttribute("data-in"), m = b && b.getAttribute("data-inmonth");
         if (!b) return;
         // While it is looking already, the answer is told when it is there. A look at the folder only is followed by one at the list too.
         if (act === "look") { tell = true; if (busy && !whole) next = LIST; look(true); return; }
+        if (act === "import") { picker.click(); return; }
+        if (act === "again") { sender.again(); root.querySelector('.in-page [data-in="import"]').focus(); return; }     // the button is gone
         if (act === "show") { shown[m] = !shown[m]; env.draw(); return; }
         all = true; m = root.querySelectorAll('.in-page [data-incard="finished"] [data-in="show"]').length; env.draw();
         b = root.querySelectorAll('.in-page [data-incard="finished"] [data-in="show"]')[m];    // the button is gone: on to the first month that it added
@@ -491,12 +609,13 @@
       setInterval(function () {
         var on = env.onScreen(), again = old() && age() > SURE_MS;
         if (!on || document.visibilityState !== "visible") return;
-        if (on === "line") { if (again) visit(); } else if (again) look(true); else whenFree(paint);
+        // A file that was sent: the server PC's answer comes by itself.
+        if (on === "line") { if (again) visit(); } else if (again || sender.waits()) look(true); else whenFree(paint);
       }, TICK_MS);
       return due;
     }
     return { html: html, mount: mount, home: home, waits: waits, visit: visit, whenFree: whenFree, asked: function () { var s = env.source(); return s.status === "ready" ? askView(s.list, env.now()) : null; } };
   }
 
-  return { SUBS: SUBS, subOf: subOf, HOSTS: HOSTS, STATUS: STATUS, LOOSE: LOOSE, STALE_MS: STALE_MS, FULL: FULL, read: read, model: model, alert: alert, waitsHtml: waitsHtml, targetHtml: targetHtml, opens: opens, make: make };
+  return { SUBS: SUBS, subOf: subOf, HOSTS: HOSTS, STATUS: STATUS, LOOSE: LOOSE, REASON: REASON, STALE_MS: STALE_MS, FULL: FULL, read: read, told: told, guide: guide, model: model, alert: alert, waitsHtml: waitsHtml, targetHtml: targetHtml, opens: opens, make: make };
 });
