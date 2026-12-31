@@ -136,30 +136,37 @@
       var sign = function (s, word) { return '<div class="rs-sign"><span aria-hidden="true">' + s + '</span><span class="sr">' + word + "</span></div>"; };
       return '<div class="rs-sum">' + box("", "Profit before fees", o.before) + sign("\u2212", "less") + box("", "Platform fees", o.fees) + sign("\u2212", "less") +
         box("", "Marketing", o.spend, RS.NOT_IN, there(o.spend) ? "" : '<p class="say">No sum is shown until every cost of the month is in.</p>') + sign("=", "is") +
-        box(o.done ? " end" : " open", RS.END, o.end, "open", '<div class="rs-before"><p>' + esc(RS.AFTER) + ": <b>" + esc(whole(o.after.cells)) + "</b> (" + esc(whole(o.after.pct)) + ")</p>" + each(o.after) + "</div>") + "</div>";
+        box(o.done ? " end" : " open", RS.END, o.end, RS.NOT_IN, '<div class="rs-before"><p>' + esc(RS.AFTER) + ": <b>" + esc(whole(o.after.cells)) + "</b> (" + esc(whole(o.after.pct)) + ")</p>" + each(o.after) + "</div>") + "</div>";
     }
     function linesHtml(v) {
       var t = {}, most = 0, all = 0;
       v.tables.forEach(function (x) { t[x.key] = x; if (x.key === "expenses" || x.key === "marketing") told(x).forEach(function (row) { all++; most = Math.max(most, size(row)); }); });
       if (all < 2) most = 0;     // one cost alone has nothing to compare with
-      return '<div class="rs-lines"><div>' + tableHtml(bare(t.before), 0) + "</div><div>" + tableHtml(bare(t.expenses), most) + "</div>" + (t.marketing ? "<div>" + tableHtml(bare(t.marketing), most) + "</div>" : "") + "</div>";
+      return '<div class="rs-lines">' + tableHtml(bare(t.before), 0) + tableHtml(bare(t.expenses), most) + (t.marketing ? tableHtml(bare(t.marketing), most) : "") + "</div>";
     }
     function bare(t) { return Object.assign({}, t, { note: "", how: [] }); }
-    /* The months, newest first, the picked one always among them. months: [{ month, view }], the views as the report takes them. */
+    // A cost under its platform's name does not say that name again: "Shopee ads" -> "ads", "Lazada's programme fee" -> "programme fee".
+    function shortly(label, shop) { return [shop + "'s ", shop + " "].reduce(function (t, lead) { return t.indexOf(lead) === 0 ? t.slice(lead.length) : t; }, label); }
+    /* The months, newest first, the picked one always among them: one table with its bar, and the three figures of the sum that the
+     * month ends with. A figure that is not there says so. On a phone the figures stand under the bar with their names.
+     * months: [{ month, view }], the views as the report takes them. */
     function monthsHtml(months, month) {
       var list = months.slice().sort(function (a, b) { return a.month < b.month ? 1 : -1; }).filter(function (m, i) { return i < MONTHS || m.month === month; }).map(function (m) { return { month: m.month, o: RS.of(m.view) }; }).filter(function (m) { return m.o; });
       var most = Math.max.apply(null, [1].concat(list.map(function (m) { return RS.cents(whole(m.o.after.cells)); })));
       var bar = function (cls, c, cents) { return cents > 0 ? '<i class="xbc-bar' + cls + '" style="width:' + (cents / most * 100).toFixed(1) + "%;--c:var(--xbc-" + c + ')"></i>' : ""; };
-      return "<h2>Month by month</h2>" + '<div class="xbc-legend"><span>' + key("left") + esc(RS.END) + "</span><span>" + key("spend") + "Marketing</span></div>" + '<ul class="rs-months">' + list.map(function (m) {
+      var heads = [["Profit after fees", ""], ["Marketing", key("spend")], ["Left after marketing", key("left")]];
+      var figure = function (i, l) { var c = RS.cents(whole(l.cells)); return '<td class="n' + (c === null ? " none" : c < 0 ? " neg" : "") + '" role="cell"><span class="rs-name" aria-hidden="true">' + heads[i][1] + heads[i][0] + "</span>" + esc(whole(l.cells)) + "</td>"; };
+      return '<h3>Month by month</h3><div class="scroll"><table class="report rs-months" role="table" data-tkey="rpt-months"><thead role="rowgroup"><tr role="row"><th role="columnheader" data-nosort>Month</th><th role="columnheader" data-nosort><span class="sr">Marketing by platform</span></th>' +
+        heads.map(function (h) { return '<th class="n" role="columnheader" data-nosort>' + h[1] + h[0] + "</th>"; }).join("") + '</tr></thead><tbody role="rowgroup">' + list.map(function (m) {
         var o = m.o, rows = o.marketing ? o.marketing.rows : [], after = RS.cents(whole(o.after.cells)), end = RS.cents(whole(o.end.cells)), state = RS.state(o);
-        var parts = !rows.length ? "" : '<p class="rs-parts">' + o.names.slice(0, -1).map(function (n, i) {
+        var says = o.done ? "" : (rows.length ? "Not all marketing costs of " + HM.monthLabel(m.month) + " are in yet." : "The marketing costs of " + HM.monthLabel(m.month) + " are not in yet.");
+        var parts = !rows.length ? "" : o.names.slice(0, -1).map(function (n, i) {
           var own = rows.filter(function (x) { return x.says && RS.cents(x.cells[i]) !== null; });
-          return esc(n) + " marketing <b>" + esc(o.spend.cells[i]) + "</b>" + (own.length ? " (" + own.map(function (x) { return esc(x.label) + (own.length > 1 ? " " + esc(RS.turn(x.cells[i])) : ""); }).join(", ") + ")" : "");
-        }).join(" \u00b7 ") + "</p>";
-        return "<li" + (m.month === month ? ' aria-current="true"' : "") + "><div><strong>" + esc(HM.monthLabel(m.month)) + "</strong>" + "<br>" + pill(state.final, state.name) + "</div>" +
-          '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div>" +
-          '<div class="rs-n">' + (o.done ? "<b" + (end < 0 ? ' class="neg"' : "") + ">" + esc(whole(o.end.cells)) + '</b><span class="muted">marketing ' + esc(whole(o.spend.cells)) + "</span>" : '<b>open</b><span class="muted">' + esc(whole(o.after.cells)) + " before marketing</span>") + "</div>" + parts + "</li>";
-      }).join("") + "</ul>" + '<p class="facts">S$ without GST, Shopee and Lazada together. A striped bar is the profit before marketing: the costs of that month are not all in yet.</p>';
+          return "<span>" + esc(n) + " <b>" + esc(o.spend.cells[i]) + "</b>" + (own.length ? " (" + own.map(function (x) { return esc(shortly(x.label, n)) + (own.length > 1 ? " " + esc(RS.turn(x.cells[i])) : ""); }).join(", ") + ")" : "") + "</span>";
+        }).join(" \u00b7 ");
+        return '<tr role="row"' + (m.month === month ? ' class="sel" aria-current="true"' : "") + '><td class="rs-m" role="cell"><b>' + esc(HM.monthLabel(m.month)) + "</b>" + pill(state.final, state.name) + '</td><td class="rs-b" role="cell">' +
+          '<div class="rs-bar" aria-hidden="true">' + (o.done ? bar("", "left", end) + bar("", "spend", RS.cents(whole(o.spend.cells))) : bar(" part", "left", after)) + "</div><p>" + [parts, says].filter(Boolean).join("</p><p>") + "</p></td>" + figure(0, o.after) + figure(1, o.spend) + figure(2, o.end) + "</tr>";
+      }).join("") + "</tbody></table></div>" + '<p class="facts">S$ without GST, Shopee and Lazada together. A striped bar is the profit after fees of a month whose marketing costs are not all in yet.</p>';
     }
     function statusHtml(r) {
       var all = r.view.status.every(function (s) { return s.state === "final"; });

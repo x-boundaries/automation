@@ -93,13 +93,19 @@
       if (!wrap.matches(".scroll:not(.xbc-away)") || t.tHead.rows.length > 1 || !th) return null;
       while (at && at.matches("p.note, p.say, p.facts")) { if (!at.matches("[data-keep], [role=status]")) lines.unshift(at); at = at.previousElementSibling; }
       title = at && (at.matches("h3, h4") ? at : at.matches(".tbar") ? at.querySelector("h3, h4") : null);
-      if (!title || title.querySelector("button, .pill")) return null;
+      if (!title) return null;
+      // A heading with a button beside it has a band of its own (see dress): it stays there, over the names of the columns.
+      if (at.matches(".tbar.xb-title")) return lines.map(put);
+      if (title.querySelector("button, .pill")) return null;
       th.innerHTML = '<span class="xb-band" data-xskip aria-hidden="true">' + esc(title.textContent.trim()) + '</span><span class="xb-own">' + th.innerHTML + "</span>";
       title.classList.add("xb-told");
-      return lines.map(function (p) { p.remove(); return p.outerHTML; });
+      return lines.map(put);
     }
+    function put(p) { p.remove(); return p.outerHTML; }
     function dress(view, headText) {
       headText = headText || plainHead;
+      // One look for every section: its heading with buttons beside it is a band, the buttons at its right end, over a chart as over a table.
+      Array.prototype.forEach.call(view.querySelectorAll(".tbar:has(> :is(h3, h4)):has(button, select, input)"), function (b) { b.classList.add("xb-title"); });
       Array.prototype.forEach.call(view.querySelectorAll("table:not([data-dressed])"), function (t) {
         t.setAttribute("data-dressed", "");
         var key = t.getAttribute("data-tkey") || t.id || (t.classList.contains("top") ? "top" : ""), head = t.tHead && t.tHead.rows[t.tHead.rows.length - 1], wrap = t.closest(".scroll") || t, list = [];

@@ -68,7 +68,7 @@
   }
   function state(o) {
     var s = status(o);
-    return { final: s.final, name: s.final ? "Final" : s.final === null ? "Not in yet" : "Not final yet", text: "Marketing: " + (s.text || "not in yet.") + (o.done ? "" : " The end figure stays open until then.") };
+    return { final: s.final, name: s.final ? "Final" : s.final === null ? "Not in yet" : "Not final yet", text: "Marketing: " + (s.text || "not in yet.") + (o.done ? "" : " The end figure comes with the last of them.") };
   }
   return { NOT_IN: NOT_IN, END: END, AFTER: AFTER, of: of, hundred: hundred, line: line, status: status, state: state, turn: turn, cents: cents, money: money };
 });
