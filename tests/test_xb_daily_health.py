@@ -134,7 +134,7 @@ def healthy_obs():
         "member_core_status": task_run_status("member_core", "2026-11-19T07:16:02+08:00"),
         "member_tags_status": task_run_status("member_tags", "2026-11-19T06:11:42+08:00"),
         "xt_till_status_status": task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00"),
-        # The weekly member check's status file after Monday's 06:15 run (the shared fixture, moved to this week).
+        # The weekly member check's status file after Monday's 06:20 run (the shared fixture, moved to this week).
         "member_watch_status": member_watch_status(),
         # #325 row 4: the newest n8n backup zip, written at 03:03 by the backup task.
         "n8n_backup_newest": datetime(2026, 11, 19, 3, 3, tzinfo=SGT),
@@ -151,7 +151,7 @@ def member_watch_status(day="2026-11-16", **changes):
     """The shared fixture, moved to a day: what directlocal/xb_member_watch_status.py writes after a good run."""
 
     good = json.loads(MEMBER_WATCH_FIXTURE.read_text(encoding="utf-8"))
-    good.update(finished_at=day + "T06:16:40+08:00", pairs=dict(good["pairs"], compared_at=day + "T05:00"))
+    good.update(finished_at=day + "T06:21:40+08:00", pairs=dict(good["pairs"], compared_at=day + "T05:00"))
     return {**good, **changes}
 
 

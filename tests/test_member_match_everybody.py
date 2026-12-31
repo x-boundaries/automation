@@ -601,6 +601,7 @@ class LinkedPairTests(EverybodyTestCase):
                  ("no name on the same email only", {"online": {"phone": None}, "name": None}, ["name"]),
                  ("another birth month on the same mobile only", {"online": {"birthday_value": "05"}, "email_address": None, "dob": "1990-06-17"}, ["birthday"]),
                  ("nothing the same to go by", {"online": {"phone": None}, "email_address": None}, ["nothing_same"]),
+                 ("linked by a person, nothing the same to go by", {**hand, "online": {"phone": None}, "email_address": None}, ["nothing_same"]),
                  ("linked by a person, another name", {**hand, "online": self.NAME, "email_address": None}, None),
                  ("linked by a person, another mobile", {**hand, "online": {"phone": plus(sg(30))}}, ["phone"]),
                  ("linked by today's rule, renamed since", {**by_rule, "online": self.NAME, "email_address": None}, None),
@@ -644,6 +645,16 @@ class LinkedPairTests(EverybodyTestCase):
                 self.at(5)
                 self.assertEqual(self.told(), told)
 
+    def test_another_record_that_fits_too_is_not_told_of_a_link_that_was_decided(self):
+        for label, made in (("by a person", {"code": sync.LINK_PAIR_CODE}), ("by today's rule", {"code": RULE}),
+                            ("by the import", {"code": "bf2_created", "origin": "created_in_shopify"})):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.linked(1, email_address=None, **made)
+                self.member(NO_PHONE, "BRAVO OTHER", phone=plus(sg(1)))
+                self.assertEqual((self.at(5)["counts"]["linked_pairs_compared"], self.told()), (1, {}))
+
     def test_a_pair_that_was_looked_at_comes_back_only_with_other_details(self):
         self.linked(1, online={"phone": plus(sg(30))})
         self.linked(2, email_address="other@example.com")
@@ -657,7 +668,11 @@ class LinkedPairTests(EverybodyTestCase):
             self.at(5)
             self.assertEqual(list(self.told()), [gid(2)[-3:]])
         for label, change in (("another mobile online", lambda: self.change(1, phone=plus(sg(31)))), ("a new name in the shop", lambda: self.shop(sg(1), name="CHARLIE")),
-                              ("another email online", lambda: self.change(1, email="new@example.com"))):
+                              ("another email online", lambda: self.change(1, email="new@example.com")),
+                              ("another birth month online", lambda: self.change(1, birthday_value="05")),
+                              ("a birthday in the shop", lambda: self.shop(sg(1), dob="1990-06-17")),
+                              ("a second address in the shop's email box", lambda: self.shop(sg(1), email_address=f"{em(1)}; second@example.com")),
+                              ("another second address", lambda: self.shop(sg(1), email_address=f"{em(1)}; third@example.com"))):
             with self.subTest(label):
                 change()
                 self.at(5)
@@ -665,6 +680,7 @@ class LinkedPairTests(EverybodyTestCase):
                 self.look_at(1, sg(1))
                 self.assertNotIn(gid(1)[-3:], self.told())
         self.change(1, phone=plus(sg(1)), email=em(1))  # corrected: nothing to tell
+        self.shop(sg(1), email_address=em(1))
         self.at(5)
         self.assertEqual((list(self.told()), self.listed()["looked_at"]), ([gid(2)[-3:]], 0))
 
@@ -726,6 +742,21 @@ class LinkedPairTests(EverybodyTestCase):
                 result = self.at(5)
                 self.assertEqual((self.in_use().get(gid(4)), result["counts"]["match_everybody_done"], result["counts"]["linked_pairs_comparison_failed"]), (sg(4), 1, 1))
                 self.assertEqual((result["alerts"], self.listed()), ([], before))  # its age tells the weekly job
+        self.at(5)
+        self.assertGreater(self.listed()["compared_at"], before["compared_at"])
+
+    def test_a_ledger_that_refuses_the_list_does_not_stop_the_look(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        before = self.listed()
+        self.account(4, phone=plus(sg(4)))
+        self.member(sg(4), email_address=em(4))
+        self.ledger.conn.execute("CREATE TEMP TRIGGER refuse_the_list BEFORE INSERT ON main.watermarks "
+                                 f"WHEN NEW.name = '{sync.PAIRS_COMPARED_MARK}' BEGIN SELECT RAISE(ABORT, 'made up'); END")
+        result = self.at(5)
+        self.assertEqual((self.in_use().get(gid(4)), result["counts"]["match_everybody_done"], result["counts"]["linked_pairs_comparison_failed"]), (sg(4), 1, 1))
+        self.assertEqual((result["alerts"], self.listed()), ([], before))
+        self.ledger.conn.execute("DROP TRIGGER refuse_the_list")
         self.at(5)
         self.assertGreater(self.listed()["compared_at"], before["compared_at"])
 

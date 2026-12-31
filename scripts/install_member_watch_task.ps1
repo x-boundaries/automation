@@ -1,6 +1,6 @@
 <#
 Registers the #268 weekly member check as the Windows Task Scheduler task \XB\XB-MemberWatch.
-The task runs directlocal\xb_member_watch_status.py run on Monday at 06:15, after the member sync's
+The task runs directlocal\xb_member_watch_status.py run on Monday at 06:20, after the member sync's
 05:00 look: it reads the sync's own ledger and counts the online members (Shopify reads only), and
 writes one codes-only last_run_status.json into the Drive-synced status folder, for the Monday health
 email. It changes nothing in Shopify or AutoCount. See
@@ -11,7 +11,8 @@ would register (a dry run; the default). Registering needs -Register and the own
 runbook step.
 
 Behaviour:
-- ONE trigger: every Monday at 06:15. -StartTime changes it (06:00 to 07:00: after the 05:00 look,
+- ONE trigger: every Monday at 06:20, between two runs of the member sync (every quarter of an hour),
+  which uses the same Shopify app. -StartTime changes it (06:00 to 07:00: after the 05:00 look,
   before the health check at 07:30). A start that was missed runs once the server is on again.
 - MultipleInstancesPolicy IgnoreNew. ExecutionTimeLimit PT30M. RunLevel LeastPrivilege.
 - LogonType Password only: the task must reach the account's Drive-synced folder, the member sync's
@@ -42,7 +43,7 @@ param(
     [string]$StatusDir,
     [Parameter(Mandatory = $true)]
     [string]$PythonExe,
-    [string]$StartTime = "06:15",
+    [string]$StartTime = "06:20",
     [string]$LogonType = "Password",
     [string]$TaskName = "XB-MemberWatch",
     [string]$TaskPath = "\XB\",

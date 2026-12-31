@@ -2690,8 +2690,8 @@ class MemberWatchTests(unittest.TestCase):
             "The members could not be counted or compared (shopify_transport_failed)": dict(count=None, count_code="shopify_transport_failed"),
             "The 05:00 look has not compared the linked members since the day before yesterday, so that list may be out of date":
                 dict(pairs=dict(good["pairs"], compared_at="2026-11-13T05:00")),
-            "No new run for 7 days (last 9 Nov 06:17)": dict(finished_at="2026-11-09T06:16:40+08:00", pairs=dict(good["pairs"], compared_at="2026-11-09T05:00")),
-            "No new run for 14 days (last 2 Nov 06:17)": dict(finished_at="2026-11-02T06:16:40+08:00", pairs=dict(good["pairs"], compared_at="2026-11-02T05:00")),
+            "No new run for 7 days (last 9 Nov 06:22)": dict(finished_at="2026-11-09T06:21:40+08:00", pairs=dict(good["pairs"], compared_at="2026-11-09T05:00")),
+            "No new run for 14 days (last 2 Nov 06:22)": dict(finished_at="2026-11-02T06:21:40+08:00", pairs=dict(good["pairs"], compared_at="2026-11-02T05:00")),
             "Its status file is missing or unreadable": {"schema": "x"},
         }
         seen = {"pause_expired"}

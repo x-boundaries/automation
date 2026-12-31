@@ -1592,13 +1592,13 @@ listed for:
 | `email` | both sides have an email, and they are not the same | every link |
 | `name` | the names do not fit | earlier links that today's rule would have asked about |
 | `birthday` | another birth month | as `name` |
-| `nothing_same` | no phone or email is on both sides, so nothing shows that it is one person | as `name` |
+| `nothing_same` | no phone or email is on both sides, so nothing shows that it is one person | every link |
 | `second_person` | the two fit, but another record fits one of them as well | as `name` |
 
 - **Earlier links** are the ones that the older rules made by a match (the sync's
   and the member core's). A link that a person made, that today's rule made, or
-  whose one record a tool made from the other is compared by phone and email
-  only.
+  whose one record a tool made from the other is listed for `phone`, `email` and
+  `nothing_same` only.
 - **A misspelt email address** is not listed (INT-AUT268-051): the same name
   before the `@`, and an address like `gmial.com` for `gmail.com`. It is counted
   as `misspelt_domains`.
@@ -1608,7 +1608,8 @@ for its classes) counts the customers with a member tag. The ones that are not
 linked and are not the live sync's own work are for a person.
 
 **The job.** Task `\XB\XB-MemberWatch` on the AutoCount server, every Monday at
-06:15, with the sync's own live config. It reads the kept comparison and runs the
+06:20, with the sync's own live config: between two sync runs, because both use the
+same Shopify app and so share its rate limit. It reads the kept comparison and runs the
 count (Shopify reads only, no AutoCount session, no lock), and writes one
 `last_run_status.json` into its Drive folder: counts, codes and, for the first
 ten pairs, the last three characters of both numbers. The health check puts it in

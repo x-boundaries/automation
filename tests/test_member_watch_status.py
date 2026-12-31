@@ -34,7 +34,7 @@ import xb_member_watch_status as watch  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "member_watch_status.fake.fixture"
 INSTALLER = ROOT / "scripts" / "install_member_watch_task.ps1"
-NOW = datetime(2027, 1, 10, 22, 16, 40, tzinfo=timezone.utc)
+NOW = datetime(2027, 1, 10, 22, 21, 40, tzinfo=timezone.utc)
 NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 TEST_TASK = "XB-MemberWatch-installer-test-never-registered"
 
@@ -199,7 +199,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Nothing was registered.", out)
         task = ElementTree.fromstring(out.split("Task XML:", 1)[1].split("Nothing was registered.", 1)[0].strip().replace('encoding="UTF-16"', ""))
         trigger = task.find(f"{NS}Triggers/{NS}CalendarTrigger")
-        self.assertTrue(trigger.findtext(f"{NS}StartBoundary").endswith("T06:15:00"))
+        self.assertTrue(trigger.findtext(f"{NS}StartBoundary").endswith("T06:20:00"))
         week = trigger.find(f"{NS}ScheduleByWeek")
         self.assertEqual((week.findtext(f"{NS}WeeksInterval"), [day.tag for day in week.find(f"{NS}DaysOfWeek")]), ("1", [f"{NS}Monday"]))
         settings = task.find(f"{NS}Settings")

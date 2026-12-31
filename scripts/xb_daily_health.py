@@ -238,7 +238,7 @@ REASONS: dict[str, dict[str, str]] = {
         "run_crashed": FAIL, "writes_open": FAIL, "last_run_old": WARN, "needs_person": WARN, "run_problems": WARN,
         "removal_surge": WARN, "paused_by_stop_file": WARN,
     },
-    # #268 rows 145 and 185: the weekly check of the members on the AC2 VM, Monday 06:15 (see MemberWatchRules below).
+    # #268 rows 145 and 185: the weekly check of the members on the AC2 VM, Monday 06:20 (see MemberWatchRules below).
     # Whom a person has to look at is a list in the email, not a problem of the job.
     "member_watch": {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "last_run_old": WARN, "run_failed": WARN,
@@ -352,7 +352,7 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "member_tags_fail_age": (26 * 60, 120, 7 * 1440),
     "xt_till_warn_age": (660, 60, 1440),
     "xt_till_fail_age": (26 * 60, 120, 7 * 1440),
-    # The weekly member check runs on Monday at 06:15: at 07:30 on Monday a file of last week is over 7 days old.
+    # The weekly member check runs on Monday at 06:20: at 07:30 on Monday a file of last week is over 7 days old.
     "member_watch_warn_age": (7 * 1440, 1440, 30 * 1440),
     "member_watch_fail_age": (14 * 1440, 2880, 60 * 1440),
     # #325 row 4: the n8n backup runs nightly; its newest zip over 26 h old is a WARN.
@@ -1442,7 +1442,7 @@ class SalesChecksRules:
 
 
 class MemberWatchRules:
-    """The closed status file of the weekly member check (``\\XB\\XB-MemberWatch`` on the AC2 VM, Monday 06:15), written
+    """The closed status file of the weekly member check (``\\XB\\XB-MemberWatch`` on the AC2 VM, Monday 06:20), written
     by ``directlocal/xb_member_watch_status.py`` (schema ``xb.directlocal.member_watch.status.v1``; shared fake example
     ``tests/fixtures/member_watch_status.fake.fixture``, which the job's own tests also check its writer against).
     Default-deny: a file that is not exactly that shape is ``status_missing``."""

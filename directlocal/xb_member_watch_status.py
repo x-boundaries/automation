@@ -1,7 +1,7 @@
 """#268 rows 145, 185 and 91: once a week, the members a person has to look at, for the Monday health email.
 
 The scheduled task ``\\XB\\XB-MemberWatch`` on the AC2 VM runs ``run --config <member sync config> --status-dir
-<folder>`` on Monday at 06:15, after the 05:00 look of the member sync. It reads, and changes nothing:
+<folder>`` on Monday at 06:20, after the 05:00 look of the member sync. It reads, and changes nothing:
 
 1. ``linked-pairs``: the linked pairs whose phone or email no longer match in Shopify and AutoCount, as the last
    05:00 look compared them (from the sync's own ledger; no login);

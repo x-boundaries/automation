@@ -1,6 +1,6 @@
 {
   "schema": "xb.directlocal.member_watch.status.v1",
-  "finished_at": "2027-01-11T06:16:40+08:00",
+  "finished_at": "2027-01-11T06:21:40+08:00",
   "pairs_code": "ok",
   "pairs": {
     "compared_at": "2027-01-11T05:00",
