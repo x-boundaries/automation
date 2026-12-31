@@ -3,7 +3,7 @@
  * Embedded in the private Hub page by scripts/dashboard_embed.py, after hub_shopify.js, hub_brands.js and top_sellers.js.
  * tests/test_hub_figures.py runs it with Node on made-up data. Pure: no network, no DOM, no clock.
  *
- * Home, Trend, the Marketplace report, Ask Claude, Top sellers and Items and brands all read what of() returns, so the
+ * Home, Summary, the Marketplace report, Ask Claude, Top sellers and Items and brands all read what of() returns, so the
  * same month has the same sale, cost, fees and margin on each of them. Shopee and Lazada come from SiteGiant's figures
  * (XBHubMarketplace.shared) for the months those hold, on the day of the order. A month they do not hold, and an order
  * SiteGiant does not have yet, keeps AutoCount's figures, and basis() says so in one line. Without the weekly file, or

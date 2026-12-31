@@ -550,6 +550,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     out.backHome = shellSnap("back home");
     out.current = m.top.band.current();
     out.log = log;
+    var there = function () { return Array.prototype.filter.call(document.querySelectorAll("[data-xbt-tab]"), function (b) { return b.offsetWidth > 0; }).map(function (b) { return b.getAttribute("data-xbt-tab"); }); };
+    m.top.band.setHidden(["buying", "home"]); out.hidden = there(); m.top.band.setHidden([]); out.shown = there();
     try { m.top.band.setCurrent("nope"); out.badCurrent = "accepted"; } catch (e) { out.badCurrent = e.code; }
   }
 

@@ -481,7 +481,7 @@
   }
 
   // The Sales & margin views the snapshots describe. Top sellers reads the per-item file; the others the margin feed.
-  var TAB_LABELS = { overview: "Trend and fees", top: "Top sellers", items: "Items and brands", orders: "Order drill-down", stores: "Stores", issues: "Data issues" };
+  var TAB_LABELS = { overview: "Summary", top: "Top sellers", items: "Items and brands", orders: "Order lookup", stores: "Stores", issues: "Data issues" };
   var FEED_TABS = ["overview", "items", "orders", "stores", "issues"];
 
   function cents(v) { return Math.round(v) / 100; }
@@ -527,7 +527,7 @@
 
   // ---- The other tabs, from the margin feed (sales_margin_feed.json, money in SGD). The page draws these tabs
   // with the same helpers (itemsView, trendRows), so the chat gets exactly the rows on screen. Never orders,
-  // documents, marketplace order numbers or customers: the Order drill-down tab sends only the month summary,
+  // documents, marketplace order numbers or customers: Order lookup sends only the month summary,
   // and Data issues sends each list's count and total.
   function sgd(v) { return typeof v === "number" && isFinite(v) ? Math.round(v * 100) / 100 : "n/a"; }
   function pctOf(v) { return typeof v === "number" && isFinite(v) ? Math.round(v * 1000) / 10 : "n/a"; }
@@ -536,7 +536,7 @@
     return platform === "all" ? all : all.filter(function (p) { return p === platform; });
   }
   function platformKeep(platform) { return function (r) { return platform === "all" || r.platform === platform; }; }
-  // Sales and margin by month for the picked platform; the whole marketplace for "all" (the Trend chart's rows).
+  // Sales and margin by month for the picked platform; the whole marketplace for "all" (the rows of the chart on Summary).
   function trendRows(feed, platform) {
     return (feed.months || []).map(function (m) {
       var f = platform === "all" ? m.whole : m.platforms[platform];

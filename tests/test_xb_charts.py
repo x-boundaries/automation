@@ -30,7 +30,7 @@ COLS = """{ id: "m", label: "Sales by month", axis: C.money, items: "Jan Feb Mar
   none: i === 3 ? "No figure" : "", part: i === 11, segs: [{ v: (i === 6 ? -20 : 100 + i) * 100000, c: "shopee" }, { v: i === 6 ? 0 : 1000000, c: "lazada" }] })) }"""
 
 # Forty-seven months over two books: the names must not touch, the first year has no room for its name, one line stands between the books.
-LONG = """{ id: "l", label: "Every month", axis: C.money, items: Array.from({ length: 47 }, (_, i) => { const m = (i + 1) % 12; return { key: "k" + i, name: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m], under: String(2023 + Math.floor((i + 1) / 12)), cut: i === 42, tip: ["S$1"], figure: "S$1", segs: [{ v: i === 41 ? 200 : 100 + i, c: i < 42 ? "old" : "mg" }] }; }) }"""
+LONG = """{ id: "l", label: "Every month", axis: C.money, items: Array.from({ length: 47 }, (_, i) => { const m = (i + 1) % 12; return { key: "k" + i, name: "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[m], under: String(2023 + Math.floor((i + 1) / 12)), tip: ["S$1"], figure: "S$1", segs: [{ v: i === 41 ? 200 : 100 + i, c: i < 42 ? "old" : "mg" }] }; }) }"""
 
 
 def js(code):
@@ -72,11 +72,10 @@ class WhatIsDrawn(unittest.TestCase):
         html = js("return C.rows({ id: 'x', label: 'x', axis: [{ at: 1, text: 'Target' }, { at: 0, text: '0%' }, { at: .5, text: '50%' }], items: [{ key: 'a', name: 'a', segs: [{ v: 5, c: 'mg' }], tip: ['1'] }] });")
         self.assertEqual(re.findall(r">(Target|0%|50%)<", html), ["Target", "0%"])
 
-    def test_the_line_between_two_books_and_the_name_of_the_year_are_drawn_where_asked(self):
-        html = js("return C.columns({ id: 'x', label: 'x', axis: String, items: [{ key: 'a', name: 'Dec', segs: [{ v: 1, c: 'old' }], figure: '1', tip: ['1'] }, { key: 'b', name: 'Jan', under: '<2027>', cut: true, segs: [{ v: 1, c: 'mg' }], figure: '1', tip: ['1'] }] });")
+    def test_the_name_of_the_year_is_drawn_where_asked(self):
+        html = js("return C.columns({ id: 'x', label: 'x', axis: String, items: [{ key: 'a', name: 'Dec', segs: [{ v: 1, c: 'old' }], figure: '1', tip: ['1'] }, { key: 'b', name: 'Jan', under: '<2027>', segs: [{ v: 1, c: 'mg' }], figure: '1', tip: ['1'] }] });")
         a, b = html.split('data-xbc-key="x|b"')
-        self.assertNotIn("xbc-cut", a)
-        self.assertEqual((b.count("xbc-cut"), b.count("&lt;2027&gt;")), (1, 1))
+        self.assertEqual((a.count("&lt;2027&gt;"), b.count("&lt;2027&gt;")), (0, 1))
 
     def test_without_a_place_to_keep_it_the_chart_shows_first(self):
         self.assertEqual(js("return [C.view('x'), C.away('x')];"), ["chart", " xbc-away"])
@@ -108,7 +107,7 @@ __CSS__</style><script>if (window.name.includes("dark")) document.documentElemen
     out.cols = { base, plot: box(mark("m|Jul").querySelector(".xbc-plot")), jan: colBars("Jan"), dec: colBars("Dec"), jul: colBars("Jul"), apr: { bars: colBars("Apr").length, none: getComputedStyle(mark("m|Apr").querySelector(".xbc-none")).borderTopStyle, high: box(mark("m|Apr").querySelector(".xbc-none")).height }, striped: getComputedStyle(mark("m|Dec").querySelector(".xbc-bar")).backgroundImage.includes("repeating"),
       names: [...view.querySelectorAll('[data-xbc="m"] .xbc-short')].filter((e) => getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return box(r); }), caps: [...view.querySelectorAll('[data-xbc="m"] .xbc-cap')].filter((e) => e.getClientRects().length).map((e) => [e.textContent, box(e)]) };
     const named = (q) => [...view.querySelectorAll('[data-xbc="l"] ' + q)].filter((e) => e.textContent && getComputedStyle(e).visibility === "visible").map((e) => { const r = document.createRange(); r.selectNodeContents(e); return Object.assign({ text: e.textContent }, box(r)); });
-    out.long = { names: named(".xbc-short"), years: named(".xbc-under"), caps: named(".xbc-cap").filter((e) => e.width), cut: box(view.querySelector(".xbc-cut")), before: box(mark("l|k41")), after: box(mark("l|k42")), shades: ["k41", "k42"].map((k) => getComputedStyle(mark("l|" + k).querySelector(".xbc-bar")).backgroundColor) };
+    out.long = { names: named(".xbc-short"), years: named(".xbc-under"), caps: named(".xbc-cap").filter((e) => e.width), shades: ["k41", "k42"].map((k) => getComputedStyle(mark("l|" + k).querySelector(".xbc-bar")).backgroundColor) };
     out.wide = [document.documentElement.scrollWidth - innerWidth, view.scrollWidth - view.clientWidth];
     const away = $(".xbc-away"); out.away = { cell: away.querySelector("td").getClientRects().length, seen: getComputedStyle(away.querySelector("td")).visibility, high: away.getBoundingClientRect().height };
     // Mouse: the tip starts with the figure, stays on the screen, and goes with the pointer.
@@ -279,7 +278,7 @@ class OnAPage(unittest.TestCase):
                 for b in buttons:
                     self.assertFalse(tip["left"] < b["right"] and tip["right"] > b["left"] and tip["top"] < b["bottom"] and tip["bottom"] > b["top"], say + ": over a button")
 
-    def test_forty_seven_months_keep_their_names_apart_and_the_books_are_parted(self):
+    def test_forty_seven_months_keep_their_names_apart(self):
         for where, r in self.r.items():
             v = r["long"]
             for what, least in (("names", 3), ("years", 3), ("caps", 1)):
@@ -288,7 +287,6 @@ class OnAPage(unittest.TestCase):
                 self.assertGreaterEqual(len(v[what]), least, where)
             self.assertEqual(v["names"][-1]["text"], "Dec", where + ": the newest keeps its name")
             self.assertEqual([y["text"] for y in v["years"]], ["2023", "2024", "2025", "2026"], where)
-            self.assertAlmostEqual(v["cut"]["left"], v["before"]["right"], delta=2, msg=where + ": the line stands between the two")
             self.assertNotEqual(v["shades"][0], v["shades"][1], where)
             self.assertEqual(len({round(n["top"]) for n in v["names"]}), 1, where + ": the names stand on one line, with a year under them or not")
 

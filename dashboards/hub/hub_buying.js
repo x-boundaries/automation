@@ -7,14 +7,14 @@
  *   var BV = XBHubBuying.make(ui);
  *   ui = the page's helpers { esc, cls, pct, tbar, segHtml, moreBtn, moreCls, allBtn, howBox, notesList, flagWords,
  *        head(title, sub), adjustText(), rowName(row) }
- *   d  = the page's loaded data { btModel, btIndex, stockState, purchasing, purchasingNote, ac1 }
+ *   d  = the page's loaded data { btModel, btIndex, stockState, purchasing, purchasingNote }
  *   s  = what is picked { period, size, colour, hist, brand, gender, category, style, styleName, channels (null = all),
  *        channelLabel, level, sort (one of SORTS), col and dir (the column pressed, "" for none), showAll {}, show ("soldOut": Clear speed has the products of Home's sold-out alert only) }
  *
  * models(figures, days) makes d.btModel, the demand of every Buying figure, from the Hub's corrected sales (INT-AUT292-063), and
  * the model of AutoCount's own units, which only BT.applyAdjustRule may read.
  *
- * Sizes and colours reads days since the go-live of the new AutoCount or one whole season of the old one, never both. Clear speed
+ * Sizes and colours reads days since the go-live of AutoCount. Clear speed
  * needs sales and stock, so it reads the days since go-live only: the days that both files hold. Own dates may start before
  * them; the view then says from which day the figures run.
  */
@@ -68,24 +68,23 @@
   function sumUnits(rows) { return rows.reduce(function (n, r) { return n + r.units; }, 0); }
   function bySize(order) { return function (a, b) { var x = order[a], y = order[b]; return x === y ? (a < b ? -1 : 1) : x == null ? 1 : y == null ? -1 : x - y; }; }
 
-  // ---- Periods. { value, label, note, group, a, b (ISO days) } or { ..., season, gap } for a season of the old book.
+  // ---- Periods. { value, label, note, group, a, b (ISO days) }.
   function seasonsOf(d) {
-    if (!d.szS) d.szS = BT.seasonHistory(d.btModel, d.ac1, d.btIndex, { by: "gender" }).seasons.filter(function (s) { return s.months.length; }).reverse();
+    if (!d.szS) d.szS = BT.seasonHistory(d.btModel, d.btIndex, { by: "gender" }).seasons.reverse();
     return d.szS;
   }
   function nextMonth(ym) { var y = +ym.slice(0, 4), m = +ym.slice(5); return m === 12 ? y + 1 + "-01" : y + "-" + ("0" + (m + 1)).slice(-2); }
   function prevMonth(ym) { var y = +ym.slice(0, 4), m = +ym.slice(5); return m === 1 ? y - 1 + "-12" : y + "-" + ("0" + (m - 1)).slice(-2); }
   function monthEnd(ym) { return TS.dayIso(TS.dayNum(nextMonth(ym) + "-01") - 1); }
-  function monthsWords(a, b) { return a.slice(0, 4) === b.slice(0, 4) ? HM.monthLabel(a).slice(0, 3) + " to " + HM.monthLabel(b) : HM.monthLabel(a) + " to " + HM.monthLabel(b); }
   function daysWords(a, b) { return a === b ? dayWords(a) : XC.dates(a + " to " + b); }
-  // Seasons of the new book, the last 30 and 90 days, then each month, newest first; cut to the days held.
+  // The seasons, the last 30 and 90 days, then each month, newest first; cut to the days held.
   function dayPeriods(d, lo, hi, group) {
     var out = [];
     function add(label, a, b) {
       a = a < lo ? lo : a; b = b > hi ? hi : b;
       if (a <= b && !out.some(function (x) { return x.a === a && x.b === b; })) out.push({ value: "d|" + a + "|" + b, label: label, note: daysWords(a, b), group: group, a: a, b: b });
     }
-    seasonsOf(d).filter(function (s) { return s.source === "AC2"; }).forEach(function (s) { add(s.season + (s.complete ? "" : " so far"), s.months[0].month + "-01", monthEnd(s.months[s.months.length - 1].month)); });
+    seasonsOf(d).forEach(function (s) { add(s.season + (s.complete ? "" : " so far"), s.months[0].month + "-01", monthEnd(s.months[s.months.length - 1].month)); });
     var end = TS.dayNum(hi);
     add("Last 30 days", TS.dayIso(end - 29), hi);
     add("Last 90 days", TS.dayIso(end - 89), hi);
@@ -93,12 +92,8 @@
     return out;
   }
   function sizePeriods(d) {
-    var m = d.btModel, lo = TS.dayIso(m.dataFrom), hi = TS.dayIso(m.dataTo), old = seasonsOf(d).filter(function (s) { return s.source === "AC1"; });
-    var group = old.length ? "Old AutoCount, whole seasons (" + monthsWords(old[old.length - 1].months[0].month, old[0].months[old[0].months.length - 1].month) + ")" : "";
-    return dayPeriods(d, lo, hi, "Any day since " + dayWords(lo)).concat(old.map(function (s) {
-      var gap = s.months.filter(function (x) { return x.gap; }).map(function (x) { return HM.monthLabel(x.month); });
-      return { value: "s|" + s.season, label: s.season, note: monthsWords(s.months[0].month, s.months[s.months.length - 1].month) + (gap.length ? ", " + gap.join(" and ") + " missing" : ""), group: group, season: s.season, gap: gap };
-    }));
+    var m = d.btModel, lo = TS.dayIso(m.dataFrom);
+    return dayPeriods(d, lo, TS.dayIso(m.dataTo), "Any day since " + dayWords(lo));
   }
   // The days Clear speed can count: held by both the sales and the stock file.
   function speedDays(d) { return { from: TS.dayIso(Math.max(d.btModel.dataFrom, d.stockState.day0)), to: TS.dayIso(Math.min(d.btModel.dataTo, d.stockState.closeDay)) }; }
@@ -225,10 +220,8 @@
     }
     /* sizeRows(d, s, by, filter, p) -> { rows, total }: units by size, colour, style or item for the picked period. */
     function sizeRows(d, s, by, filter, p) {
-      var sold = function (x) { return x.units !== 0; };
-      if (!p.season) { var r = BT.salesByAttribute(d.btModel, d.btIndex, { by: by, channels: s.channels, from: p.a, to: p.b, filter: filter }); return { rows: r.rows.filter(sold), total: r.totals.units, notes: r.notes }; }
-      var h = BT.seasonHistory(null, d.ac1, d.btIndex, { by: by, filter: filter }).seasons.filter(function (x) { return x.season === p.season && x.source === "AC1"; })[0];
-      return { rows: h ? h.rows.filter(sold) : [], total: h ? h.total : 0, notes: [] };
+      var r = BT.salesByAttribute(d.btModel, d.btIndex, { by: by, channels: s.channels, from: p.a, to: p.b, filter: filter });
+      return { rows: r.rows.filter(function (x) { return x.units !== 0; }), total: r.totals.units, notes: r.notes };
     }
     function topOf(rows, n) { var keep = rows.slice().sort(byUnits).slice(0, n).map(function (r) { return r.key; }); return rows.filter(function (r) { return keep.indexOf(r.key) >= 0; }); }
     /* sizesHtml(d, s) -> the Sizes and colours view. */
@@ -236,14 +229,13 @@
       var p = period(sizePeriods(d), s0.period), S = sizeRows(d, s0, "size", sizeFilter(s0, "size"), p), C = sizeRows(d, s0, "colour", sizeFilter(s0, "colour"), p), all = sizeRows(d, s0, "item", sizeFilter(s0), p);
       var topS = S.rows.filter(function (r) { return attrReal(r.key); }).sort(byUnits)[0], topC = C.rows.filter(function (r) { return attrReal(r.key); }).sort(byUnits)[0];
       var who = s0.style ? s0.styleName || s0.style : s0.brand ? nice(s0.brand) : "All brands", what = who + (s0.category ? ", " + nice(s0.category).toLowerCase() : "") + (s0.gender ? ", " + genderWord(s0.gender).toLowerCase() : "");
-      var chanLine = p.season ? "the shops only (the old AutoCount holds no online or wholesale sales)" : chanWords(s0);
       var head = s0.size && s0.colour ? what + ": " + nf(all.total) + " units in " + attrWord("size", s0.size) + ", " + attrWord("colour", s0.colour).toLowerCase() + "."
         : s0.size && topC ? what + " in size " + s0.size + ": " + attrWord("colour", topC.key).toLowerCase() + " sold most."
         : s0.colour && topS ? what + " in " + attrWord("colour", s0.colour).toLowerCase() + ": size " + topS.key + " sold most."
         : topS && topC ? what + ": size " + topS.key + " and " + attrWord("colour", topC.key).toLowerCase() + " sold most."
         : what + ": " + nf(all.total) + " units sold.";
       if (!all.rows.length) head = what + ": nothing sold in this period.";
-      var line = nf(all.total) + (p.season ? " units sold, " : " units without free gifts, ") + p.note + ", " + chanLine + ".";
+      var line = nf(all.total) + " units without free gifts, " + p.note + ", " + chanWords(s0) + ".";
       var sAll = S.rows.filter(function (r) { return attrReal(r.key); }), cAll = C.rows.filter(function (r) { return attrReal(r.key); });
       var sR = topOf(sAll, s0.showAll.szS ? sAll.length : 10), cR = cAll.slice().sort(byUnits).slice(0, s0.showAll.szC ? cAll.length : 10);
       var mS = Math.max.apply(null, sR.map(function (r) { return r.units; }).concat([1])), mC = Math.max.apply(null, cR.map(function (r) { return r.units; }).concat([1]));
@@ -259,11 +251,11 @@
         var n = rows.length - shown.length, none = all1.filter(function (r) { return !attrReal(r.key); });
         return (none.length ? '<p class="small muted">Not in the bars: ' + none.map(function (r) { return esc(attrWord(id === "szS" ? "size" : "colour", r.key).toLowerCase()) + " " + nf(r.units); }).join(", ") + ".</p>" : "") + (n > 0 || s0.showAll[id] ? '<p class="small">' + (n > 0 ? n + " more " + (n === 1 ? what1.slice(0, -1) : what1) + ", " + nf(sumUnits(rows) - sumUnits(shown)) + " units. " : "") + allBtn(id, rows.length, what1) + "</p>" : "");
       }
-      return '<div class="calm-head"><h2 class="calm-headline sum-lead">' + esc(head) + '</h2><p class="calm-line">' + esc(line) + "</p></div>" + (p.season ? "" : standInHtml(d)) +
+      return '<div class="calm-head"><h2 class="calm-headline sum-lead">' + esc(head) + '</h2><p class="calm-line">' + esc(line) + "</p></div>" + standInHtml(d) +
         (S.rows.length || C.rows.length ? '<div class="sz-two"><div' + (s0.size ? ' class="picked"' : "") + "><h3 class=\"xb-title\">Sizes" + (s0.colour ? " in " + esc(attrWord("colour", s0.colour).toLowerCase()) : "") + '</h3><p class="small muted">Smallest to largest. Press a size to see its colours.</p><div class="sz-run">' + run + "</div>" + rest(S.rows, sAll, sR, "szS", "sizes") + "</div>" +
           "<div" + (s0.colour ? ' class="picked"' : "") + "><h3 class=\"xb-title\">Colours" + (s0.size ? " in size " + esc(s0.size) : "") + '</h3><p class="small muted">Most sold first. Press a colour to see its sizes.</p><div class="cls">' + cols + "</div>" + rest(C.rows, cAll, cR, "szC", "colours") + "</div></div>" : '<p class="empty">Pick another period, or clear a filter.</p>') +
-        howBox((p.season ? "Units = pieces as sold in the old AutoCount (AC1), for the shops only." : "Units without free gifts = pieces sold, less what came back, without the free ones. Top sellers counts the free ones too, so its units can be higher. " + all.notes.slice(1).filter(function (x) { return x !== d.btModel.standIn; }).join(" ")) + " Sales before and after the go-live of the new AutoCount are never added together. Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
-        gridHtml(all, s0) + (s0.style ? "" : stylesHtml(all, s0, p)) + seasonsHtml(d, s0) + splitHtml(d, s0);
+        howBox("Units without free gifts = pieces sold, less what came back, without the free ones. Top sellers counts the free ones too, so its units can be higher. " + all.notes.slice(1).filter(function (x) { return x !== d.btModel.standIn; }).join(" ") + " Sizes and colours are as filled in on the item in AutoCount, so one colour spelt two ways shows as two colours.") +
+        gridHtml(all, s0) + (s0.style ? "" : stylesHtml(all, s0)) + seasonsHtml(d, s0) + splitHtml(d, s0);
     }
     // Size by colour from the item rows of the same rule; its total must be the total above, or no table shows.
     function gridHtml(all, s0) {
@@ -289,7 +281,7 @@
       return '<div class="split">' + tbar("Sizes and colours together", cols.length > 10 ? allBtn("szGrid", cols.length, "colours") : "") + '<div class="scroll"><table id="szGrid" class="pin1" data-tkey="szGrid"><thead><tr><th data-nosort>Colour</th>' + top10.map(function (s) { return '<th class="n" data-nosort>' + esc(attrWord("size", s)) + "</th>"; }).join("") + (restS ? '<th class="n" data-nosort>' + restS + (restS === 1 ? " other size</th>" : " other sizes</th>") : "") + '<th class="n" data-nosort>Total</th></tr></thead><tbody>' + body +
         line("Total", function (s) { return su[s]; }, all.total, "total") + "</tbody></table></div></div>";
     }
-    function stylesHtml(all, s0, p) {
+    function stylesHtml(all, s0) {
       var by = {};
       all.rows.forEach(function (r) {
         var l = r.label, k = l.style ? (l.brand + "|" + l.style).toUpperCase() : "";
@@ -300,34 +292,30 @@
       var list = Object.keys(by).map(function (k) { return by[k]; }).filter(function (s) { return s.units > 0; }).sort(byUnits), rows = list.slice(0, s0.showAll.szStyles ? 100 : 10);
       if (!rows.length) return "";
       function best(o, kind, u) { var k = Object.keys(o).filter(attrReal).sort(function (a, b) { return o[b] - o[a]; })[0]; return k ? esc(attrWord(kind, k)) + ' <span class="muted small">' + pc1(o[k], u) + "</span>" : '<span class="muted">' + (kind === "size" ? "No size" : "No colour") + "</span>"; }
-      return '<div class="split">' + tbar("Styles that sold", list.length > 10 ? allBtn("szStyles", Math.min(100, list.length), "styles") : "") + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">' + (p.season ? "Units, old AutoCount" : "Units without free gifts") + '</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
+      return '<div class="split">' + tbar("Styles that sold", list.length > 10 ? allBtn("szStyles", Math.min(100, list.length), "styles") : "") + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">Units without free gifts</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
         return '<tr><td data-raw><button type="button" class="nmb" data-pickstyle="' + esc(s.l.style) + '" data-brand="' + esc(s.l.brand) + '">' + esc(s.l.styleName ? nice(s.l.styleName) : s.l.style) + '</button><span class="under" data-xsub="Style code">' + esc((s0.brand ? "" : nice(s.l.brand) + " \u00b7 ") + s.l.style) + '</span></td><td class="n">' + nf(s.units) + '</td><td class="n">' + pc1(s.units, all.total) + "</td><td>" + best(s.s, "size", s.units) + "</td><td>" + best(s.c, "colour", s.units) + "</td></tr>";
       }).join("") + "</tbody></table></div></div>";
     }
     function seasonsHtml(d, s0) {
-      var by = s0.hist, h = BT.seasonHistory(d.btModel, d.ac1, d.btIndex, { by: by, channels: s0.channels, filter: sizeFilter(s0, by) });
-      var ss = h.seasons.filter(function (s) { return s.months.length; }).reverse(), best = {}, lab = {};
+      var by = s0.hist, h = BT.seasonHistory(d.btModel, d.btIndex, { by: by, channels: s0.channels, filter: sizeFilter(s0, by) });
+      var ss = h.seasons.slice().reverse(), best = {}, lab = {};
       ss.forEach(function (s) { s.rows.forEach(function (r) { best[r.key] = Math.max(best[r.key] || 0, r.units); lab[r.key] = r.label.sizeOrder; }); });
       var keys = Object.keys(best).filter(function (k) { return best[k] > 0; }).sort(function (a, b) { return best[b] - best[a]; }), more = keys.length - 8;
       keys = keys.slice(0, more === 1 ? 9 : 8); if (more === 1) more = 0;
       if (by === "size") keys.sort(bySize(lab));
-      var n = keys.length + (more > 0 ? 3 : 2);
       function line(s) {
-        var u = {}, got = 0, gap = s.months.filter(function (m) { return m.gap; }).map(function (m) { return HM.monthLabel(m.month); }), part = s.months.filter(function (m) { return m.partial; }).map(function (m) { return HM.monthLabel(m.month); });
+        var u = {}, got = 0;
         s.rows.forEach(function (r) { u[r.key] = r.units; });
-        var note = s.source === "AC2" && !s.complete ? "so far, to " + dayWords(TS.dayIso(d.btModel.dataTo)) : gap.length ? gap.join(", ") + " missing" + (part.length ? ", " + part.join(", ") + " in part" : "") : part.length ? part.join(", ") + " in part" : s.complete ? "" : "not complete";
+        var note = s.complete ? "" : "so far, to " + dayWords(TS.dayIso(d.btModel.dataTo));
         var c = keys.map(function (k) { var v = u[k] || 0; got += v; return '<td class="n' + (v ? "" : " z") + '">' + nf(v) + "</td>"; }).join("");
         return "<tr><td>" + esc(s.season) + (note ? '<span class="under w" data-xsub="Note">' + esc(note) + "</span>" : "") + "</td>" + c + (more > 0 ? '<td class="n' + (s.total - got ? "" : " z") + '">' + nf(s.total - got) + "</td>" : "") + '<td class="n"><strong>' + nf(s.total) + "</strong></td></tr>";
       }
-      function book(src, words) { var l = ss.filter(function (s) { return s.source === src; }); return l.length ? '<tr class="book"><td colspan="' + n + '">' + words + "</td></tr>" + l.map(line).join("") : ""; }
-      var old = ss.filter(function (s) { return s.source === "AC1"; }), first = old.length ? old[old.length - 1].months[0].month : "";
       return '<div class="split">' + tbar("Season by season", segHtml("data-hist", [["size", "Sizes"], ["colour", "Colours"]], by, "Columns")) + '<div class="scroll"><table id="szSeasons" class="pin1"><thead><tr><th data-nosort>Season</th>' + keys.map(function (k) { return '<th class="n" data-nosort>' + esc(attrWord(by, k)) + "</th>"; }).join("") + (more > 0 ? '<th class="n" data-nosort>' + more + " others</th>" : "") + '<th class="n" data-nosort>Total</th></tr></thead><tbody>' +
-        book("AC2", "Since go-live <span>from " + dayWords(TS.dayIso(d.btModel.dataFrom)) + ", " + esc(s0.channelLabel) + "</span>") + book("AC1", "Old AutoCount <span>before that, the shops only. The history starts in " + esc(first ? HM.monthLabel(first) : "") + ".</span>") + "</tbody></table></div>" +
-        howBox("Sales before and after go-live are shown apart and never added together. Free gifts are left out only since go-live. A month that is missing has no figure; it is not 0.") + notesBut(h.notes.slice(2), [d.btModel.whose, d.btModel.standIn]) + "</div>";
+        ss.map(line).join("") + "</tbody></table></div>" + howBox(["Units without free gifts, " + chanWords(s0) + ".", h.notes[0]]) + notesBut(h.notes.slice(1), [d.btModel.whose, d.btModel.standIn]) + "</div>";
     }
     function splitHtml(d, s0) {
-      var sp = BT.sizeSplit(d.btModel, d.ac1, d.btIndex, d.stockState, { by: "size", channels: s0.channels, filter: filterOf(s0) });
-      if (!sp.rows.length) return "";
+      var sp = BT.sizeSplit(d.btModel, d.btIndex, d.stockState, { by: "size", channels: s0.channels, filter: filterOf(s0) });
+      if (!sp.rows.length) return '<div class="split"><h3 class="xb-title">Suggested size split for a new order</h3><p class="note" data-keep>' + esc(sp.reason) + "</p></div>";
       return '<details class="more"><summary>Suggested size split for a new order</summary><div class="more-body stack"><div class="scroll"><table id="bSplit"><thead><tr><th>Size</th><th class="n">Suggestion: share</th></tr></thead><tbody>' + sp.rows.map(function (r) { return "<tr><td>" + esc(attrWord("size", r.label.size || r.key)) + '</td><td class="n">' + r.pct.toFixed(1) + "%</td></tr>"; }).join("") +
         '<tr class="total"><td>Total</td><td class="n">' + sp.rows.reduce(function (n, r) { return n + r.pct; }, 0).toFixed(1) + "%</td></tr></tbody></table></div>" + howBox(sp.method) + notesList(sp.notes) + "</div></details>";
     }
@@ -374,9 +362,9 @@
      * "forecast"): the page's own figures for the picks, cut to what one reading holds. order = { target, growthPct }. */
     function askView(d, s, view, order, level) {
       var o = { by: "size", channels: s.channels, filter: filterOf(s) };
-      if (view === "seasons") return askSeasons(BT.seasonHistory(d.btModel, d.ac1, d.btIndex, o), BT.sizeSplit(d.btModel, d.ac1, d.btIndex, d.stockState, o), level);
+      if (view === "seasons") return askSeasons(BT.seasonHistory(d.btModel, d.btIndex, o), BT.sizeSplit(d.btModel, d.btIndex, d.stockState, o), level);
       if (view === "stock") return { stock_and_pos: askStock(BT.stockBySize(d.btModel, d.btIndex, d.stockState, d.purchasing, o), level) };
-      if (view === "forecast") return { order_suggestion: askOrder(BT.orderSuggestion(d.btModel, d.ac1, d.btIndex, d.stockState, d.purchasing, Object.assign({}, o, order)), level) };
+      if (view === "forecast") return { order_suggestion: askOrder(BT.orderSuggestion(d.btModel, d.btIndex, d.stockState, d.purchasing, Object.assign({}, o, order)), level) };
       var days = speedPicked(d, s), out = days.note ? { dates_note: days.note } : {};
       if (days.held) out.clear_speed = askSpeed(speedResult(d, s), level);
       return out;

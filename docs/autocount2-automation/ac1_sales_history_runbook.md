@@ -2,16 +2,17 @@
 
 One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
 
-- **Units** (default): units per item per month for the Buying tab (size mix and seasonality), published to the stock folder.
-- **Money** (`--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the XB Performance Hub's multi-year sales and margin history. **Finance folder only.** See [Money build](#money-build).
+- **Units** (default): units per item per month, for questions about past sales, published to the stock folder. No page of the Hub reads it since the owner's decision of Dec 2026 (built 31 Dec 2026, live once published).
+- **Money** (`--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the Hub's view Before August 2026, which shows its sales, units and brands. **Finance folder only.** See [Money build](#money-build).
 
 Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_ac1_sales_history_build.py` (synthetic workbooks only).
 
 ## Owner decisions (9 Nov 2026)
 
-- AC1 history is used for **size mix and seasonality only**. Stock-based views (stock-outs, zero days, corrected share, sell-through, slow sellers, placement) stay AC2-only from 31 Jul 2026.
+- **Changed in Dec 2026 (owner decisions INT-AUT292-071 and INT-AUT292-072):** the Hub shows the old sales in one view of their own, Before August 2026, and nowhere else: sales and units per month and year, and sales per brand. It names no shop or channel and shows no cost, profit or margin of them. Buying does not use them any more: no season, no size split and no order starts from them.
+- Stock-based views (stock-outs, zero days, corrected share, sell-through, slow sellers, placement) stay AC2-only from 31 Jul 2026.
 - Use as much AC1 data as exists. **Each month comes from one source:** AC1 up to and including **Jul 2026**, AC2 from **Aug 2026**. AC2 has outlet sales from 3 Jul 2026 that are the same sales as AC1's July; AC2's July is outlet-only and misses 1-2 Jul, so AC1's complete July is kept and AC2's July is not added to this series.
-- Label: **"AC1 history (the shops only)"**. AC1 holds the MG and JBM stores together, with no marketplace, Shopify or wholesale sales (found Dec 2026; the proof is in [AC2_DATA_GUIDE.md](AC2_DATA_GUIDE.md)). The AC1 exports have no location, day or channel column. The files in the folders today were built earlier and still say "(channel mix unconfirmed)"; the next build puts it right. The Hub uses its own name for it, "The old book: the shops only". Show it as its own series; never add it into AC2 per-channel totals.
+- Name: **"Old AutoCount, all sales in the report"**, on the Hub and in every answer. The reports have no location, day or channel, so which shop or channel a sale is from cannot be confirmed (owner, 30 Dec 2026): never say that it is the shops only, and never set it beside a shop or a channel. The files in the folders still say "(channel mix unconfirmed)", and the build script writes "(the shops only)": change its label before the next build. Show it as its own series; never add it into AC2 per-channel totals.
 - A missing month is a **gap** (no data), never zero. A short export is kept and **flagged partial** (default `2025-01`).
 - Sold Qty is treated as units **net of returns**, negatives kept as they are (the same rule as AC2 `sold`).
 - AC1 item codes that are not AC2 item codes are kept and flagged `item_mapped: false`, so totals stay complete.
@@ -73,9 +74,9 @@ The script refuses to write into the Drive folder by design, so every publish is
 
 ## Money build
 
-Adds the money columns of the same AC1 reports, so the Hub can show sales, cost and margin by month, item, brand and category from Feb 2023. The units file above is not changed: the units build still reads only columns A and G, and gives byte-identical output.
+Adds the money columns of the same AC1 reports, so the Hub can show the sales by month and brand from Feb 2023. The units file above is not changed: the units build still reads only columns A and G, and gives byte-identical output.
 
-**Owner decisions (8 Dec 2026, G0 L8 addendum):** use the AC1 data too (Q4); one source per month as for units (AC1 up to and including Jul 2026, AC2 from Aug 2026), so AC2's July till sales are not added; money goes to the finance folder only, never the stock folder. The same label as the units file. The figures are the shops only and without GST; never present them as all channels.
+**Owner decisions (8 Dec 2026, G0 L8 addendum):** use the AC1 data too (Q4); one source per month as for units (AC1 up to and including Jul 2026, AC2 from Aug 2026), so AC2's July till sales are not added; money goes to the finance folder only, never the stock folder. The same name as the units file, without GST. Since 30 Dec 2026 the owner has the cost and margin of these sales shown nowhere, and no shop or channel named with them.
 
 **What is read:** columns A (Item Code), D (Item Group), E (Item Type), G (Sold Qty), H (Subtotal), I (Total Cost) and J (Profit, a check only). Never the descriptions (B, C), UOM (F) or the ratio and average columns (K-N).
 
@@ -120,9 +121,8 @@ The other options are the same as the units build. The console prints each year'
 6. Touch nothing else in the folder: the nightly job's files (feed, workbooks, `latest_manifest.json`, `last_run_status.json`, `sales_item_days.json.gz`) keep their times, and no `.ac1_*.tmp` file is left behind.
 7. Delete the scratch copy, and record the time, sha256, bytes and year totals in the private mailbox (never in this repository).
 
-**Rollback:** move the two copied files to the Drive bin. The Hub then shows a note on History (AC1) instead of its figures; nothing else reads them.
+**Rollback:** move the two copied files to the Drive bin. The Hub then shows a note in Before August 2026 instead of its figures; nothing else reads them.
 
 ## Not in this step (each needs its own owner OK)
 
-- A page reading the file. The stock dashboard read it in Buying > History until that page was retired (deleted) on 9 Dec 2026; the XB Performance Hub is the next reader (a claude.ai artifact, with copies in the private mailbox).
 - Re-exporting AC1 months (2024-12 is missing; 2025-01 looks partial), or an AC1 export by location that would settle the channel question.

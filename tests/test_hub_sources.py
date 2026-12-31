@@ -28,7 +28,7 @@ NOW = "2026-11-11T09:00:00+08:00"
 NO_FIGURE = {"Brand", "Category", "Item", "Platform", "#", "Step", "Why", "In AutoCount", "Look at", "Checks", "Best size", "Best colour", "Order"}
 # The figures whose titles stand in the private page itself, not in the shared word list: Order lookup and Stores.
 PAGE_ONLY = {"Gross sale", "Voucher share", "Fee share", "Late fee share", "Net margin", "Number of sales", "Average basket"}
-VIEWS = ["home", "report", "sales summary", "sales trend", "sales top", "sales items", "sales net", "sales orders", "sales stores", "sales issues", "sales history", "sales targets",
+VIEWS = ["home", "report", "sales summary", "sales compare", "sales books", "sales top", "sales items", "sales net", "sales orders", "sales stores", "sales issues", "sales history", "sales targets",
          "buying speed", "buying seasons", "buying stock", "buying forecast", "consign"]
 NODE = r"""
 const D = process.argv[1], hub = (n) => require(D + '/hub/' + n + '.js');
