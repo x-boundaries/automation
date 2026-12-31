@@ -127,12 +127,13 @@ class Settings:
     platforms: dict  # platform -> {setting: value}
     return_days: int  # the usual return time, in days after the order
     own_files: marketplace_own_files.OwnFiles = None  # the month that comes from the platforms' own files; None when no month does
+    returned_items_folder: str = None  # the shared folder with the platforms' own files, which name the items that came back; None: they are not asked
 
 
 def load_settings(raw):
     """AutoCount's item codes are private, so they come from a settings file, not from this repository."""
     try:
-        if set(raw) - {"notes", "own_files"} != {"created_from", "gst_percent", "platforms", "return_days"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
+        if set(raw) - {"notes", "own_files", "returned_items_folder"} != {"created_from", "gst_percent", "platforms", "return_days"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
             raise ValueError
         platforms = {}
         for name, keys in PLATFORM_KEYS.items():
@@ -147,7 +148,10 @@ def load_settings(raw):
         if type(raw["return_days"]) is not int or raw["return_days"] < 1:
             raise ValueError
         own_files = marketplace_own_files.OwnFiles.load(raw["own_files"]) if raw.get("own_files") is not None else None
-        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms, raw["return_days"], own_files)
+        folder = raw.get("returned_items_folder")
+        if folder is not None and not (isinstance(folder, str) and folder.strip()):
+            raise ValueError
+        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms, raw["return_days"], own_files, folder)
     except (AttributeError, InvalidOperation, KeyError, TypeError, ValueError):
         raise MatchError("the settings file is incomplete or has an unknown key; compare it with "
                          "config/marketplace_match.example.json") from None
@@ -166,6 +170,7 @@ class BookedLine:
     code: str
     qty: int
     cents: int  # GST not included, signed (credit notes negative)
+    text: str = ""  # AutoCount's name of the item
 
 
 @dataclass
@@ -314,7 +319,7 @@ def _add_line(orders, row, day, platforms, where):
     if qty != qty.to_integral_value() or cents != cents.to_integral_value():
         raise MatchError(f"{where}: a part unit or part of a cent cannot be matched")
     orders[(platform, number)].lines.append(BookedLine(
-        row["doc_type"], row["doc_no"].strip(), day, row["kind"], row["item_code"].strip(), int(qty), int(cents)))
+        row["doc_type"], row["doc_no"].strip(), day, row["kind"], row["item_code"].strip(), int(qty), int(cents), (row.get("item_description") or "").strip()))
 
 
 def read_sales_feed(path, read_on):
@@ -1074,6 +1079,7 @@ class SalesFacts:
     shopee_checked: tuple  # (first day, last day) checked so far, over all runs; None and None when it never was
     stock_receives: dict  # the day of the list of goods received back and the warning about it, by their names in the net sales file
     lines_missing: list  # months, as text, whose payment report lines are not in the net sales file
+    returned_items_not_read: list  # names of the platforms' own files, or folders, that could not say which items came back
 
     @property
     def exit_code(self):
@@ -1110,7 +1116,10 @@ def run_sales(args, today):
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
     own = _own_month(settings, sales, comparer, extract.orders, read_on)
-    margins = _item_margins(args, settings, sales, own, extract.orders, read_on, data, today) if args.sales_feed else None
+    named = None
+    if args.sales_feed and settings.returned_items_folder:
+        named = marketplace_own_files.ReturnedItems(settings.returned_items_folder, comparer, extract.orders, Booked(), rule, sales.order_money())
+    margins = _item_margins(args, settings, sales, own, extract.orders, read_on, data, today, named) if args.sales_feed else None
     reports = marketplace_sales.payment_reports_json(sales, _plain(settings.gst_percent))
     finance = marketplace_sales.finance_exports_json(sales, _plain(settings.gst_percent), reports)
     # The figures are the same whatever else is given: that follows.
@@ -1124,13 +1133,15 @@ def run_sales(args, today):
     for line in own.says() if own else ():
         print(line)
     _print_margins(margins)
+    for line in named.says() if named else ():
+        print(line)
     _print_payment_reports(reports, set(map(str, sales.months)))
     _print_finance_exports(finance, sales)
     return SalesFacts(
         len(sales.failing), sales.confirmed_changes(), [str(month) for month in sales.months_to_run_again()], again,
         bool(args.shopee_files) and not shopee_files.reasons, (shopee_files.first, shopee_files.last),
         {name: margins[name] for name in marketplace_items.LIST_FACTS} if margins else {},
-        sorted({m["month"] for m in reports["months_missing"]}))
+        sorted({m["month"] for m in reports["months_missing"]}), [name for name, _ in named.not_read] if named else [])
 
 
 def _own_month(settings, sales, comparer, booked, read_on):
@@ -1146,8 +1157,8 @@ def _own_month(settings, sales, comparer, booked, read_on):
     return marketplace_own_files.OwnMonth(settings.own_files, comparer, booked, Booked(), read_on, settings.return_days, elsewhere)
 
 
-def _item_margins(args, settings, sales, own, booked, read_on, data, today):
-    """The key `sitegiant` of the net sales file: every order of every month, item by item."""
+def _item_margins(args, settings, sales, own, booked, read_on, data, today, named):
+    """The key `sitegiant` of the net sales file: every order of every month, item by item. `named`: the ReturnedItems, or None."""
     costs = read_sales_feed(args.sales_feed, read_on)
     received = read_stock_receives(args.stock_receives, today) if args.stock_receives else None
     bundle_code = settings.platforms["Shopee"]["bundle_code"]
@@ -1156,7 +1167,7 @@ def _item_margins(args, settings, sales, own, booked, read_on, data, today):
         return marketplace_items.Goods.of(key, booked.get(key, Booked()), costs.get(key, {}), bundle_code)
 
     rule = marketplace_items.ItemRule(settings.gst_percent)
-    split = marketplace_items.item_margins(sales.order_money(), goods_of, received, rule)
+    split = marketplace_items.item_margins(named.months if named else sales.order_money(), goods_of, received, rule)
     figures = {(month, platform): entry["net_sales"] for month, platforms in sales.all_months().items() for platform, entry in platforms.items()}
     if own:  # it gets what SiteGiant's months left of the goods received back, so none of those moves
         split.update(marketplace_items.item_margins(own.order_money(), goods_of, received, rule))

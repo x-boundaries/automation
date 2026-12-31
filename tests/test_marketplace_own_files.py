@@ -1,4 +1,5 @@
-"""Offline tests for the month that comes from Shopee's and Lazada's own files (marketplace_own_files.py, #520 row 235).
+"""Offline tests for the month that comes from Shopee's and Lazada's own files (marketplace_own_files.py, #520 row 235),
+and for the items that came back in SiteGiant's months, as those files name them (rows 236 and 241).
 
 Every order number, item code, cost and price here is made up. The tests run the real monthly command over files with the shape of the
 real ones: August from Shopee's income file and Lazada's income report, November from SiteGiant's reports. What comes out is read by the
@@ -88,6 +89,20 @@ class OwnFilesCase(items_tests.ItemsCase):
             self.invoice(LAZADA, order, f"IV-{order}", day, [(sku, 1, price) for _, sku, price in units], [("ZF003", -(price // 20))])
             self.sale_row(LAZADA, order, f"IV-{order}", day, "discount", "ZD003", 1, base.ex(-(price // 10)))
 
+    def sold(self, order, *rows, invoice, day="2026-08-10", **amounts):
+        """An order with a row for each product, as Shopee's file has them below it: (price, refund, voucher, its name). `invoice`: (item, units, cents of all)."""
+        total = [sum(row[i] for row in rows) for i in range(3)]
+        row = self.shopee_order(order, created=day, paid=f"{day[:8]}20", price=total[0], refund=total[1], voucher=total[2], **amounts)
+        for cells in rows:
+            product = [row[0], "Sku", *row[2:4], "1", cells[3] if len(cells) > 3 else "Made-up product", *row[6:10], *[0.0] * len(base.SHOPEE_AMOUNTS), *row[-2:]]
+            for name, cents in zip(("Product Price", "Refund Amount", "Voucher Sponsored by Seller"), cells):
+                product[10 + base.SHOPEE_AMOUNTS.index(name)] = cents / 100
+            self.shopee.append(product)
+        self.invoice(SHOPEE, order, f"IV-{order}", day, invoice)
+        for code, cents in (("ZB002", total[0] - sum(cents for *_, cents in invoice)), ("ZD001", total[2])):      # a bundle, and our voucher
+            if cents < 0:
+                self.sale_row(SHOPEE, order, f"IV-{order}", day, "discount", code, 1, base.ex(cents))
+
     # --- what was written
     def month(self, platform, month=AUGUST):
         return next(m for m in self.net_sales()["months"] if (m["month"], m["platform"]) == (month, platform))
@@ -172,20 +187,6 @@ class WhatCameBack(OwnFilesCase):
 
     HANDLING = "2026-10-16"      # Shopee books its fee for looking at a return weeks after the refund
 
-    def sold(self, order, *rows, invoice, **amounts):
-        """An order with a row for each product, as Shopee's file has them below it: (price, refund, voucher). `invoice`: (item, units, cents of all)."""
-        total = [sum(row[i] for row in rows) for i in range(3)]
-        row = self.shopee_order(order, created="2026-08-10", paid="2026-08-20", price=total[0], refund=total[1], voucher=total[2], **amounts)
-        for cells in rows:
-            product = [row[0], "Sku", *row[2:4], "1", "Made-up product", *row[6:10], *[0.0] * len(base.SHOPEE_AMOUNTS), *row[-2:]]
-            for name, cents in zip(("Product Price", "Refund Amount", "Voucher Sponsored by Seller"), cells):
-                product[10 + base.SHOPEE_AMOUNTS.index(name)] = cents / 100
-            self.shopee.append(product)
-        self.invoice(SHOPEE, order, f"IV-{order}", "2026-08-10", invoice)
-        for code, cents in (("ZB002", total[0] - sum(cents for *_, cents in invoice)), ("ZD001", total[2])):      # a bundle, and our voucher
-            if cents < 0:
-                self.sale_row(SHOPEE, order, f"IV-{order}", "2026-08-10", "discount", code, 1, base.ex(cents))
-
     def handling_fee(self, order):
         self.adjust(order, -447, kind=ms.ADJUSTMENT_WITH_REASON, reason=base.HANDLING, day=self.HANDLING)
 
@@ -269,6 +270,14 @@ class WhatCameBack(OwnFilesCase):
         self.assertEqual([self.back(order) for order in (fits, two_fit, part)], [{"SKU-A": 1, "SKU-B": 0}, {"SKU-A": 0, "SKU-B": 0}, {"SKU-A": 0, "SKU-B": 1}])
         self.assertIn("The returned item is not known", self.orders(AUGUST)[two_fit]["note"])
 
+    def test_the_style_number_tells_two_items_at_one_price_apart(self):
+        """Row 241: for the month from the platforms' own files too."""
+        self.texts = {"SKU-A": "FAKE_9100001_CAP_M_L_RED", "SKU-B": "FAKE_9100002_VEST_M_L_RED"}
+        self.sold("2608FAKESTYLE1", (10900, 0, 0, "Made-up Cap 9100001"), (10900, -10900, 0, "Made-up Vest 9100002"), invoice=[("SKU-A", 1, 10900), ("SKU-B", 1, 10900)])
+        self.run_items()
+        self.assertEqual(self.back("2608FAKESTYLE1"), {"SKU-A": 0, "SKU-B": 1})
+        self.assertEqual(self.orders(AUGUST)["2608FAKESTYLE1"]["note"], "")
+
     def test_an_order_in_two_files_has_its_products_once(self):
         self.sold("2608FAKETWICE1", (5450, -5450, 0), (5450, 0, 0), (20000, 0, 0), invoice=[("SKU-A", 2, 10900), ("SKU-B", 1, 20000)])
         self.settings["own_files"][SHOPEE].append(str(self.dir / "later.xlsx"))
@@ -306,6 +315,234 @@ class WhatCameBack(OwnFilesCase):
         self.assertEqual(note, "AutoCount never had this order, so what was sold and came back is on no item")
         read = hub(self.net_sales())
         self.assertEqual((read["why"], read["detail"]), ("", ""))
+
+
+class InSiteGiantsMonths(OwnFilesCase):
+    """November is SiteGiant's. The platforms' own files in the shared folder say only which items came back (row 236)."""
+
+    DAY = "2026-11-10"
+    NOT_KNOWN = "The returned item is not known"
+    TWO = (("SKU-A", 1, 10900), ("SKU-B", 1, 5450))
+    SAME_PRICE = (("SKU-A", 1, 10900), ("SKU-B", 1, 10900))
+
+    def setUp(self):
+        super().setUp()
+        del self.settings["own_files"]
+        self.folder = self.dir / "Marketplace"
+        self.costs = {"SKU-A": 4000, "SKU-B": 2000}
+
+    # --- an order on all sides: in SiteGiant's report, in the platform's file and on an AutoCount invoice
+    def part_of_shopee(self, *rows, invoice=TWO, listed=("SKU-OTHER",)):
+        """`rows` as in sold(). `listed`: the items on SiteGiant's return list, which has every refund of Shopee."""
+        order = self.ORDER
+        self.sold(order, *rows, invoice=invoice, day=self.DAY)
+        self.shopee_row(order, sum(row[0] for row in rows), self.DAY, refund=sum(row[1] for row in rows))
+        for item in listed:
+            self.came_back(order, item)
+
+    def part_of_lazada(self, back, units=TWO, listed=()):
+        """`back`: the items of which one unit came back."""
+        lines = [(str(n), sku, cents // count) for n, (sku, cents, count) in enumerate(((sku, cents, count) for sku, count, cents in units for _ in range(count)), 1)]
+        self.on_lazada(self.LAZADA, self.DAY, lines)
+        returned = [next(line for line in lines if line[1] == item) for item in back]
+        for line, sku, price in returned:
+            self.lazada_return(self.LAZADA, line, sku, price, day="28 Nov 2026")
+        sale, refund = (sum(price for *_, price in some) for some in (lines, returned))
+        self.lazada_row(self.LAZADA, self.DAY, price=sale, voucher=-(sale // 10), back=-refund, voucher_back=refund // 10)
+        for item in listed:
+            self.came_back(self.LAZADA, item, platform=LAZADA)
+
+    def files_there(self):
+        for platform in (SHOPEE, LAZADA):
+            (self.folder / platform).mkdir(parents=True, exist_ok=True)
+        self.income_workbook(self.folder / SHOPEE / "Income.released.sg.fake.xlsx")
+        with open(self.folder / LAZADA / "Fake_IncomeReport_Nov.csv", "w", newline="", encoding="utf-8-sig") as handle:
+            csv.writer(handle, delimiter=";").writerows([base.LAZADA_HEADER, *self.lazada])
+
+    def before_and_after(self, files=True):
+        """The month without the setting, and with it: ({number: order}, {number: order}) of both platforms. Nothing else in the file moves."""
+        if files:
+            self.files_there()
+        self.settings.pop("returned_items_folder", None)
+        self.run_items(out="without")
+        before, plain, kept = {**self.orders(), **self.orders(platform=LAZADA)}, self.net_sales(), (self.out / "reported.json").read_bytes()
+        self.settings["returned_items_folder"] = str(self.folder)
+        self.run_items(out="with")
+        after, asked = {**self.orders(), **self.orders(platform=LAZADA)}, self.net_sales()
+        self.assertEqual((self.out / "reported.json").read_bytes(), kept, "the months the next run starts from")
+        self.assertEqual({k: o["net_sale"] for k, o in after.items()}, {k: o["net_sale"] for k, o in before.items()})
+        for orders in (before, after):
+            for order in orders.values():
+                order["fees"] = sum(item[fee] for item in order["items"].values() for fee in items_tests.FEES)
+                order["refund"] = sum(item["returns"] for item in order["items"].values())
+        for amount in ("fees", "refund", "payout", "not_in_payout"):
+            self.assertEqual({k: o[amount] for k, o in after.items()}, {k: o[amount] for k, o in before.items()}, amount)
+        for data in (plain, asked):
+            del data["sitegiant"]["months"]
+        self.assertEqual(asked, plain)
+        return before, after
+
+    def units_back(self, order):
+        return {code: item["back"] for code, item in order["items"].items()}
+
+    def assert_named(self, number, want):
+        before, after = self.before_and_after()
+        self.assertIn(self.NOT_KNOWN, before[number]["note"])
+        self.assertEqual((self.units_back(after[number]), after[number]["note"]), (want, ""))
+        self.assertEqual({k: o for k, o in after.items() if k != number}, {k: o for k, o in before.items() if k != number}, "every other order")
+        return before[number], after[number]
+
+    def assert_not_known(self, number):
+        before, after = self.before_and_after()
+        self.assertIn(self.NOT_KNOWN, before[number]["note"])
+        self.assertEqual(after, before)
+
+    # --- row 236
+    def test_lazadas_report_names_the_item_that_the_list_lacks(self):
+        self.part_of_lazada(["SKU-B"])
+        before, after = self.assert_named(self.LAZADA, {"SKU-A": 0, "SKU-B": 1})
+        self.assertLess(before["items"]["SKU-A"]["returns"], -1000)
+        self.assertEqual(after["items"]["SKU-A"]["returns"], 0)
+        self.assertIn("2026-11 Lazada: 1 order, 1 named by Lazada's income report, 1 of them not as on SiteGiant's return list, 0 not known", self.stdout)
+
+    def test_shopees_file_names_the_item_when_the_list_has_one_that_was_not_sold(self):
+        self.part_of_shopee((10900, 0, 0), (5450, -5450, 0))
+        self.assert_named(self.ORDER, {"SKU-A": 0, "SKU-B": 1})
+        self.assertIn("2026-11 Shopee: 1 order, 1 named by Shopee's income file, 1 of them not as on SiteGiant's return list, 0 not known", self.stdout)
+
+    def test_the_cost_leaves_with_the_item_once_it_is_back_in_stock(self):
+        self.part_of_lazada(["SKU-B"])
+        self.receive("SKU-B", "2026-12-01")
+        before, after = self.assert_named(self.LAZADA, {"SKU-A": 0, "SKU-B": 1})
+        self.assertEqual([[item["cost"] for item in order["items"].values()] for order in (before, after)], [[4000, 2000], [4000, 0]])
+
+    def test_a_list_that_names_the_same_items_changes_nothing(self):
+        self.part_of_lazada(["SKU-B"], listed=["SKU-B"])
+        self.part_of_shopee((10900, 0, 0), (5450, -5450, 0), listed=["SKU-B"])
+        before, after = self.before_and_after()
+        self.assertEqual(after, before)
+        self.assertEqual(self.units_back(after[self.ORDER]), {"SKU-A": 0, "SKU-B": 1})
+        self.assertIn("1 order, 1 named by Shopee's income file, 0 not known", self.stdout)
+
+    def test_an_order_that_the_file_does_not_have_stays_and_is_counted(self):
+        self.part_of_lazada(["SKU-B"])
+        self.lazada = [row for row in self.lazada if row[10] != self.LAZADA]
+        self.assert_not_known(self.LAZADA)
+        self.assertIn("2026-11 Lazada: 1 order, 0 named by Lazada's income report, 1 not known, so as SiteGiant has it", self.stdout)
+
+    def test_a_file_with_another_refund_than_sitegiant_names_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.payments[LAZADA][-1]["Reversal Item Price"] = "-54.49"
+        self.assert_not_known(self.LAZADA)
+        self.assertIn("2026-11 Lazada: 1 order, 0 named", self.stdout)
+
+    def test_an_order_with_a_fee_that_nobody_knows_names_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.lazada_line(self.LAZADA, "Made-up new fee", -100, line="2", sku="SKU-B", day="29 Nov 2026")
+        self.assert_not_known(self.LAZADA)
+
+    def test_an_order_with_money_in_a_new_column_of_shopee_names_nothing(self):
+        self.part_of_shopee((10900, 0, 0), (5450, -5450, 0))
+        row = next(row for row in self.shopee if row[1:3] == ["Order", self.ORDER])
+        row[10 + base.SHOPEE_AMOUNTS.index("Ads Escrow Top Up Fee")] = -1.0
+        row[10 + base.SHOPEE_AMOUNTS.index("Total Released Amount (S$)")] -= 1
+        self.assert_not_known(self.ORDER)
+
+    def test_an_item_that_is_not_on_the_invoice_is_not_taken(self):
+        self.part_of_lazada(["SKU-B"])
+        self.lazada = [[*row[:12], "SKU-ELSE", *row[13:]] if row[10] == self.LAZADA and row[12] == "SKU-B" else row for row in self.lazada]
+        self.assert_not_known(self.LAZADA)
+        self.assertIn("2026-11 Lazada: 1 order, 0 named", self.stdout)
+
+    def test_only_an_order_of_more_items_that_came_back_in_part_is_asked(self):
+        """Else there is nothing to tell: all of it came back, or the one item."""
+        self.part_of_lazada(["SKU-A", "SKU-B"])
+        self.part_of_shopee((10900, -5450, 0), invoice=[("SKU-A", 2, 10900)], listed=["SKU-A"])
+        before, after = self.before_and_after()
+        self.assertEqual(after, before)
+        for platform in (SHOPEE, LAZADA):
+            self.assertIn(f"2026-11 {platform}: 0 orders, 0 named", self.stdout)
+
+    def test_a_file_that_cannot_be_read_stops_nothing_and_the_others_still_count(self):
+        self.part_of_lazada(["SKU-B"])
+        self.part_of_shopee((10900, 0, 0), (5450, -5450, 0))
+        self.files_there()
+        for name in (f"{SHOPEE}/Income.released.sg.broken.xlsx", f"{LAZADA}/Broken_IncomeReport.csv", f"{LAZADA}/Broken_IncomeReport.xlsx"):
+            (self.folder / name).write_bytes(b"\xff\xfe\x00 not a report")
+        (self.folder / LAZADA / "~$Fake_IncomeReport.xlsx").write_bytes(b"the lock file of Excel")
+        _, after = self.before_and_after()
+        self.assertEqual([self.units_back(after[number]) for number in (self.ORDER, self.LAZADA)], [{"SKU-A": 0, "SKU-B": 1}] * 2)
+        for name in ("Income.released.sg.broken.xlsx", "Broken_IncomeReport.csv", "Broken_IncomeReport.xlsx"):
+            self.assertIn(f"CHECK: not used: {name} (", self.stdout)
+        self.assertEqual(self.stdout.count("CHECK: not used"), 3)
+
+    def test_a_folder_that_is_not_there_stops_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        before, after = self.before_and_after(files=False)
+        self.assertEqual(after, before)
+        for platform in (SHOPEE, LAZADA):
+            self.assertIn(f"CHECK: not used: the income files of {platform} (there is none, or the folder cannot be opened)", self.stdout)
+
+    def test_a_setting_that_is_no_folder_stops_the_run(self):
+        for wrong in ("", " ", 5, ["C:/fake"]):
+            with self.subTest(wrong):
+                self.settings["returned_items_folder"] = wrong
+                self.run_items(expect=2)
+                self.assertIn("settings", self.stderr)
+
+    # --- row 241
+    def styles(self, a, b):
+        self.texts = {"SKU-A": a, "SKU-B": b}
+
+    def test_the_style_number_tells_two_items_at_one_price_apart(self):
+        self.styles("FAKE_9100001_CAP_M_L_RED", "FAKE_A12345_VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap 9100001 (new)"), (10900, -10900, 0, "Fake Vest A12345"), invoice=self.SAME_PRICE)
+        self.assert_named(self.ORDER, {"SKU-A": 0, "SKU-B": 1})
+
+    def test_one_style_number_is_enough_for_two_items(self):
+        self.styles("FAKE_A12345_CAP_M_L_RED", "FAKE__VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap/a12345"), (10900, -10900, 0, "Fake Vest"), invoice=self.SAME_PRICE)
+        self.assert_named(self.ORDER, {"SKU-A": 0, "SKU-B": 1})
+
+    def test_two_sizes_or_colours_of_one_style_stay_not_known(self):
+        self.styles("FAKE_9100001_CAP_M_L_RED", "FAKE_9100001_CAP_M_S_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap 9100001"), (10900, -10900, 0, "Fake Cap 9100001"), invoice=self.SAME_PRICE)
+        self.assert_not_known(self.ORDER)
+
+    def test_a_name_without_the_style_number_as_a_word_stays_not_known(self):
+        self.styles("FAKE_9100001_CAP_M_L_RED", "FAKE_9100002_VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Cap 9100001X"), (10900, -10900, 0, "Fake Vest 9999999"), invoice=self.SAME_PRICE)
+        self.assert_not_known(self.ORDER)
+
+    def test_a_style_number_that_the_price_contradicts_stays_not_known(self):
+        self.styles("FAKE_9100001_CAP_M_L_RED", "FAKE_9100002_VEST_M_L_RED")
+        self.part_of_shopee((10900, 0, 0, "Fake Vest 9100002"), (5450, -5450, 0, "Fake Cap 9100001"))
+        self.assert_not_known(self.ORDER)
+
+    def test_eight_items_at_one_price(self):
+        items = [f"SKU-{n}" for n in range(8)]
+        self.texts = {item: f"FAKE_910000{n}_CAP_M_L_RED" for n, item in enumerate(items)}
+        self.part_of_shopee(*((1090, -1090 if n == 5 else 0, 0, f"Fake Cap 910000{n}") for n in range(8)), invoice=[(item, 1, 1090) for item in items])
+        self.assert_named(self.ORDER, {item: int(item == "SKU-5") for item in items})
+
+
+class WhatTheListAlsoHas(unittest.TestCase):
+    """SiteGiant's return list beside the items that the platform's file names."""
+
+    def test_what_is_left_of_the_list(self):
+        day, back = "2026-11-20", "2026-11-25"
+        a, b, two_b, c = (("SKU-A", 1, day), ("sku-b", 1, day), ("SKU-B", 2, day), ("SKU-C", 1, day))
+        cases = {
+            "the list has it, and one more that is not refunded yet": ([a, b], [], {"SKU-B": 1}, [b], [a]),
+            "one unit of two": ([two_b], [], {"SKU-B": 1}, [("SKU-B", 1, day)], [("SKU-B", 1, day)]),
+            "it is on the list as not refunded yet": ([a], [b], {"SKU-B": 1}, [b], [a]),
+            "the list has another item for this refund": ([a], [c], {"SKU-B": 1}, [("SKU-B", 1, back)], [c]),
+            "the list has none": ([], [], {"SKU-A": 1, "SKU-B": 1}, [("SKU-A", 1, back), ("SKU-B", 1, back)], [])}
+        for name, (returned, still_sold, units, want, left) in cases.items():
+            with self.subTest(name):
+                money = own.OrderMoney(SHOPEE, "2611FAKE000001", "2026-11-10", True, *[0] * 10, False, 0, tuple(returned), tuple(still_sold), back, "")
+                got = own._with_items(money, units, back)
+                self.assertEqual((list(got.returned), list(got.still_sold)), (want, left))
 
 
 class NoOtherMonthMoves(OwnFilesCase):

@@ -60,6 +60,7 @@ ITEM_RETURNED = "Reversal Item Price"
 CUSTOMER_SHIPPING = "Shipping Fee (Paid By Customer)"
 REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
+SHOPEE_PRODUCT = "Product Name"
 SHOPEE_REFUND = "Refund Amount"
 SHOPEE_VOUCHERS = ("Voucher Sponsored by Seller", "Cofund Voucher Sponsored by Seller", "Rebate Provided by Shopee")  # beside the price of a product
 SHOPEE_LATER_REFUND = "Refund after the payout"
@@ -269,6 +270,7 @@ class Product:
     price: int  # cents of all its units, after a bundle discount
     refund: int  # what went back of it in the payout, a minus amount
     vouchers: int  # what the price is less than, a minus amount
+    name: str = ""  # as the shop's page has it; it can have the style number, and never the size or the colour
 
 
 @dataclass
@@ -549,7 +551,7 @@ def read_shopee(paths, unknown=None):
             where = f"{name} row {n}"
             if get("View By") == "Sku":
                 price, refund, *vouchers = (to_cents(c in header and get(c) or "0", f"{where}, {c}") for c in (SHOPEE_PRICE, SHOPEE_REFUND, *SHOPEE_VOUCHERS))
-                rows[_identifier(get("Order ID"))].append(Product(price, refund, sum(vouchers)))
+                rows[_identifier(get("Order ID"))].append(Product(price, refund, sum(vouchers), get(SHOPEE_PRODUCT) if SHOPEE_PRODUCT in header else ""))
             if get("View By") != "Order":
                 continue
             amounts = {c: to_cents(get(c) or "0", f"{where}, {c}") for c in SHOPEE_COLUMNS if c in header}

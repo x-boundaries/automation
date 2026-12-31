@@ -79,7 +79,7 @@ def _nearest(amount):
     return (Fraction(amount) + Fraction(1, 2)).__floor__()
 
 
-def _key(code):
+def item_key(code):
     """The same item can be typed in small letters somewhere."""
     return code.strip().upper()
 
@@ -222,13 +222,13 @@ class Goods:
     def sell(self, code, units, cents, cost):
         """One line without a cost (None) leaves the whole item without one."""
         if units:
-            item = self.sold.setdefault(_key(code), Sold(code))
+            item = self.sold.setdefault(item_key(code), Sold(code))
             item.units += units
             item.price += cents
             item.cost = None if cost is None or item.cost is None else item.cost + cost
 
     def credit(self, code, units):
-        self.credited[_key(code)] += units
+        self.credited[item_key(code)] += units
 
     def price(self, gst_percent):
         return _with_gst(sum(item.price for item in self.sold.values()), gst_percent)
@@ -332,7 +332,7 @@ class ItemRule:
         fees = self._fees(money, goods, nets, sales, units, back)
         days = self._days(money)
         order.lines = [
-            Line(item.code, item.units, back[i], min(back[i] + still_sold[i], goods.credited[_key(item.code)]), days.get(_key(item.code), date.fromisoformat(money.back_on)),
+            Line(item.code, item.units, back[i], min(back[i] + still_sold[i], goods.credited[item_key(item.code)]), days.get(item_key(item.code), date.fromisoformat(money.back_on)),
                  prices[i], sales[i] - prices[i], -returns[i], {name: fees[name][i] for name in FEES}, item.cost, still_sold[i])
             for i, item in enumerate(sold)]
         order.not_in_payout = money.net - sum(map(sum, fees.values())) - money.payout
@@ -363,7 +363,7 @@ class ItemRule:
         AutoCount invoiced and credited that, it is on no return list, and the price in SiteGiant does not have it.
         """
         sold = list(goods.sold.values())
-        if money.platform == SHOPEE and not money.list_price or not money.sale or not money.loaded or _key(NOT_INVOICED) in goods.sold:
+        if money.platform == SHOPEE and not money.list_price or not money.sale or not money.loaded or item_key(NOT_INVOICED) in goods.sold:
             return sold
         more = goods.price(self._gst) - money.list_price
         listed = self._listed(money.returned) + self._listed(money.still_sold)
@@ -404,7 +404,7 @@ class ItemRule:
     def _listed(lines):
         listed = Counter()
         for item, units, _ in lines:
-            listed[_key(item)] += units
+            listed[item_key(item)] += units
         return listed
 
     @staticmethod
@@ -412,7 +412,7 @@ class ItemRule:
         """{item: the first day it came back}"""
         days = {}
         for item, _, day in sorted((*money.returned, *money.still_sold), key=lambda line: line[2], reverse=True):
-            days[_key(item)] = date.fromisoformat(day)
+            days[item_key(item)] = date.fromisoformat(day)
         return days
 
     def _came_back(self, money, goods, sold):
@@ -425,8 +425,8 @@ class ItemRule:
             return units, [0] * len(sold), True
         listed, still_sold, credited = self._listed(money.returned), self._listed(money.still_sold), goods.credited
         if len(sold) == 1:  # it can only be this item, whatever the list calls it
-            listed, still_sold = (Counter({_key(sold[0].code): units.total()}) for units in (listed, still_sold))
-        keys = [_key(item.code) for item in sold]
+            listed, still_sold = (Counter({item_key(sold[0].code): units.total()}) for units in (listed, still_sold))
+        keys = [item_key(item.code) for item in sold]
         back = [min(n, max(listed[key], credited[key] - still_sold[key])) for n, key in zip(units, keys)]
         if money.sale - money.net <= NOTHING:
             back = [0] * len(sold)
@@ -468,7 +468,7 @@ class ReceivedGoods:
         self.read_on = read_on
         self._left = defaultdict(list)  # item -> [day, units that no order has used yet], the oldest first
         for item, day, units in sorted(received, key=lambda line: line[1]):
-            self._left[_key(item)].append([day, units])
+            self._left[item_key(item)].append([day, units])
 
     def warning(self, cost_read_on, orders):
         """One sentence when the list is too old to know everything that is back, else nothing."""
@@ -489,7 +489,7 @@ class ReceivedGoods:
         """
         found = {}
         for order, item, units, returned in sorted(wanted, key=lambda want: (want[3], want[0], want[1])):
-            for receive in self._left[_key(item)]:
+            for receive in self._left[item_key(item)]:
                 if units and receive[1] and returned - RECEIVED_BEFORE <= receive[0] <= returned + RECEIVED_AFTER:
                     taken = min(units, receive[1])
                     receive[1] -= taken

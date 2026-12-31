@@ -114,7 +114,7 @@ SiteGiant's figures start in September 2026. August 2026 can come from Shopee's 
 - **Which month an order is in:** the month it was placed, also when it was paid out later. An order that SiteGiant's months have stays there, so each order counts once and no other month moves.
 - **A refund after the payout** comes off the month of the order, by the same rule as in SiteGiant's months. The order says so, and says when its amount is an estimate.
 - **The day of a return** is the day of the refund, or of the payout that holds it. A fee that Shopee books weeks later, such as the return handling fee, never moves it.
-- **Which item came back:** Lazada's report has the item on every line. Shopee's file has a row for each product with its price and its refund, but not our item code. The price tells the item: it is the invoice's price less 0, 5, 10 or 15 percent. For a refund after the payout, it is the only goods whose sale, less the fees, fits what Shopee took back. **When more than one item fits, or none, the order says that the item is not known**, and all of its cost stays.
+- **Which item came back:** Lazada's report has the item on every line. Shopee's file has a row for each product with its price and its refund, but not our item code. The price tells the item: it is the invoice's price less 0, 5, 10 or 15 percent. For a refund after the payout, it is the only goods whose sale, less the fees, fits what Shopee took back. When items have the same price, the style number in the product's name tells them apart: it is the second part of the item's name in AutoCount (`BRAND_STYLE_NAME_GENDER_SIZE_COLOUR`). Two sizes or colours of one style at one price have the same number, so they stay not known. **When more than one item fits, or none, the order says that the item is not known**, and all of its cost stays.
 - **An order that came back whole and that AutoCount never had** is on no item. The month lists it under `without_item` with its units and amount, and the Hub says below the total how much was sold and returned that way.
 - **Which source a reader sees:** the month in `marketplace_net_sales.json` has a `source` with the name of its file. The Hub and the sales emails take the figures and that name from there. Nothing else decides it.
 - **An order that only AutoCount has** counts from AutoCount, is named as not in the file, and keeps the month Provisional.
@@ -133,6 +133,35 @@ SiteGiant's figures start in September 2026. August 2026 can come from Shopee's 
 5. Run it without `--no-hub`. On the Hub, open August 2026 under Sales & margin: the line under the total names the two files.
 
 **Undo:** take `own_files` out of the settings and run the weekly job again. When there is no new set of files yet, `undo-hub-copy` puts back the Hub's file from before the last copy, which also takes back that week's figures. Take the setting out before going back to an older version of the scripts.
+
+### Which item came back, from the platforms' own files
+
+SiteGiant's return list does not always say which item came back: some Lazada returns are not on it, and it can name an item that is not on the invoice. The refund is then shared over all items of the order and the cost stays. The platforms' own files know it. **Status:** built, not switched on yet.
+
+**One setting asks them**, in the private copy of `config/marketplace_match.example.json`. Without it nothing changes:
+
+```json
+"returned_items_folder": "G:/Shared drives/Fake drive/Marketplace"
+```
+
+It is the shared folder with the platforms' files: `Shopee` with the income files (`Income.released...xlsx`), and `Lazada` with the income reports (`Income` in the name, CSV or Excel). The run only reads them.
+
+- **Every amount stays SiteGiant's.** Sales, refunds, fees and net sales of an order and a month do not move. Only which item carries the refund can change, and with it which item's cost leaves once the goods are back in stock.
+- **Which orders are asked:** those of more than one item that came back in part.
+- **When the file counts:** it must have the same sale and the same refund as SiteGiant, to the cent, and name items of the invoice. Lazada's report has the item on every line. Shopee's file is read by price and style number, [as for a month of its own](#a-month-from-the-platforms-own-files).
+- **Else the order stays as SiteGiant has it** and counts as not known: the file does not reach it yet, does not have it, has another amount, or fits more than one item.
+- **The screen says for each month and platform** how many orders were asked, how many the file named, how many of those are not as on SiteGiant's list, and how many are not known.
+- **No run waits for these files.** One that cannot be read, or a folder that is not there, is left out with a `CHECK` line. The next run reads it again.
+- **It is worked out again in every run** and is not in `reported.json`, so taking the setting away is the whole undo.
+
+#### Switching it on (live steps)
+
+1. Update the scripts that the weekly job runs. The Hub's page and the sales emails need no change.
+2. Keep a copy of the settings file, then add `returned_items_folder` to it.
+3. Run the weekly job with `--no-hub`. `screen.txt` in the trial has the lines `Items that came back, by the platforms' own files`. In the file it wrote, the net sales of every order and month must equal those of a run without the setting.
+4. Run it without `--no-hub`.
+
+**Undo:** take `returned_items_folder` out of the settings and run the weekly job again. Take it out before going back to an older version of the scripts: those stop at a setting they do not know.
 
 ### Shopee coins
 
@@ -178,7 +207,7 @@ SiteGiant has one line per order, and AutoCount has the items and their cost. Wi
 | --- | --- |
 | Shopee bundle | The items it covered, when one way of 0, 5, 10 or 15% per item gives its amount. Else by price, and the order is marked `open` |
 | Other discounts | Price after the bundle. Money that the platform pays towards the sale is taken off them, so this can be a small plus |
-| Refund | The item on the return list, or the one with the credit note. When nobody knows which: all items by price, marked `item unknown`, and the cost stays |
+| Refund | The item that [the platform's own file](#which-item-came-back-from-the-platforms-own-files) names, when that is switched on. Else the item on the return list, or the one with the credit note. When nobody knows which: all items by price, marked `item unknown`, and the cost stays |
 | Platform commission, payment processing, voucher and free shipping fees | Net sale of the item, as the platforms charge it |
 | Affiliate commission, corrections and small fees | Net sale of the item. This is our own choice |
 | Shipping | Number of pieces. Return shipping goes to the returned item. This is our own choice |
@@ -571,6 +600,7 @@ These `CHECK` lines on the screen do not stop the run:
   - **`A new run cannot settle it yet`** instead of `Run <month> again`: only closed Shopee returns and deductions that fit no goods are left, nothing about them has changed on the return list of this run, and Shopee's own files do not go past their return time yet. Do not run the month again for them. Give newer files with `--shopee-files`: the line changes to `Run <month> again` once they go far enough.
 - **`CHECK: Shopee's own files show a deduction for <n> orders of <month>, but this run does not read that month`:** run that month again in the same way.
 - **`CHECK: <n> returns on SiteGiant's list for which Shopee's own files show no deduction`:** the return is taken off net sales, because SiteGiant is the source, but Shopee took nothing back although the return time is over. Look at the order in Shopee: the sale may stand.
+- **`CHECK: not used: <file> (...)`** under `Items that came back`, and in the weekly job **`CHECK: <files> could not be read, so some returned items can stand as SiteGiant has them`:** the figures are right, only [which item came back](#which-item-came-back-from-the-platforms-own-files) can be missing. When the same file is named again in the next run, download it again.
 - **`CHECK: that is old`:** the channel's newest return on the list is more than 3 days older than the AutoCount files, or it has none. Press Sync and export the whole list again. If nothing newer appears, the channel had no newer return, and its latest orders stay Provisional until it has one.
 - **`CHECK: ... the same file as in an earlier run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.
