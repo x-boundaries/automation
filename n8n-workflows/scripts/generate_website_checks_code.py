@@ -29,11 +29,15 @@ TARGETS = {
     "xb_website_checks_orders_checkouts.workflow.json": {
         "Decide What To Tell": [ANSWER, TEXT, ORDERS, EMAIL],
     },
+    "xb_website_checks_product_prices.workflow.json": {
+        "Find Small Markdowns": [ANSWER, TEXT, EMAIL],
+    },
 }
 # workflow file -> {Set step name: [(shared file, block name)]}
 SET_TARGETS = {
     "xb_website_checks_same_day.workflow.json": {"Build Did-Not-Run Email": [NOT_RUN]},
     "xb_website_checks_orders_checkouts.workflow.json": {"Build Did-Not-Run Email": [NOT_RUN]},
+    "xb_website_checks_product_prices.workflow.json": {"Build Did-Not-Run Email": [NOT_RUN]},
 }
 
 

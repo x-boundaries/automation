@@ -1,0 +1,937 @@
+{
+  "id": "xbWebsitePrices1",
+  "name": "XB Website Checks - Product Prices",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8249-000000000201",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -660
+      ],
+      "parameters": {
+        "content": "# START HERE: XB Website Checks - Product Prices\n\n- **What for:** a price that was lowered by hand by less than 20%, or on some sizes only, clashes with the online member discounts (15%, and 20% in the birthday month): a lowered product gets no member discount at all, so members pay too much. The same goes for an old price that was left behind: also when it is not higher than the price, members get nothing off. This check names such products, so that somebody puts them right.\n- **The rule (owner, 24 Dec 2026):** a markdown under 20% is made as an automatic discount in Shopify, not as a lowered price.\n- **When:** every morning at 07:10, or by hand with Manual Run.\n- **Reads:** every active product with the price and the old price (\"compare-at price\") of each size, from Shopify. Drafts and archived products are left out.\n- **Changes nothing:** no price, no discount, no product. It cannot: the app may only read.\n- **Writes:** one row about each run in `xb_website_check_runs`.\n- **Emails:** through **XB Ops Alert Email** (system `WEBSITE`), to our own mailbox only: one each morning while a product is wrong, and none when all is well.\n- **Every run ends as** `ok`, `found` or `did_not_run`. A refusal, a busy shop, an answer with an error or with a part missing, or a Code step that n8n could not run is `did_not_run`, never `ok`, and sends an email that says so.\n- **Dry run:** `DRY_RUN` is on in this export: nothing is written or sent, and the result is in the output of **Find Small Markdowns**.\n- **No saved executions**, because the access token is in the item data.\n- Runbook: `docs/website_checks.md`.",
+        "height": 560,
+        "width": 820
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000202",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        780,
+        -660
+      ],
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import switched off. **XB Ops Alert Email** must know the system `WEBSITE` first.\n- Bind the credential of the Shopify app \"XB Website Checks\" on **Get Shopify Access Token** only.\n\n## Required manual configuration:\n\n- **Run Settings**\n  - `SHOP_DOMAIN`: replace `REPLACE_WITH_SHOPIFY_SHOP_DOMAIN` with the store's myshopify domain.\n  - `DRY_RUN`: leave `true` until the owner's OK to switch it on.\n- **Save This Run**\n  - `Data table`: replace `REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID` with the id of `xb_website_check_runs`.\n- **Send Price Email**, **Send Did-Not-Run Email**\n  - `Workflow`: replace `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the live XB Ops Alert Email workflow id.",
+        "height": 560,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000203",
+      "name": "Read Stage",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        400,
+        -60
+      ],
+      "parameters": {
+        "content": "# Read\n\n- All sizes of the active products, 100 a page, four seconds apart, so that Shopify is never too busy for the next page.\n- With them comes Shopify's own count of active products and of the sizes of each. A size that is missing shows.",
+        "height": 240,
+        "width": 420
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000204",
+      "name": "Decide Stage",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        860,
+        -60
+      ],
+      "parameters": {
+        "content": "# Decide\n\n- The only Code step. It compares each price with the old price, in whole cents. It marks its result; without the mark the run is `did_not_run`, and everything after it works without a Code step.\n- The next check of prices (lowered prices under a running sale) belongs here too. It needs one more right: to read discounts.",
+        "height": 240,
+        "width": 640
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000205",
+      "name": "Result Stage",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        -60
+      ],
+      "parameters": {
+        "content": "# Tell, and write down the result\n\n- One email a run at most about the products, then one row. An email that did not leave makes the run `did_not_run`, and the \"did not run\" email goes out.\n- When the row cannot be written, the run ends as failed.",
+        "height": 240,
+        "width": 1520
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000206",
+      "name": "Every Morning",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 7,
+              "triggerAtMinute": 10
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000207",
+      "name": "Manual Run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000208",
+      "name": "Run Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8249-000000000209",
+              "name": "DRY_RUN",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "00000000-0000-4000-8249-000000000212",
+              "name": "API_VERSION",
+              "value": "2026-10",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8249-000000000213",
+              "name": "SHOP_DOMAIN",
+              "value": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8249-000000000218",
+              "name": "STARTED_AT",
+              "value": "={{ Date.now() }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000219",
+      "name": "Get Shopify Access Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $('Run Settings').first().json.SHOP_DOMAIN }}/admin/oauth/access_token",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            }
+          ]
+        },
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000220",
+      "name": "Read Prices Of Active Products",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://{{ $('Run Settings').first().json.SHOP_DOMAIN }}/admin/api/{{ $('Run Settings').first().json.API_VERSION }}/graphql.json",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Shopify-Access-Token",
+              "value": "={{ $('Get Shopify Access Token').first().json.access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ query: 'query ActivePrices($after: String) { productsCount(query: \"status:active\", limit: null) { count precision } productVariants(first: 100, after: $after, query: \"product_status:active\", sortKey: ID) { pageInfo { hasNextPage endCursor } nodes { id title price compareAtPrice product { id title status variantsCount { count precision } } } } }', variables: { after: null } }) }}",
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "body",
+                    "name": "variables",
+                    "value": "={{ ({ after: $response.body?.data?.productVariants?.pageInfo?.endCursor ?? null }) }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ $response.body?.data?.productVariants?.pageInfo?.hasNextPage !== true }}",
+              "limitPagesFetched": true,
+              "maxRequests": 150,
+              "requestInterval": 4000
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000221",
+      "name": "Find Small Markdowns",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Which active products have a price or an old price that clashes with the online member discounts. One item: { mark, run, alert },\n// `alert` null when all is well. Rules, codes and limits: docs/website_checks.md. It reads prices and changes nothing.\n// ==== BEGIN xb_website_checks.js block \"answer\" (generated: edit n8n-workflows/shared/xb_website_checks.js, then run n8n-workflows/scripts/generate_website_checks_code.py) ====\n// What one answer of Shopify is worth: '' when it can be used, else the code of a check that did not run. An answer with\n// an error inside is never usable, also when it has data: the data can be a part of the truth.\n//   shop_refused    the key may not read this (a missing right, an approval that was taken back)\n//   shop_busy       too many requests at once\n//   shop_error      any other error Shopify names\n//   search_ignored  Shopify did not understand the search and answered with everything\n//   no_answer       nothing usable came back, or the step handed on something else\nfunction xbShopProblem(answer) {\n  if (answer === null || typeof answer !== 'object') return 'no_answer';\n  if (answer.error !== undefined) {\n    const given = answer.error !== null && typeof answer.error === 'object'\n      ? [answer.error.httpCode, answer.error.status, answer.error.statusCode, answer.error.message] : [answer.error];\n    const status = given.map((one) => /^\\D{0,40}status code (\\d{3})\\b|^(\\d{3})(?: - |$)/.exec(String(one))).find(Boolean);\n    if (!status) return 'no_answer';\n    const number = status[1] || status[2];\n    if (number === '401' || number === '403') return 'shop_refused';\n    return number === '429' ? 'shop_busy' : 'shop_error';\n  }\n  const errors = [].concat(answer.errors === undefined || answer.errors === null ? [] : answer.errors);\n  if (errors.length) {\n    const says = (codes, words) => errors.some((one) => codes.includes(one && one.extensions && one.extensions.code)\n      || words.test(typeof one === 'string' ? one : String(one && one.message)));\n    if (says(['THROTTLED'], /throttled|exceeded \\d+ calls/i)) return 'shop_busy';\n    return says(['ACCESS_DENIED'], /not approved|access denied|requires merchant approval|invalid api key/i) ? 'shop_refused' : 'shop_error';\n  }\n  const searches = answer.extensions && Array.isArray(answer.extensions.search) ? answer.extensions.search : [];\n  if (searches.some((one) => one && Array.isArray(one.warnings) && one.warnings.length)) return 'search_ignored';\n  return answer.data !== null && typeof answer.data === 'object' ? '' : 'no_answer';\n}\n// Whether the answer to a sign-in holds no usable access token.\nconst xbSignInFailed = (answer) => !answer || answer.error !== undefined || typeof answer.access_token !== 'string' || answer.access_token.length < 10;\n// ==== END xb_website_checks.js block \"answer\" ====\n\n// ==== BEGIN xb_website_checks.js block \"text\" (generated: edit n8n-workflows/shared/xb_website_checks.js, then run n8n-workflows/scripts/generate_website_checks_code.py) ====\n// Text of the shop made fit for an email of XB Ops Alert Email, which takes plain ASCII only and refuses an alert that\n// holds the name of another alert system. An item called \"HEALTH Bar\" must not stop its email, so such a name is\n// written \"Health\". XB_ALERT_SYSTEMS is the sender's own list; a test keeps the two equal.\nconst XB_ALERT_SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', 'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES', 'WEBSITE', 'ITEM-IMPORT'];\nfunction xbShopText(value, max, blank) {\n  let text = String(value === null || value === undefined ? '' : value).normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '')\n    .replace(/[\\u2018\\u2019]/g, \"'\").replace(/[\\u201c\\u201d]/g, '\"').replace(/[\\u2010-\\u2015]/g, '-').replace(/\\u00d7/g, 'x')\n    .replace(/[^\\x20-\\x7e]/g, ' ').replace(/ +/g, ' ').trim();\n  for (const name of XB_ALERT_SYSTEMS) text = text.split(name).join(name.charAt(0) + name.slice(1).toLowerCase());\n  if (text.length > max) text = text.slice(0, max).trim() + '...';\n  return text || blank;\n}\n// ==== END xb_website_checks.js block \"text\" ====\n\n// ==== BEGIN xb_email_render.js block \"brief\" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====\n// Caller helper for the common table-first alert: xbBrief(opts) returns a `report` with one What / Status /\n// Count / Action table (or the four `columns` labels given). The sender still checks it (xbReportProblem), so\n// a bad value is refused there with a fixed code, never sent. Pure: no I/O, no clock.\n// opts: { title, status, when, topline, rows: [{ what, status, count, action }], next, small, heading, columns }\n//   status  FAIL, WARN, OK, TO DO or INFO (header badge); each row's status is a badge word too (or '')\n//   when    the period line ('' lets the ops alert sender show its sent time)\n//   count   a string or a number; blank or missing shows '-'\n//   small   one small-print line, or a list of at most two\nfunction xbBrief(opts) {\n  const labels = Array.isArray(opts.columns) ? opts.columns : ['What', 'Status', 'Count', 'Action'];\n  const count = (value) => (value === undefined || value === null || value === '' ? '-'\n    : (typeof value === 'number' ? String(value) : value));\n  const report = {\n    title: opts.title,\n    status: opts.status,\n    period: opts.when === undefined ? '' : opts.when,\n    headline: opts.topline,\n    kpis: [],\n    sections: [{\n      heading: opts.heading === undefined ? '' : opts.heading,\n      kind: 'table',\n      columns: [{ label: labels[0], align: 'left' }, { label: labels[1], align: 'left', badge: true },\n        { label: labels[2], align: 'right' }, { label: labels[3], align: 'left' }],\n      rows: opts.rows.map((row) => ({ cells: [row.what, row.status, count(row.count),\n        row.action === undefined ? '' : row.action] })),\n    }],\n    notes: opts.small === undefined || opts.small === '' ? [] : [].concat(opts.small),\n  };\n  if (opts.next !== undefined && opts.next !== '') report.next = opts.next;\n  return report;\n}\n// ==== END xb_email_render.js block \"brief\" ====\n\n// ==== BEGIN xb_website_checks.js block \"email\" (generated: edit n8n-workflows/shared/xb_website_checks.js, then run n8n-workflows/scripts/generate_website_checks_code.py) ====\n// One email of a website check for XB Ops Alert Email: { severity, key, short, report, lines }. `rows` are xbBrief's rows; the\n// table holds 25 and the text 4,000 characters, the Next line included, so a long list ends with \"And n more\" and never\n// makes the sender refuse the email every hour. `see` says where the rest can be seen. Needs xbBrief.\nconst XB_MAX_ROWS = 24;\nconst XB_MAX_LINES_TEXT = 3600;\nconst XB_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n// \"28 Dec 2026\", the day in Singapore of a time.\nconst xbDay = (iso) => { const at = new Date(Date.parse(iso) + 8 * 3600000); return at.getUTCDate() + ' ' + XB_MONTHS[at.getUTCMonth()] + ' ' + at.getUTCFullYear(); };\nfunction xbCheckEmail({ title, status, topline, columns, rows, see, next, small, key, short }) {\n  const more = (left) => ({ what: 'And ' + left + ' more', status: '', action: see });\n  const lineOf = (row) => '- ' + [row.what, row.status, row.count === undefined ? '-' : row.count, row.action].join(' | ');\n  const report = xbBrief({ title, status, when: '', topline, columns, next, small: ['Runbook: docs/website_checks.md', ...(small ? [small] : [])],\n    rows: rows.length > XB_MAX_ROWS ? [...rows.slice(0, XB_MAX_ROWS), more(rows.length - XB_MAX_ROWS)] : rows });\n  const all = rows.slice(0, XB_MAX_ROWS).map(lineOf);\n  let fits = 0;\n  for (let size = 0; fits < all.length && (size += all[fits].length + 1) <= XB_MAX_LINES_TEXT; fits += 1);\n  const lines = [...all.slice(0, fits), ...(fits < rows.length ? [lineOf(more(rows.length - fits))] : []), 'Next: ' + next];\n  return { severity: status === 'INFO' ? 'INFO' : 'WARN', key, short, report, lines };\n}\n// ==== END xb_website_checks.js block \"email\" ====\n\nconst MARK = 'website-checks small markdowns';\nconst MEMBER = 15; // per cent off for members\nconst BIRTHDAY = 20; // per cent off in the birthday month\nconst LEFT = 3; // the place in the email of an old price that was left behind: after every lowered price\nconst PRODUCT_ID = /^gid:\\/\\/shopify\\/Product\\/(\\d+)$/;\nconst SIZE_ID = /^gid:\\/\\/shopify\\/ProductVariant\\/\\d+$/;\n\nconst plural = (number, one, many) => number + ' ' + (number === 1 ? one : many);\n// \"84.92\" -> 8492. Anything that is not an amount stops the run: a price that cannot be read must never look like a right one.\nconst cents = (amount) => {\n  const parts = /^(\\d{1,9})(?:\\.(\\d{1,2}))?$/.exec(amount);\n  if (!parts) throw new Error('not an amount');\n  return Number(parts[1]) * 100 + Number((parts[2] || '').padEnd(2, '0'));\n};\n// Whether a price is a whole cent or more above the old price less `percent`: a price that Shopify rounded to a cent is right.\nconst above = ({ price, was }, percent) => price * 100 - was * (100 - percent) >= 100;\n// How much lower, cut off after one digit, so that 19.99% never reads as 20%.\nconst lower = ({ price, was }) => { const tenths = Math.floor(((was - price) * 1000) / was); return tenths ? tenths / 10 + '%' : 'under 0.1%'; };\n\n// Every active product with all its sizes: { problem, products }. Shopify's own counts must agree, so nothing is missed in silence,\n// also when the list is longer than the pages that one run reads.\nfunction readProducts(pages) {\n  const problem = pages.map(xbShopProblem).find(Boolean);\n  if (problem) return { problem };\n  const lists = pages.map((page) => page.data.productVariants);\n  const total = pages.at(-1).data.productsCount;\n  if (total.precision !== 'EXACT' || !(total.count > 0)) return { problem: 'answer_cut' };\n  const products = new Map();\n  for (const size of new Map(lists.flatMap((one) => one.nodes).map((one) => [one.id, one])).values()) {\n    const { id, title, status, variantsCount } = size.product;\n    if (status !== 'ACTIVE') return { problem: 'search_ignored' };\n    if (!SIZE_ID.test(size.id) || !PRODUCT_ID.test(id) || typeof title !== 'string' || typeof size.title !== 'string') return { problem: 'answer_cut' };\n    const was = size.compareAtPrice === null ? null : cents(size.compareAtPrice); // null: no old price; 0.00 is one\n    const product = products.get(id) || { name: xbShopText(title, 50, 'Product ' + PRODUCT_ID.exec(id)[1]), count: variantsCount, sizes: [] };\n    product.sizes.push({ name: xbShopText(size.title, 20, 'size without a readable name'), price: cents(size.price), was });\n    products.set(id, product);\n  }\n  const all = [...products.values()];\n  const whole = all.length === total.count && all.every((one) => one.count.precision === 'EXACT' && one.count.count === one.sizes.length);\n  return whole ? { problem: '', products: all } : { problem: 'answer_cut' };\n}\n\n// The product and the sizes it is about, none when it is about all. Cut so that the longest row still fits a cell of the email (120 characters).\nconst named = (name, sizes, all) => name + (sizes.length === all.length ? ''\n  : ': ' + sizes.slice(0, 2).map((size) => size.name).join(', ') + (sizes.length > 2 ? ' and ' + (sizes.length - 2) + ' more' : ''));\n\n// What is wrong with the prices of one product, as a row of the email, or null. The shop leaves a product out of the member\n// discounts as soon as one size has an old price, however high that is.\nfunction wrongPrices({ name, sizes }) {\n  const filled = sizes.filter(({ was }) => was !== null);\n  const lowered = filled.filter(({ price, was }) => was > price);\n  if (!lowered.length) {\n    return filled.length ? { what: named(name, filled, sizes), status: 'TO DO', count: 'not lowered', action: 'An old price is still filled in, so members get nothing off', order: LEFT } : null;\n  }\n  const full = sizes.length - lowered.length;\n  const [member, birthday] = [MEMBER, BIRTHDAY].map((percent) => lowered.some((size) => above(size, percent)));\n  const wrong = [...(member ? ['Members pay too much'] : birthday ? ['Birthday members pay too much'] : []),\n    ...(full ? [plural(full, 'size is', 'sizes are') + ' at full price, and members get nothing off'] : [])];\n  if (!wrong.length) return null;\n  const by = lowered.slice().sort((a, b) => b.price / b.was - a.price / a.was);\n  const [least, most] = [lower(by[0]), lower(by.at(-1))];\n  return { what: named(name, lowered, sizes), status: 'TO DO', count: least === most ? least : least + ' to ' + most, action: wrong.join('. '), order: member ? 0 : birthday ? 1 : 2 };\n}\n\n// ---- later: a lowered price under a running sale, and a sale that does not combine, become a second list here ---- //\nfunction look() {\n  const stop = (code) => ({ run: { result: 'did_not_run', code, found: 0, looked_at: 0 }, alert: null });\n  if (xbSignInFailed($('Get Shopify Access Token').first().json)) return stop('could_not_sign_in');\n  let read;\n  try { read = readProducts($input.all().map((item) => item.json)); } catch (error) { return stop('answer_cut'); } // a part is missing or has another shape\n  if (read.problem) return stop(read.problem);\n  const rows = read.products.map(wrongPrices).filter(Boolean).sort((a, b) => a.order - b.order || (a.what < b.what ? -1 : 1));\n  const run = { result: rows.length ? 'found' : 'ok', code: '', found: rows.length, looked_at: read.products.length };\n  if (!rows.length) return { run, alert: null };\n  const day = new Date($('Run Settings').first().json.STARTED_AT + 8 * 3600000).toISOString().slice(0, 10); // in Singapore\n  const left = rows.filter((row) => row.order === LEFT).length;\n  const lowered = rows.length - left;\n  // An old price that was left behind can be lower than the price, so nobody may be told to put the price back to it.\n  const next = !lowered ? 'Empty \"Compare-at price\" on every size of these products in Shopify. Leave the price as it is.'\n    : 'Lowered: set each lowered price back to the old one, empty \"Compare-at price\" on every size, then make it an automatic discount that combines with product discounts.'\n      + (left ? ' Not lowered: only empty that box.' : '');\n  return { run, alert: xbCheckEmail({ title: 'Prices that clash with the member discount', status: 'TO DO',\n    columns: ['Product', 'Status', 'Lowered by', 'What is wrong'], rows,\n    topline: (lowered ? plural(lowered, 'product is', 'products are') + ' lowered by less than ' + BIRTHDAY + '%, or on some sizes only. ' : '')\n      + (left ? plural(left, 'product still has an old price but is', 'products still have an old price but are') + ' not lowered. ' : '')\n      + 'An old price keeps a product out of the member discount.',\n    next, see: 'Named when the ones above are right',\n    small: 'One email each morning while it lasts.' + (lowered ? ' The sale label comes before the automatic discount: see the runbook.' : ''), key: 'small_markdowns:' + day, short: 'small_markdowns' }) };\n}\nreturn [{ json: { mark: MARK, ...look() } }];\n"
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000222",
+      "name": "Real Run",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8249-000000000223",
+              "leftValue": "={{ $('Run Settings').first().json.DRY_RUN === false }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000224",
+      "name": "Email To Send",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8249-000000000225",
+              "leftValue": "={{ $json.mark === 'website-checks small markdowns' && $json.alert !== null }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000226",
+      "name": "Send Price Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1980,
+        200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "WEBSITE",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}",
+            "report": "={{ $json.alert.report }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "object",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000227",
+      "name": "Work Out The Result",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2200,
+        300
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8249-000000000229",
+              "name": "result",
+              "type": "object",
+              "value": "={{ (() => {\n  const { mark, run, alert } = $('Find Small Markdowns').first().json;\n  if (mark !== 'website-checks small markdowns') return { result: 'did_not_run', code: 'step_not_run', found: 0, looked_at: 0, waiting: [] };\n  const outcome = $('Send Price Email').isExecuted ? $('Send Price Email').first().json.outcome : '';\n  return alert === null || ['sent', 'folded'].includes(outcome) ? { ...run, waiting: [] }\n    : { ...run, result: 'did_not_run', code: 'email_not_sent', waiting: [alert.report.title] };\n})() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000230",
+      "name": "Did Not Run",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8249-000000000231",
+              "leftValue": "={{ $('Work Out The Result').first().json.result.result === 'did_not_run' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000232",
+      "name": "Build Did-Not-Run Email",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2640,
+        200
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8249-000000000233",
+              "name": "alert",
+              "value": "={{ (() => {\n// ==== BEGIN xb_website_checks.js block \"not-run\" (generated: edit n8n-workflows/shared/xb_website_checks.js, then run n8n-workflows/scripts/generate_website_checks_code.py) ====\n// The one email a day about checks that did not run, built without a Code step, so that it also leaves when n8n can run none.\n// `checks`: one { name, row, code, waiting } per check; `waiting` names the orders and emails that it did not finish.\n// n8n ends an expression at two closing braces side by side, so none may stand here.\nconst XB_NOT_RUN_WORDS = {\n  could_not_sign_in: 'The sign-in to Shopify failed',\n  shop_refused: 'Shopify refused: a right or an approval of the app is missing',\n  shop_busy: 'Shopify was too busy',\n  shop_error: 'Shopify answered with an error',\n  no_answer: 'Shopify gave no usable answer',\n  answer_cut: 'A part of the answer was missing',\n  search_ignored: 'Shopify ignored the search',\n  no_orders_14_days: 'Shopify showed no order at all for 14 days, which cannot be right',\n  order_not_read: 'An order could not be read',\n  query_refused: 'Shopify did not understand the question about visitors',\n  no_visitors: 'Shopify showed a whole day without a visitor, which cannot be right',\n  list_not_read: 'The list of orders in n8n could not be read',\n  told_not_read: 'The log of sent emails in n8n could not be read',\n  list_not_saved: 'An order could not be written on the list in n8n',\n  email_not_sent: 'An email did not leave',\n  step_not_run: 'n8n could not run a step',\n};\nconst xbNotRunAlert = (title, what, checks) => {\n  const next = 'Forward this email to Claude.';\n  const waiting = checks.flatMap((check) => check.waiting);\n  const rows = [...checks.map((check) => [check.row, 'WARN', '-', XB_NOT_RUN_WORDS[check.code] + ' (' + check.code + ')']),\n    ...waiting.slice(0, 10).map((one) => [one, 'WAITING', '-', 'Not finished. The next run tries again']),\n    ...(waiting.length > 10 ? [['And ' + (waiting.length - 10) + ' more', 'WAITING', '-', 'Not finished either']] : [])];\n  const report = { title, status: 'WARN', period: '', kpis: [],\n    headline: what + ' did not run fully. It tries again every hour; this is the only email about it today.',\n    sections: [{ heading: '', kind: 'table', rows: rows.map((cells) => ({ cells })), columns: [{ label: 'Check', align: 'left' },\n      { label: 'Status', align: 'left', badge: true }, { label: 'Count', align: 'right' }, { label: 'What happened', align: 'left' }] }],\n    notes: ['Runbook: docs/website_checks.md'], next };\n  return { severity: 'WARN', key: 'did_not_run:' + checks.map((check) => check.name).join('+'), short: checks[0].code,\n    lines: [...rows.map((row) => '- ' + row.join(' | ')), 'Next: ' + next], report };\n};\n// ==== END xb_website_checks.js block \"not-run\" ====\nconst { code, waiting } = $('Work Out The Result').first().json.result;\nconst alert = xbNotRunAlert('Small markdown check did not run', '', [{ name: 'small_markdowns', row: 'Small markdowns', code, waiting }]);\n// The shared words are about an hourly check. This one looks once a day.\nalert.report.headline = 'The daily look for small markdowns did not run fully, so nobody knows whether the prices are right. It looks again tomorrow morning.';\nreturn alert;\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000234",
+      "name": "Send Did-Not-Run Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2860,
+        200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "WEBSITE",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}",
+            "report": "={{ $json.alert.report }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "object",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "id": "00000000-0000-4000-8249-000000000235",
+      "name": "Save This Run",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3080,
+        300
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "check_name": "small_markdowns",
+            "ran_at": "={{ new Date($('Run Settings').first().json.STARTED_AT).toISOString() }}",
+            "day": "={{ new Date($('Run Settings').first().json.STARTED_AT + 8 * 3600000).toISOString().slice(0, 10) }}",
+            "result": "={{ $('Work Out The Result').first().json.result.result }}",
+            "found": "={{ $('Work Out The Result').first().json.result.found }}",
+            "looked_at": "={{ $('Work Out The Result').first().json.result.looked_at }}",
+            "code": "={{ $('Work Out The Result').first().json.result.code }}",
+            "emailed": "={{ $('Send Did-Not-Run Email').isExecuted && $('Send Did-Not-Run Email').first().json.outcome === 'sent' }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "check_name",
+              "displayName": "check_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "ran_at",
+              "displayName": "ran_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "day",
+              "displayName": "day",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "found",
+              "displayName": "found",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "looked_at",
+              "displayName": "looked_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "emailed",
+              "displayName": "emailed",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every Morning": {
+      "main": [
+        [
+          {
+            "node": "Run Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Run": {
+      "main": [
+        [
+          {
+            "node": "Run Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Settings": {
+      "main": [
+        [
+          {
+            "node": "Get Shopify Access Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Shopify Access Token": {
+      "main": [
+        [
+          {
+            "node": "Read Prices Of Active Products",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Prices Of Active Products": {
+      "main": [
+        [
+          {
+            "node": "Find Small Markdowns",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Small Markdowns": {
+      "main": [
+        [
+          {
+            "node": "Real Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Real Run": {
+      "main": [
+        [
+          {
+            "node": "Email To Send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email To Send": {
+      "main": [
+        [
+          {
+            "node": "Send Price Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Work Out The Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Price Email": {
+      "main": [
+        [
+          {
+            "node": "Work Out The Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Work Out The Result": {
+      "main": [
+        [
+          {
+            "node": "Did Not Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Did Not Run": {
+      "main": [
+        [
+          {
+            "node": "Build Did-Not-Run Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save This Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Did-Not-Run Email": {
+      "main": [
+        [
+          {
+            "node": "Send Did-Not-Run Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Did-Not-Run Email": {
+      "main": [
+        [
+          {
+            "node": "Save This Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8249-000000001003",
+  "sourceWorkflowId": null
+}

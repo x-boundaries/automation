@@ -1,6 +1,6 @@
 """The website checks' shared code, queries, export and runbook (#325 row 49).
 
-How the two workflows behave as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
+How the three workflows behave as a whole is in tests/test_xb_website_checks_same_day.py. Offline: no n8n, no Shopify.
 """
 
 import json
@@ -36,7 +36,7 @@ def shared(call):
 
 
 class ExportRules:
-    """What holds for both exports. Each class below says what is its own: PATH, WORDS, NAMED, MINUTE, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
+    """What holds for every export. Each class below says what is its own: PATH, QUERIES, WORDS, NAMED, WHEN, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
 
     @classmethod
     def setUpClass(cls):
@@ -53,9 +53,9 @@ class ExportRules:
 
     def test_no_query_asks_for_a_buyers_details(self):
         queries = self.queries()
-        self.assertEqual(len(queries), 2)
+        self.assertEqual(len(queries), self.QUERIES)
         words = set(re.findall(r"[A-Za-z]+", " ".join(queries)))
-        # Every word of both queries, so that a new field fails here until somebody has looked at it.
+        # Every word of the queries, so that a new field fails here until somebody has looked at it.
         self.assertEqual(words, self.WORDS)
         # `name` is only ever the order's number, a shop, a kind of quantity or the heading of a column.
         flat = " ".join(queries)
@@ -81,9 +81,9 @@ class ExportRules:
                           settings["saveExecutionProgress"], settings["timezone"]), ("none", "none", False, False, "Asia/Singapore"))
         values = {a["name"]: a["value"] for a in self.nodes["Run Settings"]["parameters"]["assignments"]["assignments"]}
         self.assertEqual(values, {"DRY_RUN": True, "API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
-                                  "LOOK_BACK_DAYS": 3, "STARTED_AT": "={{ Date.now() }}", **self.SETTINGS})
-        self.assertEqual(self.nodes["Every Hour"]["parameters"]["rule"]["interval"],
-                         [{"field": "hours", "hoursInterval": 1, "triggerAtMinute": self.MINUTE}])
+                                  "STARTED_AT": "={{ Date.now() }}", **self.SETTINGS})
+        (trigger,) = self.of_type("scheduleTrigger")
+        self.assertEqual(trigger["parameters"]["rule"]["interval"], [self.WHEN])
         setup = self.nodes["Setup"]["parameters"]["content"]
         for placeholder in set(re.findall(r"REPLACE_WITH_[A-Z_]+", self.text)):
             self.assertIn(placeholder, setup)
@@ -144,6 +144,10 @@ class ExportRules:
                 self.assertEqual(value.count("{{"), value.count("}}"), (node["name"], value[:80]))
 
 
+def hourly(minute):
+    return {"field": "hours", "hoursInterval": 1, "triggerAtMinute": minute}
+
+
 class ExportTests(ExportRules, unittest.TestCase):
     PATH = same_day.WORKFLOW
     WORDS = {
@@ -153,7 +157,7 @@ class ExportTests(ExportRules, unittest.TestCase):
         "inventoryPolicy", "product", "status", "onlineStoreUrl", "inventoryItem", "tracked", "inventoryLevels", "location", "fulfillsOnlineOrders",
         "quantities", "names", "available"}
     NAMED = ["location", "nodes", 'quantities(names: ["available"])']
-    MINUTE, SETTINGS, KINDS = 20, {}, {"splitInBatches"}
+    QUERIES, WHEN, SETTINGS, KINDS = 2, hourly(20), {"LOOK_BACK_DAYS": 3}, {"splitInBatches"}
     SENDERS, SAVE, CODE = ["Send No-Stock Email", "Send Did-Not-Run Email"], "Save This Run", [same_day.CHOOSE, same_day.DECIDE]
 
 
@@ -165,8 +169,8 @@ class SecondExportTests(ExportRules, unittest.TestCase):
         "assessments", "riskLevel", "by", "day", "country", "days", "countries", "shopifyqlQuery", "parseErrors", "parseWarnings",
         "tableData", "columns", "rows"}
     NAMED = ["columns", "columns", "nodes"]
-    MINUTE, KINDS = 40, {"splitOut"}
-    SETTINGS = {"HIGH_RISK_ON": True, "CHECKOUTS_ON": False, "COUNTRY_LIMIT": 20, "DAY_LIMIT": 50, "LATE_RISK_DAYS": 14}
+    QUERIES, WHEN, KINDS = 2, hourly(40), {"splitOut"}
+    SETTINGS = {"LOOK_BACK_DAYS": 3, "HIGH_RISK_ON": True, "CHECKOUTS_ON": False, "COUNTRY_LIMIT": 20, "DAY_LIMIT": 50, "LATE_RISK_DAYS": 14}
     SENDERS, SAVE, CODE = ["Send Website Email", "Send Did-Not-Run Email"], "Save The Runs", [same_day.TELL]
 
     def test_the_question_about_visitors_leaves_nobody_out(self):
@@ -195,6 +199,27 @@ class SecondExportTests(ExportRules, unittest.TestCase):
         for step, token in ((same_day.NEW_ORDERS, same_day.ORDERS_TOKEN), (same_day.COUNTS, same_day.COUNTS_TOKEN)):
             headers = json.dumps(self.nodes[step]["parameters"]["headerParameters"])
             self.assertEqual(re.findall(r"\$\('([^']+)'\)", headers), [token])
+
+
+class ThirdExportTests(ExportRules, unittest.TestCase):
+    PATH = same_day.THIRD
+    WORDS = {
+        "query", "ActivePrices", "String", "after", "first", "sortKey", "ID", "id", "limit", "null", "status", "active", "product", "title",
+        "productsCount", "productVariants", "variantsCount", "count", "precision", "price", "compareAtPrice", "pageInfo", "hasNextPage", "endCursor", "nodes"}
+    NAMED = []
+    QUERIES, WHEN, SETTINGS, KINDS = 1, {"field": "days", "daysInterval": 1, "triggerAtHour": 7, "triggerAtMinute": 10}, {}, set()
+    SENDERS, SAVE, CODE = ["Send Price Email", "Send Did-Not-Run Email"], "Save This Run", [same_day.FIND]
+
+    def test_it_signs_in_as_the_other_checks_do(self):
+        """The same app, so the same step: only its place on the canvas and its id differ."""
+        other = next(node for node in load(same_day.WORKFLOW)["nodes"] if node["name"] == same_day.TOKEN)
+        own = self.nodes[same_day.TOKEN]
+        self.assertEqual({**own, "id": "", "position": []}, {**other, "id": "", "position": []})
+
+    def test_the_pages_never_ask_faster_than_shopify_allows(self):
+        # 100 points a second on the smallest plan (shopify.dev, "GraphQL Admin API rate limits"); one page asks for some 400 at most.
+        paging = self.nodes[same_day.PRICES]["parameters"]["options"]["pagination"]["pagination"]
+        self.assertGreaterEqual(paging["requestInterval"], 4000)
 
 
 class SharedCodeTests(unittest.TestCase):
@@ -248,7 +273,8 @@ class RunbookTests(unittest.TestCase):
         self.assertEqual(self.rows("**`xb_orders_no_stock`**"), same_day.ORDERS)
         nodes = {node["name"]: node for node in load(same_day.WORKFLOW)["nodes"]}
         nodes.update({node["name"]: node for node in load(same_day.SECOND)["nodes"] if node["name"] == "Save The Runs"})
-        for name, columns in (("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
+        nodes["Save Of The Prices"] = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == "Save This Run")
+        for name, columns in (("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
             self.assertEqual(schema, {key: kind for key, kind in columns.items() if key != "cause"}, name)
             self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
@@ -267,7 +293,7 @@ class RunbookTests(unittest.TestCase):
         text = SHARED.read_text(encoding="utf-8")
         words = text[text.index("const XB_NOT_RUN_WORDS"):text.index("const xbNotRunAlert")]
         self.assertEqual(set(re.findall(r"(?m)^  ([a-z0-9_]+): '", words)), listed)
-        nodes = [node for path in (same_day.WORKFLOW, same_day.SECOND) for node in load(path)["nodes"]]
+        nodes = [node for path in (same_day.WORKFLOW, same_day.SECOND, same_day.THIRD) for node in load(path)["nodes"]]
         code = "\n".join([text] + [node["parameters"]["jsCode"] for node in nodes if "jsCode" in node["parameters"]])
         used = set(re.findall(r"(?:stop|fault)\('([a-z0-9_]+)'", code)) | set(re.findall(r"return '([a-z]+_[a-z0-9_]+)'", code))
         used |= set(re.findall(r"[?:] '([a-z]+_[a-z]+)'", re.sub(r"(?m)^// .*$", "", text)))
@@ -293,6 +319,42 @@ class RunbookTests(unittest.TestCase):
         self.assertIn("**more than %d** visitors at the checkout" % values["DAY_LIMIT"], self.text)
         self.assertIn("const JUDGE_FROM = 8;", nodes[same_day.TELL]["parameters"]["jsCode"])
         self.assertIn("from 08:00", self.text[self.text.index("## High-risk orders and checkouts"):])
+
+    def test_the_limits_of_the_price_check_are_the_ones_of_the_runbook(self):
+        code = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.FIND)["parameters"]["jsCode"]
+        part = self.text[self.text.index("## Small markdowns"):self.text.index("## When a check did not run")]
+        self.assertIn("const MEMBER = 15;", code)
+        self.assertIn("const BIRTHDAY = 20;", code)
+        for words in ("Less than 15% lower", "15% to under 20% lower", "20% lower or more", "at 07:10"):
+            self.assertIn(words, part)
+
+    def test_the_words_of_the_price_check_are_the_ones_of_the_runbook(self):
+        """Rows 172 and 173: the runbook's table has every wording of the email, and the owner's part has every step."""
+        part = self.text[self.text.index("## Small markdowns"):self.text.index("### The sale label")]
+        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too"):
+            self.assertIn(words, part)
+        owner = self.text[self.text.index("**Prices that clash with the member discount:**"):self.text.index("**All of them:**")]
+        back, empty, discount, left = (owner.index(words) for words in (
+            "set each lowered price back to the old price", 'Empty "Compare-at price" on every size', "an automatic discount", '"not lowered":** only empty'))
+        self.assertLess(back, empty)
+        self.assertLess(empty, discount)
+        self.assertLess(discount, left)
+
+    def test_the_runbook_names_the_sale_label_and_what_staff_do_until_it_is_live(self):
+        label = self.text[self.text.index("### The sale label"):self.text.index("## When a check did not run")]
+        self.assertLess(label.index("Put the sale on the list of the sale label"), label.index("Make the automatic discount"))
+        switch_on = re.search(r"(?m)^\| P4 \| .*$", self.text).group(0)
+        self.assertRegex(switch_on, r"Until \[the sale label\]\(#the-sale-label\) is live,\*\* staff leave out the automatic discount")
+
+    def test_the_code_table_fits_the_daily_check_too(self):
+        """Row 175: a step that is named exists in the workflow it is named for, and nobody waits an hour for a check of tomorrow."""
+        rows = dict(re.findall(r"(?m)^\| `([a-z0-9_]+)` \| (.*) \|$", self.text[self.text.index("## When a check did not run"):self.text.index("## The two tables")]))
+        self.assertIn("for small markdowns in `%s`" % same_day.PRICES, rows["search_ignored"])
+        self.assertIn("product_status:active", json.dumps(next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.PRICES)))
+        self.assertIn("Small markdowns: run it by hand", rows["shop_busy"])
+        paging = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.PRICES)["parameters"]["options"]["pagination"]["pagination"]
+        self.assertIn("more than {:,} sizes".format(paging["maxRequests"] * 100), rows["answer_cut"])
+        self.assertIn("added or archived during the read", rows["answer_cut"])
 
     def test_ci_runs_these_tests_when_a_part_changes(self):
         ci = CI.read_text(encoding="utf-8")
