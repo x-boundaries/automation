@@ -38,7 +38,10 @@ More checks follow one by one.
   3. Make no automatic discount yet. It waits for [the sale label](#the-sale-label).
 - **It shows "not lowered":** only empty "Compare-at price" on every size. Leave the price as it is.
 
-**Big markdowns on some sizes only:** nothing to do. A markdown of 20% or more stays as it is. The email says that members get nothing off the other sizes of that product. Each product is told once, and again when its sizes or prices change.
+**Big markdowns on some sizes only:** a markdown of 20% or more stays as it is. Each product is told once, and again when its sizes or prices change.
+
+- **No member discount on that product:** as long as one of its sizes has an old price, members get nothing off the other sizes. That stays so when the sale label is live.
+- **It says "Old price left behind":** empty "Compare-at price" on each size that is not lowered. Leave the prices as they are.
 
 See [small markdowns](#small-markdowns).
 
@@ -127,14 +130,15 @@ The check reads every active product with the price and the old price of each si
 | 15% to under 20% lower | `Birthday members pay too much` |
 | Some sizes lowered by less than 20%, and others not lowered | Also `2 sizes are at full price, and members get nothing off` |
 | Some sizes lowered, each by 20% or more, and others not lowered | An email of its own, once: `Big markdowns on some sizes only` |
+| The same, and a size that is not lowered has an old price, 0.00 too | In that same email also `Old price left behind: ` with the first such size and how many more |
 | 20% lower or more, on every size | Not named: the lowered price is at least as good as the member price |
 | No size lowered, but one or more with an old price that is the same as the price or lower, 0.00 too | `An old price is still filled in, so members get nothing off` |
 | No old price on any size | Not named |
 
 - **To the cent:** a price that Shopify rounded up to a cent still counts as 15% or 20%. A whole cent more does not.
 - **The daily email** has one row for each product: those under 15% first, the ones that are not lowered last. It counts both kinds, names up to 24 products, and names the rest when the first ones are right. For a long list at once: a product export from Shopify shows every "Compare-at price".
-- **A product with both kinds,** a size lowered by less than 20% and another one by more, comes in the daily email. When the small one is put right and the big one stays, the product is told once as a big markdown.
-- **Big markdowns are told once.** The row of each run keeps, in the column `told`, the big markdowns that were told and still stand; the next run reads it first. Another size, price or old price on the product makes it a new one, and so does a markdown that ended and came back. One email names 15 at most, the rest follow the next morning. An email that did not leave does not count as told. When the row of the last run cannot be read, they are told once more, and the run says `told_not_read`.
+- **A product with both kinds,** a size lowered by less than 20% and another one by more, comes in the daily email. When the small one is put right and the big one stays, the product is told once as a big markdown. Until the big one ends, the size that was put back sells at its full price and gets no member discount.
+- **Big markdowns are told once.** The row of each run keeps, in the column `told`, the big markdowns that were told and still stand; the next run reads it first. Another size, price or old price on the product makes it a new one, and so does a markdown that ended and came back. One email names 13 at most, the rest follow the next morning. An email that did not leave does not count as told. When the row of the last run cannot be read, they are told once more, and the run says `told_not_read`.
 - **Nothing is missed in silence:** Shopify's own count of active products, and of the sizes of each, must agree with what was read. If not, the check did not run (`answer_cut`).
 - It changes no price, discount or product, and reads nothing about buyers or orders.
 - **A workflow of its own**, because it runs once a day and needs only the right to read products. So it can start before the trials of the other checks are done.
@@ -152,7 +156,9 @@ A Shopify automatic discount shows no crossed-out price on the product page by i
 2. Then put the sale on the list of the sale label: the same four. The label only shows a price and the discount charges it, so the two must be the same. An entry on the list shows at once; the other way round, the page would show a price that the cart does not give.
 3. Put one of the items in the cart. The cart must show the price that the product page shows.
 
-On that day the email of this check, step P4 and [the part for the owner](#for-the-owner) change too: they all say that there is no automatic discount yet.
+**What else changes on that day:** the email of this check that comes each morning, step P4 and [the part for the owner](#for-the-owner). They all say that there is no automatic discount yet.
+
+**Big markdowns on some sizes only do not change on that day:** the sale label shows a sale, it does not empty an old price. A product with a markdown of 20% or more on some sizes stays out of the member discount as long as one of its sizes has an old price.
 
 ## Site down
 
@@ -186,10 +192,11 @@ The n8n workflow is `XB Website Checks - Site Up` ([`xb_website_checks_site_up.w
 | No page is down, but the shop turned our check away | `check_blocked`. Never "the website is down" |
 
 - **A look that did not work is told when it happens twice in a row, once a day for each code:** `Site check did not run`. Once alone is normal: the shop sometimes answers one request with "too many". Until the check works again **an outage would not be seen**, so the email asks to open the website yourself.
-- **Without internet no email can leave.** The first look that works again says between which times the check could not see the website. Each such time gets its own email, one an hour at most; when that day already had an email that the check does not work, about the same code, only the rows show it.
+- **Without internet no email can leave.** The first look that works again says between which times the check could not see the website. A line that drops many times a day gives one email about missed looks a day for each code, about the first time; the other times stand in the rows only. The row of the look that sent it keeps the code in the column `told`. When that day already had an email that the check does not work, about the same code, none leaves.
 - **An email that did not leave** is sent by the next look, also when it is about an outage. The row then has the code `email_not_sent`. A row `ok` or `found` with that code saw the website as it says; only its email about missed looks is still due.
-- **Rows:** one row an hour while all is well, one for every look that is not `ok`, and one for the first look after that. They are its only memory, and it reads about two weeks of them. When they cannot be read (`runs_not_read`), one email a day leaves at 09:00; when a page does not open at that moment as well, it leaves at once, and once an hour at most.
-- **When the row cannot be written,** the look tries three times, and then the run ends as failed in n8n. The next look does not know what this one saw. So **when a page is down and no email about it left at that look, one leaves at once** (`row_not_saved`), about a single failed look too, and once an hour at most. The daily health check says the next morning that the rows stopped.
+- **Rows:** one row an hour while all is well, one for every look that is not `ok`, and one for the first look after that. They are its only memory, and it reads about two weeks of them. When they cannot be read (`runs_not_read`), one email a day leaves at 09:00; when a page does not open at that moment as well, it leaves at once, and once an hour at most. A look that could not read them saw the website all the same, so the next looks count it.
+- **When the row cannot be written,** the look waits five seconds and tries once more, and then the run ends as failed in n8n. The next look does not know what this one saw. So **when a page is down and no email about it left at that look, one leaves at once** (`row_not_saved`), about a single failed look too, and once an hour at most. When the email of that look said already that the rows cannot be read and that a page is down, no second one leaves. The daily health check says the next morning that the rows stopped.
+- **The one case with more than one email an hour:** when all n8n tables are full, the sender cannot write its log either, so it cannot see that the same email left already. While a page is down, one email can then leave at every look, every 10 minutes. Make space for n8n's tables first.
 
 ## When a check did not run
 
@@ -215,7 +222,7 @@ Every run ends as `ok` (it looked, nothing to do), `found` or `did_not_run`; the
 | `no_internet` | Site check: the shop and two well-known sites gave no answer, so this computer had no internet | The server PC's internet and the router |
 | `check_blocked` | Site check: the website answered our check with a refusal or a test for robots. That says nothing about visitors | The website on a phone. When it opens there and this lasts for a day, the check needs a slower pace or another page |
 | `runs_not_read` | Site check: its earlier rows could not be read, so nobody knows what was told | The table `xb_website_check_runs` and its ID in `Read Earlier Looks` |
-| `row_not_saved` | Site check: a page did not open, and the row about it could not be written, so the next look will not know | The website on a phone; then the table `xb_website_check_runs`, its ID in `Save This Look`, and n8n's space for tables |
+| `row_not_saved` | Site check: a page did not open, and the row about it could not be written, so the next look will not know | The website on a phone; then the table `xb_website_check_runs`, its column `told`, its ID in `Save This Look` and in `Save This Look Again`, and n8n's space for tables |
 | `step_not_run` | n8n could not run a Code step and handed on its input | n8n's task runner; restart n8n with the owner's OK |
 
 When a run cannot even write its own row, it ends as failed in n8n, and no email about that leaves; only the site check sends one, when a page is down (`row_not_saved`). The daily health check sees that as "no new run" after three hours, under [Website checks](daily_health_check.md#website-checks).
@@ -236,7 +243,7 @@ Both are n8n data tables. The other three workflows need only the first one, and
 | `looked_at` | number | Orders that Shopify returned; for `checkouts` the days, for `small_markdowns` all active products, for `site_up` the two pages |
 | `code` | string | The code above, or empty |
 | `emailed` | boolean | This run's "did not run" email left. `false` when there was none, or the sender held it back or could not send it. On a row `ok` or `found` of the site check: the email that the website is down or back left, which is how the next look knows |
-| `told` | string | Small markdowns only: the big markdowns that were told and still stand, each as the product's number and a sum of its sizes and prices. Empty for the other checks |
+| `told` | string | Small markdowns: the big markdowns that were told and still stand, each as the product's number and a sum of its sizes and prices. Site check: the code of the missed looks that the email of this look was about, else empty. Empty for the other checks |
 
 **`xb_orders_no_stock`**: the one list of orders cancelled without stock.
 
@@ -324,14 +331,14 @@ Done before the online member discounts are switched on.
 | --- | --- | --- |
 | P1 | **Import, switched off.** Needs W1, W2, W4 and the table `xb_website_check_runs` of W5; not W3, because it reads no order. Bind the credential of W4 on `Get Shopify Access Token` only. Set `SHOP_DOMAIN`, the ID of `xb_website_check_runs` in `Read Last Look` and in `Save This Run`, and the ID of `XB Ops Alert Email`. When that table was made from an older version of this page, add its column `told` (string) first. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
 | P2 | **The trial, read only.** `DRY_RUN` `true`, run by hand (it can take some minutes: 100 sizes every four seconds). In the output of `Find Small Markdowns`, `looked_at` must be the number of active products that Shopify's product page shows, and the products named must be exactly those that the rule above gives on a product export from Shopify of the same hour. The names stay private; the public record gets the counts and a yes or no | Nothing was written |
-| P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, one email when the trial named a product to put right, and one when it named a big markdown on some sizes only. Run once more within the hour: a second row and no second email | `DRY_RUN` `true`; delete the rows |
-| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. The same day step HW4 of the [daily health check](daily_health_check.md#website-checks), so that somebody is told when this check stops. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision. **A markdown of 20% or more on some sizes only stays as it is.** The other sizes get no member discount until the label is live, and the check tells such a product once | Undo HW4, then deactivate the workflow |
+| P3 | **The first real run, by hand.** `DRY_RUN` `false`, run once: one row `small_markdowns`, one email when the trial named a product to put right, and one when it named a big markdown on some sizes only. Run once more within the hour: a second row and no second email. When a big markdown was named, both rows hold the same text in `told`, and `xb_alert_email_log` has no `folded` row for it: the check itself remembered, not the sender | `DRY_RUN` `true`; delete the rows |
+| P4 | **Switch on.** Activate. After the next 07:10: one new row with `ok` or `found`. The same day step HW4 of the [daily health check](daily_health_check.md#website-checks), so that somebody is told when this check stops. Then a look at the rows every day for the first week. **Until [the sale label](#the-sale-label) is live,** staff leave out the automatic discount: they set the price back and empty "Compare-at price". The product then sells at its normal price and members get their discount. A small markdown that cannot wait for the label is the owner's decision. **A markdown of 20% or more on some sizes only stays as it is.** Its product stays out of the member discount as long as one of its sizes has an old price, also after the label is live, and the check tells such a product once | Undo HW4, then deactivate the workflow |
 
 ### The site check
 
 | # | Step | Undo |
 | --- | --- | --- |
-| S1 | **Import, switched off.** Needs W1 and the table `xb_website_check_runs` of W5. No credential. Set `SITE_DOMAIN`, the ID of the table in `Read Earlier Looks` and in `Save This Look`, and the ID of `XB Ops Alert Email` in the three sending steps. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
+| S1 | **Import, switched off.** Needs W1 and the table `xb_website_check_runs` of W5. No credential. Set `SITE_DOMAIN`, the ID of the table in `Read Earlier Looks`, in `Save This Look` and in `Save This Look Again`, and the ID of `XB Ops Alert Email` in the three sending steps. When that table was made from an older version of this page, add its column `told` (string) first. Read back: switched off, `DRY_RUN` `true`, no saved executions | Archive the workflow |
 | S2 | **The trial, read only.** `DRY_RUN` `true`, run by hand twice, ten minutes apart. `Decide What To Tell` must show `ok`, `looked_at` 2 and no alert both times; `Ask Google` must show 204 and `Ask Cloudflare` 200 | Nothing was written |
 | S3 | **The first real emails, by hand, on a copy** that is switched off. In the copy: `SITE_DOMAIN` `website.invalid` (a name that never exists), `DRY_RUN` `false`. Run it twice within 30 minutes: nothing after the first run, one email `Website is down` after the second. Set the right `SITE_DOMAIN` and run once more: one email `Website is back`. **Then the email about the check itself:** also set the addresses in `Ask Google` and `Ask Cloudflare` to `https://google.invalid/` and `https://cloudflare.invalid/` and `SITE_DOMAIN` back to `website.invalid`, so that the copy believes that there is no internet. Run it twice: nothing after the first run, one email `Site check did not run` with `no_internet` after the second. **Delete the rows** `site_up` of this trial, then archive the copy | Delete the rows; archive the copy |
 | S4 | **Switch on.** Needs S3 done and its rows deleted, else an outage of the trial can stay open. `DRY_RUN` `false`, activate. After the next full 10 minutes: one new row `site_up` with `ok`, and one more an hour later. Then a look at the rows every day for the first week: more than a few rows `check_blocked` means that the shop turns us away too often | Undo HW5, then deactivate the workflow |

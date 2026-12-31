@@ -1155,6 +1155,8 @@ SET_BACK = 'Lowered by less than 20%: set the price back to the old one. Then em
 NOT_YET = "Make no automatic discount yet: it waits for the sale label, see the runbook."
 BIG = "Big markdowns on some sizes only"
 HALF = "1 size is at full price, and members get nothing off"
+BEHIND = "Old price left behind: "
+EMPTY_THERE = 'Where an old price was left behind, empty "Compare-at price" on each size that is not lowered.'
 LAST_LOOK = "Read Last Look"
 
 
@@ -1223,7 +1225,10 @@ class SmallMarkdownTests(PriceCase):
             "old price 0": ([size("49.90", "0.00")], ("not lowered", LEFT)),
             "old price the same on every size": ([size("49.90", "49.90", "S"), size("59.90", "59.90")], ("not lowered", LEFT)),
             "old price the same on one size of two": ([size("49.90", "49.90", "S"), size("49.90")], ("not lowered", LEFT)),
-            "40% on one size, old price the same on the other": ([size("60.00", "100.00", "S"), size("100.00", "100.00")], ("40%", half, BIG)),
+            "40% on one size, old price the same on the other": ([size("60.00", "100.00", "S"), size("100.00", "100.00")], ("40%", half + ". " + BEHIND + "M", BIG)),
+            "40% on one size, old price lower on the other": ([size("60.00", "100.00", "S"), size("100.00", "90.00")], ("40%", half + ". " + BEHIND + "M", BIG)),
+            "40% on one size, old price 0 on one of the others": ([size("60.00", "100.00", "S"), size("100.00", "0.00"), size("100.00", None, "L")],
+                                                                 ("40%", "2 sizes are at full price, and members get nothing off. " + BEHIND + "M", BIG)),
             "40% on one size of two": ([size("60.00", "100.00", "S"), size("100.00")], ("40%", half, BIG)),
             "20% exactly on one size of two": ([size("80.00", "100.00", "S"), size("100.00")], ("20%", half, BIG)),
             "20% rounded up to a cent on one size of two": ([size("39.93", "49.91", "S"), size("49.91")], ("19.9%", half, BIG)),
@@ -1385,12 +1390,25 @@ class BigMarkdownTests(PriceCase):
     def test_the_email_says_that_it_stays_and_what_that_means(self):
         shot, = prices([self.JACKET, ["run"]])
         said = " ".join(text_of(emails(shot)[0]).split())
-        for words in ("1 product is lowered by 20% or more on some sizes only. That may stay. Members get nothing off the other sizes until the sale label is live.",
+        for words in ("1 product is lowered by 20% or more on some sizes only. That may stay. It stays out of the member discount as long as one of its sizes has an old price.",
                       "Leave these prices as they are. If one is a mistake, put it right in Shopify.", "told once, and again when its sizes or prices change"):
             self.assertIn(words, said)
-        for words in ("back to the old one", "Empty", "tomorrow"):
-            self.assertNotIn(words, said)
+        for words in ("back to the old one", "empty", "tomorrow", "sale label", "until"):
+            self.assertNotIn(words, said.replace("Empty", "empty"))
         self.assertEqual(shot["sent"][0]["request"]["severity"], "INFO")
+
+    def test_an_old_price_left_behind_beside_it_is_named_with_what_to_do(self):
+        """Row 181: the big markdown stays, and the size beside it is only to be emptied. Told once, as the big markdown is."""
+        both = product(2, *self.TWO_SIZES[:1], size("100.00", "100.00"))
+        shots = prices([both, product(3, *self.TWO_SIZES, title="Fake Stove"), ["run"], *runs("29 07:10")])
+        self.assertEqual(self.rows(shots[0], BIG), [["Fake Rain Jacket: S", "INFO", "40%", HALF + ". " + BEHIND + "M"], ["Fake Stove: S", "INFO", "40%", HALF]])
+        for part in (text_of(emails(shots[0])[0]), re.sub(r"<[^>]+>", " ", html_of(emails(shots[0])[0])).replace("&quot;", '"')):
+            said = " ".join(part.split())
+            self.assertIn("Leave these prices as they are. If one is a mistake, put it right in Shopify. " + EMPTY_THERE, said)
+        self.assertEqual(shots[1]["sent"], [])
+        # When the big markdown ends and the old price is still there, it is a price to put right, as before.
+        ended = prices([both, ["run"], product(2, size("100.00", None, "S"), size("100.00", "100.00")), *runs("29 07:10")])
+        self.assertEqual(self.rows(ended[1]), [["Fake Rain Jacket: M", "TO DO", "not lowered", LEFT]])
 
     def test_every_change_of_its_sizes_or_prices_is_told_again(self):
         s, m = self.TWO_SIZES
@@ -1488,18 +1506,18 @@ class BigMarkdownTests(PriceCase):
         self.assertEqual(shots[1]["sent"][0]["answer"]["outcome"], "folded")
 
     def test_a_long_list_is_told_in_parts_and_each_one_once(self):
-        """Longest names and texts too: the email holds 15, and only those that it names count as told."""
-        many = [product(100 + number, *[size("60.10", "100.00", "S" * 90 + str(one)) for one in range(9)], size("20.10", "100.00", "T" * 90), *[size("100.00", None, "Full %d" % one) for one in range(40)],
-                        title="W" * 60 + " %d" % number) for number in range(40)]
-        shots = prices([*many, ["run"], *runs("29 07:10", "30 07:10", "31 07:10")])
-        rows = [self.rows(shot, BIG) for shot in shots[:3]]
-        self.assertEqual([len(one) for one in rows], [15, 15, 10])
-        self.assertEqual([len(shot["sent"][0]["request"]["lines"]) for shot in shots[:3]], [16, 16, 11])
-        self.assertEqual([len(shot["tables"]["runs"][-1]["told"].split()) for shot in shots], [15, 30, 40, 40])
-        self.assertEqual(shots[3]["sent"], [])
-        first, last = (" ".join(text_of(emails(shots[at])[0]).split()) for at in (0, 2))
+        """Longest names and texts too: the email holds 13, and only those that it names count as told."""
+        many = [product(100 + number, *[size("60.10", "100.00", "S" * 90 + str(one)) for one in range(9)], size("20.10", "100.00", "T" * 90), *[size("100.00", "100.00", "F" * 90 + str(one)) for one in range(980)],
+                        title="W" * 60 + " %d" % number) for number in range(4)] + [product(200 + number, size("60.10", "100.00", "S" * 90), size("100.00", "100.00", "F" * 90), title="W" * 60 + " %d" % number) for number in range(36)]
+        shots = prices([*many, ["run"], *runs("29 07:10", "30 07:10", "31 07:10", "Jan 01 07:10")])
+        rows = [self.rows(shot, BIG) for shot in shots[:4]]
+        self.assertEqual([len(one) for one in rows], [13, 13, 13, 1])
+        self.assertEqual([len(shot["sent"][0]["request"]["lines"]) for shot in shots[:4]], [14, 14, 14, 2])
+        self.assertEqual([len(shot["tables"]["runs"][-1]["told"].split()) for shot in shots], [13, 26, 39, 40, 40])
+        self.assertEqual(shots[4]["sent"], [])
+        first, last = (" ".join(text_of(emails(shots[at])[0]).split()) for at in (0, 3))
         self.assertIn("40 products are lowered by 20% or more on some sizes only.", first)
-        self.assertIn("25 more will be named tomorrow morning.", first)
+        self.assertIn("27 more will be named tomorrow morning.", first)
         self.assertNotIn("tomorrow", last)
 
     def test_a_dry_run_shows_it_and_remembers_nothing(self):
@@ -1587,6 +1605,7 @@ class PricesDidNotRunTests(PriceCase):
 # ---- the fourth workflow: is the website up ---- #
 HOME, COLLECTIONS, GOOGLE, CLOUDFLARE = "Open Home Page", "Open Collections Page", "Ask Google", "Ask Cloudflare"
 JUDGE_SITE = "Decide What To Tell"
+SAVE, SAVE_AGAIN = "Save This Look", "Save This Look Again"
 DOWN, PARTLY, BACK, SITE_FAILED = "Website is down", "Website is partly down", "Website is back", "Site check did not run"
 UP, LOST = ["pages", {}], ["pages", {"/": "lost", "/collections": "lost"}]
 NO_INTERNET, INTERNET = ["set", {"internet": False}], ["set", {"internet": True}]
@@ -1831,20 +1850,21 @@ class SiteCheckDidNotRunTests(SiteCase):
 
     def test_a_missed_look_never_takes_away_what_was_seen_or_told(self):
         """Row 65. The email about missed looks stays due, and the look keeps its own result and its own note about the site email."""
-        first = [["run"]]
+        first, leaves = [["run"], ["set", {"senderDown": "Send Did-Not-Run Email"}]], ["set", {"senderDown": False}]
         with self.subTest("a new outage right after the website is back"):
             shots = site([*first, LOST, *every_ten("28 10:10", 2), *OFFLINE, *every_ten("28 10:30", 2), *ONLINE, *runs("28 10:50"), *OFFLINE, *every_ten("28 11:00", 2),
-                          *ONLINE, UP, *runs("28 11:20"), LOST, *every_ten("28 11:30", 12)])
+                          *ONLINE, UP, *runs("28 11:20"), leaves, LOST, *every_ten("28 11:30", 12)])
             self.check_look(shots[8], "ok", "email_not_sent", emailed=True)
             self.assertEqual([one for one in self.told(shots) if one[1] != subject(SITE_FAILED)], [(2, subject(DOWN)), (8, subject(BACK)), (10, subject(DOWN))])
         with self.subTest("the end of an outage"):
-            shots = site([*first, *OFFLINE, *every_ten("28 10:10", 2), *ONLINE, LOST, *runs("28 10:30"), *OFFLINE, *every_ten("28 10:40", 2), *ONLINE, *runs("28 10:55"), UP, *every_ten("28 11:10", 12)])
+            shots = site([*first, *OFFLINE, *every_ten("28 10:10", 2), *ONLINE, LOST, *runs("28 10:30"), *OFFLINE, *every_ten("28 10:40", 2), *ONLINE, *runs("28 10:55"), leaves, UP, *every_ten("28 11:10", 12)])
             self.check_look(shots[6], "found", "email_not_sent", found=2, emailed=True)
             told = [title for _, title in self.told(shots)]
             self.assertEqual((told.count(subject(DOWN)), told.count(subject(BACK))), (1, 1), told)
         with self.subTest("one failed look, a good one, one failed look"):
             shots = site([*first, *OFFLINE, *every_ten("28 10:10", 2), *ONLINE, *runs("28 10:30"), *OFFLINE, *every_ten("28 10:40", 2), *ONLINE, LOST, *runs("28 11:00"), UP, *runs("28 11:10"),
-                          LOST, *runs("28 11:20"), UP, *every_ten("28 11:30", 3)])
+                          LOST, *runs("28 11:20"), leaves, UP, *every_ten("28 11:30", 3)])
+            self.check_look(shots[7], "ok", "email_not_sent")
             self.assertEqual({title for _, title in self.told(shots)}, {subject(SITE_FAILED)})
 
     def test_an_email_that_gmail_did_not_send_or_the_sender_held_back_is_not_an_email_that_left(self):
@@ -1929,9 +1949,76 @@ class SiteCheckDidNotRunTests(SiteCase):
         self.assertIn("Next: Open the website yourself, then forward this email to Claude.", said)
 
     def test_a_table_that_is_busy_for_a_moment_costs_nothing(self):
-        shots = site([["set", {"insertsLost": 2}], ["run"], *runs("28 10:10")])
+        """Row 72: n8n never repeats a Data Table step that has an error output, so a second step writes the same row five seconds later."""
+        shots = site([["set", {"insertsLost": 1}], ["run"], LOST, ["set", {"insertsLost": 1}], *runs("28 10:10"), UP, *runs("28 10:20")])
         self.check_look(shots[0], "ok")
-        self.assertEqual((self.told(shots), len(shots[0]["tables"]["runs"])), ([], 1))
+        self.check_look(shots[1], "found", found=2)
+        self.assertEqual((self.told(shots), [len(shot["tables"]["runs"]) for shot in shots]), ([], [1, 2, 3]))
+        self.assertEqual([shot["steps"].count(SAVE_AGAIN) for shot in shots], [1, 1, 0])
+        steps = shots[1]["steps"]
+        self.assertEqual(steps[steps.index(SAVE):], [SAVE, "Wait Before Saving Again", SAVE_AGAIN])
+        # Busy for longer: the second step fails too, the page that is down is told, and the run ends as failed.
+        shot, = site([LOST, ["set", {"insertsLost": 2}], ["run"]])
+        self.assertEqual((shot["stopped_at"], self.told([shot]), shot["tables"]["runs"]), ("End Run As Failed", [(0, subject(SITE_FAILED))], []))
+
+    def test_when_no_row_can_be_read_or_written_one_look_sends_one_email(self):
+        """Row 73. The email that nothing could be read says already that a page is down, also when the sender held a repeat of it back."""
+        shots = site([["set", {"tablesDown": ["runs"]}], LOST, *runs("28 10:05"), *every_ten("28 10:10", 7)])
+        self.assertEqual({shot["stopped_at"] for shot in shots}, {"End Run As Failed"})
+        self.assertEqual(self.told(shots), [(0, subject(SITE_FAILED)), (7, subject(SITE_FAILED))])
+        self.assertIn("The website did not open at 28 Dec 2026, 10:05", self.said(shots[0]))
+        # When that email did not leave, the other one is still tried.
+        shots = site([["set", {"tablesDown": ["runs"], "senderDown": "Send Did-Not-Run Email"}], LOST, ["run"]])
+        self.assertEqual(self.told(shots), [(0, subject(SITE_FAILED))])
+        self.assertIn("(row_not_saved)", self.said(shots[0]))
+
+    def test_a_bad_line_gives_one_email_about_missed_looks_a_day(self):
+        """Row 74: the first loss of internet of a day is told when it is over; the others stand in the rows only."""
+        def loss(first, looks=3):
+            return [*OFFLINE, *every_ten(first, looks), *ONLINE, *every_ten(first[:-2] + "%d0" % looks, 2)]
+        shots = site([["run"], *[step for hour in ("11", "13", "15", "17", "19", "21") for step in loss("28 %s:00" % hour)], *loss("29 09:00"), *loss("29 12:00")])
+        self.assertEqual(self.told(shots), [(4, subject(SITE_FAILED)), (34, subject(SITE_FAILED))])
+        self.assertIn("Between 28 Dec 2026, 11:00 and 28 Dec 2026, 11:20", self.said(shots[4]))
+        self.assertIn("Between 29 Dec 2026, 09:00 and 29 Dec 2026, 09:20", self.said(shots[34]))
+        rows = shots[-1]["tables"]["runs"]
+        self.assertEqual([row["code"] for row in rows].count("no_internet"), 24)
+        self.assertEqual([row["told"] for row in rows if row["told"]], ["no_internet"] * 2)
+        # Two looks lost every half hour, from noon until past midnight: one email for each of the two days.
+        shots = site([["run"], *[step for at in range(24) for step in loss("28 %02d:%d0" % (12 + at // 2, at % 2 * 3), 2)[:-2]], *loss("29 00:00")])
+        self.assertEqual([title for _, title in self.told(shots)], [subject(SITE_FAILED)] * 2)
+        self.assertIn("29 Dec 2026, 00:00", self.said(shots[-2]))
+
+    def test_missed_looks_for_another_reason_get_their_own_email_the_same_day(self):
+        """Once a day for each code, also within the hour in which the sender holds the same email back."""
+        silent = ["set", {"senderDown": "Send Did-Not-Run Email"}]
+        shots = site([["run"], *OFFLINE, *every_ten("28 11:00", 2), *ONLINE, *runs("28 11:20"), REFUSED, silent, *every_ten("28 11:30", 2),
+                      ["set", {"senderDown": False}], UP, *every_ten("28 11:50", 3)])
+        self.assertEqual(self.told(shots), [(3, subject(SITE_FAILED)), (6, subject(SITE_FAILED))])
+        self.assertIn("(no_internet)", self.said(shots[3]))
+        self.assertIn("(check_blocked)", self.said(shots[6]))
+        self.assertEqual([row["told"] for row in shots[-1]["tables"]["runs"] if row["told"]], ["no_internet", "check_blocked"])
+
+    def test_a_fault_that_goes_on_past_midnight_is_told_on_the_new_day_too(self):
+        """The sender holds the repeat back for an hour. Held back is not told, so the email of the new day leaves after it."""
+        shots = site([["run"], REFUSED, *runs("28 23:30", "28 23:45"), *every_ten("28 23:50", 10)])
+        self.assertEqual(self.told(shots), [(2, subject(SITE_FAILED)), (9, subject(SITE_FAILED))])
+        self.check_look(shots[4], "did_not_run", "check_blocked")
+
+    def test_an_email_about_missed_looks_is_not_sent_again_when_its_row_was_lost(self):
+        shots = site([["run"], *OFFLINE, *every_ten("28 11:00", 2), *ONLINE, ["set", {"tablesDown": ["runs insert"]}], *runs("28 11:20"), ["set", {"tablesDown": []}], *every_ten("28 11:30", 9)])
+        self.assertEqual(self.told(shots), [(3, subject(SITE_FAILED))])
+        self.check_look(shots[4], "ok")
+        self.assertEqual(shots[4]["tables"]["runs"][-1]["told"], "no_internet")
+        # Just before midnight: the sender's hour goes past it, and the new day still gets its own email.
+        shots = site([["run"], *OFFLINE, *every_ten("28 23:10", 2), *ONLINE, *runs("28 23:30"), *OFFLINE, *every_ten("28 23:50", 2), *ONLINE, *runs("29 00:10")])
+        self.assertEqual(self.told(shots), [(3, subject(SITE_FAILED)), (6, subject(SITE_FAILED))])
+
+    def test_a_look_that_could_not_read_its_rows_still_saw_the_website_open(self):
+        """Row 75: down once, open (while nothing could be read), down once: the website never failed twice in a row."""
+        unread, read = ["set", {"tablesDown": ["runs get"]}], ["set", {"tablesDown": []}]
+        shots = site([["run"], LOST, *runs("28 10:10"), UP, unread, *runs("28 10:20"), read, LOST, *runs("28 10:30"), UP, *every_ten("28 10:40", 2)])
+        self.check_look(shots[2], "did_not_run", "runs_not_read")
+        self.assertEqual(self.told(shots), [])
 
     def test_a_row_that_cannot_be_written_fails_the_run_and_the_email_comes_once_an_hour_at_most(self):
         shots = site([LOST, *runs("28 10:00"), ["set", {"tablesDown": ["runs insert"]}], *every_ten("28 10:10", 6), ["set", {"tablesDown": []}], *runs("28 11:00")])
