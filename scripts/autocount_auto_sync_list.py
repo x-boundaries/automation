@@ -101,6 +101,7 @@ COUNT_DAYS = 7  # a fall is measured against the most products of this many days
 
 MAX_NAMED = 20  # rows per table in the email (the sender's limit is 25, and up to two rows count the rest)
 MAX_TEXT = 200
+MINUTE = "%Y-%m-%dT%H:%M"
 TIME_RE = re.compile(r"\A([01]\d|2[0-3]):([0-5]\d)\Z")
 
 # ---------------------------------------------------------------------------------------------
@@ -239,9 +240,14 @@ def read_book(source, settings, environ=None, sleep=time.sleep):
 # ---------------------------------------------------------------------------------------------
 
 
+def as_stored(code):
+    """A code as AutoCount tells codes apart: without the spaces at its end. One in front belongs to the code."""
+    return "" if code is None else str(code).rstrip(" ")
+
+
 def fold(code):
-    """AutoCount's own sorting rule: capitals do not matter, nor do spaces at the ends."""
-    return stock._clean(code).casefold()
+    """AutoCount's own sorting rule: capitals do not matter, nor do spaces at the end."""
+    return as_stored(code).casefold()
 
 
 class Book:
@@ -266,23 +272,23 @@ class Book:
         item = self.items.get(key)
         return item is not None and stock._clean(item["IsActive"]) == "T" and stock._clean(item["StockControl"]) == "T"
 
-    def open_entries(self, open_before):
-        """{key: entry} of everything that still needs somebody: every product in the plugin's list, and those of
-        ``open_before`` that are not in it today and have stock for the shops."""
+    def open_entries(self, known):
+        """{key: entry} of everything that needs somebody: every product in the plugin's list, and those of ``known``
+        (in the memory) that are not in it today and have stock for the shops."""
         found = {}
-        for key in [*self.links, *(key for key in open_before if key not in self.links)]:
+        for key in [*self.links, *(key for key in known if key not in self.links)]:
             linked = key in self.links
             if key not in self.items:
                 if linked:
                     row = self.links[key]
-                    found[key] = {"code": stock._clean(row["iSKU"]), "part": NO_ITEM, "todo": TODO_IMPORT,
+                    found[key] = {"code": as_stored(row["iSKU"]), "part": NO_ITEM, "todo": TODO_IMPORT,
                                   "name": stock._clean(row["ItemName"]), "kit": stock._clean(row["IsKit"]) == "T"}
             elif self.is_live(key) and key not in self.auto_sync:
                 item = self.items[key]
                 places = sorted(self.places.get(key, []), key=lambda place: (-place["pieces"], place["location"]))
                 if linked or places:
                     found[key] = {
-                        "code": stock._clean(item["ItemCode"]), "part": IN_STOCK if places else NO_STOCK, "todo": TODO_TICK,
+                        "code": as_stored(item["ItemCode"]), "part": IN_STOCK if places else NO_STOCK, "todo": TODO_TICK,
                         "name": stock._clean(item["Description"]), "size": stock._clean(item["StockSize"]),
                         "colour": stock._clean(item["StockColour"]), "pieces": number(sum(p["pieces"] for p in places)),
                         "places": places, "linked": linked,
@@ -304,7 +310,7 @@ def number(value):
 
 
 def minute(value):
-    return None if value is None else value.strftime("%Y-%m-%dT%H:%M")
+    return None if value is None else value.strftime(MINUTE)
 
 
 def judge_source(written, newest, now, linked, days, rule):
@@ -335,9 +341,10 @@ def merge(book, state, today):
 
     On the very first run there is no "since last time": what stands without stock or without an item that day is a
     number, never named as new. Items with stock are always named. Returns (entries, away): ``away`` are solved only
-    because the plugin's list does not have them today, kept so that they are no news when they come back."""
+    because the plugin's list does not have them today. They are kept, so that they are no news when they come back, and
+    so that stock which arrives in the meantime is told."""
     before = {fold(old["code"]): old for old in [*state["open"], *state["away"]]} if state else {}
-    entries = book.open_entries([fold(old["code"]) for old in state["open"]] if state else [])
+    entries = book.open_entries(before)
     for key, entry in entries.items():
         old = before.get(key, {"first_seen": today.isoformat(), "told": {}})
         entry.update(first_seen=old["first_seen"], told=dict(old["told"]))
@@ -400,6 +407,9 @@ def load_state(path):
         for reason, told_on in state["source_told"].items():
             SOURCE_REASONS.index(reason)
             date.fromisoformat(told_on)
+        # A memory from before this key: its refresh is asked for once more, never once less.
+        if state.setdefault("written_at", None) is not None:
+            datetime.strptime(state["written_at"], MINUTE)
         for day, linked in state["linked_days"].items():
             date.fromisoformat(day)
             if type(linked) is not int:
@@ -431,7 +441,8 @@ def build_list(run_id, read_at, entries, source, book):
     return {
         "schema": LIST_SCHEMA, "run_id": run_id, "read_at": read_at.isoformat(timespec="seconds"),
         "list_of": read_at.date().isoformat(),
-        # False: the plugin's list cannot be trusted today, so an item that is not on this list may still need auto-sync.
+        # True: complete up to source.written_at; what was linked after that is not known here. False: the plugin's list
+        # cannot be trusted today, so an item that is not on this list may still need auto-sync.
         "complete": source["state"] == SOURCE_FRESH,
         "source": {key: source[key] for key in ("state", "reasons", "written_at", "newest_item_at", "fell")},
         "counts": {**count_parts(entries), "linked": source["linked"], "on_auto_sync": len(book.auto_sync)},
@@ -506,6 +517,8 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
                           settings, environ, sleep)
     read_at = stock._now(stock.load_zone(shared["timezone"]), clock)
     today, book = read_at.date(), Book(book_rows)
+    if not book.places:
+        raise RunFailure(FAILURE_EMPTY, "No item at all has stock at a place that the shops sell from")
     first_day = (today - timedelta(days=COUNT_DAYS)).isoformat()
     days = {day: linked for day, linked in (state["linked_days"] if state else {}).items() if day >= first_day}
     judged = judge_source(book_rows["links_written"], book.newest_item(book_rows["now"]), book_rows["now"], len(book.links), days,
@@ -520,9 +533,14 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
     except OSError:
         result.update(code=FAILURE_DELIVERY, message="The list could not be written to the Drive folder")
 
-    source_told = {reason: told_on for reason, told_on in (state["source_told"] if state else {}).items() if reason in judged["reasons"]}
+    # Written since the last run and old again: that is a new refresh to ask for, not the one that was told.
+    old_again = OLD_REASONS if state and state["written_at"] != judged["written_at"] else ()
+    source_told = {reason: told_on for reason, told_on in (state["source_told"] if state else {}).items()
+                   if reason in judged["reasons"] and reason not in old_again}
     memory = {"schema": STATE_SCHEMA, "list_of": result["list_of"], "source_told": source_told,
-              "linked_days": {**days, today.isoformat(): judged["linked"]}, "away": away}
+              "written_at": judged["written_at"], "away": away,
+              # The most of each day: a later run of the same day must not forget what the list fell from.
+              "linked_days": {**days, today.isoformat(): max(judged["linked"], days.get(today.isoformat(), 0))}}
     try:
         # Before the email: when the memory cannot be written, the same email would go out every day.
         save_state(state_path, memory, entries, run_id)
