@@ -1,0 +1,20 @@
+{
+  "notes": [
+    "Example settings for scripts/marketplace_file_desk.py. Copy it to a private folder outside any clone and fill in every REPLACE value. See part 4 of docs/marketplace_month_files.md.",
+    "marketplace_folder: the shared folder with Shopee and Lazada in it. upload_folder: the folder inside it where people put the files, under any name.",
+    "hub_file: the full path of marketplace_files.json in the folder that the Hub reads. The first run makes the file.",
+    "work_folder: a private folder in the backup for the log, not inside the shared folder and not the one of the weekly job.",
+    "shopee_shop: the user name of our Shopee shop, as Shopee's own files show it. A file from another shop is refused.",
+    "first_month: the first month of the list. left_out: files that never come, each as month and kind, for example 2027-01 lazada_balance.",
+    "folder_link: the address of the upload folder in Google Drive, for the button on the Hub."
+  ],
+  "schema": "xb.marketplace_file_desk.settings.v1",
+  "marketplace_folder": "REPLACE_WITH_THE_SHARED_MARKETPLACE_FOLDER",
+  "upload_folder": "REPLACE_WITH_THE_SHARED_MARKETPLACE_FOLDER/Upload here",
+  "hub_file": "REPLACE_WITH_THE_FOLDER_THE_HUB_READS/marketplace_files.json",
+  "work_folder": "REPLACE_WITH_A_PRIVATE_FOLDER_IN_THE_BACKUP",
+  "shopee_shop": "REPLACE_WITH_THE_USER_NAME_OF_THE_SHOP",
+  "first_month": "2026-12",
+  "left_out": [],
+  "folder_link": "https://drive.google.com/drive/folders/REPLACE_WITH_THE_ID"
+}

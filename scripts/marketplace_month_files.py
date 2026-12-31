@@ -13,7 +13,8 @@ month can say what changed. Neither is ever written over: a change makes a new v
 
 Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was checked, or stopped.
 
-A person downloads the files; no program signs in to a seller site. Only MonthFolder knows where they are and their names.
+A person downloads the files; no program signs in to a seller site. Only MonthFolder knows where they are; their names are in
+marketplace_file_kinds.py.
 """
 
 import argparse
@@ -28,11 +29,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import marketplace_file_kinds as kinds
 import marketplace_statements as ms
+from marketplace_file_kinds import LAZADA, PLATFORMS, SHOPEE
 from marketplace_sales import Month
 
-SHOPEE, LAZADA = "Shopee", "Lazada"
-PLATFORMS = (SHOPEE, LAZADA)
 OK, DIFFERENT, NOT_CHECKED = "OK", "DOES NOT ADD UP", "NOT CHECKED"
 STATEMENT, BY_DAY, ORDERS, WALLET, SETTLED = (
     "Monthly statement and balance list", "Income file and balance list, day by day", "Every order", "The balance", "Daily statements and My Balance")
@@ -41,8 +42,7 @@ LIST_COLUMNS = ("Date", "Platform", "Reference", "Amount per platform", "Amount 
 LIST_NAME, RECORD_NAME = "{}_XB_Marketplace_Payouts_v{}.csv", "{}_marketplace_month_v{}.json"
 RECORD_SCHEMA = "xb.marketplace_month.v1"
 SHOPEE_DAYS, SETTLED_DAYS = "Shopee order income", "Lazada statements"
-SHOPEE_STATEMENT, SHOPEE_INCOME, SHOPEE_BALANCE, LAZADA_INCOME, LAZADA_BALANCE = KINDS = (
-    "Shopee's income statement", "Shopee's income file", "Shopee's balance list", "Lazada's income report", "Lazada's My Balance")
+SHOPEE_STATEMENT, SHOPEE_INCOME, SHOPEE_BALANCE, LAZADA_INCOME, LAZADA_BALANCE = KINDS = kinds.FILES
 SHOWN = 10  # days or changes on one screen
 _DAY = timedelta(days=1)
 
@@ -65,9 +65,6 @@ class MonthData:
 
 class MonthFolder:
     """The shared folder with Shopee and Lazada in it. It is only read."""
-
-    _COPY = r"(?: ?\((\d+)\))?"  # what a browser adds to the name of a second copy
-    _PERIOD = r"\.(\d{8})_(\d{8})"
 
     def __init__(self, folder, month):
         self._folder, self._month = Path(folder), month
@@ -92,16 +89,15 @@ class MonthFolder:
         return self._found[kind]
 
     def _find(self, kind):
-        lazada = f"{self._month.first:%b%Y}"
-        if kind == SHOPEE_STATEMENT:
-            return [self._one(SHOPEE, f"monthly_report_{self._month.first:%Y%m%d}", "pdf")]
-        if kind == SHOPEE_INCOME:
-            return self._periods("Income.released.sg")
-        if kind == SHOPEE_BALANCE:
-            return self._periods("my_balance_transaction_report.shopee")
-        if kind == LAZADA_INCOME:
-            return [self._one(LAZADA, f"Lazada_IncomeReport_{lazada}", "csv", "xlsx")]
-        return [self._one(LAZADA, f"Lazada_MyBalance_{lazada}", "xlsx", "csv")]
+        """The newest file of the month, or of each stretch of days when the names of this kind have the days."""
+        found = {}
+        for path in self._files(kind.platform):
+            days = kind.days_of(path.name)
+            if days and days[0] <= self._month.last and days[1] >= self._month.first:
+                found.setdefault(days, []).append(path)
+        if not found:
+            raise ms.StatementError(f"{kind.name(self._month.first, self._month.last)} is missing")
+        return [self._newest(paths) for _, paths in sorted(found.items())]
 
     @staticmethod
     def _try(read):
@@ -116,24 +112,6 @@ class MonthFolder:
         if (statement.first, statement.last) != (self._month.first, self._month.last):
             raise ms.StatementError(f"{path.name} is the statement of {_text(statement.first)} to {_text(statement.last)}")
         return statement
-
-    def _one(self, platform, stem, *endings):
-        """The file of this name. The first ending is the one to ask for when there is none."""
-        pattern = re.compile(rf"{re.escape(stem)}{self._COPY}\.({'|'.join(endings)})", re.I)
-        found = [path for path in self._files(platform) if pattern.fullmatch(path.name)]
-        if not found:
-            raise ms.StatementError(f"{stem}.{endings[0]} is missing")
-        return self._newest(found)
-
-    def _periods(self, start):
-        """Every file of this kind with a day of the month. Of two for the same days, the newest."""
-        pattern, periods = re.compile(rf"{re.escape(start)}{self._PERIOD}{self._COPY}\.xlsx", re.I), {}
-        for path in self._files(SHOPEE):
-            if (name := pattern.fullmatch(path.name)) and name[1] <= f"{self._month.last:%Y%m%d}" and name[2] >= f"{self._month.first:%Y%m%d}":
-                periods.setdefault((name[1], name[2]), []).append(path)
-        if not periods:
-            raise ms.StatementError(f"{start}.{self._month.first:%Y%m%d}_{self._month.last:%Y%m%d}.xlsx is missing")
-        return [self._newest(paths) for _, paths in sorted(periods.items())]
 
     def _files(self, platform):
         try:

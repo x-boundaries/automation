@@ -1,0 +1,1078 @@
+"""Offline tests for the file desk: it tells the monthly files of Shopee and Lazada by their content, names them and files them.
+
+Every order number, shop and amount here is made up. The files have the sheets, columns and words of the platforms' real
+exports, and the name of the program that makes them. Nobody has seen Lazada's My Balance list yet: its headings are assumed.
+The tests run the real command over folders of their own.
+
+The table of section 6.2 of the plan (state x what can happen) is EveryStateTest. The rules I1 to I8 are named in the tests.
+"""
+
+import contextlib
+import csv
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import unittest
+import zipfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+for folder in (REPO / "scripts", REPO / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+import marketplace_file_desk as desk  # noqa: E402
+import marketplace_file_kinds as kinds  # noqa: E402
+import marketplace_statements as ms  # noqa: E402
+import test_marketplace_match as base  # noqa: E402
+import test_marketplace_month_files as month_tests  # noqa: E402
+from tests.test_hub_files import js  # noqa: E402
+
+NOW = datetime(2027, 1, 4, 10, 0)
+SAVED = datetime(2027, 1, 4, 9, 0)
+SHOPEE_APP, LAZADA_APP = "Go XLSX", "Apache POI"
+PDF, INCOME, BALANCE, REPORT = month_tests.PDF, month_tests.INCOME, month_tests.BALANCE, month_tests.LAZADA_INCOME
+FIVE = {PDF: "statement (3).pdf", INCOME: "export.xlsx", BALANCE: "export (1).xlsx", REPORT: "Order details.txt"}
+
+
+class PcStops(BaseException):
+    """The power goes: nothing in the program can catch it."""
+
+
+def stamp(path, app):
+    """Put the name of the program into a workbook, as every program that writes one does."""
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr(zipfile.ZipInfo("docProps/app.xml", (2000, 1, 1, 0, 0, 0)), f"<Properties><Application>{app}</Application></Properties>")
+    return path
+
+
+def clock(when):
+    """The time of a file, for a time in Singapore."""
+    return when.replace(tzinfo=desk.SGT).timestamp()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class DeskCase(month_tests.MonthCase):
+    """December 2026, on 4 January 2027. `made` has the files as downloaded; a test puts what it needs into the upload folder."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.lists = []  # (test, list) of every list that a test of this class writes
+
+    @classmethod
+    def tearDownClass(cls):
+        """The Hub's own page must read every one of them, else it shows nothing."""
+        said = js("return x.map((l) => { try { I.read(l); return 'read'; } catch (e) { return String(e); } });", [one for _, one in cls.lists])
+        wrong = {test: words for (test, _), words in zip(cls.lists, said) if words != "read"}
+        if wrong:
+            raise AssertionError(f"the page refuses the list of {wrong}")
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(ms, "_pdf_program", lambda: None if self.no_tool else "pdftotext")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.upload, self.hub = self.folder / "Upload here", self.dir / "hub" / "marketplace_files.json"
+        for folder in (self.upload, self.hub.parent, self.dir / "work"):
+            folder.mkdir()
+        self.made = self.take_files()
+        self.settings = {
+            "schema": "xb.marketplace_file_desk.settings.v1", "marketplace_folder": str(self.folder), "upload_folder": str(self.upload),
+            "hub_file": str(self.hub), "work_folder": str(self.dir / "work"), "shopee_shop": "fake", "first_month": "2026-12", "left_out": [],
+            "folder_link": "https://drive.google.com/drive/folders/FAKE"}
+
+    # --- files
+    def save_pdf(self, total="S$300.00", days=("2026-12-01", "2026-12-31"), name=PDF, more=(), shop="fake"):
+        super().save_pdf(total, days, name, ("Username", f": {shop}", *more))
+
+    def make(self, save):
+        """What `save` saves, as {proper name: bytes}. It is made in a place of its own, so nothing in the shared folder changes."""
+        here = self.dir, self.folder
+        self.dir = self.dir / "made"
+        self.folder = self.dir / "Marketplace"
+        for platform in ("Shopee", "Lazada"):
+            (self.folder / platform).mkdir(parents=True, exist_ok=True)
+        try:
+            save()
+            return self.take_files()
+        finally:
+            self.dir, self.folder = here
+
+    def take_files(self):
+        """The files that MonthCase saved, as {proper name: bytes}, taken out of the folders."""
+        found = {}
+        for path in sorted(self.folder.glob("*/*")):
+            if path.suffix == ".xlsx":
+                stamp(path, SHOPEE_APP if path.parent.name == "Shopee" else LAZADA_APP)
+            data = path.read_bytes()
+            found[path.name] = data.replace(b"\r\n", b"\n") if path.suffix == ".csv" else data
+            path.unlink()
+        return found
+
+    def put(self, name, data, saved=SAVED, folder=None):
+        path = (folder or self.upload) / name
+        path.write_bytes(data)
+        os.utime(path, (clock(saved), clock(saved)))
+        return path
+
+    def filed(self, name, data=None, saved=SAVED):
+        return self.put(name, self.made[name] if data is None else data, saved, self.folder / ("Lazada" if name.startswith("Lazada") else "Shopee"))
+
+    def book(self, sheets, app=SHOPEE_APP):
+        base.write_xlsx(path := self.dir / "book.xlsx", sheets)
+        return (stamp(path, app) if app else path).read_bytes()
+
+    def report(self, rows=None, header=base.LAZADA_HEADER, delimiter=";", end="\n"):
+        text = io.StringIO(newline="")
+        csv.writer(text, delimiter=delimiter, lineterminator=end).writerows([header, *(self.december() if rows is None else rows)])
+        return text.getvalue().encode("utf-8-sig")
+
+    def december(self):
+        return [row for row in self.lazada if row[2][3:6] == "Dec"]
+
+    def put_parts(self, data, size=700, name="import.csv", leave_out=(), saved=SAVED, whole=None):
+        """A file as the Hub's page sends it when it is too large for one call."""
+        pieces = [data[n:n + size] for n in range(0, len(data), size)]
+        return [self.put(desk.part_name(name, whole or sha(data), n, len(pieces)), piece, saved)
+                for n, piece in enumerate(pieces, 1) if n not in leave_out]
+
+    # --- a look, and what it says
+    def desk(self, command="run", expect=0, now=NOW, settings=None):
+        (self.dir / "desk.json").write_text(json.dumps(self.settings if settings is None else settings), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = desk.main([command, "--settings", str(self.dir / "desk.json")], now=lambda: now, settle=lambda: None)
+        self.said = out.getvalue() + err.getvalue()
+        self.assertEqual(code, expect, self.said)
+        if command == "run" and self.hub.is_file() and self.said.startswith(" ") | self.said.startswith("20"):
+            self.lists.append((self.id(), self.list()))
+        return self.said
+
+    def list(self):
+        return json.loads(self.hub.read_text(encoding="utf-8"))
+
+    def loose(self):
+        """{name: reason} of what stays and is on no row of a month."""
+        return {row["name"]: row["reason"] for row in self.list()["loose"]}
+
+    def month(self, month="2026-12"):
+        """{kind: status} of one month."""
+        return {row["kind"]: row["status"] for entry in self.list()["months"] if entry["month"] == month for row in entry["files"]}
+
+    def row(self, kind, month="2026-12"):
+        return next(row for entry in self.list()["months"] if entry["month"] == month for row in entry["files"] if row["kind"] == kind)
+
+    def there(self):
+        """{place: bytes} of every file in the shared folder."""
+        return {path.relative_to(self.folder).as_posix(): path.read_bytes() for path in sorted(self.folder.rglob("*")) if path.is_file()}
+
+    def everything(self):
+        return {path.relative_to(self.dir).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in sorted(self.dir.rglob("*")) if path.is_file() and path.name != "desk.json"}
+
+
+class WholeMonthTest(DeskCase):
+    PLACES = {f"Shopee/{PDF}": PDF, f"Shopee/{INCOME}": INCOME, f"Shopee/{BALANCE}": BALANCE, f"Lazada/{REPORT}": REPORT}
+
+    def put_all(self):
+        for proper, name in FIVE.items():
+            self.put(name, self.made[proper])
+
+    def test_files_under_any_name_get_their_proper_name_and_place(self):
+        """I1: the bytes are the same, and nothing is left behind or made beside them."""
+        self.put_all()
+        self.desk()
+        self.assertEqual(self.there(), {place: self.made[name] for place, name in self.PLACES.items()})
+        self.assertEqual(self.list()["loose"], [])
+        self.assertEqual(self.month(), {"shopee_statement": "checked", "shopee_income": "checked", "shopee_balance": "checked",
+                                        "lazada_income": "waits", "lazada_balance": "missing"})
+
+    def test_the_names_are_those_that_every_reader_finds(self):
+        self.put_all()
+        self.desk()
+        import marketplace_own_files as own
+        import marketplace_weekly as weekly
+        names = [path.name for path in (self.folder / "Shopee").iterdir()]
+        self.assertTrue(all(weekly.ShopeeOwnFiles.NAMES.fullmatch(name) or weekly.ShopeeOwnFiles.STATEMENT.fullmatch(name) for name in names), names)
+        for platform, expect in (("Shopee", INCOME), ("Lazada", REPORT)):
+            file, problems = own.read_income_files(self.folder, platform)
+            self.assertEqual((file is not None, problems), (True, []), expect)
+        self.read(keep=False, expect=2)
+        self.assertEqual([self.check(name)[0] for name in (month_tests.STATEMENT, month_tests.BY_DAY, month_tests.WALLET)], ["OK"] * 3)
+
+    def test_a_dry_run_says_the_same_and_changes_nothing(self):
+        self.put_all()
+        self.put("holiday.jpg", b"\xff\xd8\xff\xe0 no text")
+        before = self.everything()
+        self.desk("look", expect=1)
+        self.assertEqual(self.everything(), before)
+        for proper, name in FIVE.items():
+            self.assertRegex(self.said, rf"(?m)^  WOULD FILE  {re.escape(name)} -> (Shopee|Lazada)/{re.escape(proper)}$")
+        self.assertIn("  STAYS       holiday.jpg: Not a file from this list", self.said)
+
+    def test_a_second_look_changes_nothing_more(self):
+        self.put_all()
+        self.desk()
+        before = self.there()
+        self.desk(now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.there(), before)
+
+    def test_the_time_of_the_download_stays_with_the_file(self):
+        """Of two files with the same days the readers take the newest, so the time must not become the one of the filing."""
+        self.put_all()
+        self.desk()
+        for place in self.PLACES:
+            self.assertEqual((self.folder / place).stat().st_mtime, clock(SAVED))
+
+    def test_the_log_has_both_names_and_the_checksum(self):
+        self.put("export.xlsx", self.made[INCOME])
+        self.desk()
+        log = (self.dir / "work" / "file_desk_log.csv").read_text(encoding="utf-8")
+        self.assertRegex(log, rf"2027-01-04 [\d:]+,export\.xlsx,Shopee/{re.escape(INCOME)},{sha(self.made[INCOME])}")
+
+
+class EveryStateTest(DeskCase):
+    """State x what can happen. Whatever does not fit stays, byte for byte, and is named with its own reason (I3, I4)."""
+
+    def cases(self):
+        """name -> (code, state, bytes, saved). `saved` None: as the others."""
+        made, rows = self.made, self.december()
+        week = dict(days=("2026-12-07", "2026-12-13"))
+        weekly = self.make(lambda: self.save_pdf(**week))[PDF]
+        other_pdf = self.make(lambda: self.save_pdf(shop="other.shop"))[PDF]
+        november = self.make(lambda: self.save_pdf(days=("2026-11-01", "2026-11-30")))[PDF]
+        two = self.make(lambda: self.save_pdf(more=("Statement for 2026-11-01 to 2026-11-30",)))[PDF]
+        november_row = [*rows[0]]
+        november_row[2] = "30 Nov 2026"
+        zipped = io.BytesIO()
+        with zipfile.ZipFile(zipped, "w") as archive:
+            archive.writestr(INCOME, made[INCOME])
+        joined = [text if text != "Amount(Include Tax)" else "Amount incl GST (S$)" for text in base.LAZADA_HEADER]
+        excel = self.dir / "excel.xlsx"
+        with zipfile.ZipFile(io.BytesIO(made[INCOME])) as old, zipfile.ZipFile(excel, "w") as new:
+            for part in old.infolist():
+                new.writestr(part, old.read(part).replace(b"Go XLSX", b"Microsoft Excel"))
+        balance_rows = self.sheet_of(made[BALANCE])
+        hole = [row for row in balance_rows if row[3:4] != ["2612FAKE000002"]]
+        return {
+            "half.crdownload": ("arriving", "arriving", made[INCOME], NOW - timedelta(minutes=5)),
+            "old.crdownload": ("not_finished", "arriving", made[INCOME], NOW - timedelta(hours=2)),
+            "x.tmp": ("arriving", "arriving", b"", NOW),
+            "weekly.pdf": ("not_a_whole_month", "wrong_days", weekly, None),
+            "two months.csv": ("two_months", "wrong_days", self.report([november_row, *rows]), None),
+            "too early.xlsx": ("not_over", "wrong_days", made[INCOME], datetime(2026, 12, 31, 23, 0)),
+            "november.pdf": ("before_the_list", "wrong_days", november, None),
+            "sheet.gsheet": ("google_file", "changed", b'{"doc_id": "FAKE"}', None),
+            "packed.zip": ("zipped", "changed", zipped.getvalue(), None),
+            "empty.csv": ("empty", "changed", b"", None),
+            "cut.csv": ("cut_off", "changed", made[REPORT][:-40], None),
+            "cut.xlsx": ("cut_off", "changed", made[INCOME][:len(made[INCOME]) // 2], None),
+            "excel.xlsx": ("saved_again", "changed", excel.read_bytes(), None),
+            "comma.csv": ("saved_again", "changed", self.report(delimiter=","), None),
+            "windows.csv": ("saved_again", "changed", self.report(end="\r\n"), None),
+            "joined.csv": ("joined", "changed", self.report(header=joined), None),
+            "joined.xlsx": ("joined", "changed", self.book({"Transactions": [joined, *rows]}, "LibreOffice/24"), None),
+            "two statements.pdf": ("joined", "changed", two, None),
+            "order details.xlsx": ("saved_again", "changed", self.book({"Order details": [base.LAZADA_HEADER, *rows]}, "Microsoft Excel"), None),
+            "tidied.xlsx": ("joined", "changed", self.book({"Transactions": [["Month", "Date", "Transaction Type", "Description", "Order ID", "Money Direction"]]}), None),
+            "hole.xlsx": ("not_adding_up", "changed", self.book({ms.BALANCE_SHEET: hole}), None),
+            "new sheet.xlsx": ("new_form", "changed", self.book({ms.BALANCE_SHEET: balance_rows, "More": [["x"]]}), None),
+            "other.pdf": ("another_shop", "other_shop", other_pdf, None),
+            "other.xlsx": ("another_shop", "other_shop", self.book({ms.BALANCE_SHEET: [
+                ["Username (Seller)", "other.shop"] if row[:1] == ["Username (Seller)"] else row for row in balance_rows]}), None),
+            "holiday.jpg": ("not_on_the_list", "unknown", b"\xff\xd8\xff\xe0 no text", None),
+            "note.pdf": ("not_on_the_list", "unknown", month_tests.pdf("An invoice"), None),
+            "margin.xlsx": ("not_on_the_list", "unknown", self.book({"Summary": [["Margin", "2026"]]}), None),
+            "my balance.xlsx": ("not_known_yet", "unknown", made[month_tests.LAZADA_BALANCE], None),
+            "bad.xbpart": ("part_name", "unknown", b"part", None),
+        }
+
+    @staticmethod
+    def sheet_of(data):
+        rows = ms._workbook_rows(io.BytesIO(data), lambda book: ms.BALANCE_SHEET, "made up")
+        return [[row.get(i, "") for i in range(max(row, default=0) + 1)] for row in rows]
+
+    def put_cases(self):
+        """Every case. No month asks for a file, so that each one is on the list of the loose files, with its code."""
+        self.settings["left_out"] = [f"2026-12 {kind.code}" for kind in kinds.FILES]
+        cases = self.cases()
+        for name, (_, _, data, saved) in cases.items():
+            self.put(name, data, saved or SAVED)
+        (self.upload / "a folder").mkdir()
+        return {**{name: (code, state) for name, (code, state, *_) in cases.items()}, "a folder": ("folder", "unknown")}
+
+    def test_each_stays_with_its_own_reason(self):
+        expect = self.put_cases()
+        before = self.there()
+        self.desk(expect=1)
+        self.assertEqual({row["name"]: (row["reason"], row["code"]) for row in self.list()["loose"]}, expect)
+        self.assertEqual(self.there(), before)
+        self.assertTrue(all(row["words"] for row in self.list()["loose"]))
+        # look again: the same, and so after the PC stopped in between, because nothing is remembered
+        self.desk(expect=1, now=NOW + timedelta(minutes=1))
+        self.assertEqual({row["name"]: (row["reason"], row["code"]) for row in self.list()["loose"]}, expect)
+        self.assertEqual(self.there(), before)
+
+    def test_each_goes_from_the_list_when_a_person_deletes_it(self):
+        for name in self.put_cases():
+            path = self.upload / name
+            path.rmdir() if path.is_dir() else path.unlink()
+        self.desk()
+        self.assertEqual(self.list()["loose"], [])
+
+    def test_a_right_file_beside_them_is_filed(self):
+        self.put_cases()
+        for proper, name in FIVE.items():
+            self.put(name, self.made[proper])
+        self.desk(expect=1)
+        self.assertEqual(set(self.there()) & set(WholeMonthTest.PLACES), set(WholeMonthTest.PLACES))
+        self.assertEqual(self.month()["shopee_statement"], "checked")
+
+    def test_what_belongs_to_windows_or_excel_is_not_named(self):
+        for name in ("desktop.ini", "Thumbs.db", "~$export.xlsx", ".~lock.export.xlsx#"):
+            self.put(name, b"x")
+        self.desk()
+        self.assertEqual(self.list()["loose"], [])
+
+    def test_an_unfinished_download_is_not_opened_and_then_filed_under_its_real_name(self):
+        path = self.put("Unconfirmed 1.crdownload", self.made[INCOME], NOW)
+        with mock.patch.object(kinds, "tell", side_effect=AssertionError("it was opened")):
+            self.desk()
+        os.rename(path, self.upload / "export.xlsx")
+        os.utime(self.upload / "export.xlsx", (clock(SAVED),) * 2)
+        self.desk()
+        self.put("export (1).xlsx", self.made[INCOME])
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"export (1).xlsx": "is_in"})
+        self.assertEqual(list(self.there()), [f"Shopee/{INCOME}", "Upload here/export (1).xlsx"])
+
+    def test_a_file_that_still_grows_is_arriving(self):
+        path = self.put("export.xlsx", self.made[INCOME][:500])
+        (self.dir / "desk.json").write_text(json.dumps(self.settings), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = desk.main(["run", "--settings", str(self.dir / "desk.json")], now=lambda: NOW, settle=lambda: path.write_bytes(self.made[INCOME]))
+        self.assertEqual((code, self.loose()), (0, {"export.xlsx": "arriving"}))
+
+    def test_too_large_is_not_opened(self):
+        self.put("big.csv", self.made[REPORT])
+        for limit in ("MOST_BYTES", "MOST_UNPACKED"):
+            self.put("big.xlsx", self.made[INCOME])
+            with self.subTest(limit), mock.patch.object(kinds, limit, 100):
+                self.desk(expect=1)
+                self.assertEqual(self.loose()["big.xlsx"], "too_large")
+            self.assertEqual(self.there()["Upload here/big.xlsx"], self.made[INCOME])
+
+    def test_not_over_yet_fits_once_it_was_saved_after_the_month(self):
+        self.put("export.xlsx", self.made[INCOME], datetime(2026, 12, 31, 23, 59))
+        self.desk(expect=1)
+        self.assertEqual(self.row("shopee_income")["why"], "export.xlsx: It was saved before December 2026 was over. Download it again from the 3rd of the next month.")
+        self.put("export.xlsx", self.made[INCOME], datetime(2027, 1, 1, 0, 1))
+        self.desk()
+        self.assertIn(f"Shopee/{INCOME}", self.there())
+
+
+class FiledBeforeTest(DeskCase):
+    """A second file for the same month."""
+
+    def less(self, days=month_tests.DAYS):
+        """The income file without its last order."""
+        kept, self.shopee = self.shopee, self.shopee[:-1]
+        made = self.make(lambda: self.save_shopee(days=days))
+        self.shopee = kept
+        return made[f"Income.released.sg.{days}.xlsx"]
+
+    def test_the_same_again(self):
+        for name in (PDF, INCOME, BALANCE, REPORT):
+            self.filed(name)
+            self.put(f"copy of {name}", self.made[name], NOW)
+        before = self.there()
+        self.desk(expect=1)
+        self.assertEqual(set(self.loose().values()), {"is_in"})
+        self.assertEqual((len(self.loose()), self.there()), (4, before))
+
+    def test_fewer_lines(self):
+        self.filed(INCOME)
+        self.put("less.xlsx", self.less(), NOW)
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"less.xlsx": "has_less"})
+
+    def test_a_fuller_one_goes_beside_the_old_one_and_counts(self):
+        """I2: the old file keeps its name and its bytes."""
+        old = self.less()
+        self.filed(INCOME, old, SAVED - timedelta(days=1))
+        self.put("more.xlsx", self.made[INCOME])
+        second = INCOME.replace(".xlsx", " (1).xlsx")
+        self.assertIn(f"WOULD FILE  more.xlsx -> Shopee/{second}\n", self.desk("look"))
+        self.desk()
+        self.assertEqual(self.there(), {f"Shopee/{INCOME}": old, f"Shopee/{second}": self.made[INCOME]})
+        self.assertEqual(self.row("shopee_income")["file"], second)
+
+    def test_a_fuller_one_that_is_older_would_not_count(self):
+        self.filed(INCOME, self.less(), NOW)
+        self.put("more.xlsx", self.made[INCOME])
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"more.xlsx": "is_older"})
+
+    def test_each_has_lines_that_the_other_lacks(self):
+        rows = self.december()
+        self.filed(REPORT, self.report(rows[:20]))
+        self.put("rest.csv", self.report(rows[20:]), NOW)
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"rest.csv": "has_other"})
+        self.put("rest.csv", self.report(rows), NOW)
+        self.desk()
+        self.assertEqual(self.there()["Lazada/" + REPORT.replace(".csv", " (1).csv")], self.report(rows))
+
+    def test_a_statement_with_another_total(self):
+        self.filed(PDF)
+        self.put("again.pdf", self.make(lambda: self.save_pdf("S$301.00"))[PDF], NOW)
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"again.pdf": "other_total"})
+
+    def test_a_file_that_contradicts_one_that_is_in_would_stop_every_reader(self):
+        self.filed(INCOME)
+        self.shopee[-1][base.SHOPEE_HEADER.index("Product Price")] += 1
+        self.shopee[-1][base.SHOPEE_HEADER.index("Total Released Amount (S$)")] += 1
+        made = self.make(lambda: self.save_shopee(days="20261201_20261231", period=("2026-12-01", "2026-12-31")))
+        self.put("other.xlsx", made["Income.released.sg.20261201_20261231.xlsx"], NOW)
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"other.xlsx": "contradicts"})
+
+    def test_days_that_are_in_as_a_part_of_a_longer_file(self):
+        self.filed(BALANCE)
+        lines, start = [line for line in self.lines_out if line[0] >= "2026-12-01"], 5000 + sum(line[4] for line in self.lines_out if line[0] < "2026-12-01")
+        made = self.make(lambda: self.balance_file("Marketplace/Shopee/part.xlsx", period=("2026-12-01", "2026-12-31"), rows=lines, start=start))
+        self.put("december.xlsx", made["part.xlsx"], NOW)
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"december.xlsx": "is_in"})
+
+    def test_two_at_once_the_fuller_one_counts_whatever_their_names(self):
+        for less, more in (("a.xlsx", "b.xlsx"), ("b.xlsx", "a.xlsx")):
+            with self.subTest(less):
+                self.put(less, self.less())
+                self.put(more, self.made[INCOME])
+                for command in ("look", "run"):
+                    self.desk(command, expect=1)
+                    self.assertRegex(self.said, rf"FILED?  +{more} -> Shopee/{re.escape(INCOME)}")
+                    self.assertRegex(self.said, rf"STAYS +{less}: The one that is in has more")
+                self.assertEqual(self.there()[f"Shopee/{INCOME}"], self.made[INCOME])
+                (self.folder / "Shopee" / INCOME).unlink()
+
+    def test_a_file_becomes_right_again_when_the_filed_one_is_taken_away(self):
+        self.filed(INCOME)
+        self.put("export.xlsx", self.made[INCOME])
+        self.desk(expect=1)
+        (self.folder / "Shopee" / INCOME).unlink()
+        self.desk()
+        self.assertEqual(list(self.there()), [f"Shopee/{INCOME}"])
+
+    def test_a_damaged_file_in_its_place_is_never_written_over(self):
+        self.filed(INCOME, b"damaged", SAVED - timedelta(days=1))
+        self.put("export.xlsx", self.made[INCOME])
+        self.desk(expect=1)  # the damaged one is named
+        self.assertEqual(self.there(), {f"Shopee/{INCOME}": b"damaged", f"Shopee/{INCOME.replace('.xlsx', ' (1).xlsx')}": self.made[INCOME]})
+
+    def test_no_free_name_is_left(self):
+        for n in range(100):
+            self.filed(INCOME.replace(".xlsx", f" ({n}).xlsx") if n else INCOME, b"damaged")
+        self.put("export.xlsx", self.made[INCOME], NOW)
+        before = self.there()
+        self.desk(expect=1)
+        self.assertEqual((self.loose(), self.there()), ({"export.xlsx": "no_name_left"}, before))
+
+    def test_a_name_that_is_taken_at_the_last_moment(self):
+        """I2 holds also when the list of names was read too early: the system itself refuses to write over a file."""
+        self.put("export.xlsx", self.made[INCOME])
+        real = desk.move_to_new_name
+
+        def late(source, target):
+            if target.name == INCOME:
+                target.write_bytes(b"of somebody else")
+            real(source, target)
+        with mock.patch.object(desk, "move_to_new_name", late):
+            self.desk(expect=1)
+        self.assertEqual(self.there(), {f"Shopee/{INCOME}": b"of somebody else", f"Shopee/{INCOME.replace('.xlsx', ' (1).xlsx')}": self.made[INCOME]})
+
+
+class StoppedTest(DeskCase):
+    """Something goes wrong in the middle. The next look gives the same end result: one file, nothing lost."""
+
+    def stop(self, after):
+        real = desk.move_to_new_name
+
+        def move(source, target):
+            if after:
+                real(source, target)
+            raise PcStops
+        with mock.patch.object(desk, "move_to_new_name", move), self.assertRaises(PcStops):
+            self.desk()
+
+    def test_the_pc_stops_right_before_and_right_after_the_move(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.put("export.xlsx", self.made[INCOME])
+                self.stop(after)
+                self.desk()
+                self.assertEqual(self.there(), {f"Shopee/{INCOME}": self.made[INCOME]})
+                self.assertEqual(self.row("shopee_income")["file"], INCOME)
+                (self.folder / "Shopee" / INCOME).unlink()
+
+    def test_a_person_takes_the_file_away_or_changes_it_during_the_look(self):
+        for change, code, exit_code in (("gone", None, 0), ("other", "arriving", 0)):
+            with self.subTest(change):
+                path = self.put("export.xlsx", self.made[INCOME])
+                real = kinds.tell
+
+                def tell(*args, **more):
+                    told = real(*args, **more)
+                    path.unlink() if change == "gone" else path.write_bytes(self.made[BALANCE])
+                    return told
+                with mock.patch.object(kinds, "tell", tell):
+                    self.desk(expect=exit_code)
+                self.assertEqual(self.loose(), {"export.xlsx": code} if code else {})
+                self.assertNotIn(f"Shopee/{INCOME}", self.there())
+
+    def test_a_reason_is_never_said_of_a_file_that_came_in_place_of_the_one_that_was_looked_at(self):
+        real = kinds.tell
+        for change, reasons in (("gone", {}), ("other", {"holiday.jpg": "arriving"})):
+            with self.subTest(change):
+                path = self.put("holiday.jpg", b"\xff\xd8")
+
+                def tell(*args, **more):
+                    try:
+                        return real(*args, **more)
+                    finally:
+                        path.unlink() if change == "gone" else self.put("holiday.jpg", self.made[INCOME], NOW)
+                with mock.patch.object(kinds, "tell", tell), mock.patch.object(desk, "drive_id", lambda path: "MADE-UP-1"):
+                    self.desk()
+                self.assertEqual(self.loose(), reasons)
+        self.assertEqual(self.list()["loose"][0]["changed"], f"{NOW:%Y-%m-%dT%H:%M:%S}+08:00")
+
+    def test_a_file_that_another_program_holds(self):
+        self.put("export.xlsx", self.made[INCOME])
+        with mock.patch.object(desk, "move_to_new_name", side_effect=PermissionError):
+            self.desk()
+        self.assertEqual((self.loose(), list(self.there())), ({"export.xlsx": "in_use"}, ["Upload here/export.xlsx"]))
+
+    def test_an_error_nobody_planned_for(self):
+        """I3: it is not moved, it is on the list, and the exit code says so."""
+        self.put("export.xlsx", self.made[INCOME])
+        self.put("statement.pdf", self.made[PDF])
+        with mock.patch.object(ms, "read_shopee", side_effect=RuntimeError("2612FAKE000001 fake-buyer")):
+            self.desk(expect=2)
+        self.assertEqual(self.loose(), {"export.xlsx": "pc_problem"})
+        self.assertIn(f"Shopee/{PDF}", self.there())
+        self.assertNotIn("2612FAKE000001", self.said + self.hub.read_text(encoding="utf-8"))
+
+    def test_one_file_that_this_pc_cannot_read_does_not_stop_the_others(self):
+        self.put("bad.xlsx", self.made[BALANCE])
+        self.put("good.xlsx", self.made[INCOME])
+        real = desk._sha
+
+        def _sha(path):
+            if path.name == "bad.xlsx":
+                raise OSError("fake-buyer")
+            return real(path)
+        with mock.patch.object(desk, "_sha", _sha):
+            self.desk(expect=2)
+        self.assertEqual(self.loose(), {"bad.xlsx": "pc_problem"})
+        self.assertIn(f"Shopee/{INCOME}", self.there())
+
+    def test_an_error_outside_the_files_is_no_reason_for_a_person_to_look(self):
+        """Python's own exit code for it is 1, which means something else here, and its words can hold a word of a file."""
+        with mock.patch.object(desk, "file_list", side_effect=RuntimeError("2612FAKE000001 fake-buyer")):
+            self.desk(expect=2)
+        self.assertEqual(self.said, "Stopped: something went wrong on this PC (RuntimeError)\n")
+
+    def test_nothing_is_moved_when_the_log_cannot_be_written(self):
+        self.put("export.xlsx", self.made[INCOME])
+        (self.dir / "work" / "file_desk_log.csv").mkdir()
+        self.desk(expect=2)
+        self.assertEqual(self.there(), {"Upload here/export.xlsx": self.made[INCOME]})
+        self.assertEqual(self.loose(), {"export.xlsx": "pc_problem"})
+
+    def test_without_the_program_for_pdfs_a_statement_is_not_called_wrong(self):
+        self.put("statement.pdf", self.made[PDF])
+        self.no_tool = True
+        self.desk(expect=2)
+        self.assertIn("Stopped: the program pdftotext is not on this PC", self.said)
+        self.assertEqual((list(self.there()), self.hub.exists()), (["Upload here/statement.pdf"], False))
+
+    def test_a_folder_that_is_not_there_judges_nothing(self):
+        self.put("export.xlsx", self.made[INCOME])
+        self.desk("look")
+        self.hub.write_text("the last good list", encoding="utf-8")
+        for name in ("Upload here", "Shopee", "Lazada"):
+            with self.subTest(name):
+                (self.folder / name).rename(self.folder / "away")
+                self.desk(expect=2)
+                self.assertIn("Stopped", self.said)
+                self.assertEqual(self.hub.read_text(encoding="utf-8"), "the last good list")
+                (self.folder / "away").rename(self.folder / name)
+
+    def test_one_run_at_a_time(self):
+        self.put("export.xlsx", self.made[INCOME])
+        with desk.RunLock(self.dir / "work"):
+            self.desk(expect=2)
+        self.assertEqual(list(self.there()), ["Upload here/export.xlsx"])
+
+    def test_the_list_cannot_be_written(self):
+        self.put("export.xlsx", self.made[INCOME])
+        self.hub.parent.joinpath("marketplace_files.json").mkdir()
+        self.desk(expect=2)
+        self.assertIn(f"Shopee/{INCOME}", self.there())
+
+
+class PartsTest(DeskCase):
+    """A large file comes in parts. The desk joins them, checks the sha256 of the whole, files it, and then puts the parts away."""
+
+    AWAY = "Joined parts/"
+
+    def test_the_form_of_a_name(self):
+        whole = "ab" * 32
+        self.assertEqual(desk.part_name("Order details.csv", whole, 3, 12), f"Order details.csv.{whole}.3-of-12.xbpart")
+        self.assertEqual(desk.part_name("x" * 90 + ".csv", whole, 1, 1), f"{'x' * 60}.{whole}.1-of-1.xbpart")
+
+    def test_parts_become_the_file(self):
+        parts = {path.name: path.read_bytes() for path in self.put_parts(self.made[REPORT], name="Order details")}
+        self.assertGreater(len(parts), 3)
+        self.desk()
+        self.assertEqual(self.there(), {f"Lazada/{REPORT}": self.made[REPORT], **{self.AWAY + name: data for name, data in parts.items()}})
+        self.assertEqual((self.loose(), self.month()["lazada_income"]), ({}, "waits"))
+        self.assertEqual((self.folder / "Lazada" / REPORT).stat().st_mtime, clock(SAVED))
+        before = self.there()
+        self.desk()
+        self.assertEqual(self.there(), before)
+
+    def test_a_dry_run_joins_nothing_in_the_shared_folder(self):
+        self.put_parts(self.made[REPORT])
+        before = self.everything()
+        self.desk("look")
+        self.assertEqual(self.everything(), before)
+        self.assertIn(f"WOULD FILE  import.csv -> Lazada/{REPORT}", self.said)
+
+    def test_parts_missing(self):
+        paths = self.put_parts(self.made[REPORT], leave_out=(2,), saved=NOW - timedelta(minutes=5))
+        have, of = len(paths), len(paths) + 1
+        before = self.there()
+        self.desk()
+        self.assertEqual(self.loose(), {"import.csv": "parts_arriving"})
+        self.desk(expect=1, now=NOW + timedelta(minutes=30))
+        rows = self.list()["loose"]
+        self.assertEqual(len(rows), have)  # one line for each file in the folder, because the page looks for each
+        for row in rows:
+            self.assertEqual((row["reason"], row["code"], row["parts"]), ("parts_missing", "unknown", {"have": have, "of": of}))
+            self.assertEqual(row["words"], f"Only {have} of {of} parts have arrived. Import the same file again.")
+        self.assertEqual(self.there(), before)
+
+    def test_checksum_wrong(self):
+        for name, change in (("changed", lambda data: data[:-1] + b"x"), ("cut", lambda data: data[:-1])):
+            with self.subTest(name):
+                paths = self.put_parts(self.made[REPORT])
+                paths[1].write_bytes(change(paths[1].read_bytes()))
+                before = self.there()
+                self.desk(expect=1)
+                self.assertEqual({(row["name"], row["reason"], row["code"]) for row in self.list()["loose"]}, {("import.csv", "checksum_wrong", "changed")})
+                self.assertEqual(self.there(), before)
+
+    def test_parts_left_over(self):
+        """The file is in, and the parts are still here: all of them, or some after the PC stopped while putting them away."""
+        for leave_out in ((), (1, 3)):
+            with self.subTest(leave_out):
+                self.filed(REPORT)
+                self.put_parts(self.made[REPORT], leave_out=leave_out)
+                self.desk("look")
+                self.assertIn("The file is in. Its parts are put away at the next look", self.said)
+                self.desk()
+                self.assertEqual((self.loose(), [name for name in self.there() if name.endswith(".xbpart") and not name.startswith(self.AWAY)]), ({}, []))
+                self.assertEqual(self.there()[f"Lazada/{REPORT}"], self.made[REPORT])
+
+    def test_parts_that_cannot_be_put_away_yet(self):
+        """The file is in, so this is no reason for a person to do anything."""
+        self.put_parts(self.made[REPORT])
+        real = desk.move_to_new_name
+
+        def move(source, target):
+            if source.suffix == ".xbpart":
+                raise PermissionError
+            real(source, target)
+        with mock.patch.object(desk, "move_to_new_name", move):
+            self.desk()
+        self.assertEqual({(row["name"], row["reason"], row["code"]) for row in self.list()["loose"]}, {("import.csv", "parts_left_over", "have_it")})
+        self.assertEqual(self.there()[f"Lazada/{REPORT}"], self.made[REPORT])
+        self.desk()
+        self.assertEqual(self.loose(), {})
+
+    def test_the_pc_stops_at_every_step(self):
+        """Before and after each move, and in the middle of writing the joined file. The end is always the same."""
+        parts = len(self.put_parts(self.made[REPORT]))
+        whole = {f"Lazada/{REPORT}": self.made[REPORT]}
+        steps = [(n, after) for n in range(1 + parts) for after in (False, True)]
+        for stop_at, after in steps:
+            with self.subTest(stop_at=stop_at, after=after):
+                for path in self.folder.rglob("*"):
+                    if path.is_file():
+                        path.unlink()
+                self.put_parts(self.made[REPORT])
+                real, count = desk.move_to_new_name, iter(range(99))
+
+                def move(source, target):
+                    now = next(count)
+                    if now == stop_at and not after:
+                        raise PcStops
+                    real(source, target)
+                    if now == stop_at:
+                        raise PcStops
+                with mock.patch.object(desk, "move_to_new_name", move), self.assertRaises(PcStops):
+                    self.desk()
+                self.desk()
+                there = self.there()
+                self.assertEqual({name: data for name, data in there.items() if not name.startswith(self.AWAY)}, whole)
+                self.assertEqual(sum(name.startswith(self.AWAY) for name in there), parts)
+
+    def test_a_joined_file_that_was_cut_short_is_written_again(self):
+        """The PC stopped while the desk wrote it. It never lies in the upload folder, so nobody has to understand it."""
+        self.put_parts(self.made[REPORT])
+        half = self.folder / "Joined parts" / f"{sha(self.made[REPORT])}.tmp"
+        half.parent.mkdir()
+        half.write_bytes(self.made[REPORT][:100])
+        self.desk()
+        self.assertFalse(half.exists())
+        self.assertEqual((self.there()[f"Lazada/{REPORT}"], self.loose()), (self.made[REPORT], {}))
+
+    def test_a_joined_file_that_was_not_written_well_is_not_filed(self):
+        """The shared folder can keep something else than what was written: only a file that reads back the same is moved."""
+        self.put_parts(self.made[REPORT])
+        real, joined = desk._sha, f"{sha(self.made[REPORT])}.tmp"
+        with mock.patch.object(desk, "_sha", lambda path: "0" * 64 if path.name == joined else real(path)):
+            self.desk(expect=2)
+        self.assertEqual(self.loose(), {"import.csv": "pc_problem"})
+        self.assertNotIn(f"Lazada/{REPORT}", self.there())
+        self.desk()
+        self.assertEqual(self.there()[f"Lazada/{REPORT}"], self.made[REPORT])
+
+    def test_parts_of_a_file_that_does_not_fit_stay_with_its_reason(self):
+        self.put_parts(self.report(delimiter=","), name="tidied.csv")
+        self.put_parts(self.made[INCOME], name="early.xlsx", saved=datetime(2026, 12, 31, 12, 0))
+        before = self.there()
+        self.desk(expect=1)
+        self.assertEqual((self.loose(), self.there()), ({"tidied.csv": "saved_again", "early.xlsx": "not_over"}, before))
+
+    def test_a_second_copy_of_a_part_and_the_same_file_sent_twice(self):
+        first = self.put_parts(self.made[REPORT])[0]
+        self.put(first.name.replace(".xbpart", " (1).xbpart"), first.read_bytes())
+        self.put_parts(self.made[REPORT], size=900)
+        self.desk()
+        self.assertEqual([name for name in self.there() if not name.startswith(self.AWAY)], [f"Lazada/{REPORT}"])
+
+    def test_more_than_a_file_may_have(self):
+        self.put_parts(self.made[REPORT])
+        with mock.patch.object(kinds, "MOST_BYTES", 1000):
+            self.desk(expect=1)
+        self.assertEqual(self.loose(), {"import.csv": "too_large"})
+
+    def test_numbers_that_make_no_sense(self):
+        whole = "ab" * 32
+        names = [f"x.csv.{whole}.{number}.xbpart" for number in ("0-of-2", "3-of-2", "1-of-0")]
+        for name in names:
+            self.put(name, b"x")
+        self.desk(expect=1)
+        self.assertEqual(set(self.loose().values()), {"part_name"})
+        self.assertEqual(len(self.loose()), 3)
+
+
+class ListTest(DeskCase):
+    """marketplace_files.json: what is in, what is missing for which month, and what was refused and why."""
+
+    @property
+    def made_weekly(self):
+        return self.make(lambda: self.save_pdf(days=("2026-12-07", "2026-12-13")))[PDF]
+
+    def all_filed(self):
+        for name in (PDF, INCOME, BALANCE, REPORT):
+            self.filed(name)
+
+    def test_nothing_is_in(self):
+        self.desk()
+        self.assertEqual(self.list()["schema"], "xb.marketplace_files.v1")
+        self.assertEqual(self.list()["looked_at"], "2027-01-04T10:00:00+08:00")
+        self.assertEqual(self.list()["folder"], {"id": "FAKE", "name": "Upload here", "link": "https://drive.google.com/drive/folders/FAKE"})
+        self.assertEqual([entry["month"] for entry in self.list()["months"]], ["2026-12", "2027-01"])
+        self.assertEqual(set(self.month().values()), {"missing"})
+        self.assertEqual(set(self.month("2027-01").values()), {"not_yet"})
+        self.assertEqual([[row["choose"] for row in entry["files"]] for entry in self.list()["months"]], [
+            ["1 to 31 Dec 2026", "25 Nov to 31 Dec 2026", "25 Nov to 31 Dec 2026", "1 to 31 Dec 2026", "25 Nov 2026 to 2 Jan 2027"],
+            ["1 to 31 Jan 2027", "1 to 31 Jan 2027", "1 to 31 Jan 2027", "1 to 31 Jan 2027", "25 Dec 2026 to 2 Feb 2027"]])
+        self.assertEqual(self.row("shopee_income"), {
+            "kind": "shopee_income", "name": "Shopee's income file", "platform": "Shopee", "status": "missing", "words": "Missing", "why": "", "choose": "25 Nov to 31 Dec 2026",
+            "address": "https://seller.shopee.sg", "path": "Finance > My Income > Released: the days, then Export",
+            "waits": "Money Shopee took back after the payout, and Shopee's fees for each order", "file": ""})
+        self.assertEqual(self.row("shopee_income", "2027-01")["words"], "Not yet, from 3 Feb 2027")
+
+    def test_not_missing_before_the_third(self):
+        for day, status in ((2, "not_yet"), (3, "missing")):
+            self.desk(now=datetime(2027, 1, day, 0, 1))
+            self.assertEqual(set(self.month().values()), {status})
+
+    def test_left_out_on_purpose(self):
+        self.settings["left_out"] = ["2026-12 lazada_balance"]
+        self.desk()
+        self.assertEqual((self.month()["lazada_balance"], self.month()["lazada_income"]), ("left_out", "missing"))
+
+    def test_checked_only_when_every_check_that_uses_the_file_is_ok(self):
+        """I5"""
+        self.all_filed()
+        self.desk()
+        self.assertEqual(self.month(), {"shopee_statement": "checked", "shopee_income": "checked", "shopee_balance": "checked", "lazada_income": "waits", "lazada_balance": "missing"})
+        self.assertIn("Lazada's My Balance", self.row("lazada_income")["words"])
+        self.filed(month_tests.LAZADA_BALANCE)
+        self.desk()
+        self.assertEqual(set(self.month().values()), {"checked"})
+        (self.folder / "Shopee" / PDF).unlink()
+        self.desk()
+        self.assertEqual({kind: self.month()[kind] for kind in ("shopee_statement", "shopee_income", "shopee_balance")},
+                         {"shopee_statement": "missing", "shopee_income": "waits", "shopee_balance": "waits"})
+
+    def test_does_not_add_up(self):
+        self.all_filed()
+        self.filed(PDF, self.make(lambda: self.save_pdf("S$300.01"))[PDF])
+        self.desk()
+        self.assertEqual((self.month()["shopee_statement"], self.month()["shopee_balance"]), ("does_not_add_up", "does_not_add_up"))
+        self.settings["left_out"] = ["2026-12 shopee_statement"]  # it never hides a difference
+        self.desk()
+        self.assertEqual(self.month()["shopee_statement"], "does_not_add_up")
+
+    def test_days_are_missing(self):
+        self.all_filed()
+        self.filed(REPORT, self.report(self.december()[:-10]))
+        self.desk()
+        row = self.row("lazada_income")
+        self.assertEqual((row["status"], row["words"], row["file"]), ("days_missing", "Days missing: 27 to 31 Dec 2026", REPORT))
+
+    def test_the_partner_of_a_file_with_missing_days_waits_for_it(self):
+        self.all_filed()
+        (self.folder / "Shopee" / INCOME).unlink()
+        self.shopee = [row for row in self.shopee if str(row[base.SHOPEE_HEADER.index("Payout Completed Date")]) <= "2026-12-20"]
+        made = self.make(lambda: self.save_shopee(days="20261125_20261220", period=("2026-11-25", "2026-12-20")))
+        self.filed("Income.released.sg.20261125_20261220.xlsx", made["Income.released.sg.20261125_20261220.xlsx"])
+        self.desk()
+        self.assertEqual((self.row("shopee_income")["words"], self.row("shopee_balance")["words"]), ("Days missing: 21 to 31 Dec 2026", "In, waits for Shopee's income file"))
+
+    def test_a_kind_of_line_nobody_knows(self):
+        self.lines_out.append(("2026-12-22", "New Payout Kind", "Paid to fake-buyer", "", -500))
+        self.made = self.make(self.save_all)
+        self.all_filed()
+        self.desk()
+        self.assertEqual(self.month()["shopee_balance"], "new_line")
+        self.assertNotIn("fake-buyer", self.hub.read_text(encoding="utf-8"))
+
+    def test_a_filed_file_that_cannot_be_read_is_named(self):
+        """Also one that somebody else put there: until now only the weekly job's own notes named it."""
+        self.all_filed()
+        self.filed(INCOME, b"PK damaged")
+        self.filed(BALANCE, b"PK damaged")
+        self.filed("Lazada_IncomeReport_Oct2026.csv", b"damaged")
+        self.desk(expect=1)
+        self.assertEqual(self.month()["shopee_income"], "cannot_read")
+        self.assertEqual([(row["platform"], row["name"], row["reason"]) for row in self.list()["not_readable"]],
+                         [("Shopee", INCOME, "not_readable"), ("Shopee", BALANCE, "not_readable"), ("Lazada", "Lazada_IncomeReport_Oct2026.csv", "new_form")])
+        self.assertTrue(all(row["words"] for row in self.list()["not_readable"]))
+
+    def test_filed_files_that_contradict_each_other_are_named(self):
+        self.all_filed()
+        self.shopee[-1][base.SHOPEE_HEADER.index("Product Price")] += 1
+        self.shopee[-1][base.SHOPEE_HEADER.index("Total Released Amount (S$)")] += 1
+        made = self.make(lambda: self.save_shopee(days="20261201_20261231", period=("2026-12-01", "2026-12-31")))
+        self.filed("Income.released.sg.20261201_20261231.xlsx", made["Income.released.sg.20261201_20261231.xlsx"])
+        self.desk(expect=1)
+        self.assertEqual([(row["platform"], row["name"], row["reason"]) for row in self.list()["not_readable"]], [("Shopee", "", "contradicts")])
+
+    def test_a_wrong_file_shows_on_the_row_of_its_month_until_the_right_one_is_in(self):
+        self.put("weekly.pdf", self.made_weekly)
+        self.desk(expect=1)
+        row = self.row("shopee_statement")
+        self.assertEqual((row["status"], row["file"], row["why"]), (
+            "wrong_file", "weekly.pdf", "weekly.pdf: This is the statement of 7 December 2026 to 13 December 2026, not of a whole month."))
+        self.assertEqual(self.loose(), {})  # each file is named once
+        self.put("weekly 2.pdf", self.made_weekly)
+        self.desk(expect=1)
+        self.assertEqual((self.row("shopee_statement")["file"], self.loose()), ("weekly 2.pdf", {"weekly.pdf": "not_a_whole_month"}))
+        self.put("statement.pdf", self.made[PDF])
+        self.desk(expect=1)
+        self.assertEqual((self.row("shopee_statement")["file"], self.loose()), (PDF, {"weekly.pdf": "not_a_whole_month", "weekly 2.pdf": "not_a_whole_month"}))
+
+    def test_a_wrong_file_of_two_months_is_on_one_row_only(self):
+        self.settings["first_month"] = "2026-11"
+        rows = self.december()
+        november = [*rows[0]]
+        november[2] = "30 Nov 2026"
+        self.put("both.csv", self.report([november, *rows]))
+        self.desk(expect=1)
+        self.assertEqual((self.month("2026-11")["lazada_income"], self.month()["lazada_income"], self.loose()), ("wrong_file", "missing", {}))
+
+    def test_a_file_that_came_too_early_does_not_ask_for_a_download_before_the_third(self):
+        self.put("early.csv", self.made[REPORT], datetime(2026, 12, 31, 12, 0))
+        self.desk(expect=1, now=datetime(2027, 1, 2, 9, 0))
+        self.assertEqual((self.month()["lazada_income"], self.loose()), ("not_yet", {"early.csv": "not_over"}))
+
+    # --- which file it is: Google Drive's id, for the page
+    def with_ids(self, more=None, **options):
+        """A look at files that have an id, as in the shared drive: each its own, or what `more` says."""
+        with mock.patch.object(desk, "drive_id", lambda path: (more or {}).get(path.name, f"MADE-UP-{path.name}")):
+            return self.desk(**options)
+
+    def test_the_page_puts_each_reason_beside_its_file(self):
+        self.put("weekly.pdf", self.made_weekly)
+        self.put("holiday.jpg", b"\xff\xd8")
+        (self.upload / "a folder").mkdir()
+        self.put_parts(self.made[REPORT], leave_out=(1,))
+        self.with_ids(expect=1)
+        here = [{"id": f"MADE-UP-{path.name}", "title": path.name, "createdTime": "2027-01-04T01:00:00.000Z",
+                 "modifiedTime": datetime.fromtimestamp(path.stat().st_mtime + (7200 if path.is_dir() else 0.4), timezone.utc).isoformat().replace("+00:00", "Z"),
+                 "mimeType": "application/vnd.google-apps.folder" if path.is_dir() else ""} for path in self.upload.iterdir()]
+        shown = js("const m = I.model(I.read(x.list), {now: '2027-01-04T10:05:00+08:00', here: x.here}); return [m.folder, m.rows.map((r) => r.words)];", {"list": self.list(), "here": here})
+        parts = [path.name for path in self.upload.iterdir() if path.suffix == ".xbpart"]
+        self.assertEqual({line["name"]: (line["pill"], line["words"]) for line in shown[0]}, {
+            "holiday.jpg": ("Not used", "Not a file from this list. Move it to where it belongs, or delete it."), "a folder": ("Not used", "This is a folder. Put the files themselves here."),
+            **{name: ("Not used", f"Only {len(parts)} of {len(parts) + 1} parts have arrived. Import the same file again.") for name in parts}})
+        self.assertEqual(shown[1], ["weekly.pdf: This is the statement of 7 December 2026 to 13 December 2026, not of a whole month."])
+
+    def test_the_id_and_the_time_of_a_file(self):
+        self.put("holiday.jpg", b"\xff\xd8", datetime(2027, 1, 4, 9, 8, 7))
+        self.with_ids(expect=1)
+        row, = self.list()["loose"]
+        self.assertEqual((row["id"], row["changed"]), ("MADE-UP-holiday.jpg", "2027-01-04T09:08:07+08:00"))
+        self.assertNotIn("MADE-UP", self.said)
+        self.with_ids({"holiday.jpg": ""}, expect=1)  # still being sent: never a guess, and no time either
+        row, = self.list()["loose"]
+        self.assertEqual((row["id"], row["changed"]), ("", ""))
+
+    def test_an_id_that_does_not_tell_two_files_apart_is_none(self):
+        """The page refuses a whole list that has one id twice."""
+        for name in ("a.jpg", "b.jpg", "c.jpg"):
+            self.put(name, b"\xff\xd8")
+        self.with_ids({"a.jpg": "SAME", "b.jpg": "SAME"}, expect=1)
+        self.assertEqual([row["id"] for row in self.list()["loose"]], ["", "", "MADE-UP-c.jpg"])
+
+    def test_the_id_is_not_in_the_log(self):
+        self.put("export.xlsx", self.made[INCOME])
+        self.with_ids()
+        self.assertNotIn("MADE-UP", self.said + (self.dir / "work" / "file_desk_log.csv").read_text(encoding="utf-8") + self.hub.read_text(encoding="utf-8"))
+
+    def test_how_the_id_is_read(self):
+        path = self.put("holiday.jpg", b"x")
+        self.assertEqual(desk.drive_id(path), "")
+        for text, found in (("MADE-UP-1\n", "MADE-UP-1"), ("local-12", ""), ("", "")):
+            with open(f"{path}:user.drive.id", "w", encoding="ascii") as handle:  # the way Google Drive gives it on Windows
+                handle.write(text)
+            self.assertEqual(desk.drive_id(path), found)
+
+    def test_no_personal_data(self):
+        """I6: not in the list, not in the log, not on the screen."""
+        self.lines_out[0] = (*self.lines_out[0][:2], "Income from Order #2611FAKE000001", *self.lines_out[0][3:])
+        self.put("00001111 fake.csv", self.made[REPORT][:-40])
+        self.put("0000 1111 order 584930211234567.pdf", self.made[PDF])
+        self.put("jane.fake@example.com 2026-12-31.txt", b"private words")
+        self.filed(INCOME)
+        self.put("export 20261231.xlsx", self.made[BALANCE])
+        self.desk(expect=1)
+        said = self.said + self.hub.read_text(encoding="utf-8") + (self.dir / "work" / "file_desk_log.csv").read_text(encoding="utf-8")
+        self.assertNotRegex(said, r"FAKE0000|fake-buyer|00001111|0000 1111|584930211234567|jane\.fake|private words|300\.00")
+        self.assertEqual(set(self.loose()), {"... fake.csv", "... 2026-12-31.txt"})
+        self.assertIn("export 20261231.xlsx", self.said)
+
+    def test_a_name_in_chinese_letters_ends_no_run(self):
+        """On a screen or in a file that cannot show them (row 247)."""
+        self.put("\u6708\u7ed3\u5355.jpg", b"\xff\xd8\xff")
+        (self.dir / "desk.json").write_text(json.dumps(self.settings), encoding="utf-8")
+        narrow = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with mock.patch.object(sys, "stdout", narrow):
+            code = desk.main(["run", "--settings", str(self.dir / "desk.json")], now=lambda: NOW, settle=lambda: None)
+        self.assertEqual((code, self.loose()), (1, {"\u6708\u7ed3\u5355.jpg": "not_on_the_list"}))
+
+    def test_the_list_is_written_in_place(self):
+        """A rename would make a second file in Google Drive."""
+        self.hub.write_text("x" * 100_000, encoding="utf-8")
+        before = self.hub.stat().st_ino
+        self.desk()
+        self.assertEqual((self.hub.stat().st_ino, self.list()["schema"]), (before, "xb.marketplace_files.v1"))
+        self.assertEqual([path.name for path in self.hub.parent.iterdir()], ["marketplace_files.json"])
+
+    def test_i8_nothing_opens_an_address(self):
+        source = "".join((REPO / "scripts" / name).read_text(encoding="utf-8") for name in ("marketplace_file_desk.py", "marketplace_file_kinds.py"))
+        self.assertNotRegex(source, r"\b(urllib|requests|socket|webbrowser|http\.client|smtplib)\b")
+
+
+class NewKindTest(DeskCase):
+    """Lazada's My Balance: refused until its row in the table gets a `look`, and that one entry is all it takes."""
+
+    def test_not_known_yet_and_then_one_entry(self):
+        self.put("transactions.xlsx", self.made[month_tests.LAZADA_BALANCE])
+        self.desk(expect=1)
+        self.assertEqual(self.loose(), {"transactions.xlsx": "not_known_yet"})
+        self.assertIn("Lazada's My Balance", self.list()["loose"][0]["words"])
+        self.assertEqual(self.month()["lazada_balance"], "missing")  # nobody can tell which month it is of
+        known = tuple(dataclasses.replace(kind, look=kinds.LazadaBalance(LAZADA_APP)) if kind is kinds.MY_BALANCE else kind for kind in kinds.FILES)
+        with mock.patch.object(kinds, "FILES", known):
+            self.desk()
+        self.assertEqual(list(self.there()), [f"Lazada/{month_tests.LAZADA_BALANCE}"])
+
+
+class SettingsTest(DeskCase):
+    def test_each_wrong_setting_stops_and_is_named(self):
+        for key, value in (("schema", "other"), ("shopee_shop", ""), ("first_month", "December"), ("left_out", ["2026-12 nothing"]), ("left_out", "x"),
+                           ("upload_folder", str(self.folder / "Shopee")), ("upload_folder", str(self.dir)), ("work_folder", "relative"), ("work_folder", str(self.folder / "work")),
+                           ("hub_file", str(self.dir / "hub" / "other.json")), ("folder_link", "http://example.com"), ("folder_link", "https://drive.google.com/drive/my-drive"), ("upload_folder", str(self.folder / "Joined parts")), ("extra", 1)):
+            with self.subTest(key=key, value=value):
+                self.desk(expect=2, settings={**self.settings, key: value})
+                self.assertIn(f"Stopped: the setting {key}", self.said)
+        self.assertFalse(self.hub.exists())
+
+    def test_the_example_has_every_key_and_is_refused_as_it_is(self):
+        example = json.loads((REPO / "config" / "marketplace_file_desk.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(example) - {"notes"}, set(self.settings))
+        self.desk(expect=2, settings=example)
+
+
+class TableTest(unittest.TestCase):
+    def test_a_name_says_its_days_and_the_other_way_round(self):
+        first, last = date(2026, 12, 1), date(2026, 12, 31)
+        for kind, name in zip(kinds.FILES, (PDF, "Income.released.sg.20261201_20261231.xlsx", "my_balance_transaction_report.shopee.20261201_20261231.xlsx", REPORT, month_tests.LAZADA_BALANCE)):
+            self.assertEqual(kind.name(first, last), name)
+            second = kind.name(first, last, copy=7)
+            self.assertEqual((kind.days_of(name), kind.days_of(second), kind.days_of(name.upper())), ((first, last),) * 3)
+            self.assertEqual([other.code for other in kinds.FILES if other.days_of(name)], [kind.code])
+            for wrong in (f"x{name}", f"{name}.xlsx", name.replace("2026", "20a6"), second.replace(" (7)", " (7) copy")):
+                self.assertIsNone(kind.days_of(wrong), wrong)
+        self.assertIsNone(kinds.STATEMENT.days_of("monthly_report_20261215.pdf"))
+        self.assertIsNone(kinds.INCOME.days_of("Income.released.sg.20261301_20261331.xlsx"))
+
+    def test_every_reason_is_proven_and_has_words(self):
+        """A new reason without a test here fails. Words that need facts say which."""
+        source = Path(__file__).read_text(encoding="utf-8")
+        for why in kinds.Why:
+            self.assertIn(f'"{why.code}"', source, "no test names this reason")
+            self.assertGreater(len(why.value[1]), 10)
+
+    def test_the_guide_has_every_reason_as_it_is_said(self):
+        guide = (REPO / "docs" / "marketplace_month_files.md").read_text(encoding="utf-8")
+        listed = re.findall(r"^\| `([a-z_]+)` \| `([a-z_]+)` \| (.+\.) \|$", guide, re.M)
+        self.assertEqual(listed, [(why.state.value, why.code, why.value[1]) for why in kinds.Why])
+
+    def test_the_addresses_are_the_two_seller_sites(self):
+        self.assertEqual({kind.address for kind in kinds.FILES}, {"https://seller.shopee.sg", "https://sellercenter.lazada.sg"})
+
+
+if __name__ == "__main__":
+    unittest.main()
