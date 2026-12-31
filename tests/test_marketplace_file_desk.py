@@ -1614,13 +1614,24 @@ class PcTest(DeskCase):
 
     @unittest.skipUnless(os.name == "nt", "only Windows has a longest path")
     def test_a_name_too_long_for_windows_is_named(self):
-        """Row 259. The folder lists the file, and Windows does not find it. It lay there without a word."""
-        place = f"\\\\?\\{self.upload / ('x' * (262 - len(str(self.upload)) - 6) + '.xlsx')}"
+        """Row 259. The folder lists the file, and Windows does not find it. It lay there without a word.
+
+        A Windows with long paths switched on (GitHub's) finds it, so there the limit is imitated; where it is real, it is tried as it is too."""
+        plain = self.upload / ("x" * (262 - len(str(self.upload)) - 6) + ".xlsx")
+        place, find, there = f"\\\\?\\{plain}", Path.stat, Path.exists
+
+        def stat(path, **more):
+            if path == plain:
+                raise FileNotFoundError(2, "made up", str(path))
+            return find(path, **more)
         with open(place, "wb") as handle:
             handle.write(self.made[INCOME])
         self.put("order details.csv", self.made[REPORT])
         try:
-            self.desk(expect=1)
+            if not plain.exists():
+                self.assertIn("its name is too long", self.desk("look", expect=1))
+            with mock.patch.object(Path, "stat", stat), mock.patch.object(Path, "exists", lambda path, **more: path != plain and there(path, **more)):
+                self.desk(expect=1)
             self.assertEqual(list(self.loose().values()), ["long_name"])
             self.assertIn(f"Lazada/{REPORT}", self.there())
         finally:
