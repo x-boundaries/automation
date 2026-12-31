@@ -147,8 +147,11 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 - **Before the first run:** make the folder `Upload here` and a private work folder that is in the backup. Copy `config/marketplace_file_desk.example.json` to a private folder and fill in every `REPLACE` value.
 - **What it never does:** delete a file, write over one, change one, or sign in anywhere. A file is moved once or not touched.
 - **When it is not certain, the file stays** in `Upload here`, and the list says why.
-- **Only files as the platform made them.** A joined, tidied or saved-again copy is refused, because the checks would believe it. One thing cannot be told at the door: a Lazada CSV from which somebody took whole lines without a trace. The check with My Balance finds that.
+- **Only files as the platform made them.** A joined, tidied or saved-again copy is refused, because the checks would believe it. Shopee's files and Lazada's workbooks name the program that made them. Lazada's CSV does not, so one thing cannot be told at the door: a CSV in which somebody changed an amount, or took whole lines out, without another trace. The check with My Balance finds that.
 - **When a fuller file comes later,** it goes beside the old one with ` (1)` in its name. The newest counts, as in part 1.
+- **"You already have this one"** is said only when all that is in the file counts: it is in the newest file of its days, that one can be read, and it has its proper name. A right file that a damaged or shorter one hides is filed again beside them.
+- **When a file that is in cannot be opened,** or changes or goes away during a look, nothing of its kind is filed or judged. Its months say "In, not checked", and the next look tries again.
+- **Working copies** are in `xb-file-desk-...` in the temp folder of the PC, only during a look, and not in the backup. When a run was ended by force, the next one clears what it left.
 - **When the PC stops in the middle,** run it again. It remembers nothing and tells everything from the folders.
 
 | Exit code | Meaning |
@@ -169,13 +172,14 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | --- | --- | --- |
 | `arriving` | `arriving` | Arrived, being checked. |
 | `arriving` | `in_use` | Another program has it open. The next look tries again. |
+| `arriving` | `not_sure` | A file that is in could not be opened, or changed just now. The next look tries again. |
 | `arriving` | `parts_arriving` | Arriving: {have} of {of} parts are here. |
 | `arriving` | `not_finished` | The download was not finished. Download the file again and delete this one. |
 | `have_it` | `is_in` | You already have this one. You can delete it. |
 | `less` | `has_less` | The one that is in has more. You can delete this one. |
-| `less` | `has_other` | The one that is in has lines that this one lacks. Choose all days of the month and download it again. |
+| `less` | `has_other` | The one that is in has lines that this one lacks. Choose all days of the month and download it again. When that does not help, leave it here and tell the owner. |
 | `less` | `other_total` | Another statement of this month is in, with another total. Leave both and tell the owner. |
-| `less` | `is_older` | It is older than the one that is in, so it would not count. Download it again. |
+| `less` | `is_older` | It is older than the one that is in, so it would not count. Download it again. When that does not help, leave it here and tell the owner. |
 | `wrong_days` | `not_a_whole_month` | This is the statement of {days}, not of a whole month. |
 | `wrong_days` | `two_months` | It has the days {days}. Download each month by itself. |
 | `wrong_days` | `not_over` | It was saved before {month} was over. Download it again from the 3rd of the next month. |
@@ -189,6 +193,7 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | `changed` | `not_adding_up` | Its own amounts do not add up, so something is missing in it. Download it again. |
 | `changed` | `not_readable` | It cannot be read in full. Download it again. When that does not help, leave it here and tell the owner. |
 | `changed` | `new_form` | The platform changed this kind of file. Leave it here and tell the owner. |
+| `cannot_tell` | `hidden` | It is in already, but another file of this month is damaged, so nothing of it counts. Leave it here and tell the owner. |
 | `changed` | `contradicts` | It says something else about an order than a file that is in. Leave it here and tell the owner. |
 | `other_shop` | `another_shop` | This file is from another shop. |
 | `unknown` | `not_on_the_list` | Not a file from this list. Move it to where it belongs, or delete it. |
@@ -198,6 +203,7 @@ python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_fi
 | `unknown` | `part_name` | This is a part of an import with a wrong name. Delete it and import the file again. |
 | `unknown` | `no_name_left` | There are too many copies of this file already. Leave it here and tell the owner. |
 | `cannot_tell` | `pc_problem` | This file could not be checked. It stays where it is and is looked into. |
+| `cannot_tell` | `no_right` | This PC has no right to open or move this file. It stays where it is and is looked into. |
 | `unknown` | `parts_missing` | Only {have} of {of} parts have arrived. Import the same file again. |
 | `changed` | `checksum_wrong` | The parts do not make the file that was sent. Delete its parts and import the file again. |
 | `have_it` | `parts_left_over` | The file is in. Its parts are put away at the next look. |

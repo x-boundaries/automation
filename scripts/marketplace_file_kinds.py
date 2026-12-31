@@ -18,6 +18,7 @@ import io
 import re
 import shutil
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -33,6 +34,7 @@ MOST_BYTES = 25 * 1024 * 1024
 MOST_UNPACKED = 300 * 1024 * 1024
 # The program that a workbook names inside when the platform made it. Excel and LibreOffice put their own name there when they save it.
 SHOPEE_MAKES_WITH, LAZADA_MAKES_WITH = "Go XLSX", "Apache POI"
+SHOPEE_PDF_MADE_WITH = re.compile(r"wkhtmltopdf [\d.]+, Qt [\d.]+")  # a program that saves a PDF again puts its own name there
 FIRST_ROWS = 20  # headings are looked for in so many rows of a sheet
 # The Shopee files from before the list end on this day, and their last day is not whole.
 STARTS_EARLIER = {Month(2026, 12): date(2026, 11, 25)}
@@ -51,13 +53,14 @@ class Why(enum.Enum):
 
     ARRIVING = State.ARRIVING, "Arrived, being checked."
     IN_USE = State.ARRIVING, "Another program has it open. The next look tries again."
+    NOT_SURE = State.ARRIVING, "A file that is in could not be opened, or changed just now. The next look tries again."
     PARTS_ARRIVING = State.ARRIVING, "Arriving: {have} of {of} parts are here."
     NOT_FINISHED = State.ARRIVING, "The download was not finished. Download the file again and delete this one."
     IS_IN = State.HAVE_IT, "You already have this one. You can delete it."
     HAS_LESS = State.LESS, "The one that is in has more. You can delete this one."
-    HAS_OTHER = State.LESS, "The one that is in has lines that this one lacks. Choose all days of the month and download it again."
+    HAS_OTHER = State.LESS, "The one that is in has lines that this one lacks. Choose all days of the month and download it again. When that does not help, leave it here and tell the owner."
     OTHER_TOTAL = State.LESS, "Another statement of this month is in, with another total. Leave both and tell the owner."
-    IS_OLDER = State.LESS, "It is older than the one that is in, so it would not count. Download it again."
+    IS_OLDER = State.LESS, "It is older than the one that is in, so it would not count. Download it again. When that does not help, leave it here and tell the owner."
     NOT_A_WHOLE_MONTH = State.WRONG_DAYS, "This is the statement of {days}, not of a whole month."
     TWO_MONTHS = State.WRONG_DAYS, "It has the days {days}. Download each month by itself."
     NOT_OVER = State.WRONG_DAYS, "It was saved before {month} was over. Download it again from the 3rd of the next month."
@@ -71,6 +74,7 @@ class Why(enum.Enum):
     NOT_ADDING_UP = State.CHANGED, "Its own amounts do not add up, so something is missing in it. Download it again."
     NOT_READABLE = State.CHANGED, "It cannot be read in full. Download it again. When that does not help, leave it here and tell the owner."
     NEW_FORM = State.CHANGED, "The platform changed this kind of file. Leave it here and tell the owner."
+    HIDDEN = State.CANNOT_TELL, "It is in already, but another file of this month is damaged, so nothing of it counts. Leave it here and tell the owner."
     CONTRADICTS = State.CHANGED, "It says something else about an order than a file that is in. Leave it here and tell the owner."
     ANOTHER_SHOP = State.OTHER_SHOP, "This file is from another shop."
     NOT_ON_THE_LIST = State.UNKNOWN, "Not a file from this list. Move it to where it belongs, or delete it."
@@ -80,6 +84,7 @@ class Why(enum.Enum):
     PART_NAME = State.UNKNOWN, "This is a part of an import with a wrong name. Delete it and import the file again."
     NO_NAME_LEFT = State.UNKNOWN, "There are too many copies of this file already. Leave it here and tell the owner."
     PC_PROBLEM = State.CANNOT_TELL, "This file could not be checked. It stays where it is and is looked into."
+    NO_RIGHT = State.CANNOT_TELL, "This PC has no right to open or move this file. It stays where it is and is looked into."
     PARTS_MISSING = State.UNKNOWN, "Only {have} of {of} parts have arrived. Import the same file again."
     CHECKSUM_WRONG = State.CHANGED, "The parts do not make the file that was sent. Delete its parts and import the file again."
     PARTS_LEFT_OVER = State.HAVE_IT, "The file is in. Its parts are put away at the next look."
@@ -155,8 +160,14 @@ class Upload:
             self.text = self._plain()
 
     def _pdf(self):
+        data = self.path.read_bytes()
+        if data.count(b"startxref") == 1:  # a change that is added to a PDF gives it a second end
+            makers = re.findall(rb"/(?:Creator|Producer)\s*\(([^)]*)\)", data)
+            self.made_by = ", ".join(text.decode("utf-16" if text.startswith(b"\xfe\xff") else "latin-1", "replace") for text in makers)
         try:
             return ms._pdf_text(self.path)
+        except ms.NotTried:
+            raise
         except ms.StatementError:
             raise Refused(Why.CUT_OFF) from None
 
@@ -178,7 +189,7 @@ class Upload:
                         rows.append([row[i].strip() for i in sorted(row) if row[i].strip()])
                         if len(rows) == FIRST_ROWS:
                             break
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, IndexError, ValueError, EOFError, NotImplementedError, RuntimeError, ms.ET.ParseError):
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, KeyError, IndexError, ValueError, EOFError, NotImplementedError, RuntimeError, ms.ET.ParseError):
             raise Refused(Why.CUT_OFF) from None
 
     def _plain(self):
@@ -210,6 +221,8 @@ class ShopeeStatementPdf:
         return upload.is_pdf and "Income Statement" in upload.text and bool(self._DAYS.search(upload.text))
 
     def check(self, upload, shop):
+        if not SHOPEE_PDF_MADE_WITH.fullmatch(upload.made_by):
+            raise Refused(Why.SAVED_AGAIN)
         if not re.search(rf"(?<!\S){re.escape(shop)}(?!\S)", upload.text):
             raise Refused(Why.ANOTHER_SHOP)
         if len(set(self._DAYS.findall(upload.text))) > 1:
@@ -460,6 +473,8 @@ def tell(path, shop, scratch, files=None):
                 copy = Path(shutil.copyfile(path, Path(scratch) / f"file.{upload.ending}"))
                 content = kind.look.read(copy)
                 kind.look.check_days(content)
+            except ms.NotTried:
+                raise
             except ms.StatementError as error:
                 raise Refused(why_not_read(error), kind) from None
             except Refused as error:

@@ -63,6 +63,15 @@ class MonthData:
     lazada_unknown: list = field(default_factory=list)  # the ms.FeeLines of the income report with a name nobody has classified
 
 
+class NotThere(ms.StatementError):
+    """The folder was read, and no file of this kind and month is in it. Any other StatementError of paths() means: cannot know."""
+
+
+def by_age(paths):
+    """The files from old to new. The last one counts: of a kind and its days the readers take the newest."""
+    return sorted(sorted(paths), key=lambda path: path.stat().st_mtime)
+
+
 class MonthFolder:
     """The shared folder with Shopee and Lazada in it. It is only read."""
 
@@ -96,7 +105,7 @@ class MonthFolder:
             if days and days[0] <= self._month.last and days[1] >= self._month.first:
                 found.setdefault(days, []).append(path)
         if not found:
-            raise ms.StatementError(f"{kind.name(self._month.first, self._month.last)} is missing")
+            raise NotThere(f"{kind.name(self._month.first, self._month.last)} is missing")
         return [self._newest(paths) for _, paths in sorted(found.items())]
 
     @staticmethod
@@ -120,7 +129,7 @@ class MonthFolder:
             raise ms.StatementError(f"the folder {platform} cannot be opened") from None
 
     def _newest(self, paths):
-        *older, newest = sorted(paths, key=lambda path: path.stat().st_mtime)
+        *older, newest = by_age(paths)
         self.older += older
         self.used.append(newest)
         return newest

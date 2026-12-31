@@ -50,7 +50,7 @@ def pdf(*lines):
 
 def text_of(path):
     """What pdftotext gives for a PDF of `pdf`, on a computer that does not have it."""
-    return "\n".join(re.findall(r"\((.*?)\) Tj", Path(path).read_text(encoding="ascii")))
+    return "\n".join(re.findall(r"\((.*?)\) Tj", Path(path).read_text(encoding="latin-1")))
 
 
 class MonthCase(own_tests.OwnFilesCase):

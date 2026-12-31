@@ -11,6 +11,8 @@ What always holds:
 - A person's file is moved once, from the upload folder to Shopee or Lazada, or not touched. Nothing is deleted or written over.
 - Only a file that is certain is moved (marketplace_file_kinds.py). Every other one stays and is on the list with a reason.
 - Nothing is remembered between two looks. Each one tells everything from the folders, so a stop at any moment loses nothing.
+- A look works on its own copies of the files that are in, and compares the folders with them again before each move and before
+  the list. When one that is in cannot be opened, changed or went away, nothing of its kind is filed or judged in that look.
 - A large file comes from the Hub's page in parts (`part_name`). The desk joins them, checks the sha256 of the whole, files the
   file, and then moves the parts into the folder "Joined parts" beside the upload folder.
 - No buyer, order, account number or amount is in the list, the log or on the screen. Google Drive's id of a file is in the list only.
@@ -19,16 +21,21 @@ Exit codes: 0 done, 1 a person has to look at a file, 2 stopped, or something we
 """
 
 import argparse
+import contextlib
 import csv
+import ctypes
 import hashlib
 import json
 import os
 import re
+import shutil
+import stat as file_modes
 import sys
 import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timedelta
+from fnmatch import fnmatch
 from pathlib import Path
 
 import marketplace_file_kinds as kinds
@@ -47,7 +54,10 @@ MISSING_FROM = 3  # the day of the next month from which a file counts as missin
 NOT_OURS = re.compile(r"desktop\.ini|thumbs\.db|\.ds_store|~\$.*|\.~lock\..*", re.I)
 UNFINISHED = (".tmp", ".crdownload", ".part", ".partial", ".download", ".opdownload")
 GOOGLE = (".gsheet", ".gdoc", ".gslides", ".gform", ".gdraw")
-NOTHING_TO_DO = {Why.ARRIVING, Why.IN_USE, Why.PARTS_ARRIVING, Why.PARTS_LEFT_OVER}  # the next look goes on by itself
+LONGEST_LOOK = 3600  # seconds: working copies of a look that are older are from one that was ended
+NOTHING_TO_DO = {Why.ARRIVING, Why.IN_USE, Why.NOT_SURE, Why.PARTS_ARRIVING, Why.PARTS_LEFT_OVER}  # the next look goes on by itself
+WRONG_ON_THE_PC = {Why.PC_PROBLEM, Why.NO_RIGHT}
+SAYS_WHAT_IS_IN = {Why.IS_IN, Why.HIDDEN, Why.HAS_LESS, Why.HAS_OTHER, Why.OTHER_TOTAL, Why.IS_OLDER, Why.CONTRADICTS, Why.PARTS_LEFT_OVER}
 
 
 class Stopped(Exception):
@@ -60,7 +70,8 @@ class Stopped(Exception):
 PART_ENDING = ".xbpart"
 _PART = re.compile(rf"(?P<name>.+)\.(?P<sha>[0-9a-f]{{64}})\.(?P<n>\d{{1,2}})-of-(?P<of>\d{{1,2}}){kinds.COPY}{re.escape(PART_ENDING)}", re.S)
 _DAY = r"(?<!\d)20\d\d(-?)(?:0[1-9]|1[0-2])\2(?:0[1-9]|[12]\d|3[01])(?!\d)"
-_PRIVATE = re.compile(rf"({_DAY})|[^\s@]+@[^\s@]+|\d(?:[ -]?\d){{6,}}")
+_SHOPEE_ORDER = r"(?<![0-9A-Za-z])\d{6}[0-9A-Za-z]{8}(?![0-9A-Za-z])"  # its day, and eight letters and digits
+_PRIVATE = re.compile(rf"({_DAY})|[^\s@]+@[^\s@]+|{_SHOPEE_ORDER}|\d(?:[ -]?\d){{6,}}")
 
 
 def part_name(name, sha256, n, of):
@@ -88,6 +99,13 @@ def _sha(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _copy(path, to):
+    """Copy a file to this PC. Returns the sha256 of what was read, so whatever is said of the copy is true of these bytes."""
+    data = path.read_bytes()
+    to.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
 def _saved(stat):
     return datetime.fromtimestamp(stat.st_mtime, SGT).replace(tzinfo=None)
 
@@ -102,6 +120,33 @@ def move_to_new_name(source, target):
 
 
 # ---------------------------------------------------------------------------------------------
+# Errors of the PC
+
+_HELD = (32, 33)  # Windows: another program has the file, or a part of it
+
+
+def why_of(error):
+    """The reason for an error while a file is opened, read or moved. Only a file that another program has gets free by itself."""
+    if not isinstance(error, PermissionError):
+        return Why.PC_PROBLEM
+    return Why.IN_USE if (getattr(error, "winerror", None) or _windows_says(error.filename)) in _HELD else Why.NO_RIGHT
+
+
+def _windows_says(path):
+    """Python's open() does not keep the number of Windows' own error, so ask once more. A file that opens now was held."""
+    if os.name != "nt" or not isinstance(path, (str, os.PathLike)):
+        return None
+    windows = ctypes.WinDLL("kernel32", use_last_error=True)
+    windows.CreateFileW.restype = ctypes.c_void_p
+    read, share_all, open_existing = 0x80000000, 7, 3
+    handle = windows.CreateFileW(str(path), read, share_all, None, open_existing, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error()
+    windows.CloseHandle(ctypes.c_void_p(handle))
+    return _HELD[0]
+
+
+# ---------------------------------------------------------------------------------------------
 # Settings
 
 
@@ -113,7 +158,7 @@ class Settings:
             self._need(False, key)
         self._need(raw["schema"] == SETTINGS_SCHEMA, "schema")
         self.folder, self.upload, self.hub_file, self.work = (self._path(raw, key) for key in ("marketplace_folder", "upload_folder", "hub_file", "work_folder"))
-        self._need(self.upload.parent == self.folder and self.upload.name not in (*PLATFORMS, AWAY), "upload_folder")  # in the same shared drive, so a move is only a new place
+        self._need(self.upload.parent == self.folder and self.upload.name.casefold() not in {name.casefold() for name in (*PLATFORMS, AWAY)}, "upload_folder")  # in the same shared drive, so a move is only a new place
         self._need(self.hub_file.name == LIST_FILE, "hub_file")
         self._need(self.folder not in (self.work, *self.work.parents), "work_folder")
         self.shop, self.link = raw["shopee_shop"], raw["folder_link"]
@@ -140,6 +185,10 @@ class Settings:
             raise Stopped("the settings cannot be read")
         return cls(raw)
 
+    def check_first_month(self, today):
+        """A list without a month is one that the page refuses."""
+        self._need(self.first_month.first <= today, "first_month")
+
     def _path(self, raw, key):
         text = raw[key]
         self._need(isinstance(text, str) and os.path.isabs(text) and "REPLACE" not in text and ".." not in Path(text).parts, key)
@@ -159,15 +208,18 @@ class Seen:
     """One file or folder of the upload folder: how the Hub's page finds it, and whether it is still the one that was looked at."""
 
     def __init__(self, path, stat):
-        self.path, self.saved, self._is_folder = path, _saved(stat), path.is_dir()
-        self.id = drive_id(path)
+        """`stat` None: its size and time cannot be asked."""
+        self.path, self._is_folder = path, stat is not None and file_modes.S_ISDIR(stat.st_mode)
+        self.saved, self.id = (_saved(stat), drive_id(path)) if stat else (datetime.min, "")
 
     def look_again(self):
         """"gone", "changed" (then with its new time) or "same"."""
         try:
             saved = _saved(self.path.stat())
-        except OSError:
+        except FileNotFoundError:
             return "gone"
+        except OSError:
+            return "same"
         if saved == self.saved or self._is_folder:
             return "same"
         self.saved = saved
@@ -189,8 +241,12 @@ class WholeFile(Entry):
 
     def __init__(self, path, stat):
         super().__init__(path, stat)
-        self.path = self.source = path
-        self.sha = _sha(path)
+        self.path = path
+
+    def take(self, scratch, now):
+        """Copy it to this PC. What it is, is told from the copy: a program that takes the file in between changes nothing then."""
+        self.source = scratch / "as it came"
+        self.sha = _copy(self.path, self.source)
 
     def place(self, target):
         """The one change to a person's file. It must still be the file that was looked at."""
@@ -220,7 +276,7 @@ class PartSet:
     def parts(self):
         return {"have": len(self._paths), "of": self.of}
 
-    def join(self, scratch, now):
+    def take(self, scratch, now):
         """Put the whole file into `scratch`, a folder on this PC, or say why that is not possible."""
         if len(self._paths) < self.of:
             raise Refused(Why.PARTS_ARRIVING if now - self.saved < PARTS_WAIT else Why.PARTS_MISSING, **self.parts)
@@ -264,20 +320,27 @@ class UploadFolder:
 
     def __init__(self, folder, away, now, settle):
         self.files, self.stays, self._away, self._now = [], [], away, now
-        before = self._list(folder)
+        before = _entries(folder)
         settle()
-        after = self._list(folder)
+        after = _entries(folder)
         sets = {}
         for path, stat in sorted(after.items()):
-            if path.is_dir():
+            if isinstance(stat, OSError):
+                if not NOT_OURS.fullmatch(path.name):
+                    self._stay(path, None, why_of(stat))
+            elif file_modes.S_ISDIR(stat.st_mode):
                 self._stay(path, stat, Why.FOLDER)
             elif NOT_OURS.fullmatch(path.name):
                 continue
-            elif path not in before or (before[path].st_size, before[path].st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+            elif self._form(before.get(path)) != self._form(stat):
                 self._stay(path, stat, Why.ARRIVING)
             else:
                 self._sort(path, stat, sets)
         self.files += sets.values()
+
+    @staticmethod
+    def _form(stat):
+        return getattr(stat, "st_size", None), getattr(stat, "st_mtime_ns", None)
 
     def _stay(self, path, stat, why):
         self.stays.append((Entry(path, stat), Refused(why)))
@@ -298,30 +361,23 @@ class UploadFolder:
         elif stat.st_size > kinds.MOST_BYTES:
             self._stay(path, stat, Why.TOO_LARGE)
         else:
-            self._open(path, stat)
-
-    def _open(self, path, stat):
-        try:
             self.files.append(WholeFile(path, stat))
-        except FileNotFoundError:
-            pass  # a person took it away: nothing to say
-        except PermissionError:
-            self._stay(path, stat, Why.IN_USE)
-        except OSError:
-            self._stay(path, stat, Why.PC_PROBLEM)
 
-    @staticmethod
-    def _list(folder):
-        found = {}
-        try:
-            for path in folder.iterdir():
-                try:
-                    found[path] = path.stat()
-                except FileNotFoundError:
-                    continue
-        except OSError:
-            raise Stopped(f"the folder {folder.name} is not there or cannot be opened") from None
-        return found
+
+def _entries(folder):
+    """{path: its stat, or the error when that cannot be asked} of what is in a folder now."""
+    found = {}
+    try:
+        for path in folder.iterdir():
+            try:
+                found[path] = path.stat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                found[path] = error
+    except OSError:
+        raise Stopped(f"the folder {folder.name} is not there or cannot be opened") from None
+    return found
 
 
 # ---------------------------------------------------------------------------------------------
@@ -329,91 +385,211 @@ class UploadFolder:
 
 
 class FiledFile:
-    def __init__(self, days, path, saved, content):
-        self.days, self.path, self.saved, self.content = days, path, saved, content
+    """A file in Shopee or Lazada that some reader uses. `unsure` is the reason when this look cannot know what is in it."""
+
+    def __init__(self, path, kind, stat, copy):
+        """`path` None: it would have been filed in a dry run. `kind` None: only marketplace_own_files.py reads this name."""
+        self.name, self.path, self.kind, self.stat, self.copy = copy.name, path, kind, stat, copy
+        self.days = kind.days_of(copy.name) if kind else None
+        self.unsure = self.content = None
+        self.sha = ""
+
+    @property
+    def has_its_name(self):
+        """Whether it can be read, and its name says the days that are in it. Else the readers do not use it for those days."""
+        return self.content is not None and self.kind.named_days(self.content) == self.days
+
+    def is_still(self, stat):
+        """Whether it is the file that was read. Google Drive can keep less of a time than Windows does, so a second does not count."""
+        return stat.st_size == self.stat.st_size and abs(stat.st_mtime - self.stat.st_mtime) < 1
 
 
 class Filed:
-    """The files in Shopee and Lazada. In a dry run it also knows what would have been filed, so both commands say the same."""
+    """The files in Shopee and Lazada, as copies on this PC. All that a look says of them is said of these copies.
 
-    def __init__(self, folder):
-        self._folder, self._read, self._shas = folder, {}, None
-        self._names, self._paths = {}, {}
-        for platform in PLATFORMS:
-            try:
-                self._paths[platform] = sorted(path for path in (folder / platform).iterdir() if path.is_file())
-                self._names[platform] = {path.name.lower() for path in (folder / platform).iterdir()}
-            except OSError:
-                raise Stopped(f"the folder {platform} is not there or cannot be opened") from None
+    A file **counts** when it is the newest one of its kind and days, can be read, and has its proper name. Only then "you already
+    have this one" is true. In a dry run it also knows what would have been filed, so both commands say the same.
+    """
+
+    def __init__(self, folder, scratch):
+        self._folder, self.copies = folder, scratch / "filed"
+        self._files, self._names = [], {}
         self.not_readable = []  # (platform, name, Why)
+        for platform in PLATFORMS:
+            (self.copies / platform).mkdir(parents=True)
+            for path, stat in sorted(self._now(platform).items()):
+                self._files.append(self._take(path, stat, platform))
 
-    def of(self, kind):
-        """The files whose name says this kind. One that cannot be read has no content."""
-        if kind.code not in self._read:
-            found = self._read[kind.code] = []
-            for path in self._paths[kind.platform]:
-                if (days := kind.days_of(path.name)) and kind.look:
-                    found.append(FiledFile(days, path, _saved(path.stat()), self._content(kind, path)))
-        return self._read[kind.code]
+    # --- reading the folders
+    def _now(self, platform):
+        """{path: stat or error} of the files that some reader uses, as they are now. It also reads which names are taken."""
+        entries = _entries(self._folder / platform)
+        self._names[platform] = {path.name.lower() for path in entries}
+        return {path: stat for path, stat in entries.items() if (self._kind(platform, path.name) or self._is_income(platform, path.name))
+                and not (isinstance(stat, os.stat_result) and file_modes.S_ISDIR(stat.st_mode))}
 
-    def _content(self, kind, path):
+    @staticmethod
+    def _kind(platform, name):
+        return next((kind for kind in kinds.FILES if kind.platform == platform and kind.days_of(name)), None)
+
+    @staticmethod
+    def _is_income(platform, name):
+        return not name.startswith("~$") and any(fnmatch(name, pattern) for pattern in own_files.INCOME_NAMES[platform])
+
+    def _take(self, path, stat, platform):
+        file = FiledFile(path, self._kind(platform, path.name), stat, self.copies / platform / path.name)
         try:
-            return kind.look.read(path)
-        except Exception as error:  # whatever is wrong with it, it is named and stops nothing
-            self._name(kind.platform, path.name, kinds.why_not_read(error))
-            return None
+            if isinstance(stat, OSError):
+                raise stat
+            file.sha = _copy(path, file.copy)
+            os.utime(file.copy, ns=(stat.st_mtime_ns,) * 2)
+        except OSError as error:
+            file.unsure = Why.ARRIVING if isinstance(error, FileNotFoundError) else why_of(error)
+            return file
+        if file.kind and file.kind.look:
+            try:
+                file.content = file.kind.look.read(file.copy)
+            except ms.StatementError as error:
+                if isinstance(error, ms.NotTried):
+                    file.unsure = Why.PC_PROBLEM
+                else:  # it was opened and is not understood: it is damaged, and stops nothing
+                    self._name(platform, file.name, kinds.why_not_read(error))
+            except Exception:  # nobody planned for this one, so it does not prove that the file is damaged
+                file.unsure = Why.PC_PROBLEM
+        return file
 
     def _name(self, platform, name, why):
         if (platform, name) not in {(row[0], row[1]) for row in self.not_readable}:
             self.not_readable.append((platform, name, why))
 
-    def look_at_all(self):
-        """Read every file that a reader uses, also those with other names (marketplace_own_files.py), so that a damaged one is named."""
-        for kind in kinds.FILES:
-            self.of(kind)
+    def look_again(self):
+        """Compare the folders with the copies. What came, changed or went away since is not certain any more in this look."""
         for platform in PLATFORMS:
-            for name, error in own_files.read_income_files(self._folder, platform)[1]:
+            now, known = self._now(platform), {file.path: file for file in self._files if file.copy.parent.name == platform and file.path}
+            for path, file in known.items():
+                stat = now.pop(path, None)
+                if not file.unsure and not (isinstance(stat, os.stat_result) and file.is_still(stat)):
+                    file.unsure = why_of(stat) if isinstance(stat, OSError) else Why.ARRIVING
+            for path, stat in now.items():
+                file = FiledFile(path, self._kind(platform, path.name), stat, self.copies / platform / path.name)
+                file.unsure = Why.ARRIVING
+                self._files.append(file)
+
+    def finish(self):
+        """The last step before the list: compare once more, name what is wrong, and take away the copies that nothing may be told from."""
+        self.look_again()
+        for file in self._files:
+            if file.unsure and file.unsure is not Why.ARRIVING:
+                self._name(file.copy.parent.name, file.name, file.unsure)
+            if file.kind and self.is_unsure(file.kind) and file.path:
+                file.copy.unlink(missing_ok=True)
+        for platform in PLATFORMS:  # also files with other names, so that a damaged one is named
+            for name, error in own_files.read_income_files(self.copies, platform)[1]:
                 if error is not None:
                     self._name(platform, name, kinds.why_not_read(error) if name else Why.CONTRADICTS)
 
+    # --- what is certain
+    def is_unsure(self, kind=None):
+        """Whether a file of this kind, or of any, cannot be judged in this look."""
+        return any(file.unsure for file in self._files if file.kind and kind in (None, file.kind))
+
+    def _must_be_sure(self, kind=None):
+        self.look_again()
+        if self.is_unsure(kind):
+            raise Refused(Why.NOT_SURE)
+
+    def names_of(self, kind, month):
+        """The names of a kind and month, also of files that could not be read."""
+        return sorted(file.name for file in self._files if file.kind is kind and file.path and file.days[0] <= month.last and file.days[1] >= month.first)
+
+    def _of(self, kind):
+        return [file for file in self._files if file.kind is kind]
+
+    def _newest(self, kind):
+        """The files that the readers take: of each days the newest one."""
+        here = {}
+        for file in self._of(kind):
+            here.setdefault(file.days, {})[file.copy] = file
+        return [same_days[month_files.by_age(same_days)[-1]] for same_days in here.values()]
+
+    def _is_hidden(self, kind, content):
+        """Whether the readers cannot use a month of this content, because of one file: they take all files of the month together."""
+        first, last = Month.of(content.first).first, Month.of(content.last).last
+        taken = [file for file in self._newest(kind) if file.days[0] <= last and file.days[1] >= first]
+        try:
+            kind.look.read_together([file.copy for file in taken])
+        except ms.StatementError:
+            return True
+        return any(file.content is None for file in taken)
+
+    def _what_counts(self, kind):
+        """(lines, days) of the files that count."""
+        lines, days = Counter(), set()
+        for newest in self._newest(kind):
+            if newest.has_its_name:
+                lines |= newest.content.lines
+                days |= newest.content.days
+        return lines, days
+
+    def _is_in(self, kind, content):
+        lines, days = self._what_counts(kind)
+        return not content.lines - lines and content.days <= days
+
     def has(self, sha):
-        """Whether a file with exactly this content is in."""
-        if self._shas is None:
-            self._shas = {_sha(path) for paths in self._paths.values() for path in paths}
-        return sha in self._shas
+        """The kind of the filed file with exactly this content, when all that is in it counts. Else None."""
+        for file in self._files:
+            if file.sha == sha and file.kind and file.has_its_name:
+                self._must_be_sure(file.kind)
+                if self._is_in(file.kind, file.content):
+                    return file.kind
+        return None
+
+    def must_know_all(self):
+        """Refused when some file could not be read: then nobody can say that something is not in."""
+        self._must_be_sure()
 
     def compare(self, told, saved):
-        """Refused when the file brings nothing new, or when lines of the same days would no longer count."""
-        new, days = told.content, told.kind.named_days(told.content)
-        here = self.of(told.kind)
-        for old in (one for one in here if one.days == days):
-            if old.content and old.content.lines - new.lines:
-                other = Why.OTHER_TOTAL if told.kind is kinds.STATEMENT else Why.HAS_OTHER
-                raise Refused(Why.HAS_LESS if not new.lines - old.content.lines else other)
-        lines, covered = Counter(), set()
-        for old in (one for one in here if one.content):
-            lines |= old.content.lines
-            covered |= old.content.days
-        if not new.lines - lines and new.days <= covered:
+        """Refused when the file brings nothing new, or when it lacks lines that a file of the same days has."""
+        kind, new, days = told.kind, told.content, told.kind.named_days(told.content)
+        self._must_be_sure(kind)
+        here, is_in = self._of(kind), self._is_in(kind, new)
+        if is_in and self._is_hidden(kind, new):
+            raise Refused(Why.HIDDEN)
+        if is_in and kind is kinds.STATEMENT:
             raise Refused(Why.IS_IN)
-        if any(saved <= one.saved for one in here if one.days == days):  # of the same days the readers take the newest
+        lacks = Counter()
+        for old in here:
+            if old.days == days and old.has_its_name:
+                lacks |= old.content.lines - new.lines
+        if lacks and kind is kinds.STATEMENT:
+            raise Refused(Why.OTHER_TOTAL)
+        if lacks:  # what it lacks can also be in a file that does not count: then a full download puts it right
+            raise Refused(Why.HAS_LESS if is_in and not lacks - self._what_counts(kind)[0] else Why.HAS_OTHER)
+        if is_in:
+            raise Refused(Why.IS_IN)
+        if any(saved <= _saved(old.stat) for old in here if old.days == days):  # of the same days the readers take the newest
             raise Refused(Why.IS_OLDER)
         try:
-            told.kind.look.read_together([*(one.path for one in here if one.content), told.path])
+            kind.look.read_together([*(old.copy for old in here if old.content), told.path])
         except ms.StatementError:
             raise Refused(Why.CONTRADICTS) from None
 
-    def free_places(self, told):
-        """The path for each name that nobody has yet, the plain one first."""
+    # --- filing
+    def free_place(self, told):
+        """The path with the first name that nobody has yet, the plain one before all."""
         for copy in range(MOST_COPIES + 1):
             if (name := told.name(copy)).lower() not in self._names[told.kind.platform]:
-                yield self._folder / told.kind.platform / name
+                return self._folder / told.kind.platform / name
+        raise Refused(Why.NO_NAME_LEFT)
 
-    def add(self, told, target, file):
-        self.of(told.kind).append(FiledFile(told.kind.named_days(told.content), told.path, file.saved, told.content))
-        self._names[told.kind.platform].add(target.name.lower())
-        if self._shas is not None:
-            self._shas.add(file.sha)
+    def add(self, told, target, file, is_moved):
+        """A file that was filed now, or in a dry run would have been."""
+        copy = self.copies / told.kind.platform / target.name if is_moved else told.path.with_name(target.name)
+        shutil.copyfile(told.path, copy)
+        os.utime(copy, (file.saved.replace(tzinfo=SGT).timestamp(),) * 2)
+        added = FiledFile(target if is_moved else None, told.kind, copy.stat(), copy)
+        added.content, added.sha = told.content, file.sha
+        self._files.append(added)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -443,7 +619,7 @@ class Desk:
 
     def __init__(self, settings, now, settle, scratch, log=None):
         self._settings, self._now, self._scratch, self._log = settings, now, scratch, log
-        self.filed = Filed(settings.folder)
+        self.filed = Filed(settings.folder, scratch)
         self.placed = []  # (name, place)
         folder = UploadFolder(settings.upload, settings.folder / AWAY, now, settle)
         self.loose = folder.stays  # (Entry or PartSet, Refused)
@@ -451,38 +627,44 @@ class Desk:
         # The fuller of two files first: then the other one is told as such, whatever their names.
         for file, told in sorted(fits, key=lambda pair: (-pair[1].content.lines.total(), pair[0].name)):
             self._try(file, lambda file=file, told=told: self._file(file, told))
+        self.filed.finish()
         self.loose = [row for file, why in self.loose if (row := self._still(file, why))]
 
-    @staticmethod
-    def _still(file, why):
-        """A reason counts only for the file that was looked at: one that somebody replaced since is on its way again."""
+    def _still(self, file, why):
+        """A reason counts only for the files that were looked at: one that somebody replaced since is on its way again."""
         looks = [(seen, seen.look_again()) for seen in file.seen]
         file.seen = [seen for seen, look in looks if look != "gone"]
         if not file.seen:
             return None
-        return file, Refused(Why.ARRIVING) if any(look == "changed" for _, look in looks) else why
+        if any(look == "changed" for _, look in looks):
+            return file, Refused(Why.ARRIVING)
+        return file, Refused(Why.NOT_SURE) if why.why in SAYS_WHAT_IS_IN and self.filed.is_unsure(why.kind) else why
 
     def _try(self, file, action):
         """An error while a file is looked at means that it is not moved, and that it is on the list."""
         try:
             return action()
+        except Stopped:
+            raise
         except Refused as why:
             self.loose.append((file, why))
         except FileNotFoundError:
-            pass  # a person took it away: nothing to say
-        except PermissionError:
-            self.loose.append((file, Refused(Why.IN_USE)))
-        except Exception:
-            self.loose.append((file, Refused(Why.PC_PROBLEM)))
+            self.loose.append((file, Refused(Why.ARRIVING)))  # mostly a person took it away: then _still() drops it
+        except Exception as error:
+            self.loose.append((file, Refused(why_of(error))))
         return None
 
     def _tell(self, file, n):
         scratch = self._scratch / str(n)
         scratch.mkdir()
-        if isinstance(file, PartSet):
-            if self.filed.has(file.sha):
-                return self._put_away(file)
-            file.join(scratch, self._now)
+        if isinstance(file, PartSet) and (kind := self.filed.has(file.sha)):
+            return self._put_away(file, kind)
+        try:
+            file.take(scratch, self._now)
+        except Refused as why:
+            if why.why is Why.PARTS_MISSING:  # or the file is in, and the others are put away already
+                self.filed.must_know_all()
+            raise
         told = kinds.tell(file.source, self._settings.shop, scratch)
         self._check_month(told, file.saved)
         return told
@@ -499,43 +681,46 @@ class Desk:
             raise Refused(why, told.kind, first, last, month=f"{month.first:%B %Y}")
 
     def _file(self, file, told):
-        if isinstance(file, PartSet) and self.filed.has(file.sha):
-            return self._put_away(file)
+        if isinstance(file, PartSet) and (kind := self.filed.has(file.sha)):
+            return self._put_away(file, kind)
         try:
             self.filed.compare(told, file.saved)
         except Refused as why:
-            why.kind, (why.first, why.last) = told.kind, told.kind.named_days(told.content)
+            if why.why is not Why.NOT_SURE:  # that one says nothing about this file, so no row may show it as a wrong one
+                why.kind, (why.first, why.last) = told.kind, told.kind.named_days(told.content)
             raise
-        for target in self.filed.free_places(told):
-            place = f"{told.kind.platform}/{target.name}"
-            if self._log:
-                try:
-                    self._log.write(file.name, place, file.sha)
-                    file.place(target)
-                except FileExistsError:
-                    continue
-            self.placed.append((file.name, place))
-            self.filed.add(told, target, file)
-            if self._log:
-                self._after(file)
-            return None
-        raise Refused(Why.NO_NAME_LEFT)
+        target = self.filed.free_place(told)
+        place = f"{told.kind.platform}/{target.name}"
+        if self._log:
+            self._log.write(file.name, place, file.sha)
+            try:
+                file.place(target)
+            except FileExistsError:  # somebody put a file there this moment, and it can be a fuller one
+                raise Refused(Why.NOT_SURE) from None
+        self.placed.append((file.name, place))
+        self.filed.add(told, target, file, is_moved=bool(self._log))
+        if self._log:
+            self._after(file, told.kind)
+        return None
 
-    def _put_away(self, file):
+    def _put_away(self, file, kind):
         if not self._log:
-            raise Refused(Why.PARTS_LEFT_OVER)
-        self._after(file)
+            raise Refused(Why.PARTS_LEFT_OVER, kind)
+        self._after(file, kind)
 
-    def _after(self, file):
+    @staticmethod
+    def _after(file, kind):
+        """The file itself is in. Parts that another program has are put away at the next look; anything else is looked into."""
         try:
             file.after()
-        except OSError:  # the file itself is in; the next look puts the rest away
-            raise Refused(Why.PARTS_LEFT_OVER) from None
+        except OSError as error:
+            why = why_of(error)
+            raise Refused(Why.PARTS_LEFT_OVER if why is Why.IN_USE else why, kind) from None
 
     @property
     def exit_code(self):
-        found = {why.why for _, why in self.loose}
-        return 2 if Why.PC_PROBLEM in found else 1 if found - NOTHING_TO_DO or self.filed.not_readable else 0
+        loose, filed = {why.why for _, why in self.loose}, {why for *_, why in self.filed.not_readable}
+        return 2 if WRONG_ON_THE_PC & (loose | filed) else 1 if loose - NOTHING_TO_DO or filed else 0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -573,10 +758,10 @@ def _which(seen):
 class MonthRows:
     """The five files of one month as the Hub shows them. The checks are those of marketplace_month_files.py."""
 
-    def __init__(self, month, settings, today, loose):
+    def __init__(self, month, settings, today, loose, filed):
         """`loose`: the desk's list. The wrong file that a row names is taken out of it, because the page wants each file once."""
-        self._month, self._settings, self._today, self._loose = month, settings, today, loose
-        self._folder = month_files.MonthFolder(settings.folder, month)
+        self._month, self._settings, self._today, self._loose, self._filed = month, settings, today, loose, filed
+        self._folder = month_files.MonthFolder(filed.copies, month)
         self._data = self._folder.read()
         self._checks = {check.name: check.status for check in month_files.MonthCheck(month, self._data).checks}
 
@@ -585,7 +770,9 @@ class MonthRows:
 
     def _row(self, kind):
         names, facts, wrong = self._names(kind), {}, None
-        if names:
+        if names and self._filed.is_unsure(kind):
+            status = NOT_CHECKED
+        elif names:
             status, facts = self._of_filed(kind)
         else:
             due = self._month.last + timedelta(days=MISSING_FROM)
@@ -613,9 +800,11 @@ class MonthRows:
         return None
 
     def _names(self, kind):
+        if self._filed.is_unsure(kind):
+            return self._filed.names_of(kind, self._month)
         try:
             return [path.name for path in self._folder.paths(kind)]
-        except ms.StatementError:
+        except month_files.NotThere:  # any other error means that nobody can say what is missing: then there is no list
             return []
 
     def _of(self, kind):
@@ -631,6 +820,8 @@ class MonthRows:
 
     def _of_filed(self, kind):
         """(status, facts for its words). Whatever is not certain is not "In, checked"."""
+        if isinstance(self._of(kind), ms.NotTried):
+            return NOT_CHECKED, {}
         checks = {name: files for name, files in USES.items() if kind.code in {one.code for one in files}}
         found = {self._checks[name] for name in checks}
         if month_files.DIFFERENT in found:
@@ -671,7 +862,7 @@ def file_list(settings, now, desk):
     _no_id_twice(desk.loose)
     loose, months, month = sorted(desk.loose, key=lambda row: row[0].name), [], settings.first_month
     while month.first <= now.date():
-        months.append({"month": str(month), "files": MonthRows(month, settings, now.date(), loose).rows()})
+        months.append({"month": str(month), "files": MonthRows(month, settings, now.date(), loose, desk.filed).rows()})
         month = Month.of(month.last + timedelta(days=1))
     order = lambda row: (PLATFORMS.index(row[0]), row[1])  # noqa: E731
     return {
@@ -730,12 +921,29 @@ def _say(line, stream):
     print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
 
+@contextlib.contextmanager
+def _working_copies(settings, acts):
+    """A folder in the temp folder of this PC for the copies that a look works on. They have user names of buyers, so none may stay.
+
+    One that was ended by force cannot clean up. The next run does: no other run is going then (RunLock). It is not in the work
+    folder, because that one is in the backup, and these copies must not get there.
+    """
+    home = Path(tempfile.gettempdir()) / f"xb-file-desk-{hashlib.sha256(str(settings.work).lower().encode()).hexdigest()[:12]}"
+    home.mkdir(exist_ok=True)
+    for old in home.iterdir() if acts else ():
+        with contextlib.suppress(OSError):
+            if old.name.startswith("run-") or time.time() - old.stat().st_mtime > LONGEST_LOOK:
+                shutil.rmtree(old, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="run-" if acts else "look-", dir=home, ignore_cleanup_errors=True) as scratch:
+        yield Path(scratch)
+
+
 def _work(settings, now, settle, acts):
+    settings.check_first_month(now.date())
     if not ms._pdf_program():  # else a good statement would be called one that cannot be read
         raise Stopped("the program pdftotext is not on this PC. It comes with Git for Windows")
-    with tempfile.TemporaryDirectory(prefix="xb-file-desk-") as scratch:
-        desk = Desk(settings, now, settle, Path(scratch), Log(settings.work, now) if acts else None)
-        desk.filed.look_at_all()
+    with _working_copies(settings, acts) as scratch:
+        desk = Desk(settings, now, settle, scratch, Log(settings.work, now) if acts else None)
         raw = file_list(settings, now, desk)
     for line in _screen(desk, raw, acts):
         _say(line, sys.stdout)
