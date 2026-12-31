@@ -78,7 +78,7 @@ class Menu(unittest.TestCase):
 
     def test_the_line_to_another_view_is_plain(self):
         """It only leads there, so it has neither the mark of a warning (data-keep) nor strong words."""
-        self.assertEqual(self.got["other"], '<p class="note"><button type="button" class="linkbtn" data-sub="items">Items and brands</button> has &lt;every> fee.</p>')
+        self.assertEqual(self.got["other"], '<p class="note other"><button type="button" class="linkbtn" data-sub="items">Items and brands</button> has &lt;every> fee.</p>')
 
     def test_consignment_is_away_only_when_its_list_was_read_and_is_empty(self):
         self.assertIn("consign", self.got["band"], "while it loads, and when it failed")

@@ -57,7 +57,7 @@
   }
 
   // A line that leads to another view of Sales & margin. It is no warning, so it has no data-keep.
-  function otherHtml(v, text, esc) { return '<p class="note"><button type="button" class="linkbtn" data-sub="' + v + '">' + esc(name(v)) + "</button> " + esc(text) + "</p>"; }
+  function otherHtml(v, text, esc) { return '<p class="note other"><button type="button" class="linkbtn" data-sub="' + v + '">' + esc(name(v)) + "</button> " + esc(text) + "</p>"; }
 
   var api = { PAGES: PAGES, TABS: TABS, view: view, tab: tab, name: name, dated: dated, tabsHtml: tabsHtml, viewsHtml: viewsHtml, otherHtml: otherHtml, pages: pages };
   if (typeof module === "object" && module.exports) module.exports = api;

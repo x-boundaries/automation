@@ -66,6 +66,10 @@ table.top td, table.top th { padding-inline: 7px; }
 /* A line that reports something missing stays open: one calm line with a dot, however many there are. */
 p[data-keep] { position: relative; margin: 0; padding-left: 14px; max-width: none; font-size: .85rem; line-height: 1.45; color: var(--ink); }
 p[data-keep]::before { content: ""; position: absolute; left: 0; top: .5em; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+/* The line to another view: the button keeps its full height for a finger, the line under it stands close. */
+@media (pointer: coarse) { p.other > .linkbtn { margin-block: -13px; } }
+/* Why a total is not added up: short lines at the right, so it can be read on a phone. */
+#compare tr.total .muted { display: block; max-width: 19ch; margin-left: auto; white-space: normal; font-weight: 400; }
 .under-total { display: grid; gap: 2px; margin-top: 8px; max-width: 100ch; font-size: .88rem; color: var(--muted); } .under-total p { margin: 0; } .under-total strong { color: var(--ink); }
 details.guide.how-t details.more:not([open]) > summary::before { content: "+ "; }
 .guide > p, .guide > ol, .guide > h4 { max-width: 76ch; margin: 8px 0; } .guide > ol { padding-left: 20px; } .guide > ol li { margin: 4px 0; }
