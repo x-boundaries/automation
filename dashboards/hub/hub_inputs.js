@@ -294,13 +294,14 @@
       else if (!e.file && !(e.state === "unsure" && can.length >= open.length)) shown.push(line(["idle", e.state === "gone" ? "Not found in the folder" : UNTOLD], e.name, SAY[e.state], e.group));
     });
     lines = oneLineEach(shown.concat(rest), arrived);
-    // A wrong file in parts: when its line is the one of the list, it stands on the row, and only there.
+    // A wrong file in parts: when its line is the one of the list, it stands on its row, or on the rows of its two months, and only there.
+    var onRow = [];
     inParts.forEach(function (f) {
       var l = lines.filter(function (x) { return x.group === f.parts.sha; })[0], sure = l && f.why === f.file + ": " + l.words;
       rows.push({ file: f, words: sure ? f.why : !here ? SAY.unread : l ? l.words || SAY.changed : SAY.unsure });
-      if (sure) lines.splice(lines.indexOf(l), 1);
+      if (sure) onRow.push(l);
     });
-    return { files: lines.filter(function (l) { return !l.group || mine.indexOf(l.group) < 0; }), rows: rows };
+    return { files: lines.filter(function (l) { return !l.group || mine.indexOf(l.group) < 0 && onRow.indexOf(l) < 0; }), rows: rows };
   }
   // The parts of one file are one line. While they do not all say the same, some of them came or went since the look: then the file is on its way.
   function oneLineEach(lines, arrived) {

@@ -5,6 +5,7 @@ through the committed Code nodes of the two workflows, up to the finished email.
 """
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -26,6 +27,7 @@ import marketplace_file_desk as desk  # noqa: E402
 import marketplace_file_kinds as kinds  # noqa: E402
 import marketplace_month_job as job  # noqa: E402
 import test_marketplace_file_desk as desk_tests  # noqa: E402
+import test_marketplace_month_files as month_tests  # noqa: E402
 from tests import ops_alert_chain  # noqa: E402
 from tests.email_subjects import alert_subject  # noqa: E402
 
@@ -35,6 +37,7 @@ PAGE, SECRET = "https://claude.ai/made-up/hub_page-1", "MADE-UP-SECRET"
 REMINDER = {"hub_page": PAGE, "webhook_url": "http://127.0.0.1:5678/webhook/made-up-path", "auth_header_name": "X-XB-Marketplace-Auth",
             "secret_credential_target": "XB-Made-Up", "timeout_seconds": 10}
 PDF, INCOME, BALANCE, REPORT = desk_tests.PDF, desk_tests.INCOME, desk_tests.BALANCE, desk_tests.REPORT
+MY_BALANCE, FEE = month_tests.LAZADA_BALANCE, desk_tests.base.LAZADA_HEADER.index("Fee Name")
 MONDAY = datetime(2027, 1, 4, 10, 0)
 
 
@@ -67,7 +70,7 @@ class JobCase(desk_tests.DeskCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = job.main([command, "--settings", str(self.dir / "desk.json")], clock=lambda: now, settle=lambda: None, read_secret=secret, post=self.post)
         self.said = out.getvalue()
-        self.assertEqual(code, expect, self.said)
+        self.assertIn(code, (0, 1) if expect is None else (expect,), self.said)
         return self.status() if command == "run" else None
 
     def status(self):
@@ -200,10 +203,144 @@ class WhenTest(JobCase):
         self.assertEqual([(f["name"], f["status"]) for f in post["months"][0]["files"]], [("Shopee's income file", "In, cannot be read")])
         self.assertEqual([(o["name"], o["status"]) for o in post["others"]], [(INCOME, "Cannot be read")])
 
+    def test_a_file_that_is_in_and_changes_during_the_look_gets_time_until_noon_too(self):
+        """Nobody can say then whether it is good, and the list names no reason but its status."""
+        self.all_filed()
+        (self.folder / "Shopee" / PDF).unlink()
+        finish, minutes = desk.Filed.finish, iter((1, 2))
+
+        def changes(filed):
+            self.filed(INCOME, saved=MONDAY + timedelta(minutes=next(minutes)))
+            finish(filed)
+        with mock.patch.object(desk.Filed, "finish", changes):
+            self.assertEqual([self.job(datetime(2027, 1, 4, *at))["reminder"] for at in ((11, 59), (12, 0))], ["not_yet", "sent"])
+        self.assertEqual(self.list()["not_readable"], [])
+        self.assertEqual([file["status"] for file in self.posts[0]["months"][0]["files"]], ["Missing", "In, not checked"])
+
+    def test_a_file_open_elsewhere_gets_time_until_noon_also_under_a_name_of_its_own(self):
+        self.all_filed()
+        (self.folder / "Shopee" / PDF).unlink()
+        with desk_tests.held(self.filed("Income.released of December.xlsx", self.made[INCOME])):
+            self.assertEqual([self.job(datetime(2027, 1, 4, *at), expect=None)["reminder"] for at in ((11, 59), (12, 0))], ["not_yet", "sent"])
+        self.assertNotIn("not_checked", self.month().values(), "told by its reason alone")
+
+    def test_a_file_that_stays_open_elsewhere_is_told_once(self):
+        """Every file is in, so nothing is asked for. But nobody would find out that it is never checked."""
+        self.all_filed()
+        with desk_tests.held(self.folder / "Shopee" / INCOME):
+            found = [self.job(datetime(2027, 1, day, hour, 0), expect=1)["reminder"] for day, hour in ((4, 11), (4, 13), (5, 13), (6, 13))]
+        self.assertEqual((found, len(self.posts), self.posts[0]["once"]), (["not_yet", "sent", "nothing_missing", "nothing_missing"], 1, True))
+
     def test_a_stray_file_alone_sends_nothing(self):
         self.all_filed()
         self.put("holiday.jpg", b"\xff\xd8")
         self.assertEqual((self.job(expect=1)["reminder"], self.posts), ("nothing_missing", []))
+
+
+class NothingToAskForTest(JobCase):
+    """INT-AUT520-047: an email a day while a file is missing, and none when all are in."""
+
+    def sent(self, days=5, start=MONDAY.replace(hour=13)):
+        """How many emails went in so many days. Each run is a new start of the job."""
+        before = len(self.posts)
+        for n in range(days):
+            self.job(start + timedelta(days=n), expect=None)
+        return len(self.posts) - before
+
+    def a_new_fee(self):
+        line = [*next(row for row in self.lazada if row[2][3:6] == "Dec")]
+        line[FEE] = "A Made-up New Fee"
+        self.lazada = [*self.lazada, line]
+        self.filed(REPORT, self.report())
+
+    def my_balance_of_another_form(self):
+        return self.make(lambda: self.save_lazada(header=("Day", "What", "Number", "Sum")))[MY_BALANCE]
+
+    def test_what_is_left_out_is_never_asked_for(self):
+        """Whether a file is there or not, and whatever is wrong with it."""
+        self.all_filed()
+        self.filed(INCOME, b"PK damaged")
+        self.settings["left_out"] += ["2026-12 shopee_income"]
+        self.assertEqual(self.sent(), 0)
+        (self.folder / "Shopee" / BALANCE).unlink()
+        self.assertEqual(self.sent(1), 1)
+        self.assertEqual(([file["name"] for file in self.posts[0]["months"][0]["files"]], self.posts[0]["others"]), (["Shopee's balance list"], []), "nor beside another one")
+
+    def test_a_damaged_file_of_two_months_is_named_while_one_of_them_needs_it(self):
+        both = "Income.released.sg.20261201_20270131.xlsx"
+        self.filed(both, b"PK damaged")
+        for left_out, named in ((["2027-01 shopee_income"], [both]), (["2026-12 shopee_income", "2027-01 shopee_income"], [])):
+            with self.subTest(left_out=left_out):
+                self.posts.clear()
+                self.settings["left_out"] = left_out
+                self.job(datetime(2027, 2, 4 + len(left_out), 13, 0), expect=1)
+                self.assertEqual(([row["name"] for row in self.list()["not_readable"]], [other["name"] for other in self.posts[0]["others"]]), ([both], named))
+
+    def test_lazadas_my_balance_that_is_there_is_in_while_its_form_is_not_known(self):
+        """A download does not help, and nobody has to change the settings for it."""
+        for name, put in {"in its place": lambda: self.filed(MY_BALANCE, self.my_balance_of_another_form()), "by the button": lambda: self.put_parts(self.made[MY_BALANCE], name="tx.xlsx"),
+                          "by hand": lambda: self.put("tx.xlsx", self.made[MY_BALANCE])}.items():
+            with self.subTest(name):
+                self.all_filed()
+                self.settings["left_out"] = []
+                there = put()
+                self.assertEqual((self.sent(), self.status()["files_to_do"], self.status()["reminder"]), (0, 0, "nothing_missing"))
+                self.assertEqual(self.month()["lazada_balance"], "cannot_read" if name == "in its place" else "missing", "the page says it as before")
+                for path in there if isinstance(there, list) else [there]:
+                    path.unlink()
+                self.assertEqual(self.sent(1), 1, "without it the email goes")
+                self.posts.clear()
+                (self.dir / "work" / job.STATE_FILE).unlink()
+
+    def test_my_balance_of_one_month_does_not_stand_for_the_next(self):
+        self.all_filed()
+        self.settings["left_out"] = [f"2027-01 {kind.code}" for kind in kinds.FILES if kind is not kinds.MY_BALANCE]
+        self.put_parts(self.made[MY_BALANCE], name="december.xlsx", says=datetime(2027, 1, 4, 9, 0))
+        self.assertEqual(self.sent(2, datetime(2027, 2, 2, 13, 0)), 1)
+        self.assertEqual([month["month"] for month in self.posts[0]["months"]], ["2027-01"])
+        self.put("january.xlsx", self.make(lambda: self.save_lazada(more=("x",)))[MY_BALANCE], datetime(2027, 2, 4, 9, 0))
+        self.assertEqual(self.sent(2, datetime(2027, 2, 4, 13, 0)), 0)
+
+    def test_a_file_of_a_known_form_that_cannot_be_read_is_asked_for_every_day(self):
+        """Downloading it again helps."""
+        self.all_filed()
+        self.settings["left_out"] = []
+        self.filed(MY_BALANCE, self.my_balance_of_another_form())
+        known = tuple(dataclasses.replace(kind, look=kinds.LazadaBalance(desk_tests.LAZADA_APP)) if kind is kinds.MY_BALANCE else kind for kind in kinds.FILES)
+        with mock.patch.object(kinds, "FILES", known):
+            self.assertEqual(self.sent(), 5)
+
+    def test_a_new_kind_of_line_is_told_once(self):
+        self.all_filed()
+        self.a_new_fee()
+        self.assertEqual(self.sent(), 1)
+        self.assertEqual((self.month()["lazada_income"], self.status()["files_to_do"], self.status()["reminder"]), ("new_line", 0, "nothing_missing"), "the page goes on showing it")
+        self.settings["left_out"] += ["2026-12 lazada_income"]
+        (self.dir / "work" / job.STATE_FILE).unlink()
+        self.assertEqual(self.sent(), 0, "and not at all when it is left out")
+
+    def test_a_month_that_does_not_add_up_is_told_once(self):
+        self.all_filed()
+        self.filed(PDF, self.make(lambda: self.save_pdf(total="S$301.00"))[PDF])
+        self.assertEqual(self.sent(), 1)
+        self.assertIn("Does not add up", {file["status"] for file in self.posts[0]["months"][0]["files"]})
+
+    def test_what_stood_in_an_email_that_went_anyway_is_told(self):
+        self.all_filed()
+        self.a_new_fee()
+        (self.folder / "Shopee" / PDF).unlink()
+        self.assertEqual(self.sent(2), 2, "a file is missing")
+        self.assertEqual({len(post["months"][0]["files"]) for post in self.posts}, {2})
+        self.filed(PDF)
+        self.assertEqual(self.sent(3, MONDAY + timedelta(days=2)), 0)
+
+    def test_the_one_email_that_n8n_did_not_take_goes_the_next_day_too(self):
+        self.all_filed()
+        self.a_new_fee()
+        self.answers = [502, 502]
+        self.assertEqual([self.job(MONDAY)["reminder"], self.job(MONDAY + timedelta(days=1))["reminder"], self.job(MONDAY + timedelta(days=2))["reminder"], self.job(MONDAY + timedelta(days=3))["reminder"]],
+                         ["failed", "failed", "sent", "nothing_missing"])
+        self.assertEqual((len(self.posts), self.status()["unsent_of"]), (3, None))
 
 
 class LostTest(JobCase):
@@ -284,17 +421,47 @@ class EmailTest(JobCase):
             ["Lazada's income report", "Missing", "1 to 31 Dec 2026"], ["Lazada's My Balance", "Missing", "25 Nov 2026 to 2 Jan 2027"]])
         self.assertEqual([row["sub"] for row in months["rows"]], [kind.where for kind in kinds.FILES])
         self.assertEqual(sorted(row["cells"] for row in others["rows"]), [[INCOME, "Cannot be read"], ["tidied.csv", "Not used"], ["weekly.pdf", "Not used"]], "the parts of one file are one line")
-        for text in ("not of a whole month", "opened and saved again", "It cannot be read", PAGE, "Import files", "once a day until all are in and good"):
+        for text in ("not of a whole month", "opened and saved again", "It cannot be read", PAGE, "Import files", "once a day until all are in"):
             self.assertIn(text, mail["text"])
         self.assertNotIn("inance ", mail["text"].replace("Finance >", ""), "we say accountant")
 
+    def test_a_wrong_file_that_was_put_there_by_hand_is_named_with_its_reason(self):
+        self.put("weekly.pdf", self.make(lambda: self.save_pdf(days=("2026-12-07", "2026-12-13")))[PDF])
+        self.job(expect=1)
+        self.assertEqual(self.posts[0]["others"], [{"name": "weekly.pdf", "status": "Not used", "why": "This is the statement of 7 December 2026 to 13 December 2026, not of a whole month."}])
+
+    def test_a_file_that_somebody_has_already_is_not_in_the_email(self):
+        self.filed(INCOME)
+        self.put("again.xlsx", self.made[INCOME])
+        self.job(expect=1)
+        self.assertEqual((self.loose(), len(self.posts), self.posts[0]["others"]), ({"again.xlsx": "is_in"}, 1, []))
+
     def test_what_is_looked_into_asks_nobody_to_download(self):
-        row = {"name": "Shopee's income file", "status": "new_line", "words": "In, not checked: new kind of line", "path": "x", "choose": "y", "why": "", "file": "a"}
-        event = job.Reminder({"months": [{"month": "2026-12", "files": [row]}], "loose": [], "not_readable": []}, MONDAY.date()).event(MONDAY.date(), PAGE)
+        row = {"kind": "shopee_income", "name": "Shopee's income file", "status": "new_line", "words": "In, not checked: new kind of line", "path": "x", "choose": "y", "why": "", "file": "a"}
+        differs = {**row, "kind": "shopee_balance", "name": "Shopee's balance list", "status": "does_not_add_up", "words": "Does not add up"}
+        event = self.event([{"month": "2026-12", "files": [row]}, {"month": "2027-01", "files": [differs]}], date(2027, 2, 4), loose=[{"name": "a.jpg", "words": "Made up.", "code": "unknown", "reason": "not_on_the_list"}])
         (found,) = emails(event)
-        (section,) = found["out"][0]["json"]["report"]["sections"]
-        self.assertEqual((section["rows"][0]["cells"][2], section["rows"][0]["sub"]), ("", "Nothing to download: it is looked into. If this stays, tell the owner."))
-        self.assertEqual(found["mail"]["subject"], alert_subject("NET-SALES", "1 monthly file to do for Dec 2026"))
+        first, second = found["out"][0]["json"]["report"]["sections"]
+        self.assertEqual((first["rows"][0]["cells"][2], first["rows"][0]["sub"]), ("", "Nothing to download: it is looked into. If this stays, tell the owner."))
+        self.assertEqual((second["rows"][0]["cells"][2], second["rows"][0]["sub"]), ("y", "Download it again: x. If it stays like this, tell the owner."))
+        self.assertEqual(found["mail"]["subject"], alert_subject("NET-SALES", "Monthly files to check for 2 months"))
+        for text in ("This email comes only once", "Forward this email to Claude", PAGE):
+            self.assertIn(text, found["mail"]["text"])
+        self.assertNotIn("a.jpg", found["mail"]["text"], "it speaks of nothing else")
+
+    @staticmethod
+    def event(months, today, page=PAGE, loose=()):
+        reminder = job.Reminder({"months": months, "loose": loose, "not_readable": []}, today)
+        return reminder.event(today, page, reminder.months(()))
+
+    def test_what_had_no_room_is_told_the_next_day(self):
+        row = {"kind": "shopee_income", "name": "Shopee's income file", "status": "new_line", "words": "New", "path": "x", "choose": "y", "why": "", "file": "a"}
+        reminder = job.Reminder({"months": [{"month": f"2026-0{n}", "files": [row]} for n in range(1, 6)], "loose": [], "not_readable": []}, date(2026, 7, 1))
+        told, mails = set(), []
+        while months := reminder.months(told):
+            mails.append([month["month"] for month in reminder.event(date(2026, 7, 1), PAGE, months)["months"]])
+            told |= reminder.tells(months)
+        self.assertEqual(mails, [["2026-01", "2026-02", "2026-03"], ["2026-04", "2026-05"]])
 
     def test_the_name_of_a_file_never_stops_the_email_and_gives_nothing_away(self):
         """n8n refuses an email that names another system, and every letter that is not ASCII."""
@@ -321,10 +488,10 @@ class EmailTest(JobCase):
             self.assertRegex(job._reason(words), r"[^.]\.$", "whole sentences")
 
     def test_the_largest_email_still_goes_out(self):
-        row = {"name": "Lazada's income report " + "x" * 90, "status": "days_missing", "words": "Days missing: " + "1 to 2 Dec 2026, " * 20, "path": "Finance > " * 30, "choose": "25 Nov 2026 to 2 Jan 2027", "why": "", "file": "a"}
+        row = {"kind": "lazada_income", "name": "Lazada's income report " + "x" * 90, "status": "days_missing", "words": "Days missing: " + "1 to 2 Dec 2026, " * 20, "path": "Finance > " * 30, "choose": "25 Nov 2026 to 2 Jan 2027", "why": "", "file": "a"}
         months = [{"month": f"2026-{month:02}", "files": [row] * 5} for month in range(1, 13)]
         loose = [{"name": f"{n}" + "x" * 200, "words": "Word. " * 60, "code": "changed", "reason": "cut_off"} for n in range(40)]
-        event = job.Reminder({"months": months, "loose": loose, "not_readable": []}, date(2027, 2, 1)).event(date(2027, 2, 1), "https://claude.ai/" + "x" * 100)
+        event = self.event(months, date(2027, 2, 1), "https://claude.ai/" + "x" * 100, loose)
         (found,) = emails(event)
         report = found["out"][0]["json"]["report"]
         self.assertEqual((report["title"], len(report["sections"]), report["sections"][-1]["rows"][-1]["cells"][0], report["notes"]), ("Monthly files to do for 12 months", 4, "32 more", ["9 more months on the page."]))
@@ -354,6 +521,7 @@ class EmailTest(JobCase):
             + [with_file(name=""), with_file(name="caf\u00e9"), with_file(status="x" * 81), with_file(where=None), with_file(choose="x" * 41), with_file(id="x")],
             "NET_SALES_OTHERS": [changed(others=others) for others in (None, [other] * 9, [{**other, "status": "Good"}], [{**other, "why": ""}], [{**other, "name": "x" * 81}], [{**other, "id": "x"}])],
             "NET_SALES_MORE": [changed(more_months=1), changed(more_others=1), changed(more_months=-1), changed(more_others=None)],
+            "NET_SALES_ONCE": [changed(once=None), changed(once=1), changed(once=True, others=[other])],
             "NET_SALES_PAGE": [changed(page=page) for page in ("https://example.com/", "http://claude.ai/x", "https://claude.ai/x?y=1", PAGE + "\n", None)],
         }
         cases = [(reason, body) for reason, bodies in bad.items() for body in bodies]

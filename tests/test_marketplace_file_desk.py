@@ -1317,6 +1317,16 @@ class ListTest(DeskCase):
         self.with_ids(expect=1)
         self.assertEqual((self.row("shopee_statement")["file"], set(self.loose())), (PDF, {"weekly.pdf"}))
 
+    def test_one_wrong_file_of_two_months_has_its_reason_on_both_rows(self):
+        """Saved too early, so it counts for neither. The page took its line away with the first row, and the second one did not find it."""
+        name, now = "Income.released.sg.20261201_20270131.xlsx", datetime(2027, 2, 4, 10, 0)
+        data = self.make(lambda: self.save_shopee(days="20261201_20270131", period=("2026-12-01", "2027-01-31")))[name]
+        parts = self.put_parts(data, name="two months.xlsx", saved=now - timedelta(hours=1), says=datetime(2027, 1, 20, 9, 0))
+        self.with_ids(expect=1, now=now)
+        self.assertEqual([self.month(month)["shopee_income"] for month in ("2026-12", "2027-01")], ["wrong_file"] * 2)
+        got = js("const m = I.model(I.read(x.list), {now: '2027-02-04T10:05:00+08:00', here: x.here, mine: []}); return [m.folder, m.rows.map((r) => r.words)];", {"list": self.list(), "here": self.on_drive(parts)})
+        self.assertEqual(got, [[], [self.row("shopee_income")["why"]] * 2])
+
     def on_drive(self, paths):
         """The files as Google Drive gives them to the page."""
         return [{"id": f"MADE-UP-{path.name}", "title": path.name, "createdTime": "2027-01-04T01:00:00.000Z", "mimeType": "",

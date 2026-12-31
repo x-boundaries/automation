@@ -10,8 +10,10 @@ file desk (marketplace_file_desk.py), with the same settings file and work folde
 What always holds:
 
 - Two runs never go at once: they share the lock of the file desk, which a run by hand takes too.
-- The reminder goes once a day, from REMIND_FROM on, for every month whose files can be downloaded, until all five are in and good.
-  Only what is left out on purpose or waits for another file is not asked for. Then it is silent.
+- The reminder goes once a day, from REMIND_FROM on, for every month whose files can be downloaded, while one is missing or has to be
+  downloaded again. What is left out on purpose or waits for another file is not asked for, and neither is a file that is there and of
+  which the job does not know the form yet (Lazada's My Balance at first). Then it is silent.
+- A file that is in and that a download does not help (TOLD_ONCE) is told once, and may stand in a reminder that goes anyway.
 - It goes to the alert workflow of n8n on this PC. The recipients are in n8n only, and nothing of an email is in the log.
 - One that n8n did not take is tried again at every look of the day. The day is noted before the first try, so a work folder that cannot
   be written sends nothing, and the key of an email has its day: n8n folds a second one within the hour.
@@ -32,6 +34,7 @@ from pathlib import Path
 import marketplace_daily as daily
 import marketplace_file_desk as desk
 import marketplace_statements as ms
+import marketplace_file_kinds as kinds
 from marketplace_file_kinds import State, Why
 from marketplace_sales import Month
 from marketplace_weekly import SGT, JobError, RunLock, _json, _write_json
@@ -43,8 +46,9 @@ REMIND_FROM = day_time(9)
 NO_LONGER_WAIT = day_time(12)  # until then a file that is still arriving gets a few more looks before it is called missing
 HUB_PAGE = re.compile(r"https://claude\.ai/[A-Za-z0-9/_-]{1,100}")  # as long as the email has room for
 MOST_MONTHS, MOST_OTHERS = 3, 8  # in one email: with the lengths below as much as n8n takes
-TO_DO = {desk.MISSING, desk.WRONG_FILE, desk.DAYS_MISSING, desk.CANNOT_READ, desk.DIFFERS, desk.NEW_LINE, desk.NOT_CHECKED}
-LOOKED_INTO = {desk.NEW_LINE, desk.NOT_CHECKED}  # a download does not help
+ASKED = {desk.MISSING, desk.WRONG_FILE, desk.DAYS_MISSING, desk.CANNOT_READ}  # every day
+LOOKED_INTO = {desk.NEW_LINE, desk.NOT_CHECKED}  # there is nothing to download
+TOLD_ONCE = {desk.DIFFERS, *LOOKED_INTO}
 NOT_SETTLED = {why.code for why in desk.NOTHING_TO_DO}
 
 DONE, STOPPED, PC_PROBLEM, INTERNAL_ERROR = "done", "stopped", "pc_problem", "internal_error"
@@ -76,36 +80,77 @@ def _reason(words):
 
 
 class Reminder:
-    """What one list of the file desk asks people for."""
+    """What one list of the file desk asks people for.
 
-    def __init__(self, raw, today):
+    `left_out`: (month, kind) that nobody needs. `not_known_yet`: (kind, day it was saved) of the files in the upload folder whose
+    form the job does not know yet.
+    """
+
+    def __init__(self, raw, today, left_out=(), not_known_yet=()):
         self._raw = raw
-        self._months = []  # (month, its rows with something to do)
+        self._waiting = sorted(not_known_yet, key=lambda one: one[1])
+        files = [(name, (entry["month"], row["kind"]) in left_out) for entry in raw["months"] for row in entry["files"] for name in row["file"].split(" and ")]
+        self._files_left_out = {name for name, out in files if out} - {name for name, out in files if not out}
+        self._months = []  # (month, its rows that an email can name)
         for entry in raw["months"]:
-            rows = [row for row in entry["files"] if row["status"] in TO_DO]
-            if rows and today >= Month.parse(entry["month"]).last + timedelta(days=desk.MISSING_FROM):
+            month = Month.parse(entry["month"])
+            if today >= month.last + timedelta(days=desk.MISSING_FROM):
+                rows = [row for row in entry["files"] if row["status"] in ASKED | TOLD_ONCE and (entry["month"], row["kind"]) not in left_out and not self._is_there(row, month)]
                 self._months.append((entry["month"], rows))
+
+    def _is_there(self, row, month):
+        """Whether it is a file of a form that the job does not know yet, and there. Another download cannot help. In the upload folder
+        nobody can tell its month, so each one there stands for the oldest month that lacks one and was over when it was saved."""
+        if row["status"] not in ASKED or not any(kind.code == row["kind"] and kind.look is None for kind in kinds.FILES):
+            return False
+        if row["status"] != desk.MISSING:
+            return True
+        found = next((one for one in self._waiting if one[0] == row["kind"] and one[1] > month.last), None)
+        if found:
+            self._waiting.remove(found)
+        return found is not None
 
     @property
     def count(self):
-        return sum(len(rows) for _, rows in self._months)
+        """How many files somebody has to download."""
+        return sum(row["status"] in ASKED for _, rows in self._months for row in rows)
 
     @property
     def can_change_by_itself(self):
-        """Whether the next look can say something else without a person: a file is arriving, or another program has one open."""
+        """Whether the next look can say something else without a person: a file is arriving, or could not be opened just now."""
         return any(row["reason"] in NOT_SETTLED for row in (*self._raw["loose"], *self._raw["not_readable"])) or any(
             row["status"] == desk.NOT_CHECKED for _, rows in self._months for row in rows)
 
-    def event(self, day, page, test=False):
-        others = self._others()
+    def months(self, told):
+        """[(month, rows)] for the email that is due, or [] for none: all of them while somebody has to download a file, else what is
+        not in `told` yet."""
+        months = self._months if self.count else [
+            (month, [row for row in rows if self._key(month, row) not in told]) for month, rows in self._months]
+        return [(month, rows) for month, rows in months if rows]
+
+    @staticmethod
+    def _key(month, row):
+        return f"{month} {row['kind']} {row['status']}"
+
+    def tells(self, months):
+        """What an email with these months tells once."""
+        return {self._key(month, row) for month, rows in months[:MOST_MONTHS] for row in rows if row["status"] in TOLD_ONCE}
+
+    def event(self, day, page, months, test=False):
+        once = not self.count
+        others = [] if once else self._others()
         return {
-            "schema": daily.ALERT_SCHEMA, "kind": "files_missing", "test": test, "day": str(day), "page": page,
-            "months": [{"month": month, "files": [self._file(row) for row in rows]} for month, rows in self._months[:MOST_MONTHS]],
-            "more_months": max(0, len(self._months) - MOST_MONTHS), "others": others[:MOST_OTHERS], "more_others": max(0, len(others) - MOST_OTHERS)}
+            "schema": daily.ALERT_SCHEMA, "kind": "files_missing", "test": test, "day": str(day), "page": page, "once": once,
+            "months": [{"month": month, "files": [self._file(row) for row in rows]} for month, rows in months[:MOST_MONTHS]],
+            "more_months": max(0, len(months) - MOST_MONTHS), "others": others[:MOST_OTHERS], "more_others": max(0, len(others) - MOST_OTHERS)}
 
     @staticmethod
     def _file(row):
-        help_ = "Nothing to download: it is looked into. If this stays, tell the owner." if row["status"] in LOOKED_INTO else row["path"]
+        help_ = row["path"]
+        if row["status"] in LOOKED_INTO:
+            help_ = "Nothing to download: it is looked into. If this stays, tell the owner."
+        elif row["status"] == desk.DIFFERS:
+            help_ = f"Download it again: {help_}. If it stays like this, tell the owner."
         return {"name": _plain(row["name"], 40), "status": _plain(row["words"], 80), "choose": "" if row["status"] in LOOKED_INTO else _plain(row["choose"], 40),
                 "where": _plain(help_, 200)}
 
@@ -120,17 +165,19 @@ class Reminder:
             if row["code"] != State.HAVE_IT.value and row["reason"] not in NOT_SETTLED:
                 found[row["name"], row["words"]] = "Not used"
         for row in self._raw["not_readable"]:
-            found[row["name"] or f"{row['platform']}'s income files together", row["words"]] = "Cannot be read"
+            if row["name"] not in self._files_left_out:
+                found[row["name"] or f"{row['platform']}'s income files together", row["words"]] = "Cannot be read"
         return [{"name": _name(name), "status": status, "why": _reason(words)} for (name, words), status in found.items()]
 
 
 def made_up(today, page):
     """A reminder with nothing real in it."""
-    row = {"path": "My Income: the days, then Export", "choose": "1 to 31 Jan 2020", "why": "", "file": ""}
+    row = {"kind": "made_up", "path": "My Income: the days, then Export", "choose": "1 to 31 Jan 2020", "why": "", "file": ""}
     months = [{"month": "2020-01", "files": [{**row, "name": "Made-up income file", "status": desk.MISSING, "words": "Missing"},
                                              {**row, "name": "Made-up balance list", "status": desk.DAYS_MISSING, "words": "Days missing: 30 to 31 Jan 2020"}]}]
     loose = [{"name": "made-up.xlsx", "code": State.CHANGED.value, "reason": Why.CUT_OFF.code, "words": Why.CUT_OFF.value[1]}]
-    return Reminder({"months": months, "loose": loose, "not_readable": []}, today).event(today, page, test=True)
+    reminder = Reminder({"months": months, "loose": loose, "not_readable": []}, today)
+    return reminder.event(today, page, reminder.months(()), test=True)
 
 
 class Settings:
@@ -156,7 +203,7 @@ class Settings:
 
 
 class Notes:
-    """Which day the last reminder went, and which day has one that n8n did not take yet."""
+    """Which day the last reminder went, which day has one that n8n did not take yet, and what was told once."""
 
     def __init__(self, folder):
         self._path = folder / STATE_FILE
@@ -164,12 +211,14 @@ class Notes:
             raw = _json(self._path.read_bytes()) or {}
         except FileNotFoundError:
             raw = {}
-        self.sent_on, self.unsent_of = raw.get("sent_on"), raw.get("unsent_of")
+        self.sent_on, self.unsent_of, self.told = raw.get("sent_on"), raw.get("unsent_of"), frozenset(raw.get("told", ()))
 
-    def save(self, sent_on, unsent_of):
-        if (sent_on, unsent_of) != (self.sent_on, self.unsent_of):
-            _write_json(self._path, {"schema": STATE_SCHEMA, "sent_on": sent_on, "unsent_of": unsent_of})
-            self.sent_on, self.unsent_of = sent_on, unsent_of
+    def save(self, sent_on, unsent_of, told=frozenset()):
+        """`told`: what was told now. It is added to what was told before."""
+        told = self.told | told
+        if (sent_on, unsent_of, told) != (self.sent_on, self.unsent_of, self.told):
+            _write_json(self._path, {"schema": STATE_SCHEMA, "sent_on": sent_on, "unsent_of": unsent_of, "told": sorted(told)})
+            self.sent_on, self.unsent_of, self.told = sent_on, unsent_of, told
 
 
 class MonthJob:
@@ -183,9 +232,10 @@ class MonthJob:
         code, exit_code, reminder = INTERNAL_ERROR, 2, None
         try:
             now = self._clock()
-            exit_code, raw = desk.one_look(self._settings.desk, now, self._settle, acts=True)
+            look, raw = desk.one_look(self._settings.desk, now, self._settle, acts=True)
+            exit_code = look.exit_code
             code = PC_PROBLEM if exit_code == 2 else DONE
-            reminder = Reminder(raw, now.date())
+            reminder = Reminder(raw, now.date(), self._settings.desk.left_out, look.not_known_yet)
         except (desk.Stopped, ms.StatementError) as error:
             code = STOPPED
             print(f"Stopped: {error}")
@@ -214,7 +264,8 @@ class MonthJob:
     def _decide(self, reminder, notes, now, today):
         if reminder is None:
             return NOT_YET
-        if not reminder.count:
+        months = reminder.months(notes.told)
+        if not months:
             notes.save(notes.sent_on, None)
             return NOTHING_MISSING
         if notes.sent_on == today:
@@ -222,9 +273,9 @@ class MonthJob:
         if now.time() < REMIND_FROM or now.time() < NO_LONGER_WAIT and reminder.can_change_by_itself:
             return NOT_YET
         notes.save(notes.sent_on, today)
-        if not self._settings.email.was_sent(reminder.event(now.date(), self._settings.page)):
+        if not self._settings.email.was_sent(reminder.event(now.date(), self._settings.page, months)):
             return FAILED
-        notes.save(today, None)
+        notes.save(today, None, reminder.tells(months))
         return SENT
 
 

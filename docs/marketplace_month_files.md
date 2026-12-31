@@ -179,16 +179,17 @@ The exit codes are the ones above. `send-test` sends one made-up reminder, with 
 
 **The reminder**
 
-- **When:** once a day, also on a weekend, from the 3rd of the next month until all five files are in and good. It goes at the first look after 09:00. While a file is still arriving, it waits until 12:00 at most.
+- **When:** once a day, also on a weekend, from the 3rd of the next month while a file is missing or has to be downloaded again. It goes at the first look after 09:00. While a file is still arriving, or one that is in is open in another program, it waits until 12:00 at most.
 - **What it says:** each file that is missing or not good, the days to choose, where to click, and the address of the Hub. Below that, each file that was sent and not used, or is in and cannot be read, with the reason. No amount, order number or person.
-- **What it does not ask for:** a file that is left out on purpose or waits for another one, and the month that is still running. A wrong file in the upload folder sends no email when nothing is missing; the page shows it.
+- **What it does not ask for:** a file that is left out on purpose (`left_out`, whether it is there or not) or waits for another one, a [My Balance of Lazada](#when-lazadas-my-balance-is-known-4-january-2027) that is there while the job does not know its form, and the month that is still running. A wrong file in the upload folder sends no email when nothing is missing; the page shows it.
+- **Told once:** when every file is in and one has a new kind of line, or a month does not add up, a daily email would not help. Then one email "to check" goes, and the page goes on showing it. When a file is missing at the same time, it stands in that email instead.
 - **An email that n8n did not take** is tried again at every look of the day. The day is in the email's key, so n8n does not send a second one within the hour.
 - **Who gets it** is set in `XB Ops Alert Email` in n8n, never here.
 - **Off:** without the block `reminder` in the settings no email goes, and the file desk works as before.
 
 **In the daily health check**
 
-After every run the job writes `last_run_status.json` in the work folder: codes, a day and a count, no file name. The row "Monthly files" of the [daily health check](daily_health_check.md#monthly-files) reads it. `reminder_state.json` beside it holds the day of the last reminder: do not change it.
+After every run the job writes `last_run_status.json` in the work folder: codes, a day and a count, no file name. The row "Monthly files" of the [daily health check](daily_health_check.md#monthly-files) reads it. `reminder_state.json` beside it holds the day of the last reminder and what was told once: do not change it.
 
 | Code | What to do |
 | --- | --- |
@@ -207,10 +208,10 @@ In this order. Until step 4 the loop goes on with the file desk of the old clone
 | 1 | **The Hub's page first:** publish it with this version of `hub_inputs.js` and `hub_import.js`. It reads the new `parts` on a row of a wrong file; the page from before would not show the reason there | No: an update of the page | Publish the version before |
 | 2 | **Pinned clone** of the merge commit, `C:\XB\golive\automation-month-job-<sha7>`. With the settings file as it is: `marketplace_month_job.py check-settings` (it says that the reminder is off), then `marketplace_file_desk.py look` | No: it only reads | Remove the clone |
 | 3 | **Dry run** of `install_marketplace_month_task.ps1` from the clone, with `-DryRun`, `-PythonExe`, `-UserId` (the user who is signed in to Google Drive) and `-ConfigPath` (the settings file). It must say `Pinned clone: yes` | No | Nothing to undo |
-| 4 | **Stop the runs by hand:** end the loop that starts the old file desk every 15 minutes, and wait until `run.lock` is free. Then one `marketplace_month_job.py run` from the new clone. `last_run_status.json` says `done`, and the page shows the time of this look. Settings file, work folder, log and list stay where they are | No: the same work as by hand | Start the loop again from the old clone |
+| 4 | **Have the OK for step 5 first, and do steps 4 and 5 in one sitting:** in between nobody looks at new files. **Stop the runs by hand:** end the loop that starts the old file desk every 15 minutes. Then one `marketplace_month_job.py run` from the new clone. The file `run.lock` is always there, so it says nothing by itself: while an old run still goes on, this one says "another run is still going" and does nothing. Then wait a minute and start it again. `last_run_status.json` says `done`, and the page shows the time of this look. Settings file, work folder, log and list stay where they are | No: the same work as by hand, but the OK for step 5 must be there | Start the loop again from the old clone |
 | 5 | **The task:** the installer without `-DryRun`. It registers the task switched off. Add `XB-MonthlyFiles` to `known_tasks` of the daily health check the same day. Then `Enable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`. After 10 minutes `last_run_status.json` is new, no window opened, and the last result is 0 or 1 | **Yes** | `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-MonthlyFiles'`, then the loop again. To remove it: `Unregister-ScheduledTask` |
 | 6 | **The email in n8n:** step B1 of [marketplace returns](marketplace_returns.md#switching-the-job-on-live-steps), with the export of this version or later. When B1 was done with an older one: backup, drift check, update the workflow, read `Validate Alert Event` back | **Yes**; the owner types the secret | As B1 |
-| 7 | **The reminder:** back up the settings file. Add the block `reminder` of `config/marketplace_file_desk.example.json`, with the webhook address, header name and Credential Manager entry of step 6. `check-settings` says that the reminder is on. Then `send-test`: one test email arrives. From the next look the real one goes when a file is missing | **Yes**: it emails people | Put the backup back. The file desk from before this version refuses the block, so do this too before going back to an old clone |
+| 7 | **The reminder:** back up the settings file. Add the block `reminder` of `config/marketplace_file_desk.example.json`, with the webhook address, header name and Credential Manager entry of step 6. `check-settings` says that the reminder is on. Then `send-test`: one test email arrives. From the next look the real one goes when a file is missing. `left_out` needs no entry for Lazada's My Balance: once that file is there, nobody is asked for it again | **Yes**: it emails people | Put the backup back. The file desk from before this version refuses the block, so do this too before going back to an old clone |
 | 8 | **The health row:** steps HF1 and HF2 of the [daily health check](daily_health_check.md#monthly-files). HF1 goes in one sitting with the weekly member check's HV1 when that is still open | **Yes** | As HF1 and HF2 |
 
 ### Undo
@@ -297,7 +298,7 @@ A call from the Hub's page to Google Drive holds 1 MiB, so the page sends every 
 
 ### When Lazada's My Balance is known (4 January 2027)
 
-Until then such a file stays with "The job does not know that kind of file yet". The names, days and places to click of all five files are in one table, `FILES` in `scripts/marketplace_file_kinds.py`.
+Until then such a file stays with "The job does not know that kind of file yet", or reads "In, cannot be read" when somebody put it into `Lazada` under its name. Either way it counts as in for the reminder: no email asks for it again, and nothing has to be changed in the settings. The row on the page stays as it is. Once the job knows the form, a file that cannot be read is asked for every day, like the others. The names, days and places to click of all five files are in one table, `FILES` in `scripts/marketplace_file_kinds.py`.
 
 1. Look at a copy of the first real file: its headings, its words, and the program it names inside (`docProps/app.xml`).
 2. In the last row of `FILES`, put `look=LazadaBalance(made_by="...")` in place of `None`.

@@ -804,6 +804,11 @@ class Desk:
             raise Refused(Why.PARTS_LEFT_OVER if why is Why.IN_USE else why, kind) from None
 
     @property
+    def not_known_yet(self):
+        """[(code of the kind, day it was saved)] of the files in the upload folder that wait until the job knows their form."""
+        return [(why.kind.code, file.saved.date()) for file, why in self.loose if why.why is Why.NOT_KNOWN_YET]
+
+    @property
     def exit_code(self):
         loose, filed = {why.why for _, why in self.loose}, {why for *_, why in self.filed.not_readable}
         return 2 if WRONG_ON_THE_PC & (loose | filed) else 1 if loose - NOTHING_TO_DO or filed else 0
@@ -1053,7 +1058,7 @@ def _working_copies(settings, acts):
 
 
 def one_look(settings, now, settle, acts):
-    """(exit code, the list for the Hub). The caller holds the RunLock when it acts."""
+    """(the Desk, the list for the Hub). The caller holds the RunLock when it acts."""
     settings.check_first_month(now.date())
     if not ms._pdf_program():  # else a good statement would be called one that cannot be read
         raise Stopped("the program pdftotext is not on this PC. It comes with Git for Windows")
@@ -1064,7 +1069,7 @@ def one_look(settings, now, settle, acts):
         _say(line, sys.stdout)
     if acts:
         write_list(settings.hub_file, raw)
-    return desk.exit_code, raw
+    return desk, raw
 
 
 def settle():
@@ -1080,11 +1085,11 @@ def main(argv=None, now=lambda: datetime.now(SGT).replace(tzinfo=None), settle=s
     try:
         settings = Settings.load(args.settings)
         if args.command == "look":
-            return one_look(settings, now(), settle, acts=False)[0]
+            return one_look(settings, now(), settle, acts=False)[0].exit_code
         if not settings.work.is_dir():
             raise Stopped("the work folder is not there")
         with RunLock(settings.work):
-            return one_look(settings, now(), settle, acts=True)[0]
+            return one_look(settings, now(), settle, acts=True)[0].exit_code
     except (Stopped, ms.StatementError) as error:
         _say(f"Stopped: {error}", sys.stderr)
     except JobError:
