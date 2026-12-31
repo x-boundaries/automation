@@ -1361,7 +1361,6 @@ class EmailWidthTests(unittest.TestCase):
                             "request": {"kind": system, "ref": "test:1", "short": NOTICE_SHORT[system], "lines": ["One line."],
                                         "report": value}}
                 else:
-                    severity = {"FAIL": "ERROR", "OK": "INFO"}.get(value.get("status"), "WARN")
                     status = value.get("status", "WARN")
                     severity = {"FAIL": "ERROR", "OK": "INFO", "INFO": "INFO"}.get(status, "WARN")
                     health = system == "HEALTH"

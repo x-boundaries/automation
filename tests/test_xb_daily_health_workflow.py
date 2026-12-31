@@ -1402,6 +1402,68 @@ class JudgeTests(unittest.TestCase):
             plan = judge_plan(event, judge_reads(workflows=live, website=website))
             self.assertEqual((plan["row"]["verdict"], job_lines(plan, "Website checks")), ("OK", []))
 
+    def test_a_website_check_that_runs_once_a_day_is_judged_by_its_last_start(self):
+        """#268 row 171: the price check starts at 07:10. One morning without a run shows the same day at 07:30, and a check that is
+        switched off shows too. Its workflow goes live on its own day, also before the check for orders without stock."""
+        third = "wfWebsiteChk03"
+        expected = dict(settings()["expected"], website_checks="on")
+        live = WORKFLOWS_ALL + [{"id": third, "name": "fake", "active": True}]
+        prices_id = {"REPLACE_WITH_PRODUCT_PRICES_WORKFLOW_ID": third}
+        alone = configured_workflow({**CONFIGURED, **prices_id, "REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID": ""})
+        both = configured_workflow({**CONFIGURED, **prices_id})
+        nothing = configured_workflow({**CONFIGURED, "REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID": ""})
+        for path in (alone, both, nothing):
+            self.addCleanup(lambda path=path: Path(path).unlink(missing_ok=True))
+
+        def row(ran_at, result="ok", code="", check="small_markdowns"):
+            return {"id": 9, "check_name": check, "ran_at": ran_at, "day": "2026-11-19", "result": result, "found": 0, "looked_at": 3,
+                    "code": code, "emailed": False, "told": ""}
+
+        def line(website, workflows=live, workflow=alone, now="07:30"):
+            clock = "2026-11-19T%s+08:00" % now
+            now_ms = int(datetime.fromisoformat(clock).timestamp() * 1000)
+            event = dict(checker_event(expected=expected), checked_at=clock)
+            plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=workflow, now_ms=now_ms)
+            return job_lines(plan, "Website checks")
+
+        today, yesterday = "2026-11-18T23:10:00.400Z", "2026-11-17T23:10:00.400Z"
+        stale = "- Website checks | WARN | 19 Nov | Small markdowns: no new run for %s (last %s)"
+        for name, website, wrong in [
+                ("this morning", [row(today)], None),
+                ("found something", [row(today, "found")], None),
+                ("this morning was left out", [row(yesterday)], stale % ("24 h", "18 Nov 07:10")),
+                ("this morning was left out, after a run by hand yesterday", [row("2026-11-18T09:00:00.000Z")], stale % ("15 h", "18 Nov 17:00")),
+                ("by hand this morning, a little late", [row("2026-11-18T23:25:00.000Z")], None),
+                ("two mornings", [row("2026-11-16T23:10:00.000Z")], stale % ("2 days", "17 Nov 07:10")),
+                ("never, or pushed out of the list by the hourly checks", [row(today, check="no_stock")], "- Website checks | WARN | 19 Nov | Small markdowns: no run found"),
+                ("could not check", [row(today, "did_not_run", "shop_busy"), row(yesterday)],
+                 "- Website checks | WARN | 19 Nov | The last run could not check small markdowns (shop_busy)"),
+                ("list unreadable", {"raw": [{"json": {"error": "x"}}]}, "- Website checks | WARN | 19 Nov | The list of its runs in n8n could not be read")]:
+            with self.subTest(name):
+                self.assertEqual(line(website), [] if wrong is None else [wrong])
+        with self.subTest("switched off"):
+            self.assertEqual(line([row(today)], workflows=live[:-1] + [dict(live[-1], active=False)]), ["- Website checks | FAIL | 19 Nov | Inactive: product price check"])
+        with self.subTest("the health check at another hour"):
+            # Until the run of today had time to write its row, the one of yesterday counts.
+            for now, ran_at, right in (("07:12", yesterday, True), ("07:24", yesterday, True), ("07:25", yesterday, False), ("06:00", yesterday, True),
+                                       ("06:00", "2026-11-16T23:10:00Z", False), ("20:00", today, True), ("20:00", yesterday, False)):
+                self.assertEqual(line([row(ran_at)], now=now) == [], right, (now, ran_at))
+        with self.subTest("an hourly check keeps its three hours"):
+            self.assertEqual(line([row(today), row(yesterday, check="no_stock")], workflows=live + [{"id": "wfWebsiteChk01", "name": "fake", "active": True}], workflow=both),
+                             ["- Website checks | WARN | 19 Nov | Orders without stock: no new run for 24 h (last 18 Nov 07:10)"])
+        with self.subTest("before its live step"):
+            self.assertEqual(line([row(today, check="no_stock")], workflows=WORKFLOWS_ALL + [{"id": "wfWebsiteChk01", "name": "fake", "active": True}], workflow=None), [])
+        with self.subTest("switched on in the settings, and no workflow named"):
+            self.assertEqual(line([row(today)], workflow=nothing), ["- Website checks | WARN | 19 Nov | Some workflow IDs are not set in XB Daily Health"])
+
+    def test_the_daily_start_is_the_one_of_the_workflow(self):
+        """#268 row 171: who moves the start of the price check moves it here too, else a missed morning is seen a day late or never."""
+        code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
+        prices = json.loads((ROOT / "n8n-workflows" / "xb_website_checks_product_prices.workflow.json").read_text(encoding="utf-8"))
+        rule, = next(n for n in prices["nodes"] if n["name"] == "Every Morning")["parameters"]["rule"]["interval"]
+        self.assertIn("{ small_markdowns: %(triggerAtHour)d * 60 + %(triggerAtMinute)d }" % rule, code)
+        self.assertEqual((rule["field"], rule["daysInterval"], prices["settings"]["timezone"]), ("days", 1, "Asia/Singapore"))
+
     def test_the_site_check_counts_once_its_workflow_is_bound(self):
         """#325 row 49, PR 3: a look every ten minutes that writes a row an hour while all is well."""
         event = checker_event(expected=dict(settings()["expected"], website_checks="on"))

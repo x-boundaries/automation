@@ -224,6 +224,17 @@ class ThirdExportTests(ExportRules, unittest.TestCase):
         self.assertGreaterEqual(paging["requestInterval"], 4000)
 
 
+    def test_the_last_look_is_the_newest_row_of_this_check_alone(self):
+        """Row 178: an older row, or one of another check, would bring back what was told long ago, or forget it."""
+        read = self.nodes[same_day.LAST_LOOK]
+        self.assertEqual(read["parameters"], {
+            "resource": "row", "operation": "get", "dataTableId": self.nodes[self.SAVE]["parameters"]["dataTableId"], "matchType": "allConditions",
+            "filters": {"conditions": [{"keyName": "check_name", "condition": "eq", "keyValue": "small_markdowns"}]},
+            "returnAll": False, "limit": 1, "orderBy": True, "orderByColumn": "id", "orderByDirection": "DESC"})
+        self.assertEqual(self.nodes[self.SAVE]["parameters"]["columns"]["value"]["check_name"], "small_markdowns")
+        self.assertIs(read["alwaysOutputData"], True)
+
+
 class FourthExportTests(ExportRules, unittest.TestCase):
     PATH = same_day.FOURTH
     SHOP, URL = {}, r"^(=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SITE_DOMAIN \}\}/(collections)?|https://www\.google\.com/generate_204|https://www\.cloudflare\.com/cdn-cgi/trace)$"
@@ -306,7 +317,8 @@ class RunbookTests(unittest.TestCase):
         nodes["Save This Look"] = next(node for node in load(same_day.FOURTH)["nodes"] if node["name"] == "Save This Look")
         for name, columns in (("Save This Look", same_day.RUNS), ("Save Of The Prices", same_day.RUNS), ("Save This Run", same_day.RUNS), ("Save The Runs", same_day.RUNS), ("Put New Order On List", same_day.ORDERS), ("Save Order First", same_day.ORDERS), ("Save Order After", same_day.ORDERS)):
             schema = {c["id"]: c["type"] for c in nodes[name]["parameters"]["columns"]["schema"]}
-            self.assertEqual(schema, {key: kind for key, kind in columns.items() if key != "cause"}, name)
+            not_theirs = ("cause",) if name == "Save Of The Prices" else ("cause", "told")  # only the price check remembers what it told
+            self.assertEqual(schema, {key: kind for key, kind in columns.items() if key not in not_theirs}, name)
             self.assertEqual(set(nodes[name]["parameters"]["columns"]["value"]), set(schema), name)
 
     def test_the_table_of_states_is_the_one_of_the_code(self):
@@ -383,20 +395,41 @@ class RunbookTests(unittest.TestCase):
     def test_the_words_of_the_price_check_are_the_ones_of_the_runbook(self):
         """Rows 172 and 173: the runbook's table has every wording of the email, and the owner's part has every step."""
         part = self.text[self.text.index("## Small markdowns"):self.text.index("### The sale label")]
-        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too"):
+        for words in (same_day.MEMBERS, same_day.BIRTHDAYS, same_day.LEFT, "0.00 too", same_day.BIG):
             self.assertIn(words, part)
         owner = self.text[self.text.index("**Prices that clash with the member discount:**"):self.text.index("**All of them:**")]
-        back, empty, discount, left = (owner.index(words) for words in (
-            "set each lowered price back to the old price", 'Empty "Compare-at price" on every size', "an automatic discount", '"not lowered":** only empty'))
-        self.assertLess(back, empty)
-        self.assertLess(empty, discount)
-        self.assertLess(discount, left)
+        back, empty, wait, left, big = (owner.index(words) for words in (
+            "set each price that is lowered by less than 20% back to the old price", 'Empty "Compare-at price" on every size, except where 20% or more is off',
+            "Make no automatic discount yet", '"not lowered":** only empty', "**%s:**" % same_day.BIG))
+        self.assertEqual(sorted((back, empty, wait, left, big)), [back, empty, wait, left, big])
 
-    def test_the_runbook_names_the_sale_label_and_what_staff_do_until_it_is_live(self):
-        label = self.text[self.text.index("### The sale label"):self.text.index("## When a check did not run")]
-        self.assertLess(label.index("Put the sale on the list of the sale label"), label.index("Make the automatic discount"))
-        switch_on = re.search(r"(?m)^\| P4 \| .*$", self.text).group(0)
+    def label(self):
+        return self.text[self.text.index("### The sale label"):self.text.index("## Site down")]
+
+    def step_p4(self):
+        return re.search(r"(?m)^\| P4 \| .*$", self.text).group(0)
+
+    def test_the_discount_is_made_before_the_sale_goes_on_the_labels_list(self):
+        """Row 177: an entry on the list shows at once, so the other way round the page shows a price that the cart does not give."""
+        steps = re.findall(r"(?m)^\d\. (.*)$", self.label())
+        self.assertEqual([re.split(r"[:.]", step)[0] for step in steps], [
+            'Make the automatic discount, with "combine with product discounts" on', "Then put the sale on the list of the sale label", "Put one of the items in the cart"])
+
+    def test_the_runbook_says_what_staff_do_until_the_sale_label_is_live(self):
+        """Rows 176 and 178: no automatic discount yet, and a big markdown on some sizes only stays."""
+        switch_on = self.step_p4()
         self.assertRegex(switch_on, r"Until \[the sale label\]\(#the-sale-label\) is live,\*\* staff leave out the automatic discount")
+        self.assertIn("**A markdown of 20% or more on some sizes only stays as it is.** The other sizes get no member discount until the label is live", switch_on)
+        # The day the label goes live, everything that says "not yet" has to change with it: named once, in the label's own part.
+        for place in ("the email", "step P4", "[the part for the owner](#for-the-owner)"):
+            self.assertIn(place, self.label())
+
+    def test_the_health_check_learns_the_price_check_with_the_switch_on(self):
+        """Row 171: nobody is told that the check stands still until its row is live, so the two go together."""
+        self.assertIn("The same day step HW4 of the [daily health check](daily_health_check.md#website-checks)", self.step_p4())
+        health = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        self.assertRegex(health, r"(?m)^\| HW4 \| On the day `XB Website Checks - Product Prices` is switched on \(\[website_checks\.md\]\(website_checks\.md#live-steps\), step P4\)")
+        self.assertNotIn("does not watch it yet", self.text)
 
     def test_the_code_table_fits_the_daily_check_too(self):
         """Row 175: a step that is named exists in the workflow it is named for, and nobody waits an hour for a check of tomorrow."""
@@ -407,6 +440,7 @@ class RunbookTests(unittest.TestCase):
         paging = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.PRICES)["parameters"]["options"]["pagination"]["pagination"]
         self.assertIn("more than {:,} sizes".format(paging["maxRequests"] * 100), rows["answer_cut"])
         self.assertIn("added or archived during the read", rows["answer_cut"])
+        self.assertIn("`%s`" % same_day.LAST_LOOK, rows["told_not_read"])
 
     def test_ci_runs_these_tests_when_a_part_changes(self):
         ci = CI.read_text(encoding="utf-8")
