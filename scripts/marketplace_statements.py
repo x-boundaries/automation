@@ -37,6 +37,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -229,6 +230,10 @@ _MONTHS = {m: i for i, m in enumerate(
 
 class StatementError(Exception):
     """The file cannot be read safely: stop, never guess."""
+
+
+class NotTried(StatementError):
+    """This computer could not open the file, for example because it was too busy. That says nothing about the file."""
 
 
 class DoesNotAddUp(StatementError):
@@ -478,7 +483,7 @@ def _workbook_rows(path, pick, name=None):
             if sheet is None:
                 raise StatementError(f"{name}: no statement sheet found")
             yield from book.rows(sheet)
-    except (zipfile.BadZipFile, OSError, KeyError, IndexError, ValueError, ET.ParseError):
+    except (zipfile.BadZipFile, zlib.error, OSError, KeyError, IndexError, ValueError, ET.ParseError):
         raise StatementError(f"{name}: not a readable workbook") from None
 
 
@@ -819,7 +824,9 @@ def _pdf_text(path):
         done = subprocess.run([program, "-enc", "UTF-8", str(path), "-"], capture_output=True, timeout=60, check=True,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return done.stdout.decode("utf-8")
-    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+    except (OSError, subprocess.TimeoutExpired):
+        raise NotTried(f"{name}: the program pdftotext did not start, or was not done in time") from None
+    except (subprocess.SubprocessError, UnicodeDecodeError):
         raise StatementError(f"{name}: not a readable PDF") from None
 
 

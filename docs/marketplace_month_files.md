@@ -6,14 +6,14 @@ Each month one person saves five files from the seller sites. They show what Sho
 - **How long:** about 25 minutes the first time
 - **Login:** your own Seller Centre login. No program signs in for you
 
-[Part 1](#part-1-save-the-files) is for the person who saves the files, [part 2](#part-2-the-list-of-payouts) for the accountant, [part 3](#part-3-the-check) for whoever starts the check.
+[Part 1](#part-1-save-the-files) is for the person who saves the files, [part 2](#part-2-the-list-of-payouts) for the accountant, [part 3](#part-3-the-check) for whoever starts the check, [part 4](#part-4-the-file-desk) for the program that names and files the files.
 
 ## Part 1: save the files
 
 ### Three rules
 
 1. **Do not open and save a file in Excel.** Excel rounds the long order numbers. To look inside, open a copy.
-2. **Keep the names of the table.** The check finds the files by their names.
+2. **Keep the names of the table.** The check finds the files by their names. Once the file desk is switched on, you put every file into the folder `Upload here` under any name, and it does the rest.
 3. **Never put a bank statement in this folder.**
 
 ### December 2026
@@ -125,3 +125,119 @@ Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was c
 - **The PDF** is read with `pdftotext`, which comes with Git for Windows. Without it the total is `NOT CHECKED`.
 - **`nobody has seen these headings yet`** (file 5): nobody had saved a My Balance list from Lazada when this was built, so its headings are assumed. Any other heading stops the check, because it could say that a line does not count, such as a failed withdrawal. In `scripts/marketplace_statements.py`, put the real headings into `LAZADA_BALANCE_COLUMNS`, the real words for a payment and a withdrawal into `LAZADA_BALANCE_KINDS`, and a heading that changes nothing into `LAZADA_BALANCE_NOT_NEEDED`, after someone has looked at what it holds.
 - **`a withdrawal without a minus`** (file 5): look in Lazada whether this is money to the bank or money that came back, before the reader is changed.
+
+## Part 4: the file desk
+
+`scripts/marketplace_file_desk.py` takes the files that people put into `Automation Source Data/Marketplace/Upload here`, under any name. It tells each file by its content, gives it the name of part 1 and moves it to `Shopee` or `Lazada`. Then it writes the list that the Hub's page [Monthly files](autocount2-automation/sales_margin_runbook.md#monthly-files-on-the-hub) shows.
+
+**Built 31 Dec 2026, run by hand, not switched on.** It has no schedule and sends no email yet.
+
+Only look, and change nothing:
+
+```powershell
+python scripts\marketplace_file_desk.py look --settings C:\private\marketplace_file_desk.json
+```
+
+File what fits, and write the list:
+
+```powershell
+python scripts\marketplace_file_desk.py run --settings C:\private\marketplace_file_desk.json
+```
+
+- **Before the first run:** make the folder `Upload here` and a private work folder that is in the backup. Copy `config/marketplace_file_desk.example.json` to a private folder and fill in every `REPLACE` value.
+- **What it never does:** delete a file, write over one, change one, or sign in anywhere. A file is moved once or not touched.
+- **When it is not certain, the file stays** in `Upload here`, and the list says why.
+- **Only files as the platform made them.** A joined, tidied or saved-again copy is refused, because the checks would believe it. Shopee's files and Lazada's workbooks name the program that made them. Lazada's CSV does not, so one thing cannot be told at the door: a CSV in which somebody changed an amount, or took whole lines out, without another trace. The check with My Balance finds that.
+- **When a fuller file comes later,** it goes beside the old one with ` (1)` in its name. The newest counts, as in part 1.
+- **"You already have this one"** is said only when all that is in the file counts: it is in the newest file of its days, that one can be read, and it has its proper name. A right file that a damaged or shorter one hides is filed again beside them.
+- **When a file that is in cannot be opened,** or changes or goes away during a look, nothing of its kind is filed or judged. Its months say "In, not checked", and the next look tries again.
+- **Working copies** are in `xb-file-desk-...` in the temp folder of the PC, only during a look, and not in the backup. When a run was ended by force, the next one clears what it left.
+- **When the PC stops in the middle,** run it again. It remembers nothing and tells everything from the folders.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done. Nothing waits for a person |
+| 1 | A person has to look at a file: read the list |
+| 2 | Stopped, or something is wrong on the PC. The screen says what. After a stop the list is the one from before |
+
+### Undo
+
+`file_desk_log.csv` in the work folder has a row for each move: the time, the name before, the new place and the sha256. The row is written before the move, so a move that failed has one too. To undo, move the file back by hand and give it its old name.
+
+### Why a file stays
+
+`code` is what the page shows, `reason` says it exactly. Both are in the list.
+
+| `code` | `reason` | What the person reads |
+| --- | --- | --- |
+| `arriving` | `arriving` | Arrived, being checked. |
+| `arriving` | `in_use` | Another program has it open. The next look tries again. |
+| `arriving` | `not_sure` | A file that is in could not be opened, or changed just now. The next look tries again. |
+| `arriving` | `parts_arriving` | Arriving: {have} of {of} parts are here. |
+| `arriving` | `not_finished` | The download was not finished. Download the file again and delete this one. |
+| `have_it` | `is_in` | You already have this one. You can delete it. |
+| `less` | `has_less` | The one that is in has more. You can delete this one. |
+| `less` | `has_other` | The one that is in has lines that this one lacks. Choose all days of the month and download it again. When that does not help, leave it here and tell the owner. |
+| `less` | `other_total` | Another statement of this month is in, with another total. Leave both and tell the owner. |
+| `less` | `is_older` | It is older than the one that is in, so it would not count. Download it again. When that does not help, leave it here and tell the owner. |
+| `wrong_days` | `not_a_whole_month` | This is the statement of {days}, not of a whole month. |
+| `wrong_days` | `two_months` | It has the days {days}. Download each month by itself. |
+| `wrong_days` | `not_over` | It was saved before {month} was over. Download it again from the 3rd of the next month. |
+| `wrong_days` | `before_the_list` | It has only days from before {month}, the first month of the list. You can delete it. |
+| `changed` | `google_file` | Google changed this file. Turn off Convert uploads in Drive's settings and upload it again. |
+| `changed` | `zipped` | This is a zip file. Upload the file that is in it. |
+| `changed` | `empty` | The file is empty. Download it again. |
+| `changed` | `cut_off` | The file is not whole. Download it again. |
+| `changed` | `saved_again` | This file was opened and saved again, so it is not as downloaded. Upload the file just as it came. |
+| `changed` | `joined` | This is a joined or edited copy, not a file as downloaded. Upload the file just as it came. |
+| `changed` | `not_adding_up` | Its own amounts do not add up, so something is missing in it. Download it again. |
+| `changed` | `not_readable` | It cannot be read in full. Download it again. When that does not help, leave it here and tell the owner. |
+| `changed` | `new_form` | The platform changed this kind of file. Leave it here and tell the owner. |
+| `cannot_tell` | `hidden` | It is in already, but another file of this month is damaged, so nothing of it counts. Leave it here and tell the owner. |
+| `changed` | `contradicts` | It says something else about an order than a file that is in. Leave it here and tell the owner. |
+| `other_shop` | `another_shop` | This file is from another shop. |
+| `unknown` | `not_on_the_list` | Not a file from this list. Move it to where it belongs, or delete it. |
+| `unknown` | `folder` | This is a folder. Put the files themselves here. |
+| `unknown` | `too_large` | It is too large for a file from this list, so it was not opened. |
+| `unknown` | `not_known_yet` | This may be {label}. The job does not know that kind of file yet. Leave it here and tell the owner. |
+| `unknown` | `part_name` | This is a part of an import with a wrong name. Delete it and import the file again. |
+| `unknown` | `no_name_left` | There are too many copies of this file already. Leave it here and tell the owner. |
+| `cannot_tell` | `pc_problem` | This file could not be checked. It stays where it is and is looked into. |
+| `cannot_tell` | `no_right` | This PC has no right to open or move this file. It stays where it is and is looked into. |
+| `unknown` | `parts_missing` | Only {have} of {of} parts have arrived. Import the same file again. |
+| `changed` | `checksum_wrong` | The parts do not make the file that was sent. Delete its parts and import the file again. |
+| `have_it` | `parts_left_over` | The file is in. Its parts are put away at the next look. |
+
+Words in braces are filled in: days, a month, a count or the name of a kind of file. They never hold a word of the file.
+
+### A file in parts
+
+The Hub's page can send only small files whole. A larger one comes in parts, each a file in `Upload here` with this name:
+
+`<name>.<sha256 of the whole file>.<n>-of-<number of parts>.xbpart`, for example `Order details.csv.<64 letters and digits>.2-of-4.xbpart`
+
+- `<name>` is the first 60 characters of the file's own name. The sha256 is in small letters, and the first part is 1. At most 99 parts and 25 MB in all.
+- The desk waits until all parts are there, joins them on the PC, and goes on only when the sha256 is right. It files the whole file with the time of the newest part, and then moves the parts to `Marketplace/Joined parts`. They can be deleted there at any time.
+- When parts are still missing after 15 minutes, the list says so. Importing the same file again completes them.
+
+### The list for the Hub
+
+`marketplace_files.json` (`xb.marketplace_files.v1`). The head of `dashboards/hub/hub_inputs.js` is the one home of its form, and the tests give every list to that page's own reader. The desk adds three things that the page leaves alone today:
+
+| Key | What it says |
+| --- | --- |
+| `reason` of a file in `loose` | The exact reason of the table above |
+| `parts` of a file in `loose` | `have` and `of`: how many parts are here, and how many there are. Each part has its own line |
+| `not_readable` | Every file in `Shopee` and `Lazada` that a check needs and cannot read, also one that somebody else put there: `platform`, `name`, `reason`, `words`. An empty `name` means that the income files of the platform contradict each other |
+
+- **Google Drive's id** of a file in `Upload here` is in the list, so that the page can put a reason beside the right file. It is private: it is not in the log or on the screen.
+- **The status `not_checked`** (a check has no result and none of its files says why) is new to the page, which shows it as "Not known, being looked into".
+- **It is written in place.** Replacing the file would leave a second one in Google Drive.
+
+### When Lazada's My Balance is known (4 January 2027)
+
+Until then such a file stays with "The job does not know that kind of file yet". The names, days and places to click of all five files are in one table, `FILES` in `scripts/marketplace_file_kinds.py`.
+
+1. Look at a copy of the first real file: its headings, its words, and the program it names inside (`docProps/app.xml`).
+2. In the last row of `FILES`, put `look=LazadaBalance(made_by="...")` in place of `None`.
+3. When the headings or words differ from the assumed ones, change them in `scripts/marketplace_statements.py` (the last points of part 3).
