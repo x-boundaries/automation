@@ -40,7 +40,7 @@ const xbSignInFailed = (answer) => !answer || answer.error !== undefined || type
 // Text of the shop made fit for an email of XB Ops Alert Email, which takes plain ASCII only and refuses an alert that
 // holds the name of another alert system. An item called "HEALTH Bar" must not stop its email, so such a name is
 // written "Health". XB_ALERT_SYSTEMS is the sender's own list; a test keeps the two equal.
-const XB_ALERT_SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', 'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES', 'WEBSITE', 'ITEM-IMPORT'];
+const XB_ALERT_SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', 'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES', 'WEBSITE', 'ITEM-IMPORT', 'AUTO-SYNC'];
 function xbShopText(value, max, blank) {
   let text = String(value === null || value === undefined ? '' : value).normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/[\u2010-\u2015]/g, '-').replace(/\u00d7/g, 'x')
