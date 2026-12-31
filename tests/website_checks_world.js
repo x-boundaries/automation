@@ -110,7 +110,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
     constructor(story) {
       Object.assign(this, { orders: [], items: {}, products: [], tables: { runs: [], orders: [] }, tableNames: story.tables, fault: null, tablesDown: [],
         runner: null, codeRuns: {}, requests: [], sent: [], senderDown: false, fixedClock: true, recentOrders: true, ignoreSearch: false,
-        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity, lostSizes: [], internet: true, pages: {}, waits: [] });
+        rights: RIGHTS, apps: {}, signedIn: [], visits: [], savesLeft: Infinity, insertsLost: 0, lostSizes: [], internet: true, pages: {}, waits: [] });
       this.senderFile = JSON.parse(fs.readFileSync(story.sender, 'utf8'));
       this.mail = new SenderWorld({});
       this.mail.fixedClock = true;
@@ -217,6 +217,7 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
         if (this.echo) return [copy(item.json)];
         throw new Error('data table not reachable');
       }
+      if (operation === 'insert' && this.insertsLost-- > 0) throw new Error('data table is busy');
       if (operation === 'upsert' && this.savesLeft-- <= 0) throw new Error('data table not reachable');
       // `logReadAt`: the log as this run read it, before another run at the same time wrote its rows.
       const rows = name === 'log' && this.logReadAt ? this.tables.log.filter((row) => row.sent_at < this.logReadAt) : this.tables[name];
@@ -266,7 +267,8 @@ module.exports = ({ walker, copy, clock, SenderWorld }) => {
       else if (what === 'log cleaned') { // rows sent before that time are gone; the table stays the same one
         const kept = world.mail.rows.filter((row) => row.sent_at >= given);
         world.mail.rows.splice(0, Infinity, ...kept);
-      } else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
+      } else if (what === 'log') world.mail.rows.push(...given); // emails that the sender sent before
+      else if (what === 'no longer shown') world.orders = world.orders.filter((one) => one.id !== given);
       else if (what === 'set') Object.assign(world, given);
       else if (what === 'run') {
         if (world.forgetTold) world.tables.runs.forEach((row) => { row.told = null; });

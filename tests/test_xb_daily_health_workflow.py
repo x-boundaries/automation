@@ -1489,6 +1489,17 @@ class JudgeTests(unittest.TestCase):
                 self.assertEqual(job_lines(plan, "Website checks"), [] if wrong is None else ["- Website checks | " + wrong])
         self.assertEqual(job_lines(judge_plan(event, judge_reads(workflows=live, website=[other])), "Website checks"), [], "not bound yet")
 
+    def test_the_rows_of_a_day_stay_in_sight_during_a_long_outage(self):
+        """The site check then writes a row every ten minutes, beside three hourly ones and one of the price check. At 07:30 the row
+        of 07:10 must still be there, and so must the one of the morning before, else "no run found" hides when it last ran."""
+        read = next(n for n in load()["nodes"] if n["name"] == "Read Website Checks")["parameters"]
+        site = json.loads((ROOT / "n8n-workflows" / "xb_website_checks_site_up.workflow.json").read_text(encoding="utf-8"))
+        rule, = next(n for n in site["nodes"] if n["name"] == "Every Ten Minutes")["parameters"]["rule"]["interval"]
+        an_hour = 3 + 60 // rule["minutesInterval"]
+        self.assertGreater(read["limit"], an_hour * (24 + 20 / 60) + 1)
+        guide = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        self.assertIn("about %d hours during a long outage" % (read["limit"] / an_hour), guide)
+
     def test_since_for_n8n_jobs_comes_from_the_run_log(self):
         runs = [{"date": d, "kind": "check", "verdict": "FAIL", "fail_jobs": "n8n_workflows,checker",
                  "warn_jobs": "", "email": "sent"} for d in ("2026-11-17", "2026-11-18")]

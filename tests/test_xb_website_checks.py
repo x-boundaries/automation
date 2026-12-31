@@ -38,6 +38,7 @@ def shared(call):
 class ExportRules:
     """What holds for every export. Each class below says what is its own: PATH, QUERIES, WORDS, NAMED, WHEN, SETTINGS, KINDS, SENDERS, SAVE, CODE."""
 
+    SAVE_FAILS = None  # the run ends there
     SHOP = {"API_VERSION": "2026-10", "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN"}
     URL = r"^=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SHOP_DOMAIN \}\}/admin/"
 
@@ -102,9 +103,10 @@ class ExportRules:
 
     def test_a_failed_step_goes_on_except_the_one_that_writes_the_run(self):
         for node in self.of_type("httpRequest") + self.of_type("dataTable") + self.of_type("code") + self.of_type("executeWorkflow"):
-            expected = None if node["name"] == self.SAVE else "continueRegularOutput"
+            expected = self.SAVE_FAILS if node["name"] == self.SAVE else "continueRegularOutput"
             self.assertEqual(node.get("onError"), expected, node["name"])
-            self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), 1, node["name"])
+            outputs = 2 if expected == "continueErrorOutput" else 1
+            self.assertEqual(len(self.workflow["connections"].get(node["name"], {"main": [[]]})["main"]), outputs, node["name"])
 
     def test_the_code_steps_fit_n8ns_limits(self):
         steps = self.of_type("code")
@@ -239,8 +241,9 @@ class FourthExportTests(ExportRules, unittest.TestCase):
     PATH = same_day.FOURTH
     SHOP, URL = {}, r"^(=https://\{\{ \$\('Run Settings'\)\.first\(\)\.json\.SITE_DOMAIN \}\}/(collections)?|https://www\.google\.com/generate_204|https://www\.cloudflare\.com/cdn-cgi/trace)$"
     QUERIES, WORDS, NAMED = 0, set(), []
-    WHEN, SETTINGS, KINDS = {"field": "minutes", "minutesInterval": 10}, {"SITE_DOMAIN": "REPLACE_WITH_WEBSITE_DOMAIN"}, {"wait"}
-    SENDERS, SAVE, CODE = ["Send Site Email", "Send Did-Not-Run Email"], "Save This Look", [same_day.JUDGE_SITE]
+    WHEN, SETTINGS, KINDS = {"field": "minutes", "minutesInterval": 10}, {"SITE_DOMAIN": "REPLACE_WITH_WEBSITE_DOMAIN"}, {"wait", "stopAndError"}
+    SENDERS, SAVE, CODE = ["Send Site Email", "Send Did-Not-Run Email", "Send Not-Written Email"], "Save This Look", [same_day.JUDGE_SITE]
+    SAVE_FAILS = "continueErrorOutput"
 
     def test_it_looks_as_politely_as_a_visitor(self):
         """Only GET, no key, a plain client name, no second try within a look, and a pause between the two pages of the shop."""
@@ -256,10 +259,18 @@ class FourthExportTests(ExportRules, unittest.TestCase):
         waits = sum(node["parameters"]["options"]["timeout"] for node in self.of_type("httpRequest")) / 1000 + self.nodes["Pause Between The Pages"]["parameters"]["amount"]
         self.assertLess(waits, 120)
 
-    def test_the_rows_that_it_reads_reach_back_over_a_day(self):
+    def test_a_failed_save_is_tried_again_and_then_ends_the_run_as_failed(self):
+        save = self.nodes["Save This Look"]
+        self.assertEqual((save["retryOnFail"], save["maxTries"], save["waitBetweenTries"]), (True, 3, 5000))
+        ways = self.workflow["connections"]
+        self.assertEqual(ways["Save This Look"]["main"][0], [])
+        for step in ("Outage Not Told", "Send Not-Written Email"):
+            self.assertEqual(ways[step]["main"][-1][0]["node"], "End Run As Failed")
+
+    def test_the_rows_that_it_reads_reach_back_two_weeks(self):
         read = self.nodes["Read Earlier Looks"]["parameters"]
         self.assertEqual((read["orderByColumn"], read["orderByDirection"]), ("id", "DESC"))
-        self.assertGreaterEqual(read["limit"], 2 * 24 * 6)
+        self.assertGreaterEqual(read["limit"], 14 * 24 * 6)
 
 
 class SharedCodeTests(unittest.TestCase):
@@ -342,6 +353,8 @@ class RunbookTests(unittest.TestCase):
         used |= {a["value"] for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "problem"}
         used |= {code for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "result"
                  for code in re.findall(r"code: (?:on \? )?'([a-z_]+)'", a["value"])}
+        used |= {code for node in nodes for a in node["parameters"].get("assignments", {}).get("assignments", []) if a["name"] == "alert"
+                 for code in re.findall(r"code: '([a-z_]+)'", a["value"])}
         self.assertEqual(used, listed)
 
     def test_the_apps_rights_and_customer_data_are_the_smallest(self):
@@ -374,15 +387,30 @@ class RunbookTests(unittest.TestCase):
         nodes = {node["name"]: node for node in load(same_day.FOURTH)["nodes"]}
         code = nodes[same_day.JUDGE_SITE]["parameters"]["jsCode"]
         part = self.text[self.text.index("## Site down"):self.text.index("## When a check did not run")]
-        self.assertIn("const GAP = 30 * 60000;", code)
+        self.assertIn("const GAP = 35 * 60000;", code)
         self.assertIn("const BLOCKED = [403, 429, 430];", code)
-        for words in ("every 10 minutes", "up to 30 minutes apart", "403, 429 or 430", "within about 20 minutes", "one row an hour", "while no row can be written is not told"):
+        for words in ("every 10 minutes", "up to 30 minutes apart", "403, 429 or 430", "within about 20 minutes", "one row an hour", "tries three times", "one leaves at once** (`row_not_saved`)",
+                      "once a day for each code", "an outage would not be seen"):
             self.assertIn(words, part)
+        self.assertIn("about two weeks", part)
         for says in re.findall(r"is\('(?:up|down|blocked)', '([^']+)'\)", code):
             self.assertIn("`%s`" % says, part)
         steps = re.findall(r"(?m)^\| (S\d) \| .* \| (.+) \|$", self.text)
         self.assertEqual([name for name, _ in steps], ["S1", "S2", "S3", "S4", "S5"])
-        self.assertIn("Delete the rows", re.search(r"(?m)^\| S3 \| .*$", self.text).group(0), "an outage of the trial must not stay open")
+        trial = re.search(r"(?m)^\| S3 \| .*$", self.text).group(0)
+        self.assertIn("Delete the rows", trial, "an outage of the trial must not stay open")
+        self.assertIn("one email `Site check did not run` with `no_internet`", trial, "this email must have left once before the switch-on")
+        self.assertEqual(dict(steps)["S4"], "Undo HW5, then deactivate the workflow")
+
+    def test_the_health_check_can_learn_any_of_the_checks_first(self):
+        """The no-stock check may still be off when the price check or the site check goes live; its ID is then left out."""
+        text = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        steps = {name: re.search(r"(?m)^\| %s \| .*website_checks\.md.*$" % name, text).group(0) for name in ("HW2", "HW4", "HW5")}
+        for name in ("HW4", "HW5"):
+            self.assertIn("**when the no-stock check is not switched on yet,** its ID in the `WATCH` list is `''` in the same copy", steps[name].replace("**When", "**when"))
+            self.assertNotIn("on the day of HW2 when that comes later", steps[name])
+        self.assertIn("unless HW4 or HW5 came first", steps["HW2"])
+        self.assertIn("set to `on` at step HW2, HW4 or HW5", text)
 
     def test_the_limits_of_the_price_check_are_the_ones_of_the_runbook(self):
         code = next(node for node in load(same_day.THIRD)["nodes"] if node["name"] == same_day.FIND)["parameters"]["jsCode"]

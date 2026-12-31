@@ -118,6 +118,7 @@ const XB_NOT_RUN_WORDS = {
   no_internet: 'This computer had no internet',
   check_blocked: 'The website turned our check away, which says nothing about visitors',
   runs_not_read: 'The list of earlier looks in n8n could not be read',
+  row_not_saved: 'What this look saw could not be written in n8n',
 };
 const xbNotRunAlert = (title, what, checks) => {
   const next = 'Forward this email to Claude.';
