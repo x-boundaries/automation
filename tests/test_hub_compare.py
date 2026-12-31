@@ -59,18 +59,51 @@ class AgainstAutoCount(unittest.TestCase):
 
     def test_the_part_that_autocount_fills_in_is_counted_and_named(self):
         """NEW-ORDER of October: SiteGiant does not have it yet, so the Hub shows AutoCount's 11.00 for it."""
-        self.fx = Files()
-        self.fx.invoice(SHOP, "LATE-ORDER", "IV-LATE", "2026-10-28", [["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
-        type(self).fx, before = self.fx, type(self).fx
-        try:
-            got = self.run_page(self.fx.net)[0]["2026-10"]
-        finally:
-            type(self).fx = before
+        got = self.october([["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]])
         shopee = next(r for r in got["rows"] if r["key"] == SHOP)
         self.assertEqual((shopee["orders"], shopee["cents"]), (1, 1100))
         self.assertEqual((got["total"]["orders"], got["total"]["cents"]), (1, 1100))
         self.assertIn("11.00<span class=\"under\" data-xsub=\"Orders\">1 order</span>", got["html"])
-        self.assertEqual([(r["orders"], r["cents"]) for r in self.got[0]["2026-08"]["rows"]][:2], [(None, None)] * 2, "a month that is AutoCount's as a whole has no part of it")
+
+    def october(self, products, off_item=0):
+        """October with one more order that only AutoCount has. off_item: a voucher of it that is on none of its items."""
+        fx, cls = Files(), type(self)
+        fx.invoice(SHOP, "LATE-ORDER", "IV-LATE", "2026-10-28", products)
+        month = next(m for m in fx.feed["months"] if m["month"] == "2026-10")
+        next(o for o in month["orders"] if o["mp_order_id"] == "LATE-ORDER")["documents"][0]["discounts"][0][1] += off_item
+        cls.fx, before = fx, cls.fx
+        try:
+            return self.run_page(fx.net)[0]["2026-10"]
+        finally:
+            cls.fx = before
+
+    def test_an_order_with_two_lines_counts_once(self):
+        got = self.october([["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0], ["CAP-ONE", "Made-up Cap", 1, 30.0, 10.0, -3.0, -4.5, 0]])
+        self.assertEqual([(r["orders"], r["cents"]) for r in got["rows"] if r["key"] == SHOP], [(1, 3800)])
+
+    def test_a_voucher_on_no_item_is_in_the_part(self):
+        got = self.october([["SOCK-S", "Made-up Socks", 1, 12.0, 4.0, -1.0, -2.5, 0]], off_item=-2.0)
+        self.assertEqual([(r["orders"], r["cents"]) for r in got["rows"] if r["key"] == SHOP], [(1, 900)])
+
+    @staticmethod
+    def last_column(page):
+        """The last cell of every row, its words without the tags."""
+        return [re.sub(r"(<[^>]+>)+", "|", row.split('<td class="n')[-1].split(">", 1)[1]).strip("|") for row in re.findall(r"<tr(?: class=\"total\")?><td>.*?</tr>", page)]
+
+    def test_the_total_counts_the_rows_that_are_autocounts_as_a_whole(self):
+        """August has only such rows for Shopee and Lazada: one order of Shopee, 54.00, and none of Lazada."""
+        got = self.got[0]["2026-08"]
+        self.assertEqual([(r["part"], r["orders"], r["cents"]) for r in got["rows"]], [("all", 1, got["rows"][0]["hub"]), ("all", 0, 0), ("none", 0, 0)])
+        self.assertEqual((got["total"]["orders"], got["total"]["cents"]), (1, got["rows"][0]["hub"]))
+        self.assertGreater(got["total"]["cents"], 0)
+        self.assertEqual(self.last_column(got["html"]), ["All of it|1 order", "All of it|0 orders", "None", format(got["total"]["cents"] / 100, ",.2f") + "|1 order"])
+
+    def test_a_total_that_cannot_be_counted_is_empty_and_says_why(self):
+        """Without the check against Shopify its row is AutoCount's too, and the Hub does not have its number of orders."""
+        for month, v in self.run_page(self.fx.net, checked=False)[0].items():
+            self.assertEqual((v["rows"][2]["part"], v["rows"][2]["orders"]), ("all", None), month)
+            self.assertEqual((v["total"]["orders"], v["total"]["cents"]), (None, None), month)
+            self.assertEqual(self.last_column(v["html"])[-2:], ["All of it", "Not added up: the number of orders of Shopify is not known here"], month)
 
     def test_without_the_weekly_file_both_sides_are_autocounts(self):
         got = self.run_page(None)[0]["2026-10"]

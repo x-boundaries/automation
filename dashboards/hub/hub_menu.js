@@ -8,6 +8,7 @@
  *   tab(view)             -> the tab a view stands in; name(view) -> its name in words, on the page and in an Excel file.
  *   dated(view)           -> does the picked month of the page belong in the name of its Excel file?
  *   tabsHtml(view, check, esc), viewsHtml(view, check, esc) -> the two rows. check: what to look at this month (HM.dataChecks), or null.
+ *   otherHtml(view, text, esc) -> the plain line at the foot of a view that leads to another one.
  *   pages(consignment)    -> the pages of the band. Consignment is left out only when its list was read and holds no month:
  *                            while it loads, and when it or a month of it could not be read, the tab stands there and its page says so.
  */
@@ -55,7 +56,10 @@
     return PAGES.filter(function (p) { return p.id !== CONSIGN || !none; });
   }
 
-  var api = { PAGES: PAGES, TABS: TABS, view: view, tab: tab, name: name, dated: dated, tabsHtml: tabsHtml, viewsHtml: viewsHtml, pages: pages };
+  // A line that leads to another view of Sales & margin. It is no warning, so it has no data-keep.
+  function otherHtml(v, text, esc) { return '<p class="note"><button type="button" class="linkbtn" data-sub="' + v + '">' + esc(name(v)) + "</button> " + esc(text) + "</p>"; }
+
+  var api = { PAGES: PAGES, TABS: TABS, view: view, tab: tab, name: name, dated: dated, tabsHtml: tabsHtml, viewsHtml: viewsHtml, otherHtml: otherHtml, pages: pages };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.XBHubMenu = api;
 })(typeof self !== "undefined" ? self : this);

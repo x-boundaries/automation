@@ -19,6 +19,7 @@ let s = ''; process.stdin.on('data', (c) => { s += c; }).on('end', () => {
   out.names = Object.fromEntries(job.views.map((v) => [v, [M.name(v), M.dated(v)]]));
   out.row = M.tabsHtml('orders', null, esc); out.rowIssues = M.tabsHtml('summary', { openOn: 'Lazada' }, esc); out.rowIn = M.tabsHtml('orders', { openOn: 'Lazada' }, esc);
   out.inner = M.viewsHtml('orders', { openOn: 'Lazada' }, esc); out.innerCalm = M.viewsHtml('orders', null, esc); out.none = M.viewsHtml('stores', null, esc);
+  out.other = M.otherHtml('items', 'has <every> fee.', (t) => esc(t).replace(/</g, '&lt;'));
   const pages = (c) => M.pages(c).map((p) => p.id);
   out.band = pages(undefined);
   out.consign = job.manifests.map((m) => pages({ list: C.months(m) }).includes('consign'));
@@ -74,6 +75,10 @@ class Menu(unittest.TestCase):
         self.assertNotIn("To check", self.got["rowIn"], "not twice: inside Checks it stands on Data issues")
         self.assertIn('data-sub="issues" aria-pressed="false" data-plat="Lazada">Data issues <span class="pill warn">To check</span>', self.got["inner"])
         self.assertNotIn("To check", self.got["row"] + self.got["innerCalm"])
+
+    def test_the_line_to_another_view_is_plain(self):
+        """It only leads there, so it has neither the mark of a warning (data-keep) nor strong words."""
+        self.assertEqual(self.got["other"], '<p class="note"><button type="button" class="linkbtn" data-sub="items">Items and brands</button> has &lt;every> fee.</p>')
 
     def test_consignment_is_away_only_when_its_list_was_read_and_is_empty(self):
         self.assertIn("consign", self.got["band"], "while it loads, and when it failed")
