@@ -418,7 +418,7 @@ class DeletedMemberTests(EverybodyTestCase):
         self.at(5, 15, days=0)  # the next run tries again
         self.assertEqual(self.gone(), self.named(1))
 
-    def test_autocount_is_asked_once_for_at_most_twenty_numbers(self):
+    def test_autocount_is_asked_for_twenty_numbers_at_a_time(self):
         with self.asked() as asked:
             self.at(5)
         self.assertEqual(asked, [])  # nobody is missing
@@ -429,11 +429,44 @@ class DeletedMemberTests(EverybodyTestCase):
         with self.asked() as asked:
             self.at(5)
         self.assertEqual(([len(numbers) for numbers in asked], len(self.gone())), ([20], 20))
-        self.assertLessEqual(sync.LOOK_MAX_GONE, sync.PENDING_LOOKUP_BATCH)  # one read takes them all
         self.delete(sg(1))
         with self.asked() as asked:
             self.assertEqual(self.at(5)["alerts"], ["match_everybody_too_many_members_gone"])
-        self.assertEqual([len(numbers) for numbers in asked], [20])
+        self.assertEqual([len(numbers) for numbers in asked], [20, 1])
+
+    def test_one_who_is_there_behind_twenty_who_are_gone_proves_the_list_short(self):
+        """#268 row 163: every missing number is asked, not the first twenty only. Nobody is linked on such a list."""
+
+        for n in range(30, 51):
+            self.account(n)
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), sg(n), "matched", "test_link")
+        self.member(sg(50))  # the last of them is there; the other twenty are gone
+        self.account(4)
+        self.member(sg(4), email_address=em(4))
+        links = self.in_use()
+        with self.asked(missing=[sg(50)]) as asked:
+            result = self.at(5)
+        self.assertEqual((sorted(len(numbers) for numbers in asked), result["alerts"]), ([1, 20], [NOT_COMPLETE]))
+        self.assertEqual((self.gone(), self.in_use(), self.open()), ([], links, set()))
+        self.at(5, 15, days=0)  # the whole list again: the twenty are named, and customer 4 links
+        self.assertEqual((len(self.gone()), self.in_use()), (20, {**links, gid(4): sg(4)}))
+
+    def test_asking_for_the_missing_numbers_stays_inside_the_time_of_the_look(self):
+        for n in range(30, 71):
+            self.account(n)
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), sg(n), "matched", "test_link")
+        clock = [0.0]
+        with self.asked() as asked:
+            real = self.ac2.lookup
+
+            def slow(*args, **kwargs):
+                clock[0] += sync.LOOK_SECONDS / 2 + 1
+                return real(*args, **kwargs)
+            with base.mock.patch.object(self.ac2, "lookup", slow):
+                self.assertEqual(self.code(lambda: self.by_hand(timer=lambda: clock[0])), "match_everybody_time_limit")
+        self.assertEqual(len(asked), 2)  # not the third twenty
 
     def test_a_list_that_left_out_more_than_twenty_who_are_there_decides_nothing(self):
         """#268 row 161: the first twenty are asked, so a list that is far too short links nobody either."""
@@ -521,6 +554,259 @@ class DeletedMemberTests(EverybodyTestCase):
                               "UPDATE gone_member_closures SET closed_at = 'x'", "DELETE FROM gone_member_closures"):
                 with self.assertRaises(sqlite3.DatabaseError):
                     conn.execute(statement)
+
+
+class LinkedPairTests(EverybodyTestCase):
+    """#268 rows 185 and 91 (owner INT-AUT268-059): the same morning look compares the pairs that are linked."""
+
+    NAME = {"first_name": "Bravo", "last_name": "Other"}
+
+    def linked(self, n: int, *, code="initial_link_member_no", origin="matched", online=None, **shop) -> None:
+        """Customer n linked to a member by an older rule; the two are one person but for these fields."""
+
+        self.account(n, **{"phone": plus(sg(n)), **(online or {})})
+        number = shop.pop("member_no", sg(n))
+        self.member(number, **{"email_address": em(n), **shop})
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(n), number, origin, code)
+
+    def listed(self) -> dict:
+        report = sync.linked_pairs_report(self.temp, base.make_config(**self.settings()), claims=self.claims())
+        self.assert_no_pii(report)
+        return report
+
+    def told(self) -> dict[str, list[str]]:
+        """The pairs to look at: the customer's last 3 digits to what differs."""
+
+        return {pair["customer_masked"][-3:]: pair["differs"] for pair in self.listed()["pairs"]}
+
+    def look_at(self, n: int, member_no: str, *, apply=True) -> dict:
+        return self.ledger.look_at_pair(**self.refs(n, member_no), apply=apply)
+
+    def test_what_is_told_of_a_linked_pair_and_what_is_not(self):
+        import_made = {"code": "bf2_created", "origin": "created_in_shopify"}
+        hand, by_rule = {"code": sync.LINK_PAIR_CODE}, {"code": RULE}
+        cases = [("all the same", {}, None),
+                 ("another mobile", {"online": {"phone": plus(sg(30))}}, ["phone"]),
+                 ("one digit of the mobile is wrong", {"online": {"phone": plus(sg(1)[:-1] + "9")}}, ["phone"]),
+                 ("another email", {"email_address": "other@example.com"}, ["email"]),
+                 ("both", {"online": {"phone": plus(sg(30))}, "email_address": "other@example.com"}, ["phone", "email"]),
+                 ("two addresses in the shop's email box", {"email_address": f"{em(1)}; other@example.com"}, ["email"]),
+                 ("the mobile is in the box, the number is a code", {"member_no": NO_PHONE, "phone": plus(sg(1))}, None),
+                 ("no mobile online", {"online": {"phone": None}}, None),
+                 ("no email in the shop", {"email_address": None}, None),
+                 ("inactive in the shop", {"is_active": "F"}, None),
+                 ("both facts the same, another name", {"online": self.NAME}, None),
+                 ("another name on the same mobile only", {"online": self.NAME, "email_address": None}, ["name"]),
+                 ("no name on the same email only", {"online": {"phone": None}, "name": None}, ["name"]),
+                 ("another birth month on the same mobile only", {"online": {"birthday_value": "05"}, "email_address": None, "dob": "1990-06-17"}, ["birthday"]),
+                 ("nothing the same to go by", {"online": {"phone": None}, "email_address": None}, ["nothing_same"]),
+                 ("linked by a person, nothing the same to go by", {**hand, "online": {"phone": None}, "email_address": None}, ["nothing_same"]),
+                 ("linked by a person, another name", {**hand, "online": self.NAME, "email_address": None}, None),
+                 ("linked by a person, another mobile", {**hand, "online": {"phone": plus(sg(30))}}, ["phone"]),
+                 ("linked by today's rule, renamed since", {**by_rule, "online": self.NAME, "email_address": None}, None),
+                 ("linked by today's rule, another email since", {**by_rule, "email_address": "other@example.com"}, ["email"]),
+                 ("made by the import, renamed online", {**import_made, "online": self.NAME, "email_address": None}, None),
+                 ("made by the import, another mobile online", {**import_made, "online": {"phone": plus(sg(30))}}, ["phone"])]
+        for label, fields, differs in cases:
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.linked(1, **fields)
+                links, before = self.in_use(), (dict(self.shopify.customers), list(self.ac2.members))
+                result = self.at(5)
+                self.assertEqual(self.told(), {gid(1)[-3:]: differs} if differs else {})
+                self.assertEqual((self.in_use(), self.open(), result["alerts"], result["counts"]["linked_pairs_compared"]), (links, set(), [], 1))
+                self.assertEqual((self.shopify.customers, self.ac2.members), before)  # nothing is changed by itself
+                self.assert_nothing_made()
+
+    def test_a_misspelt_email_domain_is_counted_and_not_told(self):
+        """INT-AUT268-051: those stay as they are."""
+
+        for shop, online, differs in (("exmaple.com", "example.com", None), ("example.con", "example.com", None), ("example.co", "example.com", None),
+                                      ("example.org", "example.com", ["email"]), ("ymail.com", "gmail.com", ["email"]), (None, "example.com", ["email"])):
+            shop, online = "alpha@" + shop if shop else "alpah@" + online, "alpha@" + online  # None: the name before the @ is misspelt
+            with self.subTest(shop):
+                self.tearDown()
+                self.setUp()
+                self.linked(1, email_address=shop, online={"email": online})
+                self.at(5)
+                self.assertEqual((self.told(), self.listed()["misspelt_domains"]), ({gid(1)[-3:]: differs} if differs else {}, 0 if differs else 1))
+
+    def test_an_earlier_link_that_another_record_fits_too_is_told(self):
+        """Row 91: today's rule asks when two fit. Not about both facts the same beside one doubt."""
+
+        for email, told in ((None, {gid(1)[-3:]: ["second_person"]}), (em(1), {})):
+            with self.subTest(email=email):
+                self.tearDown()
+                self.setUp()
+                self.linked(1, email_address=email)
+                self.member(NO_PHONE, "BRAVO OTHER", phone=plus(sg(1)))
+                self.at(5)
+                self.assertEqual(self.told(), told)
+
+    def test_another_record_that_fits_too_is_not_told_of_a_link_that_was_decided(self):
+        for label, made in (("by a person", {"code": sync.LINK_PAIR_CODE}), ("by today's rule", {"code": RULE}),
+                            ("by the import", {"code": "bf2_created", "origin": "created_in_shopify"})):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                self.linked(1, email_address=None, **made)
+                self.member(NO_PHONE, "BRAVO OTHER", phone=plus(sg(1)))
+                self.assertEqual((self.at(5)["counts"]["linked_pairs_compared"], self.told()), (1, {}))
+
+    def test_a_pair_that_was_looked_at_comes_back_only_with_other_details(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.linked(2, email_address="other@example.com")
+        self.at(5)
+        dry = self.look_at(1, sg(1), apply=False)
+        self.assertEqual((dry["result"], sorted(self.told())), ("would_leave", [gid(1)[-3:], gid(2)[-3:]]))
+        done = self.look_at(1, sg(1))
+        self.assertEqual((done["result"], list(self.told()), self.listed()["looked_at"]), ("left", [gid(2)[-3:]], 1))
+        self.assert_no_pii(done)
+        for _ in range(2):
+            self.at(5)
+            self.assertEqual(list(self.told()), [gid(2)[-3:]])
+        for label, change in (("another mobile online", lambda: self.change(1, phone=plus(sg(31)))), ("a new name in the shop", lambda: self.shop(sg(1), name="CHARLIE")),
+                              ("another email online", lambda: self.change(1, email="new@example.com")),
+                              ("another birth month online", lambda: self.change(1, birthday_value="05")),
+                              ("a birthday in the shop", lambda: self.shop(sg(1), dob="1990-06-17")),
+                              ("a second address in the shop's email box", lambda: self.shop(sg(1), email_address=f"{em(1)}; second@example.com")),
+                              ("another second address", lambda: self.shop(sg(1), email_address=f"{em(1)}; third@example.com"))):
+            with self.subTest(label):
+                change()
+                self.at(5)
+                self.assertIn(gid(1)[-3:], self.told())
+                self.look_at(1, sg(1))
+                self.assertNotIn(gid(1)[-3:], self.told())
+        self.change(1, phone=plus(sg(1)), email=em(1))  # corrected: nothing to tell
+        self.shop(sg(1), email_address=em(1))
+        self.at(5)
+        self.assertEqual((list(self.told()), self.listed()["looked_at"]), ([gid(2)[-3:]], 0))
+
+    def test_a_change_nobody_compares_does_not_bring_it_back(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        self.look_at(1, sg(1))
+        self.shop(sg(1), is_active="F", member_type="MEMBER")
+        self.change(1, tags=("vip",), updated_at=self.now)
+        self.at(5)
+        self.assertEqual(self.told(), {})
+
+    def test_what_cannot_be_looked_at_is_refused(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.linked(2)
+        self.assertEqual(self.code(lambda: self.look_at(1, sg(1))), "linked_pairs_not_compared")
+        self.at(5)
+        for label, call, code in (("a pair with nothing to tell", lambda: self.look_at(2, sg(2)), "linked_pair_not_listed"),
+                                  ("two halves of two pairs", lambda: self.look_at(1, sg(2)), "linked_pair_not_listed"),
+                                  ("no ref", lambda: self.ledger.look_at_pair(customer_ref="c-1", member_ref="m-1", apply=True), "linked_pair_ref_invalid")):
+            with self.subTest(label):
+                self.assertEqual(self.code(call), code)
+        self.look_at(1, sg(1))
+        self.assertEqual(self.look_at(1, sg(1))["result"], "left_already")
+        with self.ledger._missed_matches(create=False) as conn:
+            for statement in ("UPDATE looked_at SET looked_at = 'x'", "DELETE FROM looked_at"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(statement)
+
+    def test_a_pair_taken_apart_after_the_look_is_not_told(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        self.undo_pair(1, sg(1))
+        self.assertEqual(self.told(), {})
+        self.at(5)
+        self.assertEqual(self.told(), {})
+
+    def test_a_link_of_the_member_core_is_compared_and_a_pair_in_both_ledgers_once(self):
+        self.CLAIMS = ((gid(1), sg(1)), (gid(2), sg(2)))
+        self.addCleanup(self.__dict__.pop, "CLAIMS", None)
+        self.tearDown()
+        self.setUp()
+        for n in (1, 2):
+            self.account(n, phone=plus(sg(30 + n)))
+            self.member(sg(n), email_address=em(n))
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(2), sg(2), "matched", "test_link")
+        result = self.at(5)
+        self.assertEqual((self.told(), result["counts"]["linked_pairs_compared"]), ({gid(1)[-3:]: ["phone"], gid(2)[-3:]: ["phone"]}, 2))
+
+    def test_a_comparison_that_fails_changes_nothing_else_and_leaves_the_old_list(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        before = self.listed()
+        self.account(4, phone=plus(sg(4)))
+        self.member(sg(4), email_address=em(4))
+        for error in (ValueError("made up"), dl.DirectLocalError("made_up"), sqlite3.OperationalError("made up")):
+            with self.subTest(type(error).__name__), base.mock.patch.object(match, "linked_pair_differs", side_effect=error):
+                result = self.at(5)
+                self.assertEqual((self.in_use().get(gid(4)), result["counts"]["match_everybody_done"], result["counts"]["linked_pairs_comparison_failed"]), (sg(4), 1, 1))
+                self.assertEqual((result["alerts"], self.listed()), ([], before))  # its age tells the weekly job
+        self.at(5)
+        self.assertGreater(self.listed()["compared_at"], before["compared_at"])
+
+    def test_a_ledger_that_refuses_the_list_does_not_stop_the_look(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        before = self.listed()
+        self.account(4, phone=plus(sg(4)))
+        self.member(sg(4), email_address=em(4))
+        self.ledger.conn.execute("CREATE TEMP TRIGGER refuse_the_list BEFORE INSERT ON main.watermarks "
+                                 f"WHEN NEW.name = '{sync.PAIRS_COMPARED_MARK}' BEGIN SELECT RAISE(ABORT, 'made up'); END")
+        result = self.at(5)
+        self.assertEqual((self.in_use().get(gid(4)), result["counts"]["match_everybody_done"], result["counts"]["linked_pairs_comparison_failed"]), (sg(4), 1, 1))
+        self.assertEqual((result["alerts"], self.listed()), ([], before))
+        self.ledger.conn.execute("DROP TRIGGER refuse_the_list")
+        self.at(5)
+        self.assertGreater(self.listed()["compared_at"], before["compared_at"])
+
+    def test_no_comparison_on_part_of_a_list(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.shopify.full_read_error = direct.ShopifyDirectError("shopify_transport_failed")
+        self.at(5)
+        self.assertEqual((self.listed()["compared_at"], self.listed()["pairs"]), (None, []))
+
+    def test_the_look_by_hand_counts_them_and_puts_them_on_its_private_list(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        dry = self.by_hand()
+        self.assertEqual((dry["linked_pairs_to_look_at"], self.listed()["compared_at"]), (1, None))
+        listed, = json.loads((self.temp / sync.IMPORT_REPORT_DIR / dry["list_file"]).read_text(encoding="utf-8"))["linked_pairs"]
+        self.assertEqual((listed["customer_id"], listed["member_no"], listed["differs"]), (gid(1).rsplit("/", 1)[-1], sg(1), ["phone"]))
+        self.now += MIN
+        self.by_hand(apply=True)
+        self.assertEqual(self.told(), {gid(1)[-3:]: ["phone"]})
+        self.look_at(1, sg(1))
+        self.now += MIN
+        self.assertEqual(self.by_hand()["linked_pairs_to_look_at"], 0)
+
+    def test_the_two_commands(self):
+        self.linked(1, online={"phone": plus(sg(30))})
+        self.at(5)
+        refs = self.refs(1, sg(1))
+        path = self.temp / "config.json"
+        path.write_text(json.dumps(base.config_value(**self.settings(state_root=str(self.temp)))), encoding="utf-8")
+        self.ledger.close()
+        real = sync.SyncLedger
+
+        def command(*args):
+            out = io.StringIO()
+            with base.mock.patch.object(sync, "_state_root", lambda config: self.temp), base.mock.patch.object(dl, "validate_state_root", Path), \
+                    base.mock.patch.object(dl, "verify_private_state", lambda root: None), \
+                    base.mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("no login")), \
+                    base.mock.patch.object(sync, "build_read_only_shopify", side_effect=AssertionError("no login")), \
+                    base.mock.patch.object(sync, "SyncLedger", lambda root: real(root, clock=lambda: self.now, check_custody=False)), contextlib.redirect_stdout(out):
+                code = sync.main([*args, "--config", str(path)])
+            return code, json.loads(out.getvalue())
+        try:
+            code, listed = command("linked-pairs")
+            self.assertEqual((code, listed["to_look_at"], listed["pairs"][0]["customer_ref"], listed["pairs"][0]["member_ref"]), (0, 1, *refs.values()))
+            both = ("--customer-ref", refs["customer_ref"], "--member-ref", refs["member_ref"])
+            self.assertEqual(command("looked-at", *both)[1]["result"], "would_leave")
+            self.assertEqual(command("looked-at", *both, "--apply")[1]["result"], "left")
+            self.assertEqual(command("linked-pairs")[1]["to_look_at"], 0)
+            self.assertEqual(command("looked-at", "--apply"), (2, {"status": "refused", "code": "linked_pair_ref_invalid"}))
+        finally:
+            self.ledger = real(self.temp, clock=lambda: self.now, check_custody=False)
 
 
 class NoSecondMemberTests(EverybodyTestCase):
@@ -1376,6 +1662,23 @@ class ReadEverybodyTests(unittest.TestCase):
         self.assertEqual(len(client.all_customers(self.BIRTHDAY, seconds=1000)), pages)
         self.assertGreater(sum(self.slept), direct.RETRY_MAX_TOTAL_WAIT_SECONDS)
         self.assertEqual((client.stats.wait_seconds, client._deadline), (7, None))
+
+    def test_every_customer_of_one_tag_also_past_forty_pages(self):
+        """#268 row 145: the member import made more than 2,000 customers with one tag, and the count stopped at 40 pages."""
+
+        size, pages = sync.SHOPIFY_PAGE_SIZE, 45
+        numbers = [range(p * size + 1, (p + 1) * size + 1) for p in range(pages)]
+        self.answers = [self.page(part, f"c{n}") for n, part in enumerate(numbers[:-1])] + [self.page(numbers[-1])]
+        client = self.client(cost=100, available=0)
+        found = client.every_registration("tag:'member-legacy'", self.BIRTHDAY, seconds=1000)
+        self.assertEqual([c.gid for c in found], [gid(n) for part in numbers for n in part])
+        self.assertGreater(len(found), 2000)
+        self.assertEqual({v["search"] for v in self.sent}, {"tag:'member-legacy'"})
+        self.assertGreater(sum(self.slept), 0)
+        self.assertEqual((client.stats.wait_seconds, client._deadline), (0, None))
+        self.answers = [self.page([1], "c1"), direct.ShopifyDirectError("shopify_access_denied")]
+        with self.assertRaises(direct.ShopifyDirectError):
+            client.every_registration("tag:'member-legacy'", self.BIRTHDAY, seconds=1000)
 
     def test_part_of_the_list_is_an_error(self):
         failed = direct.ShopifyDirectError("shopify_access_denied")

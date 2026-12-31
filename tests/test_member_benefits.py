@@ -4876,8 +4876,9 @@ class LinkedMemberTests(Base):
                                      (["till_status:" + ("matched" if linked else status)], int(linked), []), mobile)
 
     def test_a_lost_answer_file_stops_every_member_tool_and_the_sync_reports_it(self):
-        """#268 row 157: the file with the undone links, or the one with the answers, was there and is gone. No tool reads
-        that as "nobody took them apart": each stops, and the sync's refusal is the email. Put back, all go on."""
+        """#268 rows 157 and 164: the file with the undone links, the one with the answers or the one with the voided import
+        links was there and is gone. No tool reads that as "none": each stops, and the sync's refusal is the email. Put
+        back, all go on."""
 
         import xb_member_removals as removals
         import xb_member_sync_alert as alert
@@ -4885,11 +4886,14 @@ class LinkedMemberTests(Base):
         tags, mt, bf, xt = birthday.tmt, birthday.mt, birthday.bf, till.xt
 
         for how, name, code in (("undone in the sync", sync.LINK_UNDOS_FILE, "link_undos_missing"),
-                                ("called NOT SAME in the sync", sync.MISSED_MATCHES_FILE, "missed_matches_missing")):
+                                ("called NOT SAME in the sync", sync.MISSED_MATCHES_FILE, "missed_matches_missing"),
+                                ("undone in the sync", sync.LINK_VOIDS_FILE, "link_voids_missing")):
             with self.subTest(how):
                 self.restart()
-                (self.linked_twice if name == sync.LINK_UNDOS_FILE else self.claimed)(marked=False)
+                (self.claimed if name == sync.MISSED_MATCHES_FILE else self.linked_twice)(marked=False)
                 self.take_apart(how)
+                if name == sync.LINK_VOIDS_FILE:
+                    self.sync_ledger.mark_readers_ready()
                 self.sync_ledger.close()
                 away = self.temp / "away"
                 away.mkdir()

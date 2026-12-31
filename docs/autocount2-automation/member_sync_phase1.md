@@ -535,7 +535,7 @@ Unknown keys, at the top level or nested, are refused.
 | `changelog_overlap` | `50` | 0-200 (below `changelog_batch`); IDs re-read below the watermark; 0 = no overlap |
 | `max_shopify_customers_per_run` | `20` | 1-100. Round 8: new sign-ups only; pending ones never use it |
 | `max_pending_rechecks_per_run` | `100` | Round 8 (G2 M1): 1-500 pending sign-ups re-checked per run, oldest first, outside the budget above; more pending than this: alert `shopify_pending_backlog` (the rest wait for the next run) |
-| `shopify_max_pages` | `10` | 1-40. Pages of 50 customers in one read by tag: 500, at most 2,000 (`coverage`: for each tag) |
+| `shopify_max_pages` | `10` | 1-40. Pages of 50 customers in one read by tag: 500, at most 2,000. `coverage` does not use it: it reads every page |
 | `http_timeout_seconds` | `30` | 5-60 |
 | `deferred_create_local_time` | `"06:00"` | Round 6: `HH:MM` (00:00-23:59) in Asia/Singapore on the day after sign-up; before it an unmatched sign-up waits for staff |
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
@@ -1149,12 +1149,14 @@ cannot keep is the run alert `missed_match_unrecorded` (an error email:
 the skip itself is still recorded).
 
 **A lost file stops every member tool.** The ledger notes that
-`missed_matches.sqlite3` and `link_undos.sqlite3` were made (one `watermarks`
-row each, `missed_matches_file_made` and `link_undos_file_made`; a file from
-before this rule is noted at the sync's next run). Never made means no answers,
-as on a first start. Noted and gone is a refusal, `missed_matches_missing` or
-`link_undos_missing`: without the file, a pair that staff called NOT SAME or
-undid would count as linked again. The sync refuses and sends the one email
+`missed_matches.sqlite3`, `link_undos.sqlite3` and `link_voids.sqlite3` were
+made (one `watermarks` row each, `missed_matches_file_made`,
+`link_undos_file_made` and `link_voids_file_made`; a file from before this rule
+is noted at the sync's next run). Never made means no answers and no voids, as
+on a first start. Noted and gone is a refusal, `missed_matches_missing`,
+`link_undos_missing` or `link_voids_missing`: without the file, a pair that
+staff called NOT SAME or undid, or an import link of a deleted customer, would
+count as linked again. The sync refuses and sends the one email
 (`sync_refused` with the code, at most once a day); no n8n change is needed.
 The member core, the tags, the birthday month and member removals (every run
 that looks at refunds) refuse with the same code and send nothing. XT till
@@ -1338,6 +1340,10 @@ records of one person, or a record that was corrected later.
   (`match_everybody_list_short`; how it shows: next section).
   A look that was stopped from outside rests for an hour first.
 - **A linked member that is gone from AutoCount** is named once, below.
+- **It compares the linked pairs too,** on the same two lists, for the Monday
+  list ([The weekly check of the members](#the-weekly-check-of-the-members)).
+  That comparison changes nothing, and one that fails
+  (`linked_pairs_comparison_failed`) never stops the look.
 - **Alerts** of the look are said again by every run until midnight, so an
   email that could not be sent goes out with a later run. Each code is emailed
   once a day.
@@ -1355,8 +1361,8 @@ discount, no upgrade. The look names it, as
 - **Which:** every link in use of either ledger whose customer is still online
   and whose member is not in the full AutoCount list. An inactive record is
   there, so it is not named. A pair that somebody took apart is not named.
-- **Asked again first:** the look asks AutoCount for those member numbers, all
-  in one read. When one of them answers, the list was short (the count
+- **Asked again first:** the look asks AutoCount for all those member numbers,
+  20 in one read, however many there are. When one of them answers, the list was short (the count
   `linked_member_not_in_list` says how many answered). Then, and when that read
   fails, the look is not complete (`match_everybody_not_complete`): nobody is
   named, linked or asked about, and the next run tries again. When it comes
@@ -1370,7 +1376,7 @@ discount, no upgrade. The look names it, as
   member is back, at the next look; or when the owner replies DONE. A pair is
   never named a second time.
 - **More than 20 at once** may be a member list that is short: none is named,
-  and the alert `match_everybody_too_many_members_gone` goes out. The first 20
+  and the alert `match_everybody_too_many_members_gone` goes out. All of them
   are asked as above, and one that answers stops the look. Look at the
   list of `match-everybody` (dry run), under `linked_members_gone`, before
   anything else.
@@ -1568,6 +1574,121 @@ at a time, on the AutoCount server:
 
 5. To take one back: `link-pair --undo` with the same two refs (dry run, then
    `--apply`), next section. Linking it again takes a new decision record.
+
+### The weekly check of the members
+
+Owner, 31 Dec 2026 (INT-AUT268-059). Once a week the Monday health email lists
+whom a person has to look at. **Nothing is changed by itself**, in AutoCount, in
+Shopify or in the links.
+
+**The linked pairs.** The 05:00 look (so only with `match_rule_enabled` on)
+compares every linked pair that has both records, every morning, on the lists it
+has read anyway. The last comparison is kept in the sync's ledger. A pair is
+listed for:
+
+| Code | Means | Which links |
+| --- | --- | --- |
+| `phone` | both sides have a mobile number, and none is the same | every link |
+| `email` | both sides have an email, and they are not the same | every link |
+| `name` | the names do not fit | earlier links that today's rule would have asked about |
+| `birthday` | another birth month | as `name` |
+| `nothing_same` | no phone or email is on both sides, so nothing shows that it is one person | every link |
+| `second_person` | the two fit, but another record fits one of them as well | as `name` |
+
+- **Earlier links** are the ones that the older rules made by a match (the sync's
+  and the member core's). A link that a person made, that today's rule made, or
+  whose one record a tool made from the other is listed for `phone`, `email` and
+  `nothing_same` only.
+- **A misspelt email address** is not listed (INT-AUT268-051): the same name
+  before the `@`, and an address like `gmial.com` for `gmail.com`. It is counted
+  as `misspelt_domains`.
+
+**The online customers.** `coverage` ([above](#coverage-check-read-only-any-day)
+for its classes) counts the customers with a member tag. The ones that are not
+linked and are not the live sync's own work are for a person.
+
+**The job.** Task `\XB\XB-MemberWatch` on the AutoCount server, every Monday at
+06:20, with the sync's own live config: between two sync runs, because both use the
+same Shopify app and so share its rate limit. It reads the kept comparison and runs the
+count (Shopify reads only, no AutoCount session, no lock), and writes one
+`last_run_status.json` into its Drive folder: counts, codes and, for the first
+ten pairs, the last three characters of both numbers. The health check puts it in
+the Monday email ([Weekly member
+check](../daily_health_check.md#weekly-member-check)). No alert goes out for a
+week in which nobody has to look. When a part cannot be read, the other part is
+still in the email, and the job's own row says which code stopped it.
+
+**What to do with the list** (Claude, on the AutoCount server, from the
+forwarded email):
+
+1. The pairs with their refs, also those after the first ten (read only, no
+   login):
+
+   ```powershell
+   python directlocal\xb_member_sync.py linked-pairs --config <config>
+   ```
+
+2. To give staff the full numbers, run `match-everybody` without `--apply`,
+   right after a sync run ended. Its private list on the server has them under
+   `linked_pairs`. That file stays on the server.
+3. Staff look at both records. Three endings:
+   - **One of the two is out of date:** staff correct it. The next morning the
+     pair is no longer listed.
+   - **Not one person:** take the link away ([`link-pair
+     --undo`](#linking-a-skipped-pair-link-pair-owner-22-dec-2026), `unlink` in
+     the member core for a claim link; dry run first).
+   - **One person, and it stays as it is:** note that. The pair is not listed
+     again until one of the compared details changes. Dry run first, then
+     `--apply`:
+
+     ```powershell
+     python directlocal\xb_member_sync.py looked-at --config <config> --customer-ref c-... --member-ref m-...
+     ```
+
+4. The online customers: `coverage` gives the refs with the class (`refs`; not
+   for `gap`, whose people a dry run of `backfill-registrations` lists), and
+   its section says what to do for each class. One that stays as it is:
+   `looked-at` with `--customer-ref` alone. All that the count shows now:
+   `--every-customer`. Both count again first, are a dry run without `--apply`,
+   and tell a customer again once its class changes.
+
+`looked-at` writes only the sync's own file (table `looked_at` of
+`missed_matches.sqlite3`, never changed or deleted). It holds the sync's lock:
+start it right after a run ends.
+
+| Code | Means | Do |
+| --- | --- | --- |
+| `linked_pairs_not_compared` | no morning look has compared the pairs yet | wait for the next 05:00 look; `match_rule_enabled` must be on |
+| `linked_pair_not_listed` | that pair is not in the last comparison | run `linked-pairs` again and take the refs from there |
+| `linked_pair_ref_invalid` | a ref is missing or is not `c-...` / `m-...` | correct the command |
+| `looked_at_customer_not_listed` | the count does not show that customer | nothing to note; it is linked, or it lost its tag |
+| `comparison_old` (health email) | the 05:00 look has not compared for more than 36 hours | look at `match_everybody_...` and `linked_pairs_comparison_failed` in `digest` |
+| `run_failed` (health email) with a `shopify_...`, `sync_ledger_...`, `member_core_ledger_...` or `..._missing` code | that part could not be read | the table of step V1 [below](#autocount-member-import-clean-matches-only) has the same codes; then start the task once by hand |
+
+#### Live steps for the weekly check (the Controller sends them)
+
+Nothing here runs on merge. Each step has its own owner OK. No new right in
+Shopify or AutoCount, no new settings key, no new ledger version and no n8n
+change beside HV1.
+
+**W1 has a last date:** before the first `void-import-link --apply`, and before
+the S$300 online upgrade is switched on, whichever comes first. Until then a lost
+`link_voids.sqlite3` is not noticed. W2 to W7 can come later.
+
+| Step | What | Check | Rollback |
+| --- | --- | --- | --- |
+| W0 | Read only, on the AutoCount server: the clone of every member task; `digest` of the sync, from its clone of today, with its `links`, `link_undos` and `link_voids`; which of the three files are in the state root; `check-config` | `match_rule_enabled` prints true, else the pairs are not compared: say so and stop before W3. `link_voids.sqlite3` is not there and was never made (the records show no `link-void-readers-ready --apply`), or it is there and its counts are written down. It should be there and is not: stop, tell the Controller | None (read only) |
+| W1 | **Every member tool in one sitting to one new pinned clone** at the merge commit or later: the sync with its error alert, the member core, the tags, the removals and XT till status ([member core runbook](member_benefits_runbook.md), "ONE LINK ANSWER": if that move was not made yet, this one is that move). **Dry run first,** all from the new clone while the old one still runs: `check-config` of each tool with its live config, the sync's `digest` (it reads only; `status` opens the ledger like a run and would already write the notes), and the re-point of each task without `-Apply` ([pinned clones](vm_pinned_clones_runbook.md), steps 5 and 6). Then one task at a time, the sync first | Each task shows the new clone and ends its next run with no new refusal. The sync's `digest` prints the same counts as in W0, but for what that run did. The ledger has the note of each file that is there (the read-only line in the member core runbook) | Re-point every task back with the lines the re-point printed. No file or setting has to be put back: older code does not read the new notes. After the first void, no tool goes back |
+| W2 | The next morning, read only: the sync's first run after 05:00 | `match_everybody_done`, `linked_pairs_compared` near the number of links, `linked_pairs_differ`, and no `linked_pairs_comparison_failed`. The look's seconds stay under 300 | None needed: it changes no link |
+| W3 | The first list, by hand: `linked-pairs`, then `coverage` with the live config. Staff look at the pairs. The customers are old cases and may be many: when the owner agrees that they stay for now, `looked-at --every-customer` (dry run, read the classes, then `--apply`), so the first Monday email has only new ones | `coverage` ends with exit 0 and its `to_look_at`; after `--apply` it is 0 | None needed: a noted case comes back by itself when its details or class change. Before the first note, keep a dated copy of `missed_matches.sqlite3` with its `-wal` file |
+| W4 | Step HV1 of the [health check](../daily_health_check.md#weekly-member-check) (n8n and the server PC), and the new Drive status folder on the AutoCount server, outside every state root | As there | As there |
+| W5 | Register the task from the clone of W1. Dry run first (the default): `scripts\install_member_watch_task.ps1` with the sync task's account, `-ConfigPath` (the sync's live config), `-StatusDir` and `-PythonExe`; read the printed XML. Then the same with `-Register` (the owner types the task password). Start it once by hand | The dry run changes nothing. After the start: last result 0, and `last_run_status.json` with both codes `ok`. Last result 1 with a code: the table above | `Unregister-ScheduledTask` for `\XB\XB-MemberWatch`; delete nothing else |
+| W6 | Step HV2 of the health check, once the file is visible on the server PC | As there | As there |
+| W7 | Read back the next Monday: the email, and `linked-pairs` and `coverage` beside it | The email's numbers are the ones of the two commands | None needed |
+
+**Switched off:** `Disable-ScheduledTask` for `\XB\XB-MemberWatch`, and
+`member_watch` set to `off` in the health check's settings the same day. The
+05:00 look goes on comparing; nobody is told.
 
 ### Linking a skipped pair (`link-pair`, owner, 22 Dec 2026)
 
@@ -1888,13 +2009,11 @@ Shopify (with `token_cache` `dpapi_current_user` the Shopify token cache in
 the state root may be refreshed, as for every command). It needs no paused
 task.
 
-**Its limit.** It reads at most `shopify_max_pages` x 50 customers of each of
-the two tags. With more it reports nothing and stops with
-`coverage_read_incomplete` (exit 2). Up to 2,000 of one tag, raise the setting
-(at most 40) in the config it is run with. Past 2,000 no setting helps: tell
-the Controller, the tool itself needs a change first. The backfill of older
-sign-ups has the same limit; the member import has not, it reads the whole
-customer list another way.
+**It reads every page** of both tags, however many customers there are, with any
+config; `shopify_max_pages` does not bound it. It has 10 minutes for each tag. A
+page that fails, or more time than that, is a refusal (exit 2, for example
+`poller_time_budget_exceeded`), never a count of a part. The backfill of older
+sign-ups still stops at `shopify_max_pages` x 50 (at most 2,000).
 
 - `shopify.classes`: every tagged customer in exactly one class, adding up
   to `tagged_total`: `linked`, `linked_claim_only` (an active member core
@@ -1916,14 +2035,21 @@ customer list another way.
   and `claim_unlinked_not_linked` are 0 and there is no conflict on either
   side. Everyone else is on a named
   list.
+- `to_look_at`: what a person has to look at now. `customers` with their
+  `classes` (every class but `linked`, `linked_claim_only`,
+  `after_cutover_not_linked` and `open_write`, and without the ones a person
+  looked at and left, which are counted in `looked_at`), and `linked_twice`
+  (`linked_conflict` and `customers_linked_to_two_members`).
 - `refs`: keyed customer refs and the code for every customer outside the
   linked, gap and after-cutover classes (at most 200). `refs_truncated` is
   true when more customers than that are listed in those classes: the counts
   in `shopify.classes` are still whole, but the list is not; work through
   the listed ones and run `coverage` again.
 
-**The weekly list for a person.** Run `coverage` once a week and give the
-person classes (counts and refs) to the person who fixes them: for a conflict
+**The weekly list for a person.** The job of [The weekly check of the
+members](#the-weekly-check-of-the-members) runs this count every Monday and puts
+the classes with their counts in the health email. Run `coverage` by hand for
+the refs, and give them to the person who fixes them: for a conflict
 pair, decide in AutoCount which record is real and give the other a new code,
 then the next backfill pass links the customer; for no phone, get the number
 from the customer and key the member (the sync links it); for a legacy member
@@ -2411,10 +2537,9 @@ procedure above.
    state root and file paths, the cutover time and the AutoCount field names.
    The example differs from live on purpose in `ac2_create_enabled`,
    `changelog_xml_column`, `ac2_create_member_type`, `max_writes_per_run` and
-   `shopify_max_pages` (40, the most there is, for the sign-in check below).
-   The server's own copy `member_import_live.json` was made before that value
-   changed: set `shopify_max_pages` to 40 in it, never in the live config.
-   Then fill in the member core's and the tags tool's state roots, and
+   `shopify_max_pages`. The clone is at the merge commit of the weekly check of
+   the members or later: from there the sign-in check below reads every page,
+   whatever `shopify_max_pages` says. Then fill in the member core's and the tags tool's state roots, and
    `import_refused_email_domains`: the example holds a placeholder for the
    shop's own domain and the reserved test domains, and **the Controller
    confirms the real list before V1**. `backfill_members_enabled` stays false.
@@ -2423,17 +2548,30 @@ procedure above.
    P0: `coverage --config <copy>` signs in with the import's app and reads
    customers with name, email and phone (reads only: no AutoCount, no lock,
    nothing written). Exit 0 with a report: the sign-in and the access to
-   customer data work. `shopify_token_scope_not_minimal`: the clone is older
-   than this rule, or the app has other rights.
-   `shopify_token_scope_not_expected`: the app does not have exactly the two
-   rights. `shopify_access_denied`: the access to customer data in O1 is
-   missing. `coverage_read_incomplete` (exit 2): the sign-in and the access
-   work, but the shop has more customers with one tag than the copy reads.
-   With `shopify_max_pages` below 40, set it to 40 and run the check again. At
-   40 the shop has passed 2,000: the check has passed for P0, because the tool
-   read 2,000 customers before it stopped, and the import has no such limit;
-   tell the Controller, `coverage` itself needs a change. Undo: delete the
-   copy and the clone.
+   customer data work. Any code with exit 2 is a **safe stop**: nothing was
+   written and nothing has to be undone. Correct the cause, then run the check
+   again; P0 waits until it ends with exit 0:
+
+   | Code | Means | Do |
+   | --- | --- | --- |
+   | `shopify_token_missing` | the app's ID or secret is not loaded: the user variable is not there, was set after this window was opened, belongs to another Windows user, or its name is not the one in the copy's `shopify` part | open a new window as the account of the tasks and compare the two **names** with the copy; never print a value |
+   | `shopify_client_credentials_rejected` | Shopify does not take the ID and secret: one is wrong or was replaced, the two are swapped, or the app is not installed in this shop | the owner copies both again from the app's page into the user variables; check that the app is installed |
+   | `shopify_token_request_failed`, `shopify_shop_unavailable`, `shopify_not_found`, `shopify_http_server_error`, `shopify_transport_failed` | the sign-in or a read got no usable answer: Shopify or the internet has a problem, or the shop domain in the copy is wrong | compare the domain with the live config, then try again after 10 minutes |
+   | `shopify_store_identity_mismatch` | the sign-in works, but it is **another shop** than the copy names | stop. Compare the store ID and domain with the live config; the app belongs to the right shop only |
+   | `shopify_token_scope_not_minimal` | the clone is older than this rule, or the app has other rights | the clone first, then the app's rights |
+   | `shopify_token_scope_not_expected` | the app does not have exactly the two rights | correct them on the app's page |
+   | `shopify_access_denied` | the access to customer data in O1 is missing | O1, "Protected customer data access" |
+   | `shopify_http_throttled`, `shopify_graphql_throttled`, `shopify_retry_budget_exhausted`, `shopify_retry_after_exceeds_bound`, `poller_time_budget_exceeded` | **Shopify's rate limit:** the tool waited and tried again as long as it may | wait 10 minutes, run it between two sync runs and not beside another import, export or bulk edit in the shop |
+   | `sync_ledger_missing`, `sync_ledger_not_initialised` | the copy's `state_root` is not the live sync's folder. Never run `init` for it | correct `state_root` in the copy |
+   | `sync_ledger_binding_mismatch` | that ledger belongs to another book or shop | as above, then the book, store ID and domain in the copy |
+   | `sync_ledger_schema_unsupported` | the clone does not know the ledger's version | use a clone at the live sync's commit or later |
+   | `sync_ledger_unreadable`, `sync_links_changing` | another tool was writing at that moment | run it again right after a sync run ended; twice the same: tell the Controller |
+   | `link_voids_...`, `link_undos_...`, `missed_matches_...` | one of the three files beside the ledger is gone (`_missing`), broken or of another version | stop, and "A lost file stops every member tool" above |
+   | `member_core_ledger_missing`, `_unreadable`, `_binding_mismatch`, `_version_unknown` | the copy's `member_core_state_root` is not the member core's folder of today, or that tool has a newer version | correct the folder in the copy; for the version, use a later clone |
+   | `state_root_...` | the folder is not there, or its access rights are not private | compare the path with the live config; do not change rights without the Controller |
+
+   Any other code: stop and tell the Controller. Undo of V1: delete the copy and
+   the clone.
 3. **R0, the count.** `member-number-count --config <copy>`, judged as above.
    Staff can check the questioned pairs while steps 4 to 6 go on; L1 waits.
    Nothing to undo (read only).
@@ -2551,7 +2689,10 @@ no longer exists.
   readers-ready mark, one row per void (customer GID, MemberNo, the link's
   code, `customer_read` `not_found`, time) and the links made again for a
   voided member (`relinks`). Nothing in it is ever changed or deleted.
-  Missing file = no voids: every reader then works exactly as before.
+  A file that was never made = no voids: every reader then works exactly as
+  before. The sync notes in its ledger that it was made (`link_voids_file_made`).
+  Noted and gone is the refusal `link_voids_missing`, in every member tool
+  ("A lost file stops every member tool", above).
 - Every reader of the sync's links uses the same view (the ledger's links
   and the relinks, less every voided customer): the live run and
   `backfill-members` (link checks, open-write checks, settle), `digest`
@@ -2608,8 +2749,12 @@ decides. No step edits either file by hand.
 
 **Keep the two files together.** Never copy, move or restore the ledger
 without the sidecar beside it (or the sidecar without its ledger). A
-ledger found without its sidecar reads as "no voids" with no refusal, so
-voided links would come back and relinks would disappear.
+ledger found without its sidecar is refused (`link_voids_missing`) once the
+sync has noted the file. **Two cases it cannot see:** a file lost before the
+first run that notes it, and a tool on a commit from before this rule, which
+reads "no voids": voided links would come back and relinks would disappear.
+So every member tool moves (step W1 of the weekly check) **before the first
+`void-import-link --apply`**.
 
 **R1: readers' move and the readers-ready mark (step 4 above; its own owner
 OK; before the probe).** Readers before writers: every live tool that
@@ -2619,7 +2764,8 @@ removals, the XT till status tool and the tags tool all run aa6c4ed. The daily s
 clone (4b83e9d) is older: move it before it is switched on again. Check each
 clone's commit again on the day; move an older one after the usual full-diff
 check and two clean scheduled runs. Then, between two runs of the live sync,
-run `link-void-readers-ready --config <live config> --apply`. Rollback before
+run `link-void-readers-ready --config <live config> --apply`. That notes the
+file in the ledger at once. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a
 void, moving a reader back makes it see the deleted customer's old link
 again (the status quo before the slice: safe, but the member's later
@@ -3851,6 +3997,9 @@ python directlocal\xb_member_sync.py backfill-members --config <config> [--apply
 python directlocal\xb_member_sync.py member-number-count --config <config>
 python directlocal\xb_member_sync.py missed-matches --config <config>
 python directlocal\xb_member_sync.py links --config <config> [--last3 123]
+python directlocal\xb_member_sync.py linked-pairs --config <config>
+python directlocal\xb_member_sync.py looked-at --config <config> --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py looked-at --config <config> (--customer-ref c-... | --every-customer) [--apply]
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --owner-word INT-AUT268-... [--reason taken_apart_by_mistake|confirmed_same_person|other] [--apply]
@@ -3865,6 +4014,11 @@ python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [
 `missed-matches` and `links` are read-only like `digest` (no lock, no login) and exit 0,
 or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
 and `link-undo-readers-ready` need no login.
+
+`linked-pairs` and `looked-at` are described in "The weekly check of the
+members" above. `linked-pairs` is read-only (no lock, no login); `looked-at`
+takes the sync's lock, and signs in to Shopify (reads only) for a customer of
+the count. Both exit 0, or 2 when refused.
 
 `member-number-count` is described in "AutoCount member import" above.
 It is read-only (one AutoCount read, no lock, no Shopify) and exits 0, or 2
@@ -3885,7 +4039,7 @@ rows.
 "Backfill of older sign-ups" above. `backfill-registrations` exits 0, or 3
 when an operator must look before the next call (a create not verified, or a
 Shopify read that did not finish), or 2 when refused. `coverage` exits 0, or
-2 when refused (for example `coverage_read_incomplete`).
+2 when refused (for example `shopify_retry_budget_exhausted`).
 
 `digest` (go-live S7) is read-only: it opens the ledger read-only (no lock,
 no migration, no login, no network) and prints, for the runs of the last

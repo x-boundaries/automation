@@ -24,6 +24,9 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the auto-sync list's codes-only ``last_run_status.json`` (#546), written by its daily VM task into its own
   Drive-synced folder (no item code or name in it; the list beside it is never opened);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
+- the weekly member check's codes-only ``last_run_status.json`` (#268), written every Monday by
+  ``directlocal/xb_member_watch_status.py`` into its own Drive-synced folder (counts, closed codes and the last three
+  characters of at most ten pairs of numbers; no name, phone or email in it);
 - the "did it run?" ``last_run_status.json`` of the member sync, member core, member tags and XT till status tasks
   (#325 row 3), each written by the VM wrapper ``directlocal/xb_task_run_status.py`` into its own Drive-synced folder
   after every run (the job, its result code and exit code only);
@@ -92,6 +95,7 @@ JOBS = (
     "member_tags",
     "member_removals",
     "xt_till_status",
+    "member_watch",
     "ac2_stock_export",
     "stock_alert_route",
     "arap_export",
@@ -234,6 +238,12 @@ REASONS: dict[str, dict[str, str]] = {
         "run_crashed": FAIL, "writes_open": FAIL, "last_run_old": WARN, "needs_person": WARN, "run_problems": WARN,
         "removal_surge": WARN, "paused_by_stop_file": WARN,
     },
+    # #268 rows 145 and 185: the weekly check of the members on the AC2 VM, Monday 06:20 (see MemberWatchRules below).
+    # Whom a person has to look at is a list in the email, not a problem of the job.
+    "member_watch": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "last_run_old": WARN, "run_failed": WARN,
+        "comparison_old": WARN,
+    },
     # #342 S2: the courier statement downloader's daily run on this PC, judged from its codes-only status file
     # (see CourierStatementsRules below). A stopped run or a statement still missing after the 12th repeats every
     # morning until fixed; a needed sign-in repeats until the owner signs in; months_missed shows once.
@@ -272,7 +282,8 @@ MAX_REASONS = 6
 # entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
 # at most 80 characters and never a run of 4 digits (that could be part of a member number).
 DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped", "marketplace_net_sales": "run_failed",
-                  "sales_checks": "run_failed", "item_poster": "run_problem", "auto_sync_list": "run_failed"}
+                  "sales_checks": "run_failed", "item_poster": "run_problem", "auto_sync_list": "run_failed",
+                  "member_watch": "run_failed"}
 DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 DIGITS_RE = re.compile(r"[0-9]{4}")
 
@@ -341,6 +352,9 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "member_tags_fail_age": (26 * 60, 120, 7 * 1440),
     "xt_till_warn_age": (660, 60, 1440),
     "xt_till_fail_age": (26 * 60, 120, 7 * 1440),
+    # The weekly member check runs on Monday at 06:20: at 07:30 on Monday a file of last week is over 7 days old.
+    "member_watch_warn_age": (7 * 1440, 1440, 30 * 1440),
+    "member_watch_fail_age": (14 * 1440, 2880, 60 * 1440),
     # #325 row 4: the n8n backup runs nightly; its newest zip over 26 h old is a WARN.
     "n8n_backup_warn_age": (26 * 60, 60, 7 * 1440),
 }
@@ -355,7 +369,7 @@ WARN_FAIL_PAIRS = (
     ("auto_sync_warn_age", "auto_sync_fail_age"),
     ("member_sync_warn_age", "member_sync_fail_age"),
     ("member_core_warn_age", "member_core_fail_age"), ("member_tags_warn_age", "member_tags_fail_age"),
-    ("xt_till_warn_age", "xt_till_fail_age"),
+    ("xt_till_warn_age", "xt_till_fail_age"), ("member_watch_warn_age", "member_watch_fail_age"),
 )
 # #325 row 2: the wait before the one re-read when a Drive read that a watched job needs came back missing (Google
 # Drive for desktop still starting at 07:30, 18 Dec 2026). Two reads and this wait fit the task's PT5M limit.
@@ -408,11 +422,11 @@ COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
                  "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder",
-                 "member_core_folder", "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder", "task_path",
+                 "member_core_folder", "member_tags_folder", "xt_till_status_folder", "member_watch_folder", "n8n_backup_folder", "task_path",
                  "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
                "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
-               "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
+               "member_tags_folder", "xt_till_status_folder", "member_watch_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker", "sales_weekly",
@@ -1427,6 +1441,90 @@ class SalesChecksRules:
             "detail": status["code"], "count": None if status["list_of"] is None else min(count, COUNT_MAX)}
 
 
+class MemberWatchRules:
+    """The closed status file of the weekly member check (``\\XB\\XB-MemberWatch`` on the AC2 VM, Monday 06:20), written
+    by ``directlocal/xb_member_watch_status.py`` (schema ``xb.directlocal.member_watch.status.v1``; shared fake example
+    ``tests/fixtures/member_watch_status.fake.fixture``, which the job's own tests also check its writer against).
+    Default-deny: a file that is not exactly that shape is ``status_missing``."""
+
+    schema = "xb.directlocal.member_watch.status.v1"
+    # The writer's closed lists (pinned by tests/test_xb_daily_health.py).
+    differs = ("phone", "email", "name", "birthday", "nothing_same", "second_person")
+    classes = ("backfill_claim_pair_unlinked", "backfill_legacy_needs_person", "backfill_member_linked_elsewhere",
+               "backfill_member_no_phone_differs", "backfill_memberno_conflict", "backfill_no_name", "backfill_no_phone",
+               "backfill_phone_invalid", "backfill_phone_on_multiple_records", "backfill_shared_phone",
+               "backfill_signup_time_missing", "backfill_text_unstorable", "claim_unlinked_not_linked", "gap", "legacy_not_linked")
+    max_listed = 10
+    count_max = 10 ** 6
+    list_max_age = 1440  # minutes: a list is in the first email after its run, so once
+    comparison_max_hours = 36  # the member sync compares the pairs every morning at 05:00
+    finished_re = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00")
+    customer_re = re.compile(r"[0-9]{1,3}")
+    member_re = re.compile(r"(?:[0-9A-Za-z]{3})?")
+
+    def _whole(self, block: Mapping[str, Any], keys: tuple[str, ...]) -> bool:
+        return all(is_whole(block[key], 0, self.count_max) for key in keys)
+
+    def _pair(self, entry: Any) -> bool:
+        return (isinstance(entry, dict) and set(entry) == {"customer", "member", "differs"}
+                and isinstance(entry["customer"], str) and self.customer_re.fullmatch(entry["customer"]) is not None
+                and isinstance(entry["member"], str) and self.member_re.fullmatch(entry["member"]) is not None
+                and isinstance(entry["differs"], list) and entry["differs"] != []
+                and entry["differs"] == [code for code in self.differs if code in entry["differs"]])
+
+    def _pairs(self, block: Any) -> bool:
+        return (isinstance(block, dict) and set(block) == {"compared_at", "compared", "misspelt_domains", "looked_at", "to_look_at", "listed"}
+                and self._whole(block, ("compared", "misspelt_domains", "looked_at", "to_look_at"))
+                and (block["compared_at"] is None or (isinstance(block["compared_at"], str) and UNTIL_RE.fullmatch(block["compared_at"]) is not None
+                                                      and parse_time(block["compared_at"]) is not None))
+                and isinstance(block["listed"], list) and len(block["listed"]) == min(block["to_look_at"], self.max_listed)
+                and all(self._pair(entry) for entry in block["listed"]))
+
+    def _count(self, block: Any) -> bool:
+        return (isinstance(block, dict) and set(block) == {"customers", "to_look_at", "classes", "looked_at", "linked_twice"}
+                and self._whole(block, ("customers", "to_look_at", "looked_at", "linked_twice"))
+                and isinstance(block["classes"], dict) and set(block["classes"]) <= set(self.classes)
+                and all(is_whole(number, 1, self.count_max) for number in block["classes"].values())
+                and sum(block["classes"].values()) == block["to_look_at"])
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the writer's own contract, else False."""
+
+        if not (isinstance(status, dict) and set(status) == {"schema", "finished_at", "pairs_code", "pairs", "count_code", "count"}
+                and status["schema"] == self.schema and isinstance(status["finished_at"], str)
+                and self.finished_re.fullmatch(status["finished_at"]) and parse_time(status["finished_at"]) is not None
+                and is_detail_code(status["pairs_code"]) and is_detail_code(status["count_code"])):
+            return False
+        return all(check(status[key]) if status[key + "_code"] == "ok" else status[key] is None
+                   for key, check in (("pairs", self._pairs), ("count", self._count)))
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons). ``comparison_old``: the 05:00 look has not compared
+        the pairs, so the list of the pairs may be out of date or was never made."""
+
+        failed = next((status[key] for key in ("count_code", "pairs_code") if status[key] != "ok"), None)
+        found = []
+        if failed is not None:
+            found.append("run_failed")
+        if status["pairs"] is not None:
+            compared = parse_time(status["pairs"]["compared_at"])
+            if compared is None or parse_time(status["finished_at"]) - compared > timedelta(hours=self.comparison_max_hours):
+                found.append("comparison_old")
+        return found, {"detail": failed}
+
+    @classmethod
+    def to_look_at(cls, entry: Mapping[str, Any], status: Any) -> dict[str, Any] | None:
+        """The event's ``member_watch``: whom a person has to look at, in the first check after a run, so on Monday. None
+        on every other day, and while the job is not on or its file cannot be used."""
+
+        if entry["age_min"] is None or entry["age_min"] >= cls.list_max_age:  # only a job that is on has an age
+            return None
+        pairs, count = status["pairs"] or {}, status["count"] or {}
+        return {"pairs": pairs.get("to_look_at", 0), "listed": [dict(pair) for pair in pairs.get("listed", [])],
+                "customers": count.get("to_look_at", 0), "linked_twice": count.get("linked_twice", 0),
+                "classes": [{"code": code, "count": count["classes"][code]} for code in cls.classes if code in count.get("classes", {})]}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
@@ -1484,6 +1582,7 @@ STATUS_FILE_JOBS = (
                   TaskRunRules("member_tags")),
     StatusFileJob("xt_till_status", "xt_till_status_folder", "xt_till_warn_age", "xt_till_fail_age",
                   TaskRunRules("xt_till_status")),
+    StatusFileJob("member_watch", "member_watch_folder", "member_watch_warn_age", "member_watch_fail_age", MemberWatchRules()),
 )
 
 
@@ -1950,6 +2049,9 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
     event = {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
              "jobs": jobs, "notes": notes, "missed_runs": missed_runs,
              "quiet_channels": quiet_channels if by_job["sitegiant_orders"]["state"] == "on" else None}
+    to_look_at = MemberWatchRules.to_look_at(by_job["member_watch"], obs["member_watch_status"])
+    if to_look_at is not None:
+        event["member_watch"] = to_look_at
     if settings.get("proof"):
         # INFO only: the list never changes a job's verdict (a tool's own problems are its own job's row).
         event["proof"] = WriteProof.judge(settings["proof"], obs.get("proof_status"), now)
