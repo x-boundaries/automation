@@ -49,6 +49,7 @@ The installers covered:
 - `install_member_removals_task.ps1`
 - `install_member_pos_exceptions_task.ps1`
 - `install_autocount_item_poster_task.ps1`
+- `install_autocount_auto_sync_list_task.ps1`
 
 The server PC's own tasks (daily health check, Drive mirror) are not covered here.
 

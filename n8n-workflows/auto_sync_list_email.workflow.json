@@ -1,0 +1,452 @@
+{
+  "id": "autoSyncList0001",
+  "name": "Auto-sync List - Daily Email",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8546-000000000001",
+      "name": "Auto-sync List Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "REPLACE_WITH_AUTO_SYNC_LIST_WEBHOOK_PATH",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000002",
+      "name": "Check List And Build Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// Strict check of the one event of the daily auto-sync list on the AutoCount server (#546), then its email. Anything\n// outside the closed contract is refused with a fixed code (HTTP 400). Request headers are never read or passed on.\n// The event holds item codes, names, sizes, pieces and shop codes: no customer, price or path.\n// ==== BEGIN xb_website_checks.js block \"text\" (generated: edit n8n-workflows/shared/xb_website_checks.js, then run n8n-workflows/scripts/generate_website_checks_code.py) ====\n// Text of the shop made fit for an email of XB Ops Alert Email, which takes plain ASCII only and refuses an alert that\n// holds the name of another alert system. An item called \"HEALTH Bar\" must not stop its email, so such a name is\n// written \"Health\". XB_ALERT_SYSTEMS is the sender's own list; a test keeps the two equal.\nconst XB_ALERT_SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', 'CONSIGN-INV', 'SIMBA-INV', 'COURIER', 'NET-SALES', 'WEBSITE', 'ITEM-IMPORT', 'AUTO-SYNC'];\nfunction xbShopText(value, max, blank) {\n  let text = String(value === null || value === undefined ? '' : value).normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '')\n    .replace(/[\\u2018\\u2019]/g, \"'\").replace(/[\\u201c\\u201d]/g, '\"').replace(/[\\u2010-\\u2015]/g, '-').replace(/\\u00d7/g, 'x')\n    .replace(/[^\\x20-\\x7e]/g, ' ').replace(/ +/g, ' ').trim();\n  for (const name of XB_ALERT_SYSTEMS) text = text.split(name).join(name.charAt(0) + name.slice(1).toLowerCase());\n  if (text.length > max) text = text.slice(0, max).trim() + '...';\n  return text || blank;\n}\n// ==== END xb_website_checks.js block \"text\" ====\nconst items = $input.all();\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nif (items.length !== 1) return reject('AUTO_SYNC_ITEM_COUNT');\nconst body = items[0].json && items[0].json.body;\n\nconst KEYS = ['schema', 'event', 'run_id', 'list_of', 'counts', 'source', 'in_stock', 'in_stock_waiting', 'in_stock_told', 'no_stock', 'no_stock_more', 'no_item', 'no_item_more', 'left', 'left_more'];\nconst COUNT_KEYS = ['in_stock', 'no_stock', 'no_item', 'pieces'];\nconst SOURCE_STATES = ['fresh', 'old', 'unknown'];\nconst SOURCE_REASONS = ['older_than_newest_item', 'older_than_limit'];\n// Why an item left the list without auto-sync -> the words in the email.\nconst LEFT_REASONS = { link_gone: 'No longer linked to SiteGiant', item_inactive: 'Item is inactive in AutoCount', not_a_stock_item: 'No longer a stock item in AutoCount' };\nconst MAX_NAMED = 20; // the sender takes 25 rows: room for the \"+N\" rows\nconst DAY_RE = /^20\\d\\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$/;\nconst sameKeys = (obj, keys) => obj !== null && typeof obj === 'object' && !Array.isArray(obj)\n  && Object.keys(obj).length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(obj, key));\nconst isCount = (value) => Number.isInteger(value) && value >= 0 && value <= 1000000;\nconst isPieces = (value) => Number.isFinite(value) && value > 0 && value <= 10000000;\nconst isText = (value) => typeof value === 'string' && value.trim() !== '' && value.length <= 200;\nconst isList = (rows, keys, fits) => Array.isArray(rows) && rows.length <= MAX_NAMED && rows.every((row) => sameKeys(row, keys) && isText(row.code) && fits(row));\n\nif (!sameKeys(body, KEYS)) return reject('AUTO_SYNC_KEYS');\nif (body.schema !== 'xb.ac2.auto_sync_list_email.v1' || body.event !== 'ac2_auto_sync_list') return reject('AUTO_SYNC_SCHEMA');\nif (typeof body.run_id !== 'string' || !/^[0-9a-f]{32}$/.test(body.run_id)) return reject('AUTO_SYNC_RUN_ID');\nif (typeof body.list_of !== 'string' || !DAY_RE.test(body.list_of)) return reject('AUTO_SYNC_DAY');\nconst { counts, source } = body;\nif (!sameKeys(counts, COUNT_KEYS) || !['in_stock', 'no_stock', 'no_item'].every((key) => isCount(counts[key]))\n  || !(counts.pieces === 0 || isPieces(counts.pieces))) return reject('AUTO_SYNC_COUNTS');\nif (!['in_stock_waiting', 'in_stock_told', 'no_stock_more', 'no_item_more', 'left_more'].every((key) => isCount(body[key]))) return reject('AUTO_SYNC_COUNTS');\nif (!sameKeys(source, ['state', 'reasons', 'written_at']) || !SOURCE_STATES.includes(source.state) || !Array.isArray(source.reasons)\n  || !source.reasons.every((reason) => SOURCE_REASONS.includes(reason)) || (source.state === 'old') !== (source.reasons.length > 0)\n  || !(source.state === 'unknown' ? source.written_at === null\n    : typeof source.written_at === 'string' && DAY_RE.test(source.written_at.slice(0, 10)) && /^T\\d\\d:\\d\\d$/.test(source.written_at.slice(10)))) return reject('AUTO_SYNC_SOURCE');\nif (!isList(body.in_stock, ['code', 'name', 'pieces', 'where'], (row) => isText(row.name) && isPieces(row.pieces) && isText(row.where))\n  || !isList(body.no_stock, ['code', 'name'], (row) => isText(row.name))\n  || !Array.isArray(body.no_item) || body.no_item.length > MAX_NAMED || !body.no_item.every(isText)\n  || !isList(body.left, ['code', 'name', 'reason'], (row) => typeof row.name === 'string' && row.name.length <= 200\n    && Object.prototype.hasOwnProperty.call(LEFT_REASONS, row.reason))) return reject('AUTO_SYNC_ROWS');\n// The server emails only when there is something to tell, and its numbers add up.\nif (body.in_stock.length + body.in_stock_waiting + body.in_stock_told !== counts.in_stock\n  || body.no_stock.length + body.no_stock_more > counts.no_stock || body.no_item.length + body.no_item_more > counts.no_item) return reject('AUTO_SYNC_COUNTS');\nif (!body.in_stock.length && !body.no_stock.length && !body.no_item.length && !body.left.length && source.state === 'fresh') return reject('AUTO_SYNC_NOTHING');\n\nconst MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nconst dayText = (day) => Number(day.slice(8, 10)) + ' ' + MONTHS[Number(day.slice(5, 7)) - 1] + ' ' + day.slice(0, 4);\nconst cell = (value) => xbShopText(value, 100, '-');\nconst several = (n, one, many) => n + ' ' + (n === 1 ? one : many);\nconst TICK = 'In Unicart+: open the stock listing, press Inquiry, select the items and tick auto-sync.';\nconst IMPORT = 'Import each item into AutoCount with this same code, then tick auto-sync in Unicart+.';\nconst REFRESH = 'Refresh the SiteGiant products in Unicart+.';\n// `more`: [number, words] of what the table leaves out.\nconst table = (heading, intro, labels, rows, more) => {\n  const last = more.filter(([n]) => n > 0).map(([n, words]) => ({ cells: ['+' + n + ' ' + words, ...labels.slice(1).map(() => '-')], style: 'muted' }));\n  return { heading, intro, kind: 'table', columns: labels.map((label) => ({ label, align: label === 'Pieces' ? 'right' : 'left' })),\n    rows: rows.map((cells) => ({ cells })).concat(last) };\n};\nconst sections = [];\nif (body.in_stock.length) {\n  sections.push(table('In stock, not on auto-sync', TICK, ['Item', 'Code', 'Pieces', 'Where'],\n    body.in_stock.map((row) => [cell(row.name), cell(row.code), String(row.pieces), cell(row.where)]),\n    [[body.in_stock_waiting, 'more, in the next email'], [body.in_stock_told, 'told in the last days, still open']]));\n}\nif (body.no_stock.length) {\n  sections.push(table('New: no stock yet, not on auto-sync', TICK, ['Item', 'Code'], body.no_stock.map((row) => [cell(row.name), cell(row.code)]),\n    [[body.no_stock_more, 'more']]));\n}\nif (body.no_item.length) {\n  sections.push(table('New: in SiteGiant, not in AutoCount', IMPORT, ['Code in SiteGiant'], body.no_item.map((code) => [cell(code)]), [[body.no_item_more, 'more']]));\n}\nif (body.left.length) {\n  sections.push(table('Left the list without auto-sync', 'Check that this was meant.', ['Item', 'Code', 'Why'],\n    body.left.map((row) => [cell(row.name || row.code), cell(row.code), LEFT_REASONS[row.reason]]), [[body.left_more, 'more']]));\n}\nconst sourceOld = source.state !== 'fresh';\nif (sourceOld) {\n  const why = source.state === 'unknown' ? 'Nobody can tell when Unicart+ last refreshed its list of SiteGiant products'\n    : 'Unicart+ last refreshed its list of SiteGiant products on ' + dayText(source.written_at)\n      + (source.reasons.includes('older_than_newest_item') ? ', before the newest item in AutoCount' : '');\n  sections.push(table('Newer items may be missing from this list', '', ['Why', 'What to do'], [[why, REFRESH]], []));\n  delete sections.at(-1).intro;\n}\n\n// Title and top line: the most urgent part. The rest is in its own table.\nlet title;\nlet headline;\nlet next = TICK;\nif (body.in_stock.length) {\n  title = several(counts.in_stock, 'item', 'items') + ' in stock not on auto-sync';\n  headline = several(counts.in_stock, 'item has', 'items have') + ' stock, but the shops show ' + (counts.in_stock === 1 ? 'it' : 'them') + ' as sold out.';\n} else if (body.no_stock.length || body.no_item.length) {\n  title = 'new items to set up';\n  headline = 'New items are not on auto-sync yet. Their stock will not reach the shops.';\n  if (!body.no_stock.length) next = IMPORT;\n} else if (body.left.length) {\n  title = 'items left the list without auto-sync';\n  headline = 'These items needed auto-sync and are gone from the list for another reason.';\n  next = 'Check that this was meant.';\n} else {\n  title = 'please refresh the SiteGiant products';\n  headline = 'The list cannot say whether an item is missing: its source is old.';\n  next = REFRESH;\n}\nconst tile = (label, value, tone, note) => ({ label, value: String(value), tone, ...(note ? { note } : {}) });\nconst report = {\n  title, status: 'TO DO', period: dayText(body.list_of), headline,\n  kpis: [tile('In stock, not on auto-sync', counts.in_stock, counts.in_stock ? 'neg' : 'none', counts.in_stock ? several(counts.pieces, 'piece', 'pieces') : ''),\n    tile('No stock, not on auto-sync', counts.no_stock, 'none'), tile('In SiteGiant, not in AutoCount', counts.no_item, 'none')],\n  sections, next,\n  notes: ['Run ' + body.run_id.slice(0, 8) + '. An open item is told again after a week. An item leaves this list when it is on auto-sync. Runbook: docs/autocount2-automation/auto_sync_list_runbook.md'],\n};\n// The text-only fallback of the sender: at most 30 short lines.\nconst all = sections.flatMap((section) => section.rows.map((row) => ('- ' + row.cells.join(' | ')).slice(0, 130)));\nconst lines = all.slice(0, 28).concat(all.length > 28 ? ['+' + (all.length - 28) + ' more'] : [], 'Next: ' + next);\n// The key is new for every run, so the sender never folds one list into another.\nreturn [{ json: { valid: true, severity: 'WARN', key: 'auto_sync_list:' + body.list_of + ':' + body.run_id.slice(0, 8), short: 'auto_sync_list_' + body.list_of, lines, report } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000003",
+      "name": "Event Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8546-000000000004",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000005",
+      "name": "Send List Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        720,
+        200
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "AUTO-SYNC",
+            "severity": "={{ $json.severity }}",
+            "key": "={{ $json.key }}",
+            "short": "={{ $json.short }}",
+            "lines": "={{ $json.lines }}",
+            "report": "={{ $json.report }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "object",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000012",
+      "name": "Email Was Sent",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8546-000000000013",
+              "leftValue": "={{ $json.outcome === 'sent' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000014",
+      "name": "Email Send Failed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8546-000000000015",
+              "leftValue": "={{ $json.outcome === 'send_failed' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000006",
+      "name": "Respond Email Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000007",
+      "name": "Respond Email Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'upstream_error', message: 'email send failed' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000008",
+      "name": "Respond Event Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        720,
+        420
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'validation_error', message: $json.reason } }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000009",
+      "name": "Respond Internal Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        480,
+        560
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'internal_error', message: 'List email could not be built or sent' } }}",
+        "options": {
+          "responseCode": 500
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000010",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "# START HERE: Auto-sync List - Daily Email\n\n- **When:** the daily auto-sync list on the AutoCount server POSTs one event, only when there is something to tell: an item with stock that is not on auto-sync, something new on the list, an item that left it for another reason, or a source that is too old. No email when all is well.\n- **Input:** `xb.ac2.auto_sync_list_email.v1`: item codes, names, sizes, pieces and shop codes. No customer, price or path.\n- **Flow:** Header Auth on the webhook -> strict check (any extra or unknown field: 400) and the email's tables -> one call to the shared **XB Ops Alert Email** (system `AUTO-SYNC`), which sends to the operations inbox -> 200 only when the email was really sent. Anything else answers 502 or 500: the server then counts nothing as told and tries again the next day.\n- **Who acts:** operations ticks auto-sync in Unicart+ or imports the item. This workflow changes nothing in AutoCount, Unicart+ or SiteGiant.\n- **Saved data:** no executions are saved (the request headers carry the shared secret).\n- Do not add HTTP Request, Execute Command, file, database or AI nodes. Keep it inactive until the owner approves activation.",
+        "height": 400,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8546-000000000011",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        -260
+      ],
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Ops Alert Email** must already be published with system `AUTO-SYNC` (update it first).\n\n## Required manual configuration:\n\n- **Auto-sync List Webhook**\n  - `Path`: replace `REPLACE_WITH_AUTO_SYNC_LIST_WEBHOOK_PATH` with a new private, unguessable path under `/webhook/` (never another alert's path).\n- **Send List Email**\n  - `Workflow`: replace `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the imported XB Ops Alert Email workflow.\n\nThe Header Auth credential (its own, not another alert's) is bound on the webhook in n8n only, with the same header name as the server's `alert.auth_header_name`. The email recipient and the Gmail credential live only in XB Ops Alert Email.",
+        "height": 360,
+        "width": 520
+      }
+    }
+  ],
+  "connections": {
+    "Auto-sync List Webhook": {
+      "main": [
+        [
+          {
+            "node": "Check List And Build Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check List And Build Email": {
+      "main": [
+        [
+          {
+            "node": "Event Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Send List Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Event Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send List Email": {
+      "main": [
+        [
+          {
+            "node": "Email Was Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Was Sent": {
+      "main": [
+        [
+          {
+            "node": "Respond Email Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Send Failed": {
+      "main": [
+        [
+          {
+            "node": "Respond Email Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8546-000000000100",
+  "sourceWorkflowId": null
+}

@@ -62,6 +62,7 @@ Some runbooks still quote the older style. No email has it any more, except the 
 | (new) the website checks: a web order cancelled without stock, a high-risk order, unusual checkouts, days without an order, prices that clash with the member discount, big markdowns on some sizes only, the website down or back, or a check that did not run | `[ Website Checks ] ...` |
 | (new) the weekly restock email, and its alert | `[ Weekly Restock ] ...`, `[ Weekly Restock ] Email Not Sent` |
 | (new) new stock items from the stock master sheet, and the alerts of that import (not live: [item_sheet_reader.md](item_sheet_reader.md#live-steps)) | `[ Item Import ] 2 New Items, 1 Held`, `[ Item Import ] ...` |
+| (new) items in stock that the web shops show as sold out, and new items to set up (not live: [auto_sync_list_runbook.md](autocount2-automation/auto_sync_list_runbook.md#switch-on)) | `[ Auto Sync List ] 4 Items in Stock Not on Auto-sync`, `[ Auto Sync List ] New Items to Set Up`, `[ Auto Sync List ] Please Refresh the SiteGiant Products` |
 
 ## What the subject says for a code
 

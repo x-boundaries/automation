@@ -21,6 +21,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the item poster's codes-only ``last_run_status.json`` (#546), written by each 15-minute run of its VM task into the
   ``status`` folder of its Drive-synced queue (no item, price or path in it; the results beside it are never opened);
+- the auto-sync list's codes-only ``last_run_status.json`` (#546), written by its daily VM task into its own
+  Drive-synced folder (no item code or name in it; the list beside it is never opened);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
 - the "did it run?" ``last_run_status.json`` of the member sync, member core, member tags and XT till status tasks
   (#325 row 3), each written by the VM wrapper ``directlocal/xb_task_run_status.py`` into its own Drive-synced folder
@@ -99,6 +101,7 @@ JOBS = (
     "sitegiant_orders",
     "ap_poster",
     "item_poster",
+    "auto_sync_list",
     "sales_weekly",
     "stock_issues_monthly",
     "restock_list",
@@ -183,6 +186,12 @@ REASONS: dict[str, dict[str, str]] = {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL,
         "last_run_old": WARN, "stopped": WARN, "run_problem": WARN,
     },
+    # #546 rows 3, 82 and 85: the daily list of items that need auto-sync, from its codes-only status file (see
+    # AutoSyncListRules below). What is on the list is in its own email; this says that it could not be made or told.
+    "auto_sync_list": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL,
+        "last_run_old": WARN, "run_failed": WARN, "alert_send_failed": WARN,
+    },
     # #292 row 52: the report jobs on this PC (see ReportJob below). Each sends its own alert when it runs and finds bad
     # data; these say that it did not run at all, or that its last run crashed or could not deliver.
     **{job: {"pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "run_missed": FAIL,
@@ -258,12 +267,12 @@ MAX_REASONS = 6
 # A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
 # the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`, or the
 # closed result code of a stopped courier run in lower case, for example `ll_layout_drift`, or the result code of
-# the last run of the marketplace job or the sales checks, for example `rows_differ`, or the first problem of the item
+# the last run of the marketplace job, the sales checks or the auto-sync list, for example `rows_differ`, or the first problem of the item
 # poster's last run, for example `rows_file_too_old`. Every other
 # entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
 # at most 80 characters and never a run of 4 digits (that could be part of a member number).
 DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped", "marketplace_net_sales": "run_failed",
-                  "sales_checks": "run_failed", "item_poster": "run_problem"}
+                  "sales_checks": "run_failed", "item_poster": "run_problem", "auto_sync_list": "run_failed"}
 DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 DIGITS_RE = re.compile(r"[0-9]{4}")
 
@@ -317,6 +326,9 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # The item poster runs at :12, :27, :42 and :57 and writes its status file at the end of every run: the same two ages.
     "item_poster_warn_age": (45, 5, 600),
     "item_poster_fail_age": (120, 15, 1440),
+    # The auto-sync list is made at 06:50 every day: over 24 h this morning's run is missing, over 48 h two.
+    "auto_sync_warn_age": (24 * 60, 60, 7 * 1440),
+    "auto_sync_fail_age": (48 * 60, 120, 14 * 1440),
     # #325 row 3. The member sync and the member core run every 15 minutes: no new file for over 1 h (four runs)
     # is a WARN. The member tags run every 1 to 4 h (its installer's -IntervalMinutes): over 6 h. The XT till
     # status runs hourly 10:20 to 22:20, so at 07:30 a healthy file is about 9 h old: over 11 h means the last
@@ -340,6 +352,7 @@ WARN_FAIL_PAIRS = (
     ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
     ("marketplace_warn_age", "marketplace_fail_age"), ("sales_checks_warn_age", "sales_checks_fail_age"),
     ("ap_poster_warn_age", "ap_poster_fail_age"), ("item_poster_warn_age", "item_poster_fail_age"),
+    ("auto_sync_warn_age", "auto_sync_fail_age"),
     ("member_sync_warn_age", "member_sync_fail_age"),
     ("member_core_warn_age", "member_core_fail_age"), ("member_tags_warn_age", "member_tags_fail_age"),
     ("xt_till_warn_age", "xt_till_fail_age"),
@@ -394,11 +407,11 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "mirror_log_dir", "member_sync_folder",
+                 "removals_folder", "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder",
                  "member_core_folder", "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder", "task_path",
                  "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
+               "courier_folder", "marketplace_folder", "sales_checks_folder", "ap_poster_folder", "item_poster_folder", "auto_sync_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
                "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
@@ -1206,6 +1219,53 @@ class ItemPosterRules:
         return [reason for reason, holds in found.items() if holds], {"detail": status["code"]}
 
 
+class AutoSyncListRules:
+    """The closed status file of the daily auto-sync list (``\\XB\\XB Auto-sync List`` on the AC2 VM, 06:50), written by
+    ``scripts/autocount_auto_sync_list.py`` after every run (schema ``xb.ac2.auto_sync_list_status.v1``; shared fake
+    example ``tests/fixtures/auto_sync_list_status.fake.fixture``, which the job's own tests also check its writer
+    against). Default-deny: a file that is not exactly that shape is ``status_missing``. Codes, a day and counts only."""
+
+    schema = "xb.ac2.auto_sync_list_status.v1"
+    counts = ("in_stock", "no_stock", "no_item")
+    keys = {"schema", "finished_at", "code", "exit", "list_of", "email", "source", *counts}
+    # What the job says about its email. Not told: every one but the first two; after a failed run there was none to send.
+    emails = ("sent", "nothing_to_tell", "disabled", "no_send", "send_failed", "secret_unavailable", "error", "run_failed")
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    code_re = re.compile(r"^[a-z_]{1,40}$")
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the job's own contract, else False."""
+
+        if not (isinstance(status, dict) and set(status) == self.keys and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])
+                and isinstance(status["code"], str) and self.code_re.fullmatch(status["code"])
+                and is_whole(status["exit"], 0, 1) and (status["code"] == "ok") == (status["exit"] == 0)):
+            return False
+        if status["email"] not in self.emails or status["source"] not in ("fresh", "old", "unknown", None):
+            return False
+        # A run that read AutoCount has all its figures and the state of its source; a failed read has none of them.
+        read = status["source"] is not None
+        if not all(is_whole(status[key], 0, 999999) if read else status[key] is None for key in self.counts):
+            return False
+        if status["exit"] == 0 and (not read or status["list_of"] is None or status["email"] == "run_failed"):
+            return False
+        try:
+            return status["list_of"] is None or date.fromisoformat(status["list_of"]).isoformat() == status["list_of"]
+        except (TypeError, ValueError):
+            return False
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons). `count` is the age in days of the last good list, and
+        None when there never was one."""
+
+        found = {"run_failed": status["exit"] != 0,
+                 "alert_send_failed": status["email"] not in ("sent", "nothing_to_tell", "run_failed")}
+        days = None if status["list_of"] is None else (now.astimezone(SGT).date() - date.fromisoformat(status["list_of"])).days
+        return [reason for reason, holds in found.items() if holds], {
+            "detail": status["code"], "count": None if days is None else min(max(days, 0), COUNT_MAX)}
+
+
 class TaskRunRules:
     """The closed did-it-run file of one VM job (#325 row 3): the member sync, member core, member tags or XT till
     status task on the AC2 VM, written by ``directlocal/xb_task_run_status.py`` after every run (schema
@@ -1414,6 +1474,7 @@ STATUS_FILE_JOBS = (
                   SalesChecksRules(), drive=False),
     StatusFileJob("ap_poster", "ap_poster_folder", "ap_poster_warn_age", "ap_poster_fail_age", ApPosterRules()),
     StatusFileJob("item_poster", "item_poster_folder", "item_poster_warn_age", "item_poster_fail_age", ItemPosterRules()),
+    StatusFileJob("auto_sync_list", "auto_sync_folder", "auto_sync_warn_age", "auto_sync_fail_age", AutoSyncListRules()),
     # #325 row 3: the VM jobs' did-it-run files.
     StatusFileJob("member_sync", "member_sync_folder", "member_sync_warn_age", "member_sync_fail_age",
                   TaskRunRules("member_sync")),

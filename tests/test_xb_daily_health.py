@@ -37,6 +37,7 @@ COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
 ITEM_POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "item_poster_status.fake.fixture"
+AUTO_SYNC_FIXTURE = ROOT / "tests" / "fixtures" / "auto_sync_list_status.fake.fixture"
 TASK_RUN_FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
 PROOF_FIXTURE = ROOT / "tests" / "fixtures" / "write_proof_status.fake.fixture"
 PROOF_WRITER = ROOT / "directlocal" / "xb_write_proof_status.py"
@@ -55,7 +56,8 @@ def raw_settings(tmp, **overrides):
                marketplace_folder=str(Path(tmp) / "marketplace" / "daily"),
                sales_checks_folder=str(Path(tmp) / "sales_checks"),
                ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"),
-               item_poster_folder=str(Path(tmp) / "drive" / "item_queue" / "status"), mirror_log_dir=str(Path(tmp) / "mirror"),
+               item_poster_folder=str(Path(tmp) / "drive" / "item_queue" / "status"),
+               auto_sync_folder=str(Path(tmp) / "drive" / "auto_sync"), mirror_log_dir=str(Path(tmp) / "mirror"),
                member_sync_folder=str(Path(tmp) / "drive" / "member_sync"),
                member_core_folder=str(Path(tmp) / "drive" / "member_core"),
                member_tags_folder=str(Path(tmp) / "drive" / "member_tags"),
@@ -122,6 +124,8 @@ def healthy_obs():
         "ap_poster_status": poster_status(),
         # The item poster's status file after its 07:27 run (the shared fixture).
         "item_poster_status": item_poster_status(),
+        # The auto-sync list's status file after its 06:50 run (the shared fixture, moved to this day).
+        "auto_sync_list_status": auto_sync_status(),
         # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
         # their 07:15 runs, the member tags after its 06:11 run, the XT till status after last night's 22:20 run.
         "member_sync_status": task_run_status("member_sync", "2026-11-19T07:15:40+08:00", mode="run"),
@@ -143,6 +147,12 @@ def item_poster_status(**changes):
     """The shared fixture: what autocount-item-poster/xb_item_poster.py writes at the end of a run without a problem."""
 
     return {**json.loads(ITEM_POSTER_FIXTURE.read_text(encoding="utf-8")), **changes}
+
+
+def auto_sync_status(**changes):
+    """The shared fixture, moved to this morning: what scripts/autocount_auto_sync_list.py writes after a good run."""
+
+    return {**json.loads(AUTO_SYNC_FIXTURE.read_text(encoding="utf-8")), "finished_at": "2026-11-19T06:50:11+08:00", "list_of": "2026-11-19", **changes}
 
 
 def marketplace_status(**changes):
@@ -288,11 +298,11 @@ class RuleTests(unittest.TestCase):
         # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
         # orders into AutoCount (#520 row 11a), plus the three report jobs of this PC (#292 row 52) the
         # marketplace job (#520 row 90) and the sales checks (#520 row 98), plus the website checks (#325 row 49), plus the item
-        # poster and the item import workflows (#546 row 64): 31 jobs.
+        # poster and the item import workflows (#546 row 64), plus the auto-sync list (#546 rows 3, 82 and 85): 32 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
             "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
-            "sitegiant_orders", "ap_poster", "item_poster", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
+            "sitegiant_orders", "ap_poster", "item_poster", "auto_sync_list", "sales_weekly", "stock_issues_monthly", "restock_list", "marketplace_net_sales",
             "sales_checks", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "item_import", "website_checks", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
@@ -302,7 +312,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "item_import", "item_poster", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
+                                "simba_intake", "item_import", "item_poster", "auto_sync_list", "website_checks", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster", "marketplace_net_sales", "sales_checks",
                                 "n8n_backup", "sales_weekly", "stock_issues_monthly", "restock_list"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
@@ -500,7 +510,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 31)
+        self.assertEqual(len(jobs), 32)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1536,6 +1546,97 @@ class ItemPosterTests(unittest.TestCase):
             (Path(parsed["item_poster_folder"]) / health.STATUS_FILE).write_text(json.dumps({"from": "items"}), encoding="utf-8")
             obs = health.observe(parsed, task_reader=lambda path: [])
         self.assertEqual((obs["item_poster_status"], obs["ap_poster_status"]), ({"from": "items"}, None))
+
+
+class AutoSyncListTests(unittest.TestCase):
+    """#546 rows 3, 82 and 85: the daily list of items that need auto-sync, from its own codes-only status file."""
+
+    FAILED = {"code": "source_error", "exit": 1, "email": "run_failed", "source": None, "in_stock": None, "no_stock": None, "no_item": None}
+
+    def event(self, status, now=NOW, state="on"):
+        return judge(dict(healthy_obs(), auto_sync_list_status=status), now=now, expected=dict(settings()["expected"], auto_sync_list=state))
+
+    def shown(self, status, now=NOW):
+        e = entry(self.event(status, now), "auto_sync_list")
+        return e["verdict"], e["reasons"], e["detail"], e["count"]
+
+    def test_each_thing_that_is_wrong(self):
+        failed = {**self.FAILED, "list_of": "2026-11-16"}
+        for changes, want in (
+                ({}, ("OK", [], None, 0)),
+                ({"email": "nothing_to_tell", "source": "old"}, ("OK", [], None, 0)),  # an old source is told by its own email
+                (failed, ("WARN", ["run_failed"], "source_error", 3)),
+                ({**failed, "list_of": None}, ("WARN", ["run_failed"], "source_error", None)),
+                ({"code": "delivery_failed", "exit": 1, "list_of": "2026-11-18"}, ("WARN", ["run_failed"], "delivery_failed", 1)),
+                *(({"email": email}, ("WARN", ["alert_send_failed"], None, 0)) for email in ("disabled", "no_send", "send_failed", "secret_unavailable", "error")),
+                ({"finished_at": "2026-11-18T07:30:00+08:00", "list_of": "2026-11-18"}, ("OK", [], None, 1)),
+                ({"finished_at": "2026-11-18T06:50:11+08:00", "list_of": "2026-11-18"}, ("WARN", ["last_run_old"], None, 1)),
+                ({"finished_at": "2026-11-17T06:50:11+08:00", "list_of": "2026-11-17"}, ("FAIL", ["last_run_too_old"], None, 2))):
+            self.assertEqual(self.shown(auto_sync_status(**changes)), want, changes)
+
+    def test_a_file_that_is_not_the_contract_is_no_status(self):
+        good = auto_sync_status()
+        for bad in (None, [], {}, {**good, "item": "x"}, {k: v for k, v in good.items() if k != "source"}, *(auto_sync_status(**change) for change in (
+                {"schema": "x"}, {"finished_at": "2026-11-19T06:50:11"}, {"code": "failed"}, {"exit": 1}, {"exit": "0"}, {"code": 5}, {"email": "maybe"}, {"email": None},
+                {"email": "run_failed"}, {"source": "stale"}, {"source": None}, {"in_stock": None}, {"no_stock": -1}, {"no_item": 1.5}, {"list_of": None},
+                {"list_of": "19 Nov"}, {"list_of": 20261119}, {**self.FAILED, "in_stock": 1}, {**self.FAILED, "code": "Login failed for X"}))):
+            self.assertEqual(self.shown(bad)[:2], ("FAIL", ["status_missing"]), bad)
+
+    def test_the_job_writes_what_is_read_here(self):
+        """The real file of the real job: a good run, a failed read, a lost email, and a job that then stands still."""
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_autocount_auto_sync_list as own  # noqa: E402 - the job with its made-up book
+
+        case = own.JobCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+
+        def shown(day, minutes=40):
+            return self.shown(case.file(health.STATUS_FILE), own.DAY_1 + timedelta(days=day - 1, minutes=minutes))
+
+        case.book.item("JKT-1", stock={"HQ": 1})
+        case.run_day(1)
+        self.assertEqual(shown(1), ("OK", [], None, 0))
+        self.assertEqual(shown(2), ("WARN", ["last_run_old"], None, 1))
+        self.assertEqual(shown(3), ("FAIL", ["last_run_too_old"], None, 2))
+        case.book.fail = [own.stock.SourceReadError("SQL read failed")]
+        case.run_day(2)
+        self.assertEqual(shown(2), ("WARN", ["run_failed"], "source_error", 1))
+        case.book.item("JKT-2", stock={"HQ": 1})
+        case.answer = 502
+        case.run_day(3)
+        self.assertEqual(shown(3), ("WARN", ["alert_send_failed"], None, 0))
+        self.assertEqual(set(own.job.EMAIL_CODES), set(health.AutoSyncListRules.emails))
+        for code in own.job.FAILURE_CLASSES:
+            self.assertTrue(health.is_detail_code(code) and health.AutoSyncListRules.code_re.fullmatch(code), code)
+
+    def test_nothing_is_said_before_the_switch_on(self):
+        self.assertEqual(settings()["expected"]["auto_sync_list"], "not_installed")
+        for state in ("not_installed", "off"):
+            event = self.event(None, state=state)
+            self.assertEqual((entry(event, "auto_sync_list")["verdict"], problems(event)), ("NA", []))
+        self.assertEqual(problems(self.event(None)), [("auto_sync_list", "FAIL", ["status_missing"])])
+
+    def test_the_settings_need_the_folder_and_the_job(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        self.assertEqual(refused(lambda r: r.pop("auto_sync_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r.update(auto_sync_folder="list")), "settings_auto_sync_folder_invalid")
+        self.assertEqual(refused(lambda r: r["expected"].pop("auto_sync_list")), "settings_expected_keys")
+
+    def test_only_its_status_file_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            Path(parsed["auto_sync_folder"]).mkdir(parents=True)
+            (Path(parsed["auto_sync_folder"]) / health.STATUS_FILE).write_text(json.dumps({"from": "list"}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual((obs["auto_sync_list_status"], obs["item_poster_status"]), ({"from": "list"}, None))
 
 
 class CourierStatementsTests(unittest.TestCase):

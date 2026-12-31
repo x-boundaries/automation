@@ -73,6 +73,14 @@ ALERT_TITLES = {
         "Member discount check failed: Run record not saved": "[ Member Discounts ] Check Failed: Run Record Not Saved",
         "Member discount check failed: Unexpected error": "[ Member Discounts ] Check Failed: Unexpected Error",
     },
+    "AUTO-SYNC": {
+        "1 item in stock not on auto-sync": "[ Auto Sync List ] 1 Item in Stock Not on Auto-sync",
+        "4 items in stock not on auto-sync": "[ Auto Sync List ] 4 Items in Stock Not on Auto-sync",
+        "100 items in stock not on auto-sync": "[ Auto Sync List ] 100 Items in Stock Not on Auto-sync",
+        "new items to set up": "[ Auto Sync List ] New Items to Set Up",
+        "items left the list without auto-sync": "[ Auto Sync List ] Items Left the List Without Auto-sync",
+        "please refresh the SiteGiant products": "[ Auto Sync List ] Please Refresh the SiteGiant Products",
+    },
     "XT-TILL": {
         "XT till status: Server clocks more than 10 minutes apart":
             "[ XT Till Status ] Server Clocks More than 10 Minutes Apart",

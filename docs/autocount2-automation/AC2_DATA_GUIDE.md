@@ -31,6 +31,7 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Open purchase orders](#open-purchase-orders-hourly) | same, top level | Every hour at :00 (since 24 Dec 2026) | `purchase_orders_open.json.gz`, `purchase_orders_manifest.json` | What is still to arrive, per order and item; when goods of an order arrived |
 | [Consignment and stock issue months](#consignment-and-stock-issue-months) | same, top level | Nightly, with the buying files; each closed month is written once. **Only if switched on** | `consignment_<YYYY-MM>.json.gz`, `consignment_mtd.json.gz`, `stock_issues_<YYYY-MM>.json.gz` | Units sold and issued per consignment vendor and item; items with no clear vendor; stock issues by reason |
 | [Restock list](../restock_list.md) | Its own folder, named at go-live | Every hour at :15, **built, not switched on yet** | `restock_list.json` | What is at or below the reorder level staff typed for it, by place; what to move and what to order |
+| [Auto-sync list](auto_sync_list_runbook.md) | Its own folder, named at go-live | Every day at 06:50, **built, not switched on yet** | `auto_sync_list.json` | Which items are linked to SiteGiant but not on auto-sync, so the web shops show them as sold out; which SiteGiant products have no AutoCount item. When `complete` is `false`, an item that is not in it may still need auto-sync: say so |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
 | [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (first on 15 Dec 2026) | `ac1_sales_monthly_money.json.gz` | Sales and units per item per month, Feb 2023 to Jul 2026 |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
@@ -44,7 +45,8 @@ Full technical detail lives in the runbooks; this guide summarises them:
 - [Hourly stock balance runbook](stock_balance_hourly_runbook.md) (stock, daily close, feed, item index, buying analysis, purchasing);
 - [AC1 sales history runbook](ac1_sales_history_runbook.md);
 - [AR/AP aging runbook](arap_aging_runbook.md);
-- [Sales extract runbook](sales_extract_runbook.md) (the nightly read and delivery) and [sales margin builder runbook](sales_margin_runbook.md) (sharing, Final or Provisional months, the feed and file layouts).
+- [Sales extract runbook](sales_extract_runbook.md) (the nightly read and delivery) and [sales margin builder runbook](sales_margin_runbook.md) (sharing, Final or Provisional months, the feed and file layouts);
+- [Auto-sync list runbook](auto_sync_list_runbook.md) (items the web shops show as sold out by mistake; the keys of its file).
 
 ## How an agent should read the files
 
