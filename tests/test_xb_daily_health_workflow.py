@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import xb_daily_health as health  # noqa: E402
 from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_copy_status, courier_judge,  # noqa: E402
                                   courier_status, healthy_obs, marketplace_status, poster_failed, poster_judge, poster_status,
-                                  sales_checks_status,
+                                  item_poster_status, sales_checks_status,
                                   proof_raw, proof_status, quiet_judge, record, removals_judge, removals_on,
                                   removals_status, report_judge, settings, unread)
 
@@ -64,7 +64,8 @@ EXPECTED_EDGES = {
     ("Read Kit Re-tagger Errors", 0, "Read XT Code Errors"),
     ("Read XT Code Errors", 0, "Read Text-Only Emails"),
     ("Read Text-Only Emails", 0, "Read Website Checks"),
-    ("Read Website Checks", 0, "Read Health Runs"),
+    ("Read Website Checks", 0, "Read Item Email State"),
+    ("Read Item Email State", 0, "Read Health Runs"),
     ("Read Health Runs", 0, JUDGE),
     (JUDGE, 0, "Email Plan"),
     (JUDGE, 1, BROKEN),
@@ -82,7 +83,7 @@ EXPECTED_EDGES = {
 }
 READ_NODES = ("List Workflows", "List Error Runs", "Read Failed Alert Emails", "Read Monitor Error Log",
               "Read Kit Re-tagger Errors", "Read XT Code Errors", "Read Text-Only Emails", "Read Website Checks",
-              "Read Health Runs", "Read Today Runs")
+              "Read Item Email State", "Read Health Runs", "Read Today Runs")
 SEND_FAILURES = ["send_failed", "rejected", "error", "call_failed", "unknown"]
 RUN_COLUMNS = ["date", "kind", "verdict", "watched", "problems", "fail_jobs", "warn_jobs", "email", "code", "logged_at"]
 
@@ -174,7 +175,7 @@ WORKFLOWS_ALL = WORKFLOWS_OK + [{"id": "wfEgMonitor001", "name": "fake", "active
 
 
 def judge_reads(workflows=None, error_runs=None, runs=None, failed_alerts=None, error_log=None,
-                kit_errors=None, xt_errors=None, text_only=None, website=None):
+                kit_errors=None, xt_errors=None, text_only=None, website=None, item_emails=None):
     return {
         "List Workflows": WORKFLOWS_ALL if workflows is None else workflows,
         "List Error Runs": [{}] if error_runs is None else error_runs,
@@ -184,6 +185,7 @@ def judge_reads(workflows=None, error_runs=None, runs=None, failed_alerts=None, 
         "Read XT Code Errors": [{}] if xt_errors is None else xt_errors,
         "Read Text-Only Emails": [{}] if text_only is None else text_only,
         "Read Website Checks": [{}] if website is None else website,
+        "Read Item Email State": [{}] if item_emails is None else item_emails,
         "Read Health Runs": [{}] if runs is None else runs,
     }
 
@@ -411,7 +413,11 @@ class ShapeTests(unittest.TestCase):
                   if n["type"] == "n8n-nodes-base.dataTable"}
         self.assertEqual(tables, {"REPLACE_WITH_ALERT_LOG_TABLE_ID", "REPLACE_WITH_HEALTH_RUNS_TABLE_ID",
                                   "REPLACE_WITH_MONITOR_ERROR_LOG_TABLE_ID",
-                                  "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID"})
+                                  "REPLACE_WITH_WEBSITE_CHECK_RUNS_TABLE_ID", "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID"})
+        # #546 row 64: the one row that the item import emails keep, read only.
+        self.assertEqual(self.nodes["Read Item Email State"]["parameters"], {**self.nodes["Read Failed Alert Emails"]["parameters"], "limit": 10,
+            "dataTableId": {"__rl": True, "value": "REPLACE_WITH_ITEM_EMAIL_STATE_TABLE_ID", "mode": "id"},
+            "filters": {"conditions": [{"keyName": "name", "condition": "eq", "keyValue": "item_import"}]}})
         # #325 row 49: the newest runs of all website checks, read only; the judge takes the newest one of each check.
         website = self.nodes["Read Website Checks"]["parameters"]
         self.assertEqual(website, {"resource": "row", "operation": "get", "dataTableId": {
@@ -934,17 +940,17 @@ class JudgeTests(unittest.TestCase):
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
         # Ten jobs not live yet (#325 added four VM jobs and the n8n backup): the paused name stays, the others are counted.
-        self.assertEqual(note, "Paused: Drive mirror. Not watched: 17 jobs. " + RULE)
+        self.assertEqual(note, "Paused: Drive mirror. Not watched: 19 jobs. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
         self.assertEqual(note, "Paused: AR/AP export, AC2 nightly sales export, EnergyGrid retention, Drive mirror. "
-                               "Not watched: 17 jobs. " + RULE)
+                               "Not watched: 19 jobs. " + RULE)
         more = many + [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                        for job in ("ac2_stock_export", "stock_alert_route", "arap_alert_route")]
         (counted,) = judge_plan(checker_event(pauses=more))["mail"]["report"]["notes"]
-        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 17 jobs. " + RULE)
+        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 19 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -2057,7 +2063,7 @@ REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolve
 REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
                     "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
                     "Server task list, Health checker, Drive folder")
-REMOVALS_NOTE = "Not watched: 16 jobs. " + RULE
+REMOVALS_NOTE = "Not watched: 18 jobs. " + RULE
 
 
 def monday_obs():
@@ -2090,7 +2096,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
             finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
             open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
             pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
-        self.assertEqual(len(events[0]["jobs"]), 29)
+        self.assertEqual(len(events[0]["jobs"]), 31)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2252,7 +2258,7 @@ COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("
 COURIER_FAIL_SENTENCE = ("The last run stopped without filing (ll_layout_drift); last month's statement is still not "
                          "filed after the 12th")
 COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again (the bot stopped visiting)"
-COURIER_NOTE = "Not watched: 16 jobs. " + RULE
+COURIER_NOTE = "Not watched: 18 jobs. " + RULE
 
 
 def marketplace_event(records=None, **changes):
@@ -2385,6 +2391,130 @@ class SalesChecksEmailTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class ItemPosterEmailTests(unittest.TestCase):
+    """#546 row 64: the item poster from the real checker, through Validate, Judge and the sender."""
+
+    CASES = {
+        "Its last run had a problem (rows_file_too_old)": {"result": "attention", "code": "rows_file_too_old"},
+        "Its STOP file is on, so it makes no items": {"result": "stopped"},
+        "No new run for 50 min (last 06:40)": {"finished_at": "2026-11-19T06:40:00+08:00"},
+        "No new run for 3 h (last 04:30)": {"finished_at": "2026-11-19T04:30:00+08:00"},
+        "Its status file is missing or unreadable": {"schema": "x"},
+    }
+
+    @staticmethod
+    def event(**changes):
+        return checker_event(dict(healthy_obs(), item_poster_status=item_poster_status(**changes)), expected=dict(settings()["expected"], item_poster="on"))
+
+    def test_every_reason_reaches_the_email_in_plain_words(self):
+        events = [self.event(**changes) for changes in self.CASES.values()]
+        for event, out in zip(events, validate(*events)):
+            self.assertEqual((out["valid"], out.get("event")), (True, event), out)
+        seen = {r for event in events for e in event["jobs"] if e["job"] == "item_poster" for r in e["reasons"]}
+        self.assertEqual(seen | {"pause_expired"}, set(health.REASONS["item_poster"]))
+        for words, event in zip(self.CASES, events):
+            plan = judge_plan(event)
+            verdict = next(e["verdict"] for e in event["jobs"] if e["job"] == "item_poster")
+            self.assertEqual(problem_lines(plan), ["- Item poster | %s | 19 Nov | %s" % (verdict, words)])
+            checked, decided = through_sender(plan)
+            self.assertIs(checked["valid"], True, checked)
+            self.assertEqual(rendered(decided)[0], "")
+
+    def test_a_good_morning_is_not_mentioned(self):
+        plan = judge_plan(self.event())
+        self.assertEqual((problem_lines(plan), plan["send"]), ([], False))
+
+    def test_a_problem_must_say_its_code(self):
+        event = self.event(result="attention", code="rows_file_too_old")
+        for detail in (None, "Rows too old", "item_10042"):
+            next(e for e in event["jobs"] if e["job"] == "item_poster")["detail"] = detail
+            self.assertEqual(validate(event), [{"valid": False, "reason": "HEALTH_DETAIL"}])
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class ItemImportWorkflowsTests(unittest.TestCase):
+    """#546 row 64: the item import's three workflows. They keep no failed run, so what counts is: are they on, does each name
+    its error workflow, and when did the emails last run through?"""
+
+    READER, EMAILS, ALERT = "wfItemReader01", "wfItemEmails01", "wfItemAlert001"
+    IDS = {"REPLACE_WITH_ITEM_SHEET_READER_WORKFLOW_ID": READER, "REPLACE_WITH_ITEM_IMPORT_EMAILS_WORKFLOW_ID": EMAILS,
+           "REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID": ALERT}
+    LINKED = {"errorWorkflow": ALERT, "saveDataErrorExecution": "none"}
+    FRESH = [{"id": 1, "name": "item_import", "checked_at": "2026-11-18T23:23:00.000Z"}]
+
+    def setUp(self):
+        self.bound = configured_workflow({**CONFIGURED, **self.IDS})
+        self.addCleanup(lambda: Path(self.bound).unlink(missing_ok=True))
+
+    def live(self, **changes):
+        """The n8n list: reader, emails and error alert as they should be; `None` takes one out."""
+        three = {self.READER: {"active": True, "settings": self.LINKED}, self.EMAILS: {"active": True, "settings": self.LINKED}, self.ALERT: {"active": True}}
+        for name, change in changes.items():
+            key = getattr(self, name)
+            three[key] = None if change is None else {**three[key], **change}
+        return WORKFLOWS_ALL + [{"id": key, "name": "fake", **one} for key, one in three.items() if one is not None]
+
+    def plan(self, workflows=None, item_emails=None, state="on", workflow=None, **reads):
+        event = checker_event(expected=dict(settings()["expected"], item_import=state))
+        reads = judge_reads(workflows=self.live() if workflows is None else workflows, item_emails=self.FRESH if item_emails is None else item_emails, **reads)
+        return judge_plan(event, reads, workflow=workflow or self.bound)
+
+    def test_each_thing_that_is_wrong(self):
+        unlinked = "FAIL | 19 Nov | No alert comes when a run breaks off, the error workflow is not set: "
+        unread = "WARN | 19 Nov | The time of its last email check could not be read"
+        at = lambda time: [{**self.FRESH[0], "checked_at": time}]  # noqa: E731
+        for name, changes, wrong in (
+                ("all good", {}, None),
+                ("an hour old", {"item_emails": at("2026-11-18T22:30:00.000Z")}, None),
+                ("older", {"item_emails": at("2026-11-18T22:23:00.000Z")}, "WARN | 19 Nov | The emails workflow has not run through for 67 min (last 06:23)"),
+                ("never", {"item_emails": [{}]}, "WARN | 19 Nov | The emails workflow has not run yet"),
+                ("unreadable", {"item_emails": {"raw": [{"json": {"error": "Data table not found"}}]}}, unread),
+                ("input handed on", {"item_emails": [{"check_name": "no_stock", "ran_at": "2026-11-18T23:20:00.000Z"}]}, unread),
+                ("no time", {"item_emails": at(None)}, unread),
+                ("reader off", {"workflows": self.live(READER={"active": False})}, "FAIL | 19 Nov | Inactive: sheet reader"),
+                ("emails gone", {"workflows": self.live(EMAILS=None)}, "FAIL | 19 Nov | Not found: emails"),
+                ("alert off", {"workflows": self.live(ALERT={"active": False})}, "FAIL | 19 Nov | Inactive: error alert"),
+                ("link cleared", {"workflows": self.live(EMAILS={"settings": {"saveDataErrorExecution": "none"}})}, unlinked + "emails"),
+                ("link elsewhere", {"workflows": self.live(READER={"settings": {**self.LINKED, "errorWorkflow": "wfOther"}})}, unlinked + "sheet reader"),
+                ("failed runs kept again", {"workflows": self.live(READER={"settings": {**self.LINKED, "saveDataErrorExecution": "all"}}, EMAILS={"settings": None})},
+                 unlinked + "sheet reader, emails")):
+            with self.subTest(name):
+                plan = self.plan(**changes)
+                self.assertEqual(job_lines(plan, "Item import"), [] if wrong is None else ["- Item import | " + wrong])
+                self.assertEqual(plan["row"]["verdict"], "OK" if wrong is None else wrong[:4])
+                if wrong:
+                    self.assertIs(through_sender(plan)[0]["valid"], True)
+
+    def test_nothing_is_said_before_the_switch_on(self):
+        # The export as it is: no ID filled in, no table, and the checker's settings say `not_installed`.
+        for state in ("not_installed", "off"):
+            for item_emails in ([{}], {"raw": [{"json": {"error": "Data table not found"}}]}):
+                plan = self.plan(workflows=WORKFLOWS_ALL, item_emails=item_emails, state=state, workflow=configured_path())
+                self.assertEqual((plan["row"]["verdict"], plan["send"], problem_lines(plan)), ("OK", False, []))
+        # Switched on without its IDs: never a silent OK.
+        self.assertEqual(job_lines(self.plan(workflow=configured_path()), "Item import"),
+                         ["- Item import | WARN | 19 Nov | Some workflow IDs are not set in XB Daily Health"])
+
+    def test_the_exports_have_what_is_asked_of_them(self):
+        folder = ROOT / "n8n-workflows"
+        for name in ("item_sheet_reader", "item_results_mail"):
+            own = load(folder / (name + ".workflow.json"))["settings"]
+            self.assertEqual({k: own[k] for k in self.LINKED}, {**self.LINKED, "errorWorkflow": "REPLACE_WITH_ITEM_IMPORT_ERROR_ALERT_WORKFLOW_ID"})
+        emails = load(folder / "item_results_mail.workflow.json")
+        (saved,) = [n["parameters"]["columns"]["value"] for n in emails["nodes"] if n["name"] == "Save Before Sending"]
+        self.assertIn("checked_at", saved)
+
+    def test_dead_man_retry_names_both_jobs(self):
+        row = {"date": "2026-11-20", "kind": "check", "verdict": "FAIL", "watched": 14, "problems": 2,
+               "fail_jobs": "item_import", "warn_jobs": "item_poster", "email": "send_failed", "code": ""}
+        (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row], "now_ms": DeadManTests.AT}])
+        self.assertTrue(result["ok"], result)
+        lines = "\n".join(result["out"][0]["json"]["mail"]["lines"])
+        for words in ("FAIL  Item import.", "WARN  Item poster."):
+            self.assertIn(words, lines)
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class CourierStatementsEmailTests(unittest.TestCase):
     """#342 S2: the courier statements job from the real checker, through Validate, Judge and the sender."""
 
@@ -2400,7 +2530,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
             finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download", exit=30,
             last_filed_month=None, missed_months=120),
             pauses=[{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 29)
+        self.assertEqual(len(events[0]["jobs"]), 31)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2514,7 +2644,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
 POSTER_FAIL_RECORDS = {d: record(d, {"ap_poster": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
 POSTER_NIGHT_SENTENCE = ("AutoCount refused the login at the night retry (2 night(s)): licence full, or AutoCount left "
                          "open overnight")
-POSTER_NOTE = "Not watched: 16 jobs. " + RULE
+POSTER_NOTE = "Not watched: 18 jobs. " + RULE
 # The fixed sentence of each AP poster reason (G0 plan 4.4; #117 AUTOPOST S3), as the owner reads it.
 POSTER_SENTENCES = {
     "status_missing": "Its status file is missing or unreadable",
@@ -2552,7 +2682,7 @@ class ApPosterEmailTests(unittest.TestCase):
             attention__undo_failed=1, attention__bridge_timeout=1,
             login_hold={"since": "2026-10-01", "night_failures": 10 ** 6}),
             pauses=[{"job": "ap_poster", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 29)
+        self.assertEqual(len(events[0]["jobs"]), 31)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2912,12 +3042,12 @@ class OwnerNextTests(unittest.TestCase):
 # Too many names for one line of the fallback text: two lines, so that no name is cut off.
 NOT_LIVE_LINES = [
     "Not watched: Member sync, Member core, Member tags, Member removals, XT till status, Sales alert route, "
-    "Marketplace orders (SiteGiant), AP poster, Weekly sales report.",
+    "Marketplace orders (SiteGiant), AP poster, Item poster, Weekly sales report.",
     "Not watched: Monthly stock issue report, Restock list, Marketplace net sales, Sales checks, Courier statements, "
-    "n8n backup, SIMBA intake, Website checks."]
+    "n8n backup, SIMBA intake, Item import, Website checks."]
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = "Not watched: 17 jobs. " + RULE
+GOLDEN_NOTE = "Not watched: 19 jobs. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",

@@ -1,0 +1,8 @@
+{
+ "schema": "xb.item_poster.status.v1",
+ "finished_at": "2026-11-19T07:27:41+08:00",
+ "book_live": true,
+ "dry_run": false,
+ "result": "ok",
+ "code": null
+}

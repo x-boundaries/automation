@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 from collections import Counter
@@ -54,8 +55,12 @@ SETTINGS_SCHEMA = "xb.item_poster.settings.v1"
 RESULTS_SCHEMA = "xb.item_results.v1"
 AUDIT_SCHEMA = "xb.item_poster.audit.v1"
 STATE_SCHEMA = "xb.item_poster.state.v1"
+STATUS_SCHEMA = "xb.item_poster.status.v1"
 SGT = ap.SGT
 ROWS_FILE, RESULTS_FILE = Path("rows", "item_rows.json"), Path("results", "item_results.json")
+# For the daily health check: codes only, in a folder of its own, because the results hold cost prices.
+STATUS_FILE = Path("status", "last_run_status.json")
+STATUS_CODE_RE = re.compile(r"(?!.*[0-9]{4})[a-z0-9_]{1,60}")
 
 WAITING, HELD, READY, WOULD_CREATE, CREATED, CHECK, EXISTS, DIFFERS, OLDER = (
     "WAITING", "HELD", "READY", "WOULD_CREATE", "CREATED", "CHECK", "EXISTS", "DIFFERS", "OLDER_ROW")
@@ -75,7 +80,7 @@ PROBLEMS = {
     "ac2_rights_differ": "The tool's AutoCount user has other rights than expected, so nothing is created.",
     ap.LOGIN_REFUSED: "AutoCount refused the login. The next runs try again, after three refusals once a night.",
     "three_failures_in_a_row": "Three items in a row could not be saved, so the run stopped there.",
-    "check_first": "An item reads back different from the sheet, or was saved and is not there. Nothing more is created until a person has looked at it.",
+    "check_first": "An item reads back different from the sheet, was saved and is not there, or was made under another code. Nothing more is created until a person has looked at it.",
 }
 
 
@@ -290,7 +295,7 @@ class Audit:
         self.path, self.clock = path, clock
         self.book: str | None = None
         self.made: dict[str, Made] = {}
-        self.older: set[str] | None = None  # by match_key: another spelling of an old row is still that row. None: nobody has listed the rows from before the start
+        self.older: dict[str, set[str]] | None = None  # match_key -> the database keys listed under it. None: nobody has listed the rows from before the start
         self.refused_logins: list[datetime] = []  # since the last login that worked
         for raw in path.read_bytes().splitlines(keepends=True) if path.exists() else ():
             try:
@@ -321,9 +326,12 @@ class Audit:
         if kind == "opened":
             self.book = e["book"]
         elif kind == "older_rows":
-            self.older = (self.older or set()) | {rows.match_key(c) for c in e["codes"]}
+            self.older = self.older or {}
+            for code in e["codes"]:
+                self.older.setdefault(rows.match_key(code), set()).add(ip._key(code))
         elif kind == "older_rows_released":
-            self.older = (self.older or set()) - {rows.match_key(c) for c in e["codes"]}
+            for code in e["codes"]:
+                self.older.pop(rows.match_key(code), None)
         elif kind == "create_intent":
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
@@ -334,6 +342,9 @@ class Audit:
         elif kind == "saved_but_not_found":
             made = self.made[key]
             made.status, made.reasons, made.saved_at = "check", ["saved_but_not_found"], e["at"]
+        elif kind == "saved_under_another_code":  # and somebody else made the item with the row's own code
+            made = self.made[key]
+            made.status, made.reasons, made.saved_at = "check", ["also_under_another_code"], e["at"]
         elif kind == "created":
             made = self.made[key]
             made.status, made.reasons, made.saved_at, made.holds = "check" if e["reasons"] else "created", list(e["reasons"]), e["at"], e["holds"]
@@ -397,28 +408,29 @@ class Memory:
         self.value["last_no"] += 1
         self.value["events"].append({"no": self.value["last_no"], **event})
 
-    def hold(self, key: str, now: datetime, reasons: Iterable[str], event: Mapping[str, Any]) -> None:
-        """A held line gives an event only for a reason that it was not told for yet. What was told counts until the line goes on
-        (`went_on`), also while it waits for its second reading or is missing from a reading."""
+    def hold(self, key: str, lines: list[tuple[list[str], Mapping[str, Any]]]) -> None:
+        """The held lines of one code, each with its reasons and its event. A line gives an event only for a reason that was not told yet,
+        and what was told is remembered for as long as AutoCount lacks the item (owner decision INT-AUT546-9). Reasons are counted for
+        the code, not for the row, so that two rows with one code may change places; one more row with it is told from the last of them."""
 
-        old = self.value["held"].get(key, {"reasons": []})["reasons"]
-        new = [r for r in reasons if r not in old]
-        self.value["held"][key] = {"reasons": old + new, "seen": now.isoformat()}
-        if new:
+        told = Counter(self.value["held"].get(key, {}))
+        now = Counter(reason for reasons, _event in lines for reason in reasons)
+        new, tell = now - told, []
+        for reasons, event in reversed(lines):
+            if fresh := [r for r in reasons if new[r] > 0]:
+                new.subtract(fresh)
+                tell.append(event)
+        self.value["held"][key] = dict(told | now)
+        for event in reversed(tell):
             self._event(event)
 
-    def still_waits(self, key: str, now: datetime) -> None:
-        if key in self.value["held"]:
-            self.value["held"][key]["seen"] = now.isoformat()
-
-    def went_on(self, key: str) -> None:
-        self.value["held"].pop(key, None)
+    def forget_held(self, keys: Iterable[str]) -> None:
+        """AutoCount has these items now."""
+        for key in keys:
+            self.value["held"].pop(key, None)
 
     def forget_events(self, before: datetime) -> None:
         self.value["events"] = [e for e in self.value["events"] if datetime.fromisoformat(e["at"]) >= before]
-
-    def forget_gone_lines(self, before: datetime) -> None:
-        self.value["held"] = {key: line for key, line in self.value["held"].items() if datetime.fromisoformat(line["seen"]) >= before}
 
 
 # --------------------------------------------------------------------------
@@ -445,6 +457,7 @@ class Poster:
         self.problems: list[str] = []
         self.verdicts: dict[str, list[Verdict]] = {}  # by database key; more than one: the code is twice in the sheet
         self.read_at: datetime | None = None
+        self.in_book: set[str] = set()  # database keys of the items AutoCount has, as far as this run has seen
 
     def check_stop(self) -> None:
         if (self.settings.state_root / "STOP").exists():
@@ -495,12 +508,13 @@ class Poster:
     def _judge(self) -> None:
         reading, book = self.reading(), self.reader.facts()
         rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
-        self._rules = rules
+        self._rules, self.in_book = rules, set(book.items)
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             missing, wrong = rules.problems(row)
-            found[row.row] = missing, (["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []) + wrong
+            found[row.row] = missing, [*(["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []),
+                                       *(["like_an_older_row"] if rows.match_key(row.code) in (self.audit.older or ()) else []), *wrong]
             by_key.setdefault(ip._key(row.code), []).append(row)
         digests = {key: ap.sha256_hex("".join(sorted(r.digest for r in same)).encode()) for key, same in by_key.items()}
         self.memory.see(reading.read_at, {key: (digests[key], any(found[r.row][0] for r in same)) for key, same in by_key.items()})
@@ -519,7 +533,7 @@ class Poster:
             return self._already_there(row, book.items[key]) or Verdict(row, WAITING, ["seen_once"])
         if made and made.status == "created":
             return Verdict(row, HELD, ["made_before_and_gone"])
-        if rows.match_key(row.code) in (self.audit.older or ()):
+        if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing:
             late = self.read_at - datetime.fromisoformat(seen["missing_since"]) >= self.settings.wait
@@ -650,14 +664,16 @@ class Poster:
         answer = answer or {}
         detail = {**({"refusal": refusal} if (refusal := ip.clean_refusal(answer.get("refusal"))) else {}), **ap.failure_detail(answer), **({"unknown": unknown} if unknown else {})}
         item, units = self.reader.item(code)
+        elsewhere = [c for key, c in sorted(self._not_ours(made.user).items()) if key not in made.others]
         if item is not None:
-            if made.said_saved or ip._key(item["CreatedUserID"]) == ip._key(made.user):
-                self.audit.append("created", item_code=code, reasons=["reads_back_different:" + h for h in differences(made.fields, item, units)],
-                                  holds=held_values(item, units), **detail)
+            if ip._key(item["CreatedUserID"]) == ip._key(made.user) or (made.said_saved and not elsewhere):
+                self.audit.append("created", item_code=code, holds=held_values(item, units), **({"other_codes": elsewhere} if elsewhere else {}), **detail,
+                                  reasons=(["also_under_another_code"] if elsewhere else []) + ["reads_back_different:" + h for h in differences(made.fields, item, units)])
+            elif elsewhere:
+                self.audit.append("saved_under_another_code", item_code=code, other_codes=elsewhere, **detail)
             else:
                 self.audit.append("made_by_someone_else", item_code=code, **detail)
             return
-        elsewhere = [c for key, c in sorted(self._not_ours(made.user).items()) if key not in made.others]
         if made.said_saved or elsewhere:  # one more save could make one more wrong item
             self.audit.append("saved_but_not_found", item_code=code, other_codes=elsewhere, **detail)
             return
@@ -691,18 +707,19 @@ class Poster:
         out = []
         told: set[str] = set()
         copies: Counter[str] = Counter()
+        held: dict[str, list[tuple[list[str], Mapping[str, Any]]]] = {}
         for v in sorted(shown, key=lambda v: v.row.row):
             code_key = ip._key(v.row.code)
             copies[code_key] += 1
             line = self._line(v, copies[code_key])
             out.append({**line, "status": v.status})
-            key = f"{code_key}:{copies[code_key]}"
             if v.status == HELD:  # what a dry run told is told once more when the runs are real
-                memory.hold(key, now, [("dry run: " if self.settings.dry_run else "") + r for r in v.reasons], {**at, "event": "held", **line})
-            elif v.status == WAITING:
-                memory.still_waits(key, now)
-            else:
-                memory.went_on(key)
+                held.setdefault(code_key, []).append(([("dry run: " if self.settings.dry_run else "") + r for r in v.reasons], {**at, "event": "held", **line}))
+            elif v.status in (CREATED, EXISTS, DIFFERS):
+                self.in_book.add(code_key)
+        memory.forget_held(self.in_book)
+        for key, lines in held.items():
+            memory.hold(key, lines)
         # Every item that went in is told from the audit, so that a stop right after a save, or a row the reader leaves out, hides none.
         for key, made in self.audit.made.items():
             if made.saved_at and now - datetime.fromisoformat(made.saved_at) <= KEEP_EVENTS:
@@ -712,8 +729,6 @@ class Poster:
                 memory.tell(key, made.saved_at, {**at, "event": "check" if made.status == "check" else "created", **self._line(verdict)})
         for key in [k for k in memory.value["told"] if k not in told and k.startswith("made:")]:
             memory.tell(key, None)
-        if self.read_at:  # without a reading every line is missing
-            memory.forget_gone_lines(now - KEEP_EVENTS)
         problems = [{"code": c, "message": PROBLEMS.get(c, f"The run stopped with the code {c}.")} for c in self.problems]
         memory.tell("problems", json.dumps(sorted(self.problems)) if problems else None,
                     {**at, "event": "problem", "reasons": self.problems, "message": " ".join(p["message"] for p in problems)})
@@ -726,6 +741,17 @@ class Poster:
             ap.publish_in_place(self.settings.queue_root / RESULTS_FILE, (json.dumps(value, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
         except OSError:
             self.problem("results_not_written")  # the next run writes the same events again
+        try:
+            ap.publish_in_place(self.settings.queue_root / STATUS_FILE, (json.dumps(self._status(result, now), indent=1) + "\n").encode("ascii"))
+        except OSError:
+            self.problem("status_not_written")
+
+    def _status(self, result: str, now: datetime) -> dict[str, Any]:
+        """How the run ended, for the daily health check. A run that breaks off before this leaves the old file, whose age tells."""
+        code = self.problems[0] if self.problems else None
+        return {"schema": STATUS_SCHEMA, "finished_at": now.astimezone(SGT).isoformat(timespec="seconds"), "book_live": self.settings.book == ap.LIVE_BOOK,
+                "dry_run": self.settings.dry_run, "result": "attention" if code and result == "ok" else result,
+                "code": code if code is None or STATUS_CODE_RE.fullmatch(code) else "unknown"}
 
     @staticmethod
     def _line(v: Verdict, copy: int = 1) -> dict[str, Any]:
@@ -740,13 +766,13 @@ class Poster:
                 codes = [line.strip() for line in Path(release).read_text(encoding="utf-8-sig").splitlines() if line.strip()]
             except (OSError, ValueError):
                 raise ap.PosterError("release_file_unreadable") from None
-            if not codes or {rows.match_key(c) for c in codes} - (self.audit.older or set()):
+            if not codes or {rows.match_key(c) for c in codes} - set(self.audit.older or ()):
                 raise ap.PosterError("release_file_has_other_codes")
             if write:
                 self.audit.append("older_rows_released", codes=codes)
             return {"released" if write else "would_release": len(codes)}
         reading, book = self.reading(), self.reader.facts()
-        listed = self.audit.older or set()
+        listed = self.audit.older or {}
         codes = sorted({r.code for r in reading.rows if not book.has_item(r.code) and rows.match_key(r.code) not in listed})
         if write:
             self.audit.append("older_rows", codes=codes)
@@ -850,7 +876,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
     try:
         settings = load_settings(args.settings)
         if args.command == "check-config":
-            for folder in (settings.queue_root, *(settings.queue_root / f.parent for f in (ROWS_FILE, RESULTS_FILE))):
+            for folder in (settings.queue_root, *(settings.queue_root / f.parent for f in (ROWS_FILE, RESULTS_FILE, STATUS_FILE))):
                 if not folder.is_dir():
                     raise ap.PosterError(f"{'queue' if folder == settings.queue_root else folder.name}_folder_missing")
             return emit(ap.EXIT_OK, {"ok": True, "book": settings.book, "dry_run": settings.dry_run, "max_new_items_per_run": settings.max_new_items_per_run,

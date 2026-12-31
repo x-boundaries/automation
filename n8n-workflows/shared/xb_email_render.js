@@ -336,6 +336,7 @@ const XB_KEY_WORDS = [
   [/^item_import:mail:results_/, '', 'result file missing or not readable'],
   [/^item_import:mail:poster_/, '', 'the import has problems'],
   [/^item_import:mail:/, '', 'email not sent'],
+  [/^item_import:/, '', 'a run broke off'],
   [/^stock_bills:compare:/, 'STOCK-BILLS', 'hourly check has problems'],
   [/^stock_bills:/, 'STOCK-BILLS', 'finding new bills has problems'],
   [/^year_folder_(\d{4})_folder_missing/, '', 'not filed yet: the $1 folder is missing'],
