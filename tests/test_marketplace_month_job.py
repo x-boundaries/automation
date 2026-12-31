@@ -317,7 +317,7 @@ class EmailTest(JobCase):
         for why in kinds.Why:
             words = why.value[1].format_map({"have": 9, "of": 99, "month": "September 2026", "days": "30 September 2026 to 30 November 2026", "label": "Lazada's My Balance"}) + " You need not delete it: it leaves this folder by itself after 7 days."
             self.assertRegex(job._reason(words), r"^[\x20-\x7e]{10,200}$")
-            self.assertTrue(job._reason(words).endswith("."), why)
+            self.assertRegex(job._reason(words), r"[^.]\.$", "whole sentences")
 
     def test_the_largest_email_still_goes_out(self):
         row = {"name": "Lazada's income report " + "x" * 90, "status": "days_missing", "words": "Days missing: " + "1 to 2 Dec 2026, " * 20, "path": "Finance > " * 30, "choose": "25 Nov 2026 to 2 Jan 2027", "why": "", "file": "a"}

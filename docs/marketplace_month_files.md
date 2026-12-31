@@ -192,11 +192,11 @@ After every run the job writes `last_run_status.json` in the work folder: codes,
 
 | Code | What to do |
 | --- | --- |
-| `run_failed` (`stopped`) | A setting is wrong or a folder is not there, for example because Google Drive does not run. `last_run.txt` says which |
+| `run_failed` (`stopped`) | A folder or the list for the Hub is not there, for example because Google Drive does not run. `last_run.txt` says which |
 | `run_failed` (`pc_problem`) | A file or folder could not be opened, or the list not written. The next look tries again. When it stays, read `last_run.txt` |
 | `run_failed` (`internal_error`) | Look at the job with `last_run.txt` |
 | `alert_send_failed` | n8n did not take the reminder. Look at the workflow `Marketplace Net Sales - Alert Email`, and that its address and secret are the ones in the settings |
-| `last_run_old`, `last_run_too_old`, `status_missing` | Look at the task: switched on, last result, and that its user is signed in |
+| `last_run_old`, `last_run_too_old`, `status_missing` | Look at the task: switched on, last result, and that its user is signed in. Then run `check-settings`: with a wrong setting a run stops before it writes anything |
 
 ### Live steps
 
