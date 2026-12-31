@@ -1,7 +1,8 @@
 """The five monthly files of Shopee and Lazada: the one table of what they are called, where a person gets them and how each is told by its content.
 
 FILES is that table. marketplace_month_files.py takes the names from it, marketplace_file_desk.py everything else, and the list
-that the Hub shows is made of it. No other place has a second list of names, days or places to click.
+that the Hub shows is made of it, with the short guide beside its import button. No other place has a second list of names, days or
+places to click.
 
 `tell()` says what a file is from its content alone, never from its name. It accepts only what the platform itself made: a copy
 that somebody joined, tidied up or saved again is refused, because the readers would believe it. Whatever is not certain is
@@ -64,13 +65,14 @@ class Why(enum.Enum):
     NOT_A_WHOLE_MONTH = State.WRONG_DAYS, "This is the statement of {days}, not of a whole month."
     TWO_MONTHS = State.WRONG_DAYS, "It has the days {days}. Download each month by itself."
     NOT_OVER = State.WRONG_DAYS, "It was saved before {month} was over. Download it again from the 3rd of the next month."
+    NO_DATE = State.WRONG_DAYS, "It does not say when it was saved, so nobody can tell whether {month} was over by then. Download it again."
     BEFORE_THE_LIST = State.WRONG_DAYS, "It has only days from before {month}, the first month of the list. You can delete it."
-    GOOGLE_FILE = State.CHANGED, "Google changed this file. Turn off Convert uploads in Drive's settings and upload it again."
-    ZIPPED = State.CHANGED, "This is a zip file. Upload the file that is in it."
+    GOOGLE_FILE = State.CHANGED, "Google changed this file. Import it on the Hub's page instead, just as it was downloaded."
+    ZIPPED = State.CHANGED, "This is a zip file. Import the file that is in it."
     EMPTY = State.CHANGED, "The file is empty. Download it again."
     CUT_OFF = State.CHANGED, "The file is not whole. Download it again."
-    SAVED_AGAIN = State.CHANGED, "This file was opened and saved again, so it is not as downloaded. Upload the file just as it came."
-    JOINED = State.CHANGED, "This is a joined or edited copy, not a file as downloaded. Upload the file just as it came."
+    SAVED_AGAIN = State.CHANGED, "This file was opened and saved again, so it is not as downloaded. Import the file just as it came."
+    JOINED = State.CHANGED, "This is a joined or edited copy, not a file as downloaded. Import the file just as it came."
     NOT_ADDING_UP = State.CHANGED, "Its own amounts do not add up, so something is missing in it. Download it again."
     NOT_READABLE = State.CHANGED, "It cannot be read in full. Download it again. When that does not help, leave it here and tell the owner."
     NEW_FORM = State.CHANGED, "The platform changed this kind of file. Leave it here and tell the owner."
@@ -81,6 +83,7 @@ class Why(enum.Enum):
     FOLDER = State.UNKNOWN, "This is a folder. Put the files themselves here."
     TOO_LARGE = State.UNKNOWN, "It is too large for a file from this list, so it was not opened."
     NOT_KNOWN_YET = State.UNKNOWN, "This may be {label}. The job does not know that kind of file yet. Leave it here and tell the owner."
+    LONG_NAME = State.CHANGED, "This PC cannot open it, because its name is too long. Give it a shorter name, or import it on the Hub's page."
     PART_NAME = State.UNKNOWN, "This is a part of an import with a wrong name. Delete it and import the file again."
     NO_NAME_LEFT = State.UNKNOWN, "There are too many copies of this file already. Leave it here and tell the owner."
     PC_PROBLEM = State.CANNOT_TELL, "This file could not be checked. It stays where it is and is looked into."
@@ -230,7 +233,7 @@ class ShopeeStatementPdf:
 
     def read(self, path):
         statement = ms.read_shopee_statement(path)
-        return Content(statement.first, statement.last, Counter({("total", statement.total): 1}), _span(statement.first, statement.last))
+        return Content(statement.first, statement.last, Counter({(statement.first, statement.last, statement.total): 1}), _span(statement.first, statement.last))
 
     @staticmethod
     def check_days(content):
