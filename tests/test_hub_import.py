@@ -197,11 +197,11 @@ class OnThePage(unittest.TestCase):
     def test_from_the_press_to_the_answer(self):
         """Every width. The page stays as it is while it sends, and the answer comes by itself."""
         steps = """    const at = () => Math.round(find("Import files").getBoundingClientRect().top), was = at(), drawn = world.drawn; let go; world.wrong.slow = new Promise((r) => { go = r; });
-    await pick(%s); out.during = look(); out.place = [at() - was, world.drawn - drawn]; world.wrong = {}; go(); for (let i = 0; i < 6; i++) await settle(); out.sent = look(); out.titles = world.sent.map((c) => [c.title, atob(c.base64Content), c.parentId]);
+    await pick(%s); out.during = look(); out.place = [at() - was, world.drawn - drawn]; world.wrong = {}; go(); await worked(); out.sent = look(); out.titles = world.sent.map((c) => [c.title, atob(c.base64Content), c.parentId]);
     const sha = world.sent.map((c) => c.title.split(".")[2]), l = JSON.parse(JSON.stringify(world.list)); l.looked_at = "2027-02-05T10:55:00+08:00";
     Object.assign(l.months[4].files[3], { status: "waits", words: "In, waits for a made-up file", why: "", file: "made-up.csv", sha256: [sha[0]], id: undefined, changed: undefined }); delete l.months[4].files[3].id; delete l.months[4].files[3].changed;
     const f = world.files[world.files.length - 1]; l.loose = [{ name: "export (4).xlsx", code: "changed", reason: "cut_off", words: "The file is not whole. Download it again.", id: f.id, changed: "2027-02-05T10:41:00+08:00", parts: { have: 1, of: 1, sha256: sha[1] } }];
-    world.list = l; const n = world.asked.length; await later("2027-02-05T10:56:00+08:00"); await settle(); out.answer = look(); const m = world.asked.length; out.asked2 = m - n; await later("2027-02-05T10:57:00+08:00"); out.asked3 = world.asked.length - m;""" % self.FILES
+    world.list = l; const n = world.asked.length; await later("2027-02-05T10:56:00+08:00"); await worked(); out.answer = look(); const m = world.asked.length; out.asked2 = m - n; await later("2027-02-05T10:57:00+08:00"); out.asked3 = world.asked.length - m;""" % self.FILES
         for width, got in on_the_page(steps, [*SCREENS, WIDE]).items():
             with self.subTest(width=width):
                 self.assertEqual([m[:3] for m in got["during"]["mine"]], [["Sending", "info", "Order details.csv"], ["Waits its turn", "idle", "export (4).xlsx"]])
@@ -217,7 +217,7 @@ class OnThePage(unittest.TestCase):
                     self.assertEqual((got[at]["wide"], got[at]["low"], got[at]["cut"]), (0, [], []), at)
 
     def test_not_sent_and_try_again(self):
-        steps = """    world.wrong.create = "tool_error"; await pick(%s); out.no = look(); world.wrong = {}; all('[data-in="again"]')[0].focus(); await press("again"); for (let i = 0; i < 4; i++) await settle(); out.yes = look(); out.at = world.focus;""" % self.FILES
+        steps = """    world.wrong.create = "tool_error"; await pick(%s); out.no = look(); world.wrong = {}; all('[data-in="again"]')[0].focus(); await press("again"); await worked(); out.yes = look(); out.at = world.focus;""" % self.FILES
         for screen in SCREENS:
             width, got = on_the_page(steps, [screen]).popitem()
             self.assertEqual([m[:2] for m in got["no"]["mine"]], [["Not sent", "crit"]] * 2)
@@ -228,7 +228,7 @@ class OnThePage(unittest.TestCase):
     def test_no_right_to_the_folder_is_told_apart(self):
         """Another folder of the same name is not the list's, and only a missing right is the owner's business. Only the look of the press fails here, so its line stays to be read."""
         steps = """    const from = world.asked.length, first = () => world.asked.slice(from).filter((a) => a.startsWith("folder ")).length === 1;
-    world.wrong = Object.defineProperty({}, x.what, { get: () => first() ? x.value : undefined }); await pick(%s); for (let i = 0; i < 4; i++) await settle(); out.no = look(); out.sent = world.sent.length;""" % self.FILES
+    world.wrong = Object.defineProperty({}, x.what, { get: () => first() ? x.value : undefined }); await pick(%s); out.no = look(); out.sent = world.sent.length;""" % self.FILES
         no_right, no_look = "Your Google account cannot open the upload folder. Ask the owner.", "The upload folder could not be read, so nothing was sent. Wait a minute. Then press Try again."
         for what, value, words in (("unseen", True, no_right), ("folder", "folder_missing", no_right), ("files", "folder_missing", no_right), ("folder", "network", no_look)):
             got = on_the_page(steps, SCREENS[:1], what=what, value=value)[1280]
@@ -236,12 +236,12 @@ class OnThePage(unittest.TestCase):
 
     def test_after_a_press_the_page_reads_the_folder_again(self):
         """Once to see what is there, and once more when it is done: then the parts stand on the page also after it was opened anew."""
-        steps = """    const n = () => world.asked.filter((a) => a.startsWith("folder ")).length, was = n(); await pick(%s); for (let i = 0; i < 4; i++) await settle(); out.looks = n() - was;""" % self.FILES
+        steps = """    const n = () => world.asked.filter((a) => a.startsWith("folder ")).length, was = n(); await pick(%s); out.looks = n() - was;""" % self.FILES
         self.assertEqual(on_the_page(steps, SCREENS[:1])[1280]["looks"], 2)
 
     def test_a_look_into_the_folder_that_never_ends_ends_the_press(self):
-        steps = """    world.wrong.hang = x.where; await pick(%s); out.during = look(); world.wrong = {}; await over(); for (let i = 0; i < 4; i++) await settle(); out.after = look(); out.sent = world.sent.length;
-    await press("again"); for (let i = 0; i < 4; i++) await settle(); out.again = look();""" % self.FILES
+        steps = """    world.wrong.hang = x.where; await pick(%s); out.during = look(); world.wrong = {}; await over(); await worked(); out.after = look(); out.sent = world.sent.length;
+    await press("again"); await worked(); out.again = look();""" % self.FILES
         for where in ("folder", "files"):
             got = on_the_page(steps, SCREENS[:1], where=where)[1280]
             self.assertEqual((got["during"]["mine"][0][0], got["sent"], got["after"]["mine"][0][0], got["after"]["mine"][0][3], got["after"]["told"]),
@@ -249,7 +249,7 @@ class OnThePage(unittest.TestCase):
             self.assertEqual([m[0] for m in got["again"]["mine"]], ["Sent, being checked"] * 2, "Try again works")
 
     def test_the_reader_goes_to_another_page_while_it_sends(self):
-        steps = """    let go; world.wrong.slow = new Promise((r) => { go = r; }); await pick(%s); world.on = "line"; view.innerHTML = "<p>Home</p>"; go(); for (let i = 0; i < 6; i++) await settle(); out.home = view.innerHTML; world.on = "page"; draw(); await settle(); out.back = look();""" % self.FILES
+        steps = """    let go; world.wrong.slow = new Promise((r) => { go = r; }); await pick(%s); world.on = "line"; view.innerHTML = "<p>Home</p>"; go(); await worked(); out.home = view.innerHTML; world.on = "page"; draw(); await worked(); out.back = look();""" % self.FILES
         got = on_the_page(steps, SCREENS[:1])[1280]
         self.assertEqual((got["home"], [m[0] for m in got["back"]["mine"]]), ("<p>Home</p>", ["Sent, being checked"] * 2))
 

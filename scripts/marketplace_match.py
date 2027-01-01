@@ -1290,6 +1290,9 @@ def _print_sales(sales, newest_returns, read_on, again):
     for (month, platform), orders in sales.late_returns().items():
         many = ("s", "have") if orders > 1 else ("", "has")
         print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a new return on the list, but this run does not read that month. Run {month} again")
+    for (month, platform), orders in sales.returns_taken_back().items():
+        many = ("s", "have") if orders > 1 else ("", "has")
+        print(f"  CHECK: {orders} {platform} order{many[0]} of {month} {many[1]} a return that no longer counts on the list, but this run does not read that month. Run {month} again")
     for month, orders in sales.late_deductions().items():
         print(f"  CHECK: Shopee's own files show a deduction for {orders} order{'' if orders == 1 else 's'} of {month}, "
               f"but this run does not read that month. Run {month} again")

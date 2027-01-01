@@ -76,7 +76,9 @@ The check makes `<month>_XB_Marketplace_Payouts_v1.csv`, for example `2026-12_XB
 | Amount per bank, Difference, Matched (Y/N) | The accountant |
 
 - **A list is never written over.** When a withdrawal is new, changed or gone, there is a new list with `_v2`, and the screen names every one of them. Go on in the newest list and copy what you typed for the lines that are the same.
-- **When only a line without an amount changes,** for example because Shopee's PDF came a day later, the list stays as it is, and the screen says what is not sure now.
+- **There is a new list too when a platform becomes `NOT COMPLETE` or `NOT IN THIS LIST`, or stops being so.** So an older list is never taken for a complete one. When the withdrawals of a platform could be read last time and not now, they stay in the list before, and the screen names it.
+- **A platform that could not be read last time is compared with the newest reading that had it,** however many readings lie between. So a withdrawal that is gone meanwhile is named too. The screen says `Not read last time, so compared with the newest reading that had it`. Without any such reading every withdrawal is new, and the days are not compared. A list that was refused, for example because a line is missing, counts as not read.
+- **When only `NOT PROVEN YET` or a reason changes,** for example because Shopee's PDF came a day later, the list stays as it is, and the screen says what is not sure now.
 - **A minus amount** is a Shopee withdrawal that came back into the balance. How Lazada shows one is not known yet, so the check stops at it.
 - **A line without an amount** says what is not sure:
 
@@ -119,7 +121,7 @@ python scripts\marketplace_month_files.py --month 2026-12 --folder "<path>\Autom
 Exit codes: 0 everything OK, 1 something does not add up, 2 not everything was checked, or stopped.
 
 - **New fees, other rates and changed files** are found by [the checks on the files](marketplace_checks.md), which read the same folder.
-- **Read a month again whenever files were saved again.** The same command says what changed for each day, and makes a new list only when a withdrawal is new, changed or gone. When a platform could be read last time and not now, nothing is written.
+- **Read a month again whenever files were saved again.** The same command says what changed for each day, and makes a new list only when a withdrawal is new, changed or gone, or when [a platform is less or more sure than before](#part-2-the-list-of-payouts).
 - **The last day of the Shopee files** counts only when the PDF has the same total. The PDF is made after the month has ended. It proves the order income only: a withdrawal late on the last evening is missing when the balance list was saved before the month was over. So save from the 3rd.
 - **`My Balance starts on` or `ends on`** (file 5): save it again with the dates of part 1.
 - **The PDF** is read with `pdftotext`, which comes with Git for Windows. Without it the total is `NOT CHECKED`.

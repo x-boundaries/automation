@@ -1610,6 +1610,7 @@ class ConfirmedTest(ConfirmedCase):
         self.assertEqual({r["Status"] for r in self.table("net_sales_by_day.csv", None)}, {"Confirmed"})
         self.assertEqual(self.lines(), [("Net sales", "90.00", "Provisional")])
         self.assertIn("2026-11 Shopee: Provisional, the month is not over", self.stdout)
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})  # the rest of the month, no export
 
     # --- after Confirmed
     def confirmed_first(self):
@@ -1862,6 +1863,37 @@ class ConfirmedTest(ConfirmedCase):
         self.assertEqual(self.mark(), ("Provisional", "a payment report of an earlier run was given again"))
         self.assertEqual(self.mark("FAKES1101")[0], "Confirmed")  # it was before
 
+    def test_the_file_for_the_hub_says_when_a_month_only_waits_for_a_new_export(self):
+        """Every order of November is settled, but the last run got the payment reports of an earlier one, so it cannot be Confirmed."""
+        self.sold_on_lazada("900000000001", 10900)
+        row = self.sold_on_lazada("900000000002", 5450)
+        row["Sitegiant Order Status"] = "Shipped"
+        self.run_sales("one")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})  # one is Confirmed, one has an open order
+        row["Sitegiant Order Status"] = "Completed"
+        self.export_number += 1
+        self.came_back("900000000001", "SKU-A", platform="Lazada", status="BUYER_RETURN_ITEM", day="2027-01-29")
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})
+        self.returns[-1]["Return Order Status"] = "REFUND_REJECT"
+        self.extra = self.keep_payment_reports()
+        self.run_sales("three", previous="two")
+        self.assertEqual(self.lines(channel="Lazada")[0][2], "Provisional")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": "a new export of SiteGiant's payment report"})
+        self.extra = []
+        self.export_number += 1
+        self.run_sales("four", previous="three")
+        self.assertEqual((self.lines(channel="Lazada")[0][2], self.waits_for()), ("Confirmed", {"Shopee": None, "Lazada": None}))
+
+    def sold_on_lazada(self, order, cents):
+        row = self.lazada_row(order, price=cents)
+        self.invoice("Lazada", order, f"IV-{order[-4:]}", "2026-11-10", [("SKU-A", 1, cents)])
+        return row
+
+    def waits_for(self):
+        data = json.loads((self.out / "marketplace_net_sales.json").read_text(encoding="utf-8"))
+        return {m["platform"]: m.get("waits_for") for m in data["months"] if m["month"] == "2026-11"}
+
     def test_the_file_for_the_hub_has_the_same_figures(self):
         self.confirmed_first()
         self.came_back(self.ORDER, "SKU-A")
@@ -1951,6 +1983,77 @@ class ConfirmedTest(ConfirmedCase):
         self.came_back("2611FAKE000005", "SKU-B", number="R2", day="2027-03-29")
         self.run_sales("second", previous="item")
         self.assertIn(self.TOLD, self.stdout)
+
+    TAKEN_BACK = "CHECK: 1 Shopee order of 2026-11 has a return that no longer counts on the list, but this run does not read that month. Run 2026-11 again"
+
+    def given_back_first(self, *returned):
+        """The whole order came back before its month was Confirmed. `returned`: what the list says of its returns when February is run; None: nothing."""
+        def first():
+            self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", len(returned), 10900)])
+            rows = [self.came_back(self.ORDER, "SKU-A", number=f"R{n}") for n, _ in enumerate(returned, 1)]
+            self.run_sales("one")
+            self.assertEqual(self.lines(), [("Net sales", "100.00", "Confirmed")])
+            for row, status in zip(rows, returned):
+                row["Return Order Status"] = status
+            self.returns[:] = [row for row in self.returns if row["Return Order Status"] is not None]
+        self.february(first)
+
+    def test_an_accepted_return_that_is_taken_back_in_a_month_not_read_again_is_told(self):
+        for status in ("CANCELLED", "CLOSED", "PROCESSING"):
+            with self.subTest(status):
+                self.setUp()
+                self.given_back_first(status)
+                self.assertIn(self.TAKEN_BACK, self.stdout)
+                self.assertEqual(self.stdout.count("Run 2026-11 again"), 1)
+                self.assertNotIn(self.ORDER, self.stdout)
+        # It is said until that month is read again. Then the sale is back, and the next run is quiet.
+        self.setUp()
+        self.given_back_first("CANCELLED")
+        self.run_sales("again", previous="february")
+        self.assertIn(self.TAKEN_BACK, self.stdout)
+        later, self.payments = self.payments, self.november
+        self.run_sales("november", previous="again", month="2026-11", fill=False)
+        self.assertEqual(self.lines(), [("Net sales", "100.00", "Confirmed"), ("Changed after Confirmed", "100.00", "Confirmed")])
+        self.payments = later
+        self.run_sales("last", previous="november")
+        self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_a_return_that_is_not_on_the_list_at_all_was_not_taken_back(self):
+        """A list that lacks a return is not the whole list. A new run with it would bring the sale back for nothing."""
+        for statuses in ((None,), ("ACCEPTED", None), ("ACCEPTED",), ("ACCEPTED", "ACCEPTED")):
+            with self.subTest(statuses):
+                self.setUp()
+                self.given_back_first(*statuses)
+                self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_an_order_that_left_the_payment_report_asks_for_no_new_run(self):
+        """A new run finds nothing of it to put right, so it would be asked for again and again."""
+        def first():
+            self.shopee_sold(self.ORDER, 10900)
+            row = self.came_back(self.ORDER, "SKU-A")
+            self.run_sales("zero")
+            self.payments["Shopee"] = [r for r in self.payments["Shopee"] if self.ORDER not in r.values()]
+            self.sales = [r for r in self.sales if r[4] != self.ORDER]
+            self.export_number += 1
+            self.run_sales("one", previous="zero")
+            row["Return Order Status"] = "CANCELLED"
+        self.february(first)
+        kept = json.loads((self.dir / "february" / "reported.json").read_text(encoding="utf-8"))
+        order = kept["months"]["2026-11"]["Shopee"]["orders"][self.ORDER]
+        self.assertEqual((order["net"], order["returns"]), (None, 1))
+        self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_an_order_that_was_still_open_is_not_told_twice_when_its_return_is_taken_back(self):
+        """Its month is named for the open order already."""
+        def first():
+            self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)])
+            self.came_back(self.ORDER, "SKU-A", number="R1")["Total Refund Amount"] = "SGD 54.50"
+            self.came_back(self.ORDER, "SKU-B", number="R2", status="PROCESSING")
+            self.run_sales("one")
+            self.returns[-2]["Return Order Status"] = "CANCELLED"
+        self.february(first)
+        self.assertIn("CHECK: 1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again", self.stdout)
+        self.assertEqual(self.stdout.count("Run 2026-11 again"), 1)
 
     def test_one_table_has_every_month_reported_so_far(self):
         self.months = ["2026-08"]
@@ -2210,6 +2313,23 @@ class KeptShareTest(ConfirmedCase):
         self.february("february", "january")
         self.assertIn("A new run cannot settle it yet\n", self.stdout)
         self.assertNotIn("Run 2026-11 again", self.stdout)
+
+    def test_a_new_run_is_asked_for_when_an_accepted_return_is_taken_back(self):
+        """Beside a closed one. The sale of its unit stands again, which only a new run shows (#520 row 93)."""
+        self.shopee_sold(self.ORDER, 21800, items=[("SKU-A", 2, 21800)])
+        self.came_back(self.ORDER, "SKU-A", status="CLOSED")
+        self.came_back(self.ORDER, "SKU-A", number="R2")["Total Refund Amount"] = "SGD 109.00"
+        coins = CoinsCase.coins(self, f"{self.ORDER},0")
+        self.run_sales("january", more=coins)
+        before, november = self.result(self.ORDER)[1], copy.deepcopy(self.payments)
+        next(r for r in self.returns if r["Return SN"] == "R2")["Return Order Status"] = "CANCELLED"
+        self.february("february", "january")
+        self.assertIn("1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+        self.assertNotIn("cannot settle", self.stdout)
+        self.payments = november
+        self.export_number += 1
+        self.run_sales("november", previous="february", month="2026-11", fill=False)
+        self.assertEqual((before, self.result(self.ORDER)[1]), ("100.00", "200.00"))
 
     def test_a_new_run_is_asked_for_when_it_can_settle_one_of_the_orders_or_a_part_of_it(self):
         """Another order that waits, and a closed return whose order waits for something else too."""
