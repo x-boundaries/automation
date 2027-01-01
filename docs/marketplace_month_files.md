@@ -77,6 +77,7 @@ The check makes `<month>_XB_Marketplace_Payouts_v1.csv`, for example `2026-12_XB
 
 - **A list is never written over.** When a withdrawal is new, changed or gone, there is a new list with `_v2`, and the screen names every one of them. Go on in the newest list and copy what you typed for the lines that are the same.
 - **There is a new list too when a platform becomes `NOT COMPLETE` or `NOT IN THIS LIST`, or stops being so.** So an older list is never taken for a complete one. When the withdrawals of a platform could be read last time and not now, they stay in the list before, and the screen names it.
+- **A platform that could not be read last time is compared with the newest reading that had it,** however many readings lie between. So a withdrawal that is gone meanwhile is named too. The screen says `Not read last time, so compared with the newest reading that had it`. Without any such reading every withdrawal is new, and the days are not compared. A list that was refused, for example because a line is missing, counts as not read.
 - **When only `NOT PROVEN YET` or a reason changes,** for example because Shopee's PDF came a day later, the list stays as it is, and the screen says what is not sure now.
 - **A minus amount** is a Shopee withdrawal that came back into the balance. How Lazada shows one is not known yet, so the check stops at it.
 - **A line without an amount** says what is not sure:

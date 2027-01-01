@@ -426,6 +426,14 @@ class Record:
     def withdrawals(self):
         return Counter(row for row in self._rows() if row.cents is not None)
 
+    def read_lists(self):
+        """{name: what it says} of each list that could be read. A list that was refused is not one of them, whatever is left of its days.
+
+        Shopee's order income is in the same file as its withdrawals. Lazada's statements are in a file of their own: no day at all means that it was not there."""
+        platforms, rows = self.platforms(), self.withdrawals()
+        lists = {f"{platform} withdrawals": Counter({row: times for row, times in rows.items() if row.platform == platform}) for platform in PLATFORMS if platform in platforms}
+        return lists | {name: days for name, days in self.days.items() if (SHOPEE in platforms if name == SHOPEE_DAYS else days)}
+
     def notes(self):
         """What is not sure, one text for each line without an amount."""
         return [row.says() for row in self._rows() if row.cents is None]
@@ -433,22 +441,21 @@ class Record:
     def _rows(self):
         return [Payout(*row) for row in self.payouts]
 
-    def changes(self, before):
+    def changes(self, before, known):
         """What is not as in the reading `before`, in words. Only the days are cut off, so a withdrawal always shows.
 
-        Of a platform that could be read then and not now nobody knows what changed, so nothing of it is called gone."""
-        gone = before.platforms() - self.platforms()
-        rows, old_rows = self.withdrawals(), Counter({row: times for row, times in before.withdrawals().items() if row.platform not in gone})
+        `known`: {name: what it said} of each list in the newest reading that had it. Of a list that cannot be read now nobody
+        knows what changed, so nothing of it is called gone. The days of one that no reading had are not compared."""
+        lists = self.read_lists()
+        rows, old_rows = self.withdrawals(), sum((known.get(f"{platform} withdrawals", Counter()) for platform in PLATFORMS if f"{platform} withdrawals" in lists), Counter())
         found = [f"New in the list: {row.says()}" for row in (rows - old_rows).elements()]
         found += [f"No longer in the list: {row.says()}" for row in (old_rows - rows).elements()]
         old_checks = {(platform, name): (status, text) for platform, name, status, text in before.checks}
         found += [f"{platform}, {name}: {old_checks.get((platform, name), ('not there',))[0]} before, {status} now"
                   for platform, name, status, _ in self.checks if old_checks.get((platform, name), ("",))[0] != status]
         by_day = []
-        for name, days in self.days.items():
-            if name == SHOPEE_DAYS and SHOPEE in gone:  # they are from the same file as its withdrawals
-                continue
-            old = before.days.get(name, {})
+        for name in [name for name in self.days if name in lists and name in known]:
+            days, old = lists[name], known[name]
             by_day += [f"{name}, {_text(date.fromisoformat(day))}: {_money(old.get(day, 0))} before, {_money(days.get(day, 0))} now"
                        for day in sorted(days.keys() | old.keys()) if days.get(day, 0) != old.get(day, 0)]
         return found + _first(by_day)
@@ -486,6 +493,14 @@ class Kept:
         start = re.compile(re.escape(name.format(self._month, "#").split("#")[0]) + r"(\d+)(?!\d)")
         return max((int(found[1]) for path in folder.iterdir() if (found := start.match(path.name))), default=0)
 
+    def _last_known(self, now):
+        """({name: what it said} of each list in the newest reading that had it, the lists that are back: read now and not last time)."""
+        known = self._before.read_lists()
+        if back := now.read_lists().keys() - known.keys():
+            for _, older in sorted(kept_records(self._records, self._month).items(), reverse=True):
+                known = older.read_lists() | known
+        return known, sorted(back)
+
     def save(self, now, files):
         """Keep the record `now` when it is not as the last one. Returns what was done, in words."""
         before = self._before
@@ -495,12 +510,16 @@ class Kept:
         newest = self._newest(self._list_folder, LIST_NAME)
         # A list that lacks withdrawals says so, and so does one that lacks none any more: nobody reads an older one as complete.
         same_list = before and (before.withdrawals(), before.lacks()) == (now.withdrawals(), now.lacks()) and newest >= before.list_version
-        changes = now.changes(before) if before else []
+        known, back = self._last_known(now) if before else ({}, [])
+        changes = now.changes(before, known) if before else []
         notes = now.notes()
-        if same_list and not changes and before.notes() == notes:
+        if same_list and not changes and not back and before.notes() == notes:
             return [f"Nothing has changed since the last reading. The newest list is {name(before.list_version)}"]
         said = [f"{platform} was read last time and not now: its withdrawals are only in {name(before.list_version)}"
                 for platform in (sorted(before.platforms() - now.platforms()) if before else ())]
+        said += [f"{text}: {', '.join(names)}" for text, names in (
+            ("Not read last time, so compared with the newest reading that had it", [name for name in back if name in known]),
+            ("Read for the first time, so its days are not compared", [name for name in back if name not in known])) if names]
         said += ["What changed since the last reading:", *(f"  {text}" for text in changes)] if changes else []
         if same_list:
             now.list_version = before.list_version
