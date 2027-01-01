@@ -143,7 +143,7 @@ def run_cases(cases):
         harness.write_text(HARNESS, encoding="utf-8")
         path = Path(tmp) / "cases.json"
         path.write_text(json.dumps(cases), encoding="utf-8")
-        done = subprocess.run([shutil.which("node"), str(harness), str(path)], capture_output=True, text=True,
+        done = subprocess.run([shutil.which("node"), str(harness), str(path)], capture_output=True, text=True, encoding="utf-8",
                               timeout=60)
     if done.returncode != 0:
         raise AssertionError(done.stderr)
@@ -1406,8 +1406,7 @@ class JudgeTests(unittest.TestCase):
 
     def test_a_website_check_that_runs_once_a_day_is_judged_by_its_last_start(self):
         """#268 row 171: the price check starts at 07:10. One morning without a run shows the same day at 07:30, and a check that is
-        switched off shows too. Its workflow goes live on its own day, also before the check for orders without stock: that one's ID is then
-        blank, and the row says so each morning (row 183)."""
+        switched off shows too. Here the ID of the check for orders without stock is blank, which the row says each morning (row 183)."""
         third = "wfWebsiteChk03"
         expected = dict(settings()["expected"], website_checks="on")
         live = WORKFLOWS_ALL + [{"id": third, "name": "fake", "active": True}]
@@ -1493,6 +1492,41 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(said, ["- Website checks | WARN | 19 Nov | Whether the website is up: no run found; " + BLANK_ID])
         _, said = lines(three[:1], {"raw": [{"json": {"error": "x"}}]})
         self.assertEqual(said, ["- Website checks | WARN | 19 Nov | The list of its runs in n8n could not be read; " + BLANK_ID])
+
+    def test_a_website_check_that_waits_for_its_own_live_step_says_nothing(self):
+        """#268 row 188: the price check goes live before the check for orders without stock. While that one still has its placeholder it is
+        off on purpose, so a good morning is OK, and a warning is about the check that stopped. All four checks are treated alike."""
+        event = checker_event(expected=dict(settings()["expected"], website_checks="on"))
+        names = {"REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID": ["no_stock"], "REPLACE_WITH_ORDERS_CHECKOUTS_WORKFLOW_ID": ["high_risk", "checkouts"],
+                 "REPLACE_WITH_SITE_UP_WORKFLOW_ID": ["site_up"], "REPLACE_WITH_PRODUCT_PRICES_WORKFLOW_ID": ["small_markdowns"]}
+        fresh = {"id": 9, "ran_at": "2026-11-18T23:20:00.000Z", "day": "2026-11-19", "result": "ok", "found": 0, "looked_at": 3, "code": "", "emailed": False}
+        live = WORKFLOWS_ALL + [{"id": "wfWebsiteChk09", "name": "fake", "active": True}]
+
+        def verdict_and_lines(bound, website, workflows=live):
+            path = configured_workflow({**CONFIGURED, **{key: key for key in names}, **bound})
+            self.addCleanup(lambda: Path(path).unlink(missing_ok=True))
+            plan = judge_plan(event, judge_reads(workflows=workflows, website=website), workflow=path)
+            return plan["row"]["verdict"], job_lines(plan, "Website checks")
+
+        for key, checks in names.items():
+            with self.subTest(only=checks):
+                self.assertEqual(verdict_and_lines({key: "wfWebsiteChk09"}, [{**fresh, "check_name": check} for check in checks]), ("OK", []))
+                verdict, said = verdict_and_lines({key: "wfWebsiteChk09"}, [])
+                self.assertEqual((verdict, len(said), said[0].count("no run found")), ("WARN", 1, len(checks)))
+                verdict, said = verdict_and_lines({key: "wfWebsiteChk09"}, [{**fresh, "check_name": check} for check in checks], live[:-1] + [dict(live[-1], active=False)])
+                self.assertEqual((verdict, len(said)), ("FAIL", 1))
+        # Switched on in the settings while every check still waits: nobody looks at anything, and that is never fine.
+        self.assertEqual(verdict_and_lines({}, [{**fresh, "check_name": "no_stock"}]),
+                         ("WARN", ["- Website checks | WARN | 19 Nov | Some workflow IDs are not set in XB Daily Health"]))
+
+    def test_the_output_of_the_steps_is_read_the_same_on_every_computer(self):
+        """#268 row 194: Node writes UTF-8, and a Windows PC with the usual text setting read these letters wrong or not at all."""
+        said = "caf\u00e9 \u2192 \u4e2d \u010f"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fake.workflow.json"
+            path.write_text(json.dumps({"nodes": [{"name": "Say", "parameters": {"jsCode": "return [{ json: { said: %s } }];" % json.dumps(said)}}]}), encoding="utf-8")
+            (result,) = run_cases([{"workflow": str(path), "node": "Say", "items": [], "now_ms": NOW_MS}])
+        self.assertEqual(result, {"ok": True, "out": [{"json": {"said": said}}]})
 
     def test_the_daily_start_is_the_one_of_the_workflow(self):
         """#268 row 171: who moves the start of the price check moves it here too, else a missed morning is seen a day late or never."""
@@ -3262,7 +3296,7 @@ class ExpressionTests(unittest.TestCase):
         self.assertTrue(expression.startswith("={{ ") and expression.endswith(" }}"))
         script = "const cases = %s; process.stdout.write(JSON.stringify(cases.map(($json) => (%s))));" % (
             json.dumps(cases), expression[4:-3])
-        done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -3293,7 +3327,7 @@ class ExpressionTests(unittest.TestCase):
             script = ("Date.now = () => %d; const $prevNode = { name: %s };"
                       " process.stdout.write(JSON.stringify((%s)));") % (
                 int(now.timestamp() * 1000), json.dumps(previous), expression[4:-3])
-            done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
+            done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
             out[name] = json.loads(done.stdout)
         return out
