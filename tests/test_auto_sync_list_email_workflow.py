@@ -321,6 +321,10 @@ class EmailTests(unittest.TestCase):
         self.assertEqual([row["cells"][0] for row in report["sections"][0]["rows"]], ['Cafe "Jacket" -', "Health Bar Energygrid", "<b>Bold</b> & co", "-"])
         self.assertNotIn("<b>Bold</b>", html)
 
+    def test_the_small_print_promises_a_repeat_only_for_what_is_repeated(self):
+        report, _, _ = self.mail(event(), "3 items in stock not on auto-sync")
+        self.assertIn("An item in stock that is still not on auto-sync is told again after a week.", report["notes"][0])
+
     def test_two_runs_of_one_day_are_two_emails(self):
         first, second = self.run_cases([event(), event(run_id="f" * 32)])
         self.assertNotEqual(first["out"][0]["json"]["key"], second["out"][0]["json"]["key"])
