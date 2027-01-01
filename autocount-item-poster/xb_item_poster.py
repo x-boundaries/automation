@@ -727,6 +727,8 @@ class Poster:
     def _made(row: rows.SheetRow, status: str, made: Made, reasons: list[str], fields: list[dict[str, str | None]] | None = None) -> Verdict:
         """An item that this tool made, with the codes that the sheet had for it before."""
         old, words = old_code_words(made.old)
+        if "saved_but_not_found" in reasons[1:]:  # after class_saved_but_not_found: one sentence, so that the email shows both
+            words = {**words, reasons[0]: f"AutoCount saved style number {made.new_class} and its item, but has neither. Both may be in another book.", "saved_but_not_found": ""}
         return Verdict(row, status, [*reasons, *old], fields=side_by_side(made.fields, made.holds) if fields is None else fields, words=words)
 
     def _check(self, row: rows.SheetRow, made: Made) -> Verdict:

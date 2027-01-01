@@ -1488,7 +1488,9 @@ class NewStyle(PosterCase):
                 else:
                     self.run_twice(row(1, ItemClass=self.NEW), row(2))
                 self.assertEqual(self.status(1), ("CHECK", ["class_saved_but_not_found:" + self.NEW, "saved_but_not_found"]))
-                self.assertIn("AutoCount saved an item, but no item has this code.", self.events("check")[0]["message"])
+                message = self.events("check")[0]["message"]
+                self.assertEqual(message, f"AutoCount saved style number {self.NEW} and its item, but has neither. Both may be in another book.")
+                self.assertLessEqual(len(message), poster.EMAIL_SHOWS)  # the email hides none of it
                 self.assertEqual((self.bridge.saved, self.told()), ([code(1)], []))
 
     def test_a_missing_right_lets_a_line_go_on_whose_style_came_in_this_run(self):
@@ -1503,7 +1505,9 @@ class NewStyle(PosterCase):
         self.run_twice(row(1, ItemClass=self.NEW))
         self.later(15 * 24 * 60)
         self.run_twice(row(2, ItemClass="EX-5555"))
-        (self.tmp / "state" / "state.json").unlink()
+        state = self.tmp / "state" / "state.json"
+        self.assertEqual([k for k in json.loads(state.read_text(encoding="utf-8"))["told"] if k.startswith("class:")], ["class:ex-5555"])  # the old one is not kept for ever
+        state.unlink()
         self.again()
         self.assertEqual([style for _code, style, _message in self.told()], ["EX-5555"])
 
@@ -1602,6 +1606,15 @@ class NewStyle(PosterCase):
         self.assertEqual(self.status(1)[0], "WAITING")
         self.again(one, other)
         self.assertEqual((self.status(1), self.events("held")), (("CREATED", []), []))
+
+    def test_the_lines_own_cell_that_loads_is_waited_for_first(self):
+        """It counts as empty too, so the number looks nearly the same as one of another product."""
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101235", Desc2="Example Trousers")
+        self.run_twice({**one, "Desc2": "Loading..."}, other)
+        self.assertEqual((self.status(1), self.events("held")), (("WAITING", ["sheet_error:Desc2"]), []))
+        self.again(one, other)
+        self.again(one, other)
+        self.assertEqual((self.status(1), self.status(2), self.events("held")), (("CREATED", []), ("CREATED", []), []))
 
     def test_a_certain_near_one_is_named_before_one_that_loads(self):
         self.run_twice(row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101233", Desc2="Loading..."), row(3, ItemClass="1101235", Desc2="Example Vest"))
