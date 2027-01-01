@@ -8875,7 +8875,9 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
     root = dl.validate_state_root(config.state_root)
     dl.verify_private_state(root)
     if command == "import-sitting-status":
-        core = None if config.member_core_state_root is None else dl.validate_state_root(config.member_core_state_root)
+        def stopped(folder: str | None) -> bool | None:
+            return None if folder is None else (dl.validate_state_root(folder) / STOP_FILE).exists()  # both tools' stop file has this name too
+
         status = sitting.sitting_status(root)
         record = status["sitting"]
         if record is not None and record["mode"] == "apply" and record["held_from"] is not None and record["phase"] != sitting.PHASE_ENDED:
@@ -8884,7 +8886,7 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
             except dl.DirectLocalError:
                 record["created"] = None  # unknown; the hold must still be shown
         _emit({**status, "import_stop_file": import_stop_requested(root),
-               "member_core_stop_file": None if core is None else (core / STOP_FILE).exists()})
+               "member_core_stop_file": stopped(config.member_core_state_root), "member_tags_stop_file": stopped(config.member_tags_state_root)})
         return 0
     if command == "import-sitting-end":
         _emit(sitting.request_end(root))

@@ -256,6 +256,18 @@ class RunTests(WrapperTestCase):
                     lock.release()
                 self.assertEqual((status["codes"], len(poster.posts)), (["sync_refused"], 1))
 
+    def test_a_sitting_check_that_fails_itself_is_still_sent(self):
+        # #268 row 62: the lock is held, but the sitting's record cannot be used. When in doubt, the email goes out.
+        lock = self.sitting()
+        (self.state_root / sitting.SITTING_FILE).write_text(json.dumps({"schema": sitting.SITTING_SCHEMA, "sitting_id": "sitting-" + "0" * 32}), encoding="utf-8")
+        try:
+            with self.assertRaises(KeyError):
+                sitting.sitting_status(self.state_root)
+            _code, status, _out, _err, poster = self.go(FakeRunner(2, run_text=refused(sitting.LOCK_BUSY)))
+        finally:
+            lock.release()
+        self.assertEqual((status["codes"], len(poster.posts)), (["sync_refused"], 1))
+
     def test_another_problem_during_a_sitting_is_still_sent(self):
         lock = self.sitting()
         try:

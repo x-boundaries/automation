@@ -2494,7 +2494,9 @@ call until the Controller says.
 
 - **How to see it.** `import-sitting-status` (read only) shows `running`,
   `holding`, `left_behind`, since when and until when at the latest, and
-  whether a person's stop file is there.
+  whether a person's stop file is there: for the import (`import_stop_file`),
+  the member core (`member_core_stop_file`) and the tags tool
+  (`member_tags_stop_file`). A sitting never removes one.
 - **What else shows.** A held task's last result is 2, and the daily health
   check warns about it until that task's next normal run (the tags task runs
   every 2 hours). The error alert stays quiet for a member sync run held by a

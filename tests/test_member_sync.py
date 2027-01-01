@@ -10411,6 +10411,20 @@ class ImportTypedSingaporeNumberTests(ImportTestCase):
                     self.import_call(apply=True)
                     self.assertEqual([c["phone"] for c in self.shopify.created], [plus(digits)])
 
+    def test_a_longer_number_with_a_gap_is_not_a_singapore_number(self):  # row 62
+        # A longer number typed with a gap after its fourth digit: the 8 digits it starts with must stand alone.
+        # (Without a gap another rule holds it: the 8 digits are inside the member number.)
+        head = NINE_DIGITS[:8]
+        for typed in (f"{head[:4]} {NINE_DIGITS[4:]}", f"{head[:4]}-{NINE_DIGITS[4:]}", f"{head[:4]} {NINE_DIGITS[4:]} AT", f"{head[:4]} {NINE_DIGITS[4:]}{'0' * 7}"):
+            with self.subTest(shape=re.sub("[0-9]", "9", typed)):
+                self.fresh()
+                self.add(typed, "Bravo Other", phone=None, email=None)
+                self.add(head + "12", phone=None, email=em(1))
+                self.import_call(apply=True)
+                self.assertEqual([item["phone"] for item in self.shopify.created], [plus(head + "12")])
+                group = sync.member_number_count([ac2m(typed), ac2m(head + "12")], frozenset(), ("MEMBER",), "2026-10-22")["to_import"]
+                self.assertEqual((group["starts_with_singapore_number"], group["held"]), (0, 0))
+
     def test_a_foreign_number_in_fours_with_a_word_after_it_is_not_a_singapore_number(self):  # row 61
         head = "86" + "12" + "0000"  # the first 8 digits read alone are a Singapore number
         for word in ("AT", " AT", " (AT)", "-AT"):
