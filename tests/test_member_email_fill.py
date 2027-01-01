@@ -632,8 +632,19 @@ class TakeBackTests(Base):
         """E2: a new, empty sync ledger in the old one's place takes nothing back."""
 
         no = self.filled()
+        backup = self.root.parent / "backup-of-the-sync"
+        self.addCleanup(shutil.rmtree, backup, True)
+        self.close_sync(self.sync_ledger)
+        shutil.copytree(self.sync_root, backup)
         self.lose_the_sync_ledger()
         self.assert_kept_and_told_once(no)
+        # The right file put back: an ordinary pair again, and nothing is counted any more.
+        self.close_sync(self.sync_ledger)
+        shutil.rmtree(self.sync_root)
+        shutil.copytree(backup, self.sync_root)
+        self.open_the_sync_ledger()
+        self.assertEqual(self.run_apply()["alerts"], [])
+        self.assertEqual((self.email_of(no), self.pair_state()), (email(1), ("filled", "email_filled")))
 
     def lose_the_sync_ledger(self) -> None:
         self.close_sync(self.sync_ledger)
