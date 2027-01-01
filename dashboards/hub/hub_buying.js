@@ -290,12 +290,12 @@
         var s = by[k] = by[k] || { l: l, units: 0, s: {}, c: {} };
         s.units += r.units; s.s[l.size] = (s.s[l.size] || 0) + r.units; s.c[l.colour] = (s.c[l.colour] || 0) + r.units;
       });
-      var list = Object.keys(by).map(function (k) { return by[k]; }).filter(function (s) { return s.units > 0; }).sort(byUnits), rows = list.slice(0, s0.showAll.szStyles ? 100 : 10);
+      var list = Object.keys(by).map(function (k) { return by[k]; }).filter(function (s) { return s.units > 0; }).sort(byUnits), every = !!s0.showAll.szStyles, rows = every ? list : list.slice(0, 10), all = list.length > 10 ? allBtn("szStyles", nf(list.length), "styles") : "";
       if (!rows.length) return "";
       function best(o, kind, u) { var k = Object.keys(o).filter(attrReal).sort(function (a, b) { return o[b] - o[a]; })[0]; return k ? esc(attrWord(kind, k)) + ' <span class="muted small">' + pc1(o[k], u) + "</span>" : '<span class="muted">' + (kind === "size" ? "No size" : "No colour") + "</span>"; }
-      return '<div class="split">' + tbar("Styles that sold", list.length > 10 ? allBtn("szStyles", Math.min(100, list.length), "styles") : "") + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">Units without free gifts</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
+      return '<div class="split">' + tbar("Styles that sold", all) + '<div class="scroll"><table id="szStyles" class="pin1"><thead><tr><th>Style</th><th class="n">Units without free gifts</th><th class="n">Share</th><th>Best size</th><th>Best colour</th></tr></thead><tbody>' + rows.map(function (s) {
         return '<tr><td data-raw><button type="button" class="nmb" data-pickstyle="' + esc(s.l.style) + '" data-brand="' + esc(s.l.brand) + '">' + esc(s.l.styleName ? nice(s.l.styleName) : s.l.style) + '</button><span class="under" data-xsub="Style code">' + esc((s0.brand ? "" : nice(s.l.brand) + " \u00b7 ") + s.l.style) + '</span></td><td class="n">' + nf(s.units) + '</td><td class="n">' + pc1(s.units, all.total) + "</td><td>" + best(s.s, "size", s.units) + "</td><td>" + best(s.c, "colour", s.units) + "</td></tr>";
-      }).join("") + "</tbody></table></div></div>";
+      }).join("") + "</tbody></table></div>" + (every && list.length > MAX_ROWS ? '<p class="note" data-keep>All ' + nf(list.length) + " styles are listed. " + all + "</p>" : "") + "</div>";
     }
     function seasonsHtml(d, s0) {
       var by = s0.hist, h = BT.seasonHistory(d.btModel, d.btIndex, { by: by, channels: s0.channels, filter: sizeFilter(s0, by) });

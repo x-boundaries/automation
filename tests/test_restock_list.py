@@ -433,7 +433,7 @@ class ListTests(RestockFolder):
             "market": {"watched": 3, "low": 1, "on_the_way": 1, "move": 0, "order": 0},
             "wholesale": {"watched": 1, "low": 1, "on_the_way": 0, "move": 1, "order": 0}})
         self.assertEqual(self.size(payload, "FAKE-J-L"), {
-            "code": "FAKE-J-L", "name": "Example Trail Jacket", "brand": "Example Brand", "style": "FA-Jacket",
+            "code": "FAKE-J-L", "codes": ["FAKE-J-L"], "name": "Example Trail Jacket", "brand": "Example Brand", "style": "FA-Jacket",
             "colour": "Black", "size": "L", "size_order": 3, "levels": {"shop": 3, "market": 3},
             "units": {"main": 6, "shop": 1, "market": 5, "wholesale": 0, "way": 0},
             "total": {"stock": 12, "level": None, "low": False},
@@ -654,6 +654,82 @@ class ListTests(RestockFolder):
         problems, payload = self.problems()
         self.assertEqual(problems, [(3, "shop", "two_levels")])
         self.assertEqual(self.size(payload, "FAKE-1")["levels"], {"total": 5, "market": 2, "wholesale": 4})
+
+    WHOLE = dict(gender="M", style="FA-1")      # an item with every part of its name
+
+    def test_an_old_and_a_new_code_are_one_item(self):
+        """#292 row 310: the old code is off and nearly gone, the goods come in under the new one. Either code may hold the level."""
+        for typed in ("FAKE-OLD", "FAKE-NEW"):
+            with self.subTest(typed):
+                self.setUp()
+                self.item("FAKE-OLD", units=dict(main=1, shop=-1), active=False, **self.WHOLE)
+                self.item("FAKE-NEW", units=dict(main=4, market=2), **self.WHOLE)
+                self.item("FAKE-L", size="L", units=dict(main=9), **self.WHOLE)
+                self.order("FAKE-NEW", 7)
+                self.order("FAKE-OLD", 5, 2)
+                self.level(typed, total=6)
+                problems, payload = self.problems()
+                self.assertEqual((problems, len(payload["sizes"])), ([], 1))
+                size = self.size(payload, "FAKE-NEW")
+                self.assertEqual(size["codes"], ["FAKE-NEW", "FAKE-OLD"])
+                self.assertEqual((size["units"]["main"], size["units"]["shop"], size["units"]["market"]), (5, -1, 2))
+                self.assertEqual((size["total"], size["on_order"]), ({"stock": 6, "level": 6, "low": True}, 10))
+
+    def test_two_codes_of_one_item_with_different_levels_are_named(self):
+        self.item("FAKE-A", **self.WHOLE)
+        self.item("FAKE-B", **self.WHOLE)
+        self.level("FAKE-A", total=5, shop=2)
+        self.level("FAKE-B", total=5, shop=3)
+        problems, payload = self.problems()
+        self.assertEqual(problems, [(3, "shop", "two_levels")])
+        self.assertEqual(self.size(payload, "FAKE-A")["levels"], {"total": 5})
+
+    def test_goods_on_the_way_under_the_new_code_count_for_the_item(self):
+        """The old code has nothing on the way any more, so its old date says nothing."""
+        self.item("FAKE-A", units=dict(way=0), moved="2026-12-27", **self.WHOLE)
+        self.item("FAKE-B", units=dict(way=3), moved="2026-11-01", **self.WHOLE)
+        self.item("FAKE-C", size="L", units=dict(way=0), moved="2026-11-01", **self.WHOLE)
+        self.item("FAKE-D", size="L", units=dict(way=3), moved="2026-12-27", **self.WHOLE)
+        self.level("FAKE-A", shop=1)
+        self.level("FAKE-C", shop=1)
+        payload = self.problems()[1]
+        self.assertEqual([self.size(payload, c)["answer"]["shop"] for c in ("FAKE-A", "FAKE-C")], ["order", "on_the_way"])
+
+    def test_consignment_and_codes_that_are_left_out_never_join(self):
+        self.item("FAKE-A", units=dict(main=1), **self.WHOLE)
+        self.item("FAKE-B", units=dict(main=2), group="CONSIGN", **self.WHOLE)
+        self.item("FAKE-C", units=dict(main=4), excluded=True, **self.WHOLE)
+        self.level("FAKE-A", total=5)
+        size = self.size(self.problems()[1], "FAKE-A")
+        self.assertEqual((size["codes"], size["total"]["stock"]), (["FAKE-A"], 1))
+
+    def test_an_item_that_was_low_under_one_code_is_not_new_under_the_other(self):
+        self.item("FAKE-A", **self.WHOLE)
+        self.item("FAKE-B", **self.WHOLE)
+        self.level("FAKE-B", total=5)
+        payload = self.problems()[1]
+        self.assertEqual(rl.low_keys(payload), ["FAKE-A|total", "FAKE-B|total"])
+        for last, new in ((["FAKE-B|total"], False), (["FAKE-A|total"], False), (["FAKE-C|total"], True)):
+            self.assertEqual([r.new for r in rl.email_rows(payload, rl.ORDER_NEW, last)], [new], last)
+
+    def test_the_list_and_the_hub_call_the_same_codes_one_item(self):
+        """The rule stands in Python and in JavaScript. One made-up item list through the real files of both."""
+        name = dict(description="Example Jacket", brand="AA", style_code="J1", style_name="Jacket", gender="M", size="M", size_raw="M", colour="Red", length=None)
+        other = dict(description="Example Coat", brand="BB", style_code="J2", style_name="Coat", gender="W", size="L", size_raw="32/30", colour="Blue", length="30")
+        cases = [{}] + [{k: v} for k, v in other.items()] + [{k: v} for k in name for v in (None, "", " ", "DEFAULT", "default", "-", "./", " %s " % name[k])]
+        for n, over in enumerate(cases):      # twice each, so that only a name with a gap stays by itself
+            for m in "AB":
+                self.item("FAKE-%s-%02d" % (m, n), **{**name, **over, "style": {**name, **over}["style_code"]})
+        index = self.index()
+        script = "const T = require(process.argv[1]), x = JSON.parse(require('fs').readFileSync(0, 'utf8')), p = T.products(T.parseStockIndex(x, null)); process.stdout.write(JSON.stringify(x.items.map((r) => p.of(r[0]).codes)))"
+        ran = subprocess.run(["node", "-e", script, str(ROOT / "dashboards" / "sales_margin_desk" / "top_sellers.js")], input=json.dumps(index), capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-800:])
+        items = {i["code"]: dict(i) for i in self.items}
+        joined = rl.one_item({"consignment_groups": []}, rl.Stock(None, None, items, [], {}, {}), {})
+        here = [joined.codes.get(joined.lead.get(c, c), [c]) for c in items]
+        self.assertEqual(here, json.loads(ran.stdout))
+        alone = sum(len(x) == 1 for x in here)
+        self.assertTrue(0 < alone < len(here), "both answers are in the list")
 
     def test_an_item_with_only_bad_levels_is_not_on_the_list(self):
         self.item("FAKE-1")

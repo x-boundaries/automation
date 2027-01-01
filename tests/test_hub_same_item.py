@@ -177,6 +177,19 @@ class StockOverBothCodes(unittest.TestCase):
         self.assertIn("check_stock", rows[NEW]["flags"])
         self.assertEqual(stock["totals"]["negative"], -4)
 
+    def test_the_sizes_to_order_are_not_raised_for_days_that_the_new_code_was_there(self):
+        """The old code sold 30 in February and was gone in March, when the new one came. Another size sold 30 as well, always in stock."""
+        other = "FKA100-BLU-M"
+        raw = buying.small_raw(buying.load_fixture(), [("2026-08-05", other, 1)], [["2026-07-03", OLD, "OU1", 10, "OPEN"], ["2026-07-03", other, "OU1", 90, "OPEN"]])
+        raw["stock_ledger"]["moves"] += [["2026-03-01", OLD, "OU1", -10, "TR"], ["2026-03-01", NEW, "OU1", 10, "GR"]]
+        raw = buying.longer(raw, [(OLD, "2026-02-10", 30), (other, "2026-02-10", 30)])
+        share = {}
+        for one in (True, False):
+            got = buying.run_node(renamed(raw, OLD, NEW, **({} if one else {"description": "Another made-up name"})), [{"fn": "split", "opts": {"channels": ["mg_pos"], "filter": {"style": "FKA100"}, "seasons": 1}}])[0]
+            share[one] = {r["key"]: r["pct"] for r in got["rows"]}
+        self.assertEqual(share[True], {"S": 50, "M": 50})
+        self.assertGreater(share[False]["S"], 80, "by itself the old code looks sold out for five months")
+
     def test_it_is_one_size_of_its_product(self):
         rows, _, _ = self.speed(level="product")
         self.assertEqual([r["items"] for r in rows.values()], [1])
