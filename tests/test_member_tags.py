@@ -2907,6 +2907,71 @@ class MonthChangeInOneGoTests(BirthdayBase):
         self.assertEqual(self.sent(), (9, 3))
         self.assertEqual((result["counts"][self.OFF_CAP], result["alerts"]), (8, ["bday_month_change_unexpected", self.OFF_CAP]))
 
+    def test_above_a_quarter_every_run_of_the_day_holds_the_cap_and_alerts(self):
+        """What the earlier runs of the day changed counts, so the rest does not go at once when less than a quarter is left."""
+        self.month(leaving=12, coming=12)
+        for run in range(1, 5):
+            self.now = self.FIRST + timedelta(hours=2 * (run - 1))
+            result = self.capped()
+            self.assertEqual(self.sent(), (3 * run, 3 * run))
+            self.assertEqual(result["alerts"].count("bday_month_change_unexpected"), 1, "one alert, for both directions")
+        self.now += timedelta(hours=2)
+        self.assertEqual((self.capped()["alerts"], self.sent()), ([], (12, 12)), "nothing left, nothing to tell")
+
+    def test_what_was_changed_before_the_first_or_the_other_way_does_not_count(self):
+        self.month(leaving=10, coming=4)  # 10 tags were put on in November
+        self.capped()
+        self.assertEqual(self.sent(), (4, 10))
+        for n in range(61, 67):
+            self.member(n, tags=[TAG], birthday=month("December"))
+        self.now = self.FIRST + timedelta(hours=2)
+        self.assertEqual((self.capped()["alerts"], self.sent()), ([], (10, 10)), "4 and 6 are within a quarter of 46")
+
+    def test_the_quarter_is_of_the_customers_with_the_member_tag(self):
+        self.month(leaving=0, coming=11)
+        for n in range(101, 121):
+            self.member(n, member_type="VIP", birthday=MAR)
+        result = self.capped(max_member_reads_per_run=50)
+        self.assertEqual((self.sent(), result["alerts"]), ((3, 0), ["bday_month_change_unexpected"]))
+
+    def slow_reading(self, minutes: int):
+        real = mt.scan_members
+
+        def scan(*args, **kwargs):
+            self.now += timedelta(minutes=minutes)
+            return real(*args, **kwargs)
+        return mock.patch.object(mt, "scan_members", scan)
+
+    def test_the_time_counts_from_the_start_of_the_run(self):
+        """The wrapper counts from there too: reading takes ten of the 15 minutes, so three tags of 100 seconds fit."""
+        self.month(leaving=0, coming=9)
+        self.shopify.after_write = lambda: setattr(self, "now", self.now + timedelta(seconds=100))
+        with self.slow_reading(10):
+            result = self.capped()
+        self.assertEqual((self.sent(), result["counts"]["bday_month_change_left"], result["alerts"]), ((3, 0), 6, []))
+
+    def test_time_up_before_the_first_birthday_tag_alerts_and_the_member_tag_still_goes_on(self):
+        self.month(leaving=8, coming=9)
+        self.member(61, tags=[], birthday=MAR)
+        with self.slow_reading(16):
+            result = self.capped()
+        self.assertEqual([w for w in self.shopify.writes], [("add", customer_gid(61), [TAG])])
+        self.assertEqual((result["counts"]["bday_month_change_left"], result["alerts"], result["stopped"]),
+                         (17, ["bday_month_change_not_started"], None))
+
+    def test_a_slow_run_with_no_birthday_tag_to_change_says_nothing(self):
+        self.month(leaving=0, coming=0)
+        with self.slow_reading(16):
+            self.assertEqual(self.capped()["alerts"], [])
+
+    def test_the_time_limit_is_for_the_first_only(self):
+        self.month(leaving=3, coming=3)
+        self.now = self.FIRST + timedelta(days=1)
+        with self.slow_reading(16):
+            result = self.capped()
+        self.assertEqual((self.sent(), result["alerts"]), ((3, 3), []))
+        self.assertNotIn("bday_month_change_left", result["counts"])
+
     def test_few_members_never_alert_below_the_cap(self):
         self.month(leaving=3, coming=3, members=6)
         self.assertEqual((self.capped()["alerts"], self.sent()), ([], (3, 3)))
@@ -2938,7 +3003,8 @@ class MonthChangeInOneGoTests(BirthdayBase):
     def test_the_runbook_names_the_number(self):
         text = (Path(__file__).resolve().parents[1] / "docs" / "autocount2-automation" / "member_tags_runbook.md").read_text(encoding="utf-8")
         self.assertEqual((mt.MONTH_CHANGE_SHARE, mt.MONTH_CHANGE_RUN_TIME), (4, timedelta(minutes=15)))
-        for words in ("more than one in four", "`bday_month_change_unexpected`", "`bday_month_change_left`", "15 minutes after it began"):
+        for words in ("more than one in four", "`bday_month_change_unexpected`", "`bday_month_change_left`", "15 minutes after it began",
+                      "`bday_month_change_not_started`"):
             self.assertIn(words, text)
 
     def test_the_switch_the_pilot_list_and_the_stop_file_hold_it(self):

@@ -1179,6 +1179,13 @@ class TagsLedger:
         return self.conn.execute("SELECT COUNT(*) FROM tag_writes WHERE customer_gid = ? AND tag = ? AND op = 'add' AND state = 'DONE' "
                                  "AND updated_at >= ?", (customer_gid, tag, dl.ts(since))).fetchone()[0]
 
+    def done_since(self, tag: str, op: str, since: datetime) -> int:
+        """DONE writes of ``tag`` in one direction, for all customers, settled
+        at or after ``since`` (the month change of the day)."""
+
+        return self.conn.execute("SELECT COUNT(*) FROM tag_writes WHERE tag = ? AND op = ? AND state = 'DONE' AND updated_at >= ?",
+                                 (tag, op, dl.ts(since))).fetchone()[0]
+
     def last_done_add_at(self, customer_gid: str, tag: str) -> datetime | None:
         """When this tool's last DONE add of ``tag`` for this customer was
         recorded (the month-change exemption), or None if it never added it."""
@@ -1591,15 +1598,18 @@ class TagsEngine:
     def _month_change_removal(self, plan: PlannedWrite) -> bool:
         return plan.reason == "bday_month_other" and self._month_change(plan.gid)
 
-    def _in_one_go(self, number: int, cap: int, members: int, summary: RunSummary) -> bool:
-        """Row 196: whether ``number`` birthday writes of one direction are the
-        month change, which the cap does not hold: on the 1st, and not more
-        than one in ``MONTH_CHANGE_SHARE`` of the ``members`` that this run
-        read with ``member-qualified``. A larger number alerts."""
+    def _in_one_go(self, op: str, number: int, cap: int, members: int, summary: RunSummary) -> bool:
+        """Row 196: whether the ``number`` birthday writes still to do in the
+        direction ``op`` are the month change, which the cap does not hold: on
+        the 1st, and together with those already done that day not more than
+        one in ``MONTH_CHANGE_SHARE`` of the ``members`` that this run read
+        with ``member-qualified``. A larger number alerts, in every run that
+        still has one to do (row 197)."""
 
-        if self.today is None or self.today.day != 1:
+        if self.today is None or self.today.day != 1 or not number:
             return False
-        if number > max(cap, members // MONTH_CHANGE_SHARE):
+        day_began = datetime(self.today.year, self.today.month, self.today.day, tzinfo=SGT)
+        if number + self.ledger.done_since(BDAY_TAG, op, day_began) > max(cap, members // MONTH_CHANGE_SHARE):
             summary.alert("bday_month_change_unexpected")
             return False
         return True
@@ -1640,11 +1650,11 @@ class TagsEngine:
             adds = [p for p in adds if p.gid in pilot]
             removes = [p for p in removes if p.gid in pilot]
         add_cap, remove_cap = self.config.max_bday_adds_per_run, self.config.max_bday_removes_per_run
-        if len(adds) > add_cap and not self._in_one_go(len(adds), add_cap, members, summary):
+        if not self._in_one_go("add", len(adds), add_cap, members, summary) and len(adds) > add_cap:
             summary.counts["bday_tag_adds_capped"] = len(adds) - add_cap
             adds = adds[:add_cap]
         month_change = [p for p in removes if self._month_change_removal(p)]
-        if not month_change or not self._in_one_go(len(month_change), remove_cap, members, summary):
+        if not self._in_one_go("remove", len(month_change), remove_cap, members, summary):
             month_change = []
         capped = [p for p in removes if p not in month_change]
         if len(capped) > remove_cap:
@@ -1706,6 +1716,8 @@ class TagsEngine:
                 return
             if plan.tag == BDAY_TAG and self.today.day == 1 and self.now() - self.started >= MONTH_CHANGE_RUN_TIME:
                 summary.counts["bday_month_change_left"] = len(queue) - place
+                if place == len(adds) + len(removes):  # row 198: not one sent, so the next run may end the same way
+                    summary.alert("bday_month_change_not_started")
                 return
             if plan.gid not in states or states[plan.gid] is None:
                 raise dl.DirectLocalError("tags_customer_not_read")
