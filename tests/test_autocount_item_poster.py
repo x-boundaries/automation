@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _item_poster_support import GOOD, LENGTHS, NOW, OTHER_USER, RIGHTS, ROOT, SGT, USER, PosterCase, ap, code, fault, ip, poster, refusal, row, rows, rows_file, settings  # noqa: E402
+from _item_poster_support import GOOD, LENGTHS, NOW, OTHER_USER, RIGHTS, ROOT, SGT, USER, FakeBridge, PosterCase, ap, code, fault, ip, poster, refusal, row, rows, rows_file, settings  # noqa: E402
 
 BOTH_READ = timedelta(minutes=15)
 LOGIN_REFUSED = {"error": ap.LOGIN_FAILED_CODE, "step": ap.LOGIN_STEP, "stage": "before_save"}
@@ -137,11 +137,6 @@ class RowRules(PosterCase):
             with self.subTest(heading):
                 self.assert_held(row(1, **{heading: "NEW-ONE"}), "unknown:" + heading)
 
-    def test_a_new_style_number_is_sent_only_when_the_settings_say_so(self):
-        self.over = {"new_item_class": "send"}
-        self.run_twice(row(1, ItemClass="NEW-ONE"), row(2, ItemBrand="NEW-ONE"))
-        self.assertEqual((self.status(1)[0], self.status(2)), ("CREATED", ("HELD", ["unknown:ItemBrand"])))
-
     def test_a_text_that_is_too_long_is_held_and_never_cut(self):
         self.assert_held(row(1, Description="D" * 101), "too_long:Description")
         self.run_twice(row(2, Description="D" * 100))
@@ -257,9 +252,11 @@ class SameItem(PosterCase):
         self.read(*items, known=known)
 
     def assert_same(self, n: int, *others: int) -> str:
-        self.assertEqual(self.status(n), ("HELD", ["same_item:" + code(o) for o in others]))
+        """Held for the others. The reason has another name exactly when the sentence says that it is not certain (row 120)."""
+        message = self.line(n)["message"]
+        self.assertEqual(self.status(n), ("HELD", [("not_certain:" if "ot certain" in message else "same_item:") + code(o) for o in others]))
         self.assertNotIn(code(n), self.bridge.saved)
-        return self.line(n)["message"]
+        return message
 
     def test_an_item_autocount_has_under_another_code_is_held_with_its_stock(self):
         self.book.add(row(1))
@@ -457,9 +454,67 @@ class SameItem(PosterCase):
         self.book.stock(code(2), 6)
         self.read(known=[row(1), self.like(2, 1)])
         self.twice(self.like(3, 1))
-        self.assertEqual(self.status(3), ("CREATED", ["code_changed:" + code(1), "code_changed:" + code(2)]))
-        self.assertEqual(self.line(3)["message"], f"The sheet had this item as {code(1)} before. AutoCount still has 0 in stock under it. "
-                                                  f"The sheet had this item as {code(2)} before. AutoCount still has 6 in stock under it.")
+        self.assertEqual(self.status(3), ("CREATED", ["code_changed:" + code(2), "code_changed:" + code(1)]))
+        self.assertEqual(self.line(3)["message"], f"The sheet had this item as {code(2)} (6 in stock) and {code(1)} (0 in stock) before.")
+
+    def test_of_many_old_codes_those_with_stock_are_named_and_the_rest_is_counted(self):
+        old = [row(1), *(self.like(n, 1) for n in (2, 3, 4))]
+        for item in old:
+            self.book.add(item)
+        self.book.stock(code(3), 6)
+        self.read(known=old)
+        self.twice(self.like(5, 1))
+        message = self.line(5)["message"]
+        self.assertEqual(message, f"The sheet had this item as {code(3)} (6 in stock), {code(1)} (0 in stock) and 2 more before.")
+        self.assertLessEqual(len(message), poster.EMAIL_SHOWS)
+        self.assertEqual(len(self.status(5)[1]), 4)  # the results file has them all
+
+    def test_a_wrong_digit_and_two_old_codes_are_one_short_text(self):
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        self.read(known=[row(1), self.like(2, 1)])
+        self.twice(row(1, ItemCode="2000000000000"))
+        message = self.result()["rows"][0]["message"]
+        self.assertEqual(message, f"A digit is wrong. The sheet had this item as {code(1)} and {code(2)} before.")
+        self.assertLessEqual(len(message), poster.EMAIL_SHOWS)
+
+    def test_a_line_that_autocount_has_as_this_item_stands_whatever_its_words_say(self):
+        """Row 118: the line of code 2 spells its colour in another way than AutoCount has it. Code 1 went, and code 4 is typed."""
+        for item in (row(1), self.like(2, 1)):
+            self.book.add(item)
+        for words in ({"UDF_StockColour": "Blau"}, {"UDF_StockSize": ""}):
+            with self.subTest(words):
+                other = self.like(2, 1, **words)
+                self.read(known=[row(1), other])
+                self.twice(self.like(4, 1), known=[other])
+                self.assertIn("in row 500 of the sheet", self.assert_same(4, 2, 1))
+        self.twice(self.like(4, 1))  # the other line goes, too
+        self.assertEqual(self.status(4)[0], "CREATED")
+
+    def test_default_and_an_empty_field_are_the_same(self):
+        """Row 119."""
+        for n, heading in enumerate(("UDF_StockSize", "UDF_StockColour")):
+            for m, (held, typed) in enumerate((("", "DEFAULT"), ("DEFAULT", ""), ("Default", "DEFAULT"))):
+                with self.subTest(heading=heading, held=held):
+                    old, new = 10 * n + m + 1, 10 * n + m + 51
+                    self.book.add(row(old, **{heading: held}))
+                    self.over = {"may_be_empty": [heading]}
+                    self.twice(self.like(new, old, **{heading: typed}))
+                    self.assert_same(new, old)
+
+    def test_a_line_that_stays_held_for_another_reason_is_told_again(self):
+        """Row 120: the person deletes the old line, and with it more than ten others, so nobody can say that the code was changed."""
+        old = [row(n) for n in range(1, 13)]
+        for item in old:
+            self.book.add(item)
+        self.read(known=old)
+        self.twice(self.like(40, 1), known=old)
+        self.assertIn("in row 500", self.assert_same(40, 1))
+        self.twice(self.like(40, 1))
+        self.assertIn("That is not certain.", self.assert_same(40, 1))
+        self.assertEqual([e["reasons"] for e in self.events("held")], [["same_item:" + code(1)], ["not_certain:" + code(1)]])
+        self.twice(self.like(40, 1))
+        self.assertEqual(len(self.events("held")), 2)
 
     def test_a_sheet_that_lost_rows_makes_no_changed_code(self):
         """A second line for an item comes while most of the sheet is missing: nobody can say that its line was the old one."""
@@ -471,7 +526,7 @@ class SameItem(PosterCase):
         self.assertEqual(self.assert_same(40, 30), f"This line may have had the code {code(30)} before, 0 in stock. That is not certain.")
         self.twice(self.like(40, 30), known=old)
         self.assertIn("in row 529", self.assert_same(40, 30))
-        self.assertEqual((self.bridge.saved, len(self.events("held"))), ([], 1))
+        self.assertEqual((self.bridge.saved, len(self.events("held"))), ([], 2))  # each reason once
 
     def test_ten_other_lost_rows_are_still_certain_and_eleven_are_not(self):
         for lost, status in ((10, "CREATED"), (11, "HELD")):
@@ -875,7 +930,7 @@ class NeverTwice(PosterCase):
 
                 def on(fields):
                     self.book.add({**fields, "ItemCode": "AUTO-1"}, by=USER)
-                    self.book.add(fields, by=by)
+                    self.book.add(fields, by=by, IsCalcBonusPoint="F")
                     return {"saved": True} if "said" in name else refusal("ac2_refused_duplicate", "duplicate")
 
                 self.bridge.on = on
@@ -952,7 +1007,7 @@ class NeverTwice(PosterCase):
         self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["save_not_confirmed"]), [code(1)]))
 
     def test_an_item_autocount_says_it_saved_is_ours_whatever_name_it_carries(self):
-        self.bridge.on = lambda fields: self.book.add(fields, by="SERVICE") or {"saved": True}
+        self.bridge.on = lambda fields: self.book.add(fields, by="SERVICE", IsCalcBonusPoint="F") or {"saved": True}
         self.run_twice(row(1))
         self.assertEqual((self.status(1), len(self.events("created"))), (("CREATED", []), 1))
 
@@ -1193,6 +1248,441 @@ class Brakes(PosterCase):
                 self.assertEqual(self.main("run")[1]["problems"], [problem])
         self.assertEqual((self.bridge.saved, self.sessions), ([], 0))
 
+    def test_a_user_without_a_group_is_fine_and_what_is_not_right_is_named(self):
+        """Row 122. The rights are the user's own here."""
+        def book(*rights, **kw):
+            self.book = self.new_book(rights=(), **kw)
+            self.bridge = FakeBridge(self.book)
+            self.book.conn.execute("DELETE FROM UsersGroup WHERE UserGroupID = 'ITEM-GROUP'")
+            self.book.conn.executemany("INSERT INTO AccessRight VALUES (?, ?)", [(r, USER) for r in rights])
+
+        extra = [f"STK_EXAMPLE_{n}" for n in range(7)]
+        for rights, kw, reasons, words in ((RIGHTS, {}, [], ""), ((), {}, ["missing:STK_ITEM_NEW"], " Missing: STK_ITEM_NEW."),
+                                    ((*RIGHTS, "STK_ITEM_EDIT"), {}, ["not_expected:STK_ITEM_EDIT"], " Not expected: STK_ITEM_EDIT."),
+                                    (extra, {}, ["missing:STK_ITEM_NEW", *("not_expected:" + r for r in extra)], f" Missing: STK_ITEM_NEW. Not expected: {', '.join(extra[:5])} and 2 more."),
+                                    (RIGHTS, {"admins": (USER,)}, ["in_admins"], None)):
+            with self.subTest(reasons):
+                self.setUp()
+                self.start()
+                book(*rights, **kw)
+                exit_code, out = self.main("check-rights", "--user", USER)
+                self.assertEqual((exit_code, out["ok"], out["reasons"]), (2 if reasons else 0, not reasons, reasons))
+                result = self.run_twice(row(1))
+                if not reasons:
+                    self.assertEqual(self.status(1), ("CREATED", []))
+                elif words is not None:
+                    self.assertEqual([p["message"] for p in result["problems"]], [poster.PROBLEMS["ac2_rights_differ"] + words])
+                    self.assertEqual(self.events("problem")[-1]["message"], poster.PROBLEMS["ac2_rights_differ"] + words)
+                self.assertEqual(bool(self.bridge.saved), not reasons)
+
+    def test_other_words_about_the_rights_are_told_again(self):
+        self.start()
+        for extra in ("STK_ITEM_EDIT", "STK_ITEM_EDIT", "STK_ITEM_DELETE"):
+            self.book.conn.execute("DELETE FROM AccessRight WHERE CmdID LIKE 'STK_ITEM_%' AND CmdID <> 'STK_ITEM_NEW'")
+            self.book.conn.execute("INSERT INTO AccessRight VALUES (?, ?)", (extra, USER))
+            self.run_twice(row(1))
+        self.assertEqual([e["message"].rsplit(": ", 1)[1] for e in self.events("problem")], ["STK_ITEM_EDIT.", "STK_ITEM_DELETE."])
+
+    def test_a_name_without_any_right_is_not_fine_when_no_rights_are_set(self):
+        self.over = {"dry_run": True, "ac2": {"expected_rights": []}}
+        self.assertEqual(self.main("check-rights", "--user", "NOBODY")[1]["reasons"], ["expected_rights_not_set"])
+
+
+class NewStyle(PosterCase):
+    """Row 123: a style number that AutoCount lacks is added once, right before the first item that has it, and told."""
+
+    NEW = "EX-2001"
+
+    def setUp(self):
+        super().setUp()
+        self.over = {"new_item_class": "send"}
+        self.start()
+
+    def styles(self) -> list[str]:
+        return [r[0] for r in self.book.conn.execute("SELECT ItemClass FROM ItemClass WHERE ItemClass NOT IN ('', 'CLASS-EX')")]
+
+    def told(self) -> list[tuple[str, str, str]]:
+        return [(e["item_code"], e["fields"][0]["sheet"], e["message"]) for e in self.events("new_class")]
+
+    def again(self, *items, **over) -> None:
+        self.later()
+        self.put(*items)
+        self.main("run", **over)
+
+    MADE = "AutoCount has the new style number EX-2001 now."
+
+    def test_on_hold_nothing_is_added_or_asked(self):
+        """`hold` is the default, and it is as it was before this version."""
+        for over in ({}, {"new_item_class": "hold"}):
+            with self.subTest(over):
+                self.setUp()
+                self.over = over
+                self.book.texts.clear()
+                self.run_twice(row(1, ItemClass=self.NEW), row(2, ItemClass="CLASS-EY"), row(3, ItemClass="NO-DIGIT"), row(4))
+                for n, style in ((1, self.NEW), (2, "CLASS-EY"), (3, "NO-DIGIT")):
+                    self.assertEqual((self.status(n), self.line(n)["message"]), (("HELD", ["unknown:ItemClass"]), "AutoCount does not know this ItemClass. Add it in AutoCount or correct the sheet."))
+                self.assertEqual((self.status(4), self.bridge.saved, self.bridge.payload["new_class"]), (("CREATED", []), [code(4)], ""))
+                self.assertEqual((self.styles(), self.events("new_class")), ([], []))
+                self.assertNotIn(poster.ItemReader.texts["item_class"], self.book.texts)
+
+    def test_it_is_added_with_its_item_and_told(self):
+        self.run_twice(row(1, ItemClass=self.NEW), row(2, ItemBrand="NEW-ONE"))
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("HELD", ["unknown:ItemBrand"])))
+        self.assertEqual((self.styles(), self.bridge.payload["new_class"], self.told()), ([self.NEW], self.NEW, [(code(1), self.NEW, self.MADE)]))
+        self.assertEqual(self.events("new_class")[0]["fields"][1], {"field": "ItemBrand", "sheet": "BRAND-EX", "autocount": None, "before": None})
+        for _ in range(3):
+            self.again(row(1, ItemClass=self.NEW))
+        self.assertEqual(len(self.told()), 1)
+
+    def test_two_items_of_one_new_style_in_one_run_add_it_once(self):
+        self.run_twice(row(1, ItemClass=self.NEW), row(2, ItemClass=self.NEW.lower()), row(3, ItemClass=self.NEW))
+        self.assertEqual([self.status(n) for n in (1, 2, 3)], [("CREATED", [])] * 3)
+        self.assertEqual((self.bridge.classes, self.styles(), self.told()), ([self.NEW], [self.NEW], [(code(1), self.NEW, self.MADE)]))
+        self.assertEqual([e["fields"]["ItemClass"] for e in self.audit() if e["event"] == "create_intent"], [self.NEW] * 3)
+
+    def test_a_line_with_any_other_fault_adds_nothing(self):
+        self.run_twice(row(1, ItemClass=self.NEW, Price="0"), row(2, ItemClass=self.NEW, ItemCode="2000000000000"), row(3, ItemClass="S" * 20 + "1"), row(4, ItemClass=self.NEW, Cost=""))
+        self.assertEqual({r["status"] for r in self.result()["rows"]}, {"HELD", "WAITING"})
+        self.assertEqual(self.status(3), ("HELD", ["too_long:ItemClass"]))
+        self.assertEqual((self.bridge.saved, self.styles(), self.told()), ([], [], []))
+
+    def test_an_item_that_is_refused_after_its_style_was_added(self):
+        """The style stays and is told; the corrected line finds it and does not add it twice."""
+        self.bridge.on = lambda _fields: refusal()
+        self.run_twice(row(1, ItemClass=self.NEW))
+        self.assertEqual((self.status(1), self.styles()), (("HELD", ["refused_by_autocount"]), [self.NEW]))
+        self.assertEqual(self.told(), [(code(1), self.NEW, self.MADE + " Its item is not in AutoCount yet.")])
+        self.bridge.on = None
+        self.again(row(1, ItemClass=self.NEW, Description="Corrected"))
+        self.again(row(1, ItemClass=self.NEW, Description="Corrected"))
+        self.assertEqual((self.status(1), self.bridge.classes, len(self.told())), (("CREATED", []), [self.NEW], 1))
+
+    def test_a_run_that_stops_between_the_style_and_the_item(self):
+        class Killed(BaseException):
+            pass
+
+        def stop(*_):
+            raise Killed()
+
+        def lost(*_):
+            raise ap.BridgeOutcomeUnknown("bridge_timeout")
+
+        for name, where, how, there in (("between", "on", stop, True), ("before", "on_class", stop, False), ("between, without an answer", "on", lost, True)):
+            with self.subTest(name):
+                self.setUp()
+                setattr(self.bridge, where, how)
+                self.put(row(1, ItemClass=self.NEW))
+                self.main("run")
+                try:
+                    self.again(row(1, ItemClass=self.NEW))
+                except Killed:
+                    pass
+                setattr(self.bridge, where, None)
+                self.assertEqual(self.styles(), [self.NEW] if there else [])
+                self.now += timedelta(seconds=30)
+                self.main("run")  # the other process may still be at work
+                self.assertEqual(self.status(1), ("WAITING", ["save_not_confirmed"]))
+                self.assertEqual(self.told(), [(code(1), self.NEW, self.MADE + " Its item is not in AutoCount yet.")] if there else [])
+                self.again(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.styles(), len(self.told())), (("CREATED", []), [self.NEW], 1))
+                self.assertEqual(len(self.bridge.classes), 1 if there else 2)
+
+    def test_a_style_is_told_also_when_its_line_is_gone_after_a_stop(self):
+        self.bridge.on = lambda _fields: fault()
+        self.run_twice(row(1, ItemClass=self.NEW))
+        (self.tmp / "state" / "state.json").unlink()  # nothing of that run was remembered
+        self.again(row(2))
+        self.assertEqual(self.told(), [(code(1), self.NEW, self.MADE + " Its item is not in AutoCount yet.")])
+
+    def test_a_refused_style_is_held_until_it_is_corrected_or_added_by_hand(self):
+        def no(_style):
+            return {**refusal(call="ItemClassCommand.SaveItemClass"), "new_class": "refused"}
+
+        self.bridge.on_class = no
+        self.run_twice(row(1, ItemClass=self.NEW))
+        for _ in range(2):
+            self.assertEqual(self.status(1), ("HELD", ["new_class_refused:" + self.NEW]))
+            self.assertEqual((self.bridge.saved, self.styles(), self.told()), ([code(1)], [], []))
+            self.again(row(1, ItemClass=self.NEW))
+        self.book.conn.execute("INSERT INTO ItemClass VALUES (?)", (self.NEW,))
+        self.again(row(1, ItemClass=self.NEW))
+        self.assertEqual((self.status(1), self.told(), self.bridge.payload["new_class"]), (("CREATED", []), [], ""))
+
+    def test_a_missing_right_is_named_and_holds_only_lines_with_a_new_style(self):
+        for how in ({"code": "ac2_refused_no_access_right"}, {"hints": "item_code,access_right"}):
+            with self.subTest(how):
+                self.setUp()
+                self.bridge.on_class = lambda _style, how=how: {**refusal(call="ItemClassCommand.NewItemClass", **how), "new_class": "refused"}
+                new = [row(n, ItemClass=f"EX-{3000 + 111 * n}") for n in range(1, 25)]
+                self.run_twice(*new, row(30), row(31))
+                reason = "new_class_right:STK_ITEMCLASS_NEW"
+                self.assertEqual([self.status(n) for n in (1, 2, 24, 30, 31)], [("WAITING", [reason])] * 3 + [("CREATED", [])] * 2)
+                self.assertIn("lacks the right STK_ITEMCLASS_NEW", self.line(24)["message"])
+                self.assertEqual([p["code"] for p in self.result()["problems"]], ["new_class_right"])
+                for _ in range(4):  # one try a run, and nobody gives up
+                    self.again(*new, row(30), row(31))
+                self.assertEqual((len(self.bridge.classes), len(self.events("problem")), self.styles()), (5, 1, []))
+                self.bridge.on_class = None
+                self.again(*new, row(30), row(31))
+                self.assertEqual(self.result()["counts"], {"CREATED": 22, "READY": 4})
+
+    def test_a_style_that_was_saved_and_is_not_there_stops_everything(self):
+        self.bridge.on_class = lambda _style: {**fault(), "new_class": "saved"}
+        self.run_twice(row(1, ItemClass=self.NEW), row(2))
+        for _ in range(2):
+            self.assertEqual((self.status(1), self.status(2)[0], self.bridge.saved), (("CHECK", ["class_saved_but_not_found:" + self.NEW]), "READY", [code(1)]))
+            self.assertEqual(([p["code"] for p in self.result()["problems"]], len(self.events("check")), self.told()), (["check_first"], 1, []))
+            self.again(row(1, ItemClass=self.NEW), row(2))
+        self.bridge.on_class = None
+        self.assertEqual(self.main("resolve", "--item-code", code(1)), (0, {"ok": True, "was": "check"}))
+        self.main("run")
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+
+    def test_a_style_that_staff_add_at_the_same_moment_is_not_ours(self):
+        def staff(style):
+            self.bridge.add_class(style)
+            return {**refusal(call="ItemClassCommand.SaveItemClass", hints="duplicate"), "new_class": "refused"}
+
+        self.bridge.on_class = staff
+        self.run_twice(row(1, ItemClass=self.NEW))
+        self.assertEqual(self.status(1), ("WAITING", ["save_failed"]))
+        self.again(row(1, ItemClass=self.NEW))
+        self.assertEqual((self.status(1), self.told(), self.bridge.classes), (("CREATED", []), [], [self.NEW]))
+
+    def test_a_style_that_a_failed_save_stored_all_the_same_is_told(self):
+        """Row 127: a time-out, or another error after the style was stored. Only a duplicate says that somebody else added it."""
+        for answer in (fault(), refusal(), fault("System.InvalidOperationException")):
+            with self.subTest(answer["refusal"]):
+                self.setUp()
+
+                def stored(style, answer=answer):
+                    self.bridge.add_class(style)
+                    return {"saved": False, "new_class": "refused", "refusal": {**answer["refusal"], "call": "ItemClassCommand.SaveItemClass"}}
+
+                self.bridge.on_class = stored
+                self.run_twice(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.told()), (("WAITING", ["save_failed"]), [(code(1), self.NEW, self.MADE + " Its item is not in AutoCount yet.")]))
+                self.again(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.bridge.classes, len(self.told())), (("CREATED", []), [self.NEW], 1))
+
+    def test_a_refusal_before_the_save_while_staff_add_the_style_is_not_ours(self):
+        for call in ("ItemClassCommand.Create", "ItemClassCommand.NewItemClass"):
+            with self.subTest(call):
+                self.setUp()
+                self.bridge.on_class = lambda style, call=call: self.bridge.add_class(style) or {**refusal(call=call), "new_class": "refused"}
+                self.run_twice(row(1, ItemClass=self.NEW))
+                self.again(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.told()), (("CREATED", []), []))
+
+    def test_an_item_saved_in_another_book_with_its_style_is_named_too(self):
+        """Row 125: the two server names point to two books. Also when the run stopped right after AutoCount's answer."""
+        for stops in (False, True):
+            with self.subTest(stops=stops):
+                self.setUp()
+                self.bridge.add_class = lambda _style: None
+                self.bridge.on = lambda _fields: {"saved": True, "new_class": "saved", "refusal": None}
+                if stops:
+                    with patch.object(poster.Poster, "_settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        self.run_twice(row(1, ItemClass=self.NEW))
+                    self.again(row(1, ItemClass=self.NEW), row(2))
+                else:
+                    self.run_twice(row(1, ItemClass=self.NEW), row(2))
+                self.assertEqual(self.status(1), ("CHECK", ["class_saved_but_not_found:" + self.NEW, "saved_but_not_found"]))
+                message = self.events("check")[0]["message"]
+                self.assertEqual(message, f"AutoCount saved style number {self.NEW} and its item, but has neither. Both may be in another book.")
+                self.assertLessEqual(len(message), poster.EMAIL_SHOWS)  # the email hides none of it
+                self.assertEqual((self.bridge.saved, self.told()), ([code(1)], []))
+
+    def test_a_missing_right_lets_a_line_go_on_whose_style_came_in_this_run(self):
+        """The right is taken away in the middle of a run: line 3 has the style that line 1 brought."""
+        other = "EX-5555"
+        self.bridge.on_class = lambda style: {**refusal(call="ItemClassCommand.NewItemClass", hints="access_right"), "new_class": "refused"} if style == other else None
+        self.run_twice(row(1, ItemClass=self.NEW), row(2, ItemClass=other), row(3, ItemClass=self.NEW), row(4, ItemClass=other))
+        right = ("WAITING", ["new_class_right:STK_ITEMCLASS_NEW"])
+        self.assertEqual([self.status(n) for n in (1, 2, 3, 4)], [("CREATED", []), right, ("CREATED", []), right])
+
+    def test_losing_the_memory_tells_the_styles_of_the_last_14_days_again_and_no_older(self):
+        self.run_twice(row(1, ItemClass=self.NEW))
+        self.later(15 * 24 * 60)
+        self.run_twice(row(2, ItemClass="EX-5555"))
+        state = self.tmp / "state" / "state.json"
+        self.assertEqual([k for k in json.loads(state.read_text(encoding="utf-8"))["told"] if k.startswith("class:")], ["class:ex-5555"])  # the old one is not kept for ever
+        state.unlink()
+        self.again()
+        self.assertEqual([style for _code, style, _message in self.told()], ["EX-5555"])
+
+    def test_a_dry_run_names_it_and_adds_nothing(self):
+        self.run_twice(row(1, ItemClass=self.NEW), dry_run=True)
+        self.assertEqual((self.status(1), self.line(1)["message"]), (("WOULD_CREATE", ["new_class:" + self.NEW]), "The style number EX-2001 is new. AutoCount gets it together with this item."))
+        self.assertEqual((self.styles(), self.events()), ([], []))
+
+    # nearly the same as another one ---------------------------------------
+
+    def near(self, there: dict, typed: dict, reason: str | None) -> None:
+        """Item 1 is in AutoCount as `there`; line 2 has the new style number `typed`."""
+        self.setUp()
+        self.over["may_be_empty"] = ["ItemBrand", "Desc2", "UDF_StockGender"]
+        self.book.conn.executemany("INSERT INTO ItemClass VALUES (?)", [(there["ItemClass"],)])
+        self.book.conn.executemany("INSERT INTO ItemBrand VALUES (?)", [("OTHER-BRAND",), ("OTHER BRAND",)])
+        self.book.add(row(1, **{"Desc2": "Example Jacket", **there}))
+        line_ = row(2, **{"Desc2": "Example Jacket", **typed})
+        self.run_twice(line_)
+        self.assertEqual(self.status(2), ("CREATED", []) if reason is None else ("HELD", [reason]))
+        self.assertEqual(self.bridge.classes, [] if reason else [typed["ItemClass"]])
+        if reason:
+            self.assertLessEqual(len(self.line(2)["message"]), poster.EMAIL_SHOWS)
+
+    def test_a_number_that_looks_the_same_is_held_whatever_the_name(self):
+        for typed in ("EX 2001", "ex.2001", "EX-2OO1", "EX-200I", "EX-200l", "ＥＸ-2001"):
+            with self.subTest(typed):
+                self.near({"ItemClass": "EX-2001"}, {"ItemClass": typed, "Desc2": "Another name"}, "near_class:EX-2001:" + typed)
+
+    def test_one_typing_mistake_with_the_same_name_is_held(self):
+        for typed in ("1101243", "1101235", "110123", "11012344", "1101224", "2101234"):
+            with self.subTest(typed):
+                self.near({"ItemClass": "1101234"}, {"ItemClass": typed, "Desc2": "EXAMPLE  Jacket."}, "near_class:1101234:" + typed)
+        self.assertEqual(self.line(2)["message"], "Style number 2101234 is new, and nearly the same as 1101234 in AutoCount.")
+
+    def test_a_neighbour_that_is_another_product_goes_in(self):
+        """Vendors count on: the next number is another style, or the same one for the other gender."""
+        for there, typed in (({}, {"Desc2": "Example Trousers"}), ({}, {"UDF_StockGender": "W"}), ({"ItemBrand": "OTHER-BRAND"}, {}), ({}, {"ItemClass": "1101299"})):
+            with self.subTest(there=there, typed=typed):
+                self.near({"ItemClass": "1101234", **there}, {"ItemClass": "1101235", **typed}, None)
+
+    def test_what_is_empty_could_be_anything(self):
+        for there, typed in (({"Desc2": ""}, {}), ({}, {"Desc2": ""}), ({"ItemBrand": ""}, {}), ({}, {"ItemBrand": ""}), ({"UDF_StockGender": ""}, {}), ({}, {"UDF_StockGender": ""})):
+            with self.subTest(there=there, typed=typed):
+                self.near({"ItemClass": "1101234", **there}, {"ItemClass": "1101235", **typed}, "near_class:1101234:1101235")
+
+    def test_a_style_number_that_no_item_has_counts_when_it_looks_the_same(self):
+        self.book.conn.executemany("INSERT INTO ItemClass VALUES (?)", [("EX-9001",), ("EX-7001",)])
+        self.run_twice(row(1, ItemClass="EX9001"), row(2, ItemClass="EX-7002"))
+        self.assertEqual((self.status(1), self.status(2)[0]), (("HELD", ["near_class:EX-9001:EX9001"]), "CREATED"))
+
+    def test_two_new_ones_that_are_nearly_the_same_name_each_other(self):
+        lines = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101243", Desc2="Example Vest")
+        self.run_twice(*lines)
+        self.assertEqual((self.status(1), self.status(2)), (("HELD", ["near_class:1101243:1101234"]), ("HELD", ["near_class:1101234:1101243"])))
+        self.assertEqual(self.line(2)["message"], "Style number 1101243 is new, and nearly the same as 1101234 in row 100 of the sheet.")
+        self.assertEqual((self.bridge.saved, len(self.events("held"))), ([], 2))
+        corrected = {**lines[1], "ItemClass": "1101234", "UDF_StockSize": "S"}
+        self.again(lines[0], corrected)
+        self.again(lines[0], corrected)
+        self.assertEqual((self.status(1)[0], self.status(2)[0], self.styles()), ("CREATED", "CREATED", ["1101234"]))
+
+    def test_a_right_number_goes_in_once_it_is_added_by_hand(self):
+        self.near({"ItemClass": "1101234"}, {"ItemClass": "1101235"}, "near_class:1101234:1101235")
+        self.book.conn.execute("INSERT INTO ItemClass VALUES ('1101235')")
+        self.again(row(2, ItemClass="1101235", Desc2="Example Jacket"))
+        self.assertEqual((self.status(2), self.told()), (("CREATED", []), []))
+
+    def test_a_correction_that_is_nearly_the_same_again_is_told_again(self):
+        """Row 126."""
+        self.near({"ItemClass": "1101234"}, {"ItemClass": "1101243"}, "near_class:1101234:1101243")
+        for _ in range(3):
+            self.again(row(2, ItemClass="1101235", Desc2="Example Jacket"))
+        self.assertEqual(self.status(2), ("HELD", ["near_class:1101234:1101235"]))
+        self.assertEqual([e["message"].split()[2] for e in self.events("held")], ["1101243", "1101235"])
+
+    def test_a_cell_that_loads_lets_no_near_one_in(self):
+        """Row 128: it waits, without an email, and after a day it is held."""
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101243", Desc2="Example Vest")
+        for heading in ("Desc2", "UDF_StockGender", "ItemBrand"):
+            for text in ("Loading...", "#REF!"):
+                with self.subTest(heading=heading, text=text):
+                    self.setUp()
+                    self.run_twice(one, {**other, heading: text})
+                    reason = "near_class:1101243:1101234"
+                    self.assertEqual((self.status(1), self.line(1)["message"]), (("WAITING", [reason]), "Style number 1101234 is new, and nearly the same as 1101243 in row 101 of the sheet."))
+                    self.assertEqual((self.bridge.saved, self.events("held")), ([], []))
+                    self.later(24 * 60)
+                    self.again(one, {**other, heading: text})
+                    self.assertEqual((self.status(1), self.bridge.saved), (("HELD", [reason]), []))
+                    self.assertEqual([e["item_code"] for e in self.events("held") if e["reasons"] == [reason]], [code(1)])
+
+    def test_a_cell_that_loads_holds_another_product_up_for_one_reading_only(self):
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101235", Desc2="Example Trousers")
+        self.run_twice(one, {**other, "Desc2": "Loading..."})
+        self.assertEqual(self.status(1)[0], "WAITING")
+        self.again(one, other)
+        self.assertEqual((self.status(1), self.events("held")), (("CREATED", []), []))
+
+    def test_the_lines_own_cell_that_loads_is_waited_for_first(self):
+        """It counts as empty too, so the number looks nearly the same as one of another product."""
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101235", Desc2="Example Trousers")
+        self.run_twice({**one, "Desc2": "Loading..."}, other)
+        self.assertEqual((self.status(1), self.events("held")), (("WAITING", ["sheet_error:Desc2"]), []))
+        self.again(one, other)
+        self.again(one, other)
+        self.assertEqual((self.status(1), self.status(2), self.events("held")), (("CREATED", []), ("CREATED", []), []))
+
+    def test_a_certain_near_one_is_named_before_one_that_loads(self):
+        self.run_twice(row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101233", Desc2="Loading..."), row(3, ItemClass="1101235", Desc2="Example Vest"))
+        self.assertEqual(self.status(1), ("HELD", ["near_class:1101235:1101234"]))
+
+    def test_a_loading_line_of_an_item_that_autocount_has_holds_nothing_up(self):
+        """AutoCount says what that item is: another product."""
+        old = row(1, ItemClass="1101234", Desc2="Example Vest")
+        self.book.conn.execute("INSERT INTO ItemClass VALUES ('1101234')")
+        self.book.add(old)
+        self.known = ({**old, "Desc2": "Loading..."},)
+        self.run_twice(row(2, ItemClass="1101235", Desc2="Example Trousers"))
+        self.assertEqual(self.status(2), ("CREATED", []))
+
+    def test_autocounts_near_one_is_named_before_the_sheets(self):
+        self.near({"ItemClass": "1101239"}, {"ItemClass": "1101234"}, "near_class:1101239:1101234")
+        self.again(row(2, ItemClass="1101234", Desc2="Example Jacket"), row(3, ItemClass="1101230", Desc2="Example Jacket"))
+        self.assertEqual(self.status(2), ("HELD", ["near_class:1101239:1101234"]))
+
+    def test_capitals_and_signs_make_no_other_brand_or_gender(self):
+        self.near({"ItemClass": "1101234", "UDF_StockGender": "M"}, {"ItemClass": "1101235", "UDF_StockGender": "m."}, "near_class:1101234:1101235")
+        self.near({"ItemClass": "1101234", "ItemBrand": "OTHER-BRAND"}, {"ItemClass": "1101235", "ItemBrand": "OTHER BRAND"}, "near_class:1101234:1101235")
+
+    def test_an_error_in_a_style_cell_is_no_style_number(self):
+        """Neither one to compare with, nor one to ask about."""
+        broken = row(1, ItemClass="#REF!", Desc2="Example Vest")
+        self.run_twice(broken, row(2, ItemClass="REF1", Desc2="Example Vest"))
+        self.assertEqual(self.status(2), ("CREATED", []))
+        self.later(24 * 60)
+        self.again(broken)
+        self.assertEqual(self.status(1), ("HELD", ["sheet_error:ItemClass"]))
+
+    def test_a_hidden_character_in_a_style_number_is_the_only_thing_said(self):
+        self.near({"ItemClass": "EX-2001"}, {"ItemClass": "EX-20\u200b01"}, "hidden_character:ItemClass")
+        self.near({"ItemClass": "EX-2001"}, {"ItemClass": "TB\u200bC"}, "hidden_character:ItemClass")
+
+    def test_a_word_is_no_style_number(self):
+        self.run_twice(*(row(n, ItemClass=text) for n, text in enumerate(("TBC", "-", "Jackets"), start=1)))
+        self.assertEqual([self.status(n) for n in (1, 2, 3)], [("HELD", ["class_without_digit:" + text]) for text in ("TBC", "-", "Jackets")])
+        self.assertEqual(self.styles(), [])
+
+
+class ItemSettings(PosterCase):
+    """Row 124: what the sheet does not carry is set as the bulk import sets it."""
+
+    def test_both_settings_are_those_of_the_bulk_import(self):
+        self.start()
+        self.run_twice(row(1))
+        self.assertEqual(self.bridge.payload["settings"], {"IsCalcBonusPoint": "F", "AutoUOMConversion": ""})
+        self.assertEqual(tuple(self.book.conn.execute("SELECT IsCalcBonusPoint, AutoUOMConversion FROM Item").fetchone()), ("F", None))
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_a_setting_that_autocount_does_not_keep_stops_everything(self):
+        self.start()
+        for name in ("IsCalcBonusPoint", "AutoUOMConversion"):
+            with self.subTest(name):
+                self.setUp()
+                self.start()
+                self.bridge.on = lambda fields, name=name: self.book.add(fields, by=USER, **{"IsCalcBonusPoint": "F", name: "T"}) or {"saved": True}
+                self.run_twice(row(1), row(2))
+                self.assertEqual((self.status(1), self.status(2)[0]), (("CHECK", ["setting_different:" + name]), "READY"))
+
+    def test_a_setting_that_autocount_does_not_take_is_named(self):
+        self.start()
+        self.bridge.on = lambda _fields: {"saved": False, "not_taken": ["AutoUOMConversion"], "refusal": None}
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("HELD", ["not_taken:AutoUOMConversion"]))
+
 
 class DryRunAndStart(PosterCase):
     def test_a_dry_run_reads_no_password_and_opens_no_autocount(self):
@@ -1275,7 +1765,7 @@ class DryRunAndStart(PosterCase):
                 self.later()
                 self.main("example-rows", "--again", dry_run=True)
                 self.main("run", dry_run=True)
-                self.assertEqual(self.result()["counts"], {"WOULD_CREATE": 21, "HELD": 10, "WAITING": 1})
+                self.assertEqual(self.result()["counts"], {"WOULD_CREATE": 21, "HELD": 12, "WAITING": 1})
 
     def test_the_steps_on_the_test_book_work_in_the_order_of_the_runbook(self):
         def again(**over):
@@ -1286,14 +1776,14 @@ class DryRunAndStart(PosterCase):
         self.main("example-rows", dry_run=True)  # step 3
         self.main("run", dry_run=True)
         self.later()
-        self.assertEqual(again(dry_run=True), {"WOULD_CREATE": 21, "HELD": 10, "WAITING": 1})
+        self.assertEqual(again(dry_run=True), {"WOULD_CREATE": 21, "HELD": 12, "WAITING": 1})
         again()  # step 4
         self.later()
-        self.assertEqual(again(), {"CREATED": 21, "HELD": 10, "WAITING": 1})
+        self.assertEqual(again(), {"CREATED": 21, "HELD": 12, "WAITING": 1})
         self.main("example-rows", "--changed")  # step 4, the changed code
         self.main("run")
         self.later()
-        self.assertEqual(again(), {"CREATED": 21, "HELD": 10, "WAITING": 1})
+        self.assertEqual(again(), {"CREATED": 21, "HELD": 12, "WAITING": 1})
         first, new = self.bridge.saved[0], self.bridge.saved[-1]
         self.assertNotEqual(first, new)
         self.assertEqual(self.result()["rows"][0]["message"], f"The sheet had this item as {first} before. AutoCount still has 0 in stock under it.")
@@ -1301,7 +1791,7 @@ class DryRunAndStart(PosterCase):
         self.later(90)  # step 5, over an hour later
         self.main("run", new_item_class="send")
         self.assertEqual([p["code"] for p in self.result()["problems"]], ["rows_file_too_old"])
-        self.assertEqual(again(new_item_class="send"), {"CREATED": 22, "HELD": 9, "WAITING": 1})
+        self.assertEqual(again(new_item_class="send"), {"CREATED": 23, "HELD": 10, "WAITING": 1})
 
     def test_a_list_without_one_good_code_makes_no_example_rows(self):
         self.book.conn.execute("DELETE FROM ItemCategory")
@@ -1309,12 +1799,12 @@ class DryRunAndStart(PosterCase):
         self.assertEqual(self.main("example-rows"), (2, {"ok": False, "error": "example_rows_no_good_code"}))
 
     def test_the_example_rows_prove_the_rules_on_the_test_book(self):
-        self.assertEqual(self.main("example-rows"), (0, {"ok": True, "rows": 32}))
+        self.assertEqual(self.main("example-rows"), (0, {"ok": True, "rows": 34}))
         self.main("run")
         self.later()
-        self.assertEqual(self.main("example-rows", "--again"), (0, {"ok": True, "rows": 32}))
+        self.assertEqual(self.main("example-rows", "--again"), (0, {"ok": True, "rows": 34}))
         self.main("run")
-        self.assertEqual(self.result()["counts"], {"CREATED": 20, "HELD": 10, "READY": 1, "WAITING": 1})
+        self.assertEqual(self.result()["counts"], {"CREATED": 20, "HELD": 12, "READY": 1, "WAITING": 1})
         self.assertTrue(all(ip.ITEM_CODE_RE.match(c) for c in self.book.codes()))
         self.assertEqual({r.split(":X")[0] for e in self.events("held") for r in e["reasons"]},
                          {"zero:Price", "unknown:ItemGroup", "unknown:ItemClass", "too_long:Description", "rate_not_1", "duplicate_in_sheet", "same_item", "wrong_check_digit"})

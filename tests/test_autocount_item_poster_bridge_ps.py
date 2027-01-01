@@ -19,6 +19,11 @@ from _item_poster_support import SGT, USER, Book, PosterCase, ap, code, ip, post
 from _item_probe_support import ITEM_FILE, ROOT, StandInCase, powershell  # noqa: E402
 
 BRIDGE = ROOT / "autocount-item-poster" / "ac2_item_poster_bridge.ps1"
+NEW = "EX-2001"
+
+
+def request(fields: dict, book: str = ap.TEST_BOOK, new_class: str = "") -> dict:
+    return {"book": book, "fields": fields, "settings": dict(poster.ITEM_SETTINGS), "new_class": new_class}
 
 
 @unittest.skipUnless(powershell(), "Windows PowerShell 5.1 is not installed")
@@ -66,7 +71,7 @@ class WholeRun(PosterCase, StandInCase):
         # The engine never gets this far; the second save of a code is AutoCount's own refusal.
         self.create(row(1))
         kept = (self.store / (code(1) + ".item")).read_bytes()
-        code_, out = StandInCase.call_bridge(self, "create", {"book": ap.TEST_BOOK, "fields": row(1, Price="1")})
+        code_, out = StandInCase.call_bridge(self, "create", request(row(1, Price="1")))
         self.assertEqual((code_, out["saved"], out["refusal"]["hints"]), (0, False, "duplicate,item_code"))
         self.assertEqual((self.store / (code(1) + ".item")).read_bytes(), kept)
 
@@ -78,6 +83,52 @@ class WholeRun(PosterCase, StandInCase):
                 self.assertEqual(self.status(n), ("HELD", reasons))
                 self.assertEqual((self.book.codes(), list((self.tmp / "state" / "claims").iterdir())), ([], []))
                 self.later()
+
+    def test_both_settings_are_saved_as_the_bulk_import_sets_them(self):
+        for build in ("full", "nullable"):
+            with self.subTest(build):
+                self.setUp()
+                self.create(row(1), build=build)
+                self.assertEqual(self.status(1), ("CREATED", []))
+                saved = (self.store / (code(1) + ".item")).read_text(encoding="utf-8")
+                self.assertIn("Item\tIsCalcBonusPoint\tF\n", saved)
+                self.assertNotIn("AutoUOMConversion", saved)
+        self.setUp()
+        self.create(row(1), build="no-table")
+        self.assertEqual((self.status(1), self.book.codes()), (("HELD", ["not_taken:AutoUOMConversion"]), []))
+
+    def test_a_new_style_number_is_added_once_and_before_its_items(self):
+        self.over["new_item_class"] = "send"
+        self.create(row(1, ItemClass=NEW), row(2, ItemClass=NEW))
+        self.assertEqual((self.status(1), self.status(2)), (("CREATED", []), ("CREATED", [])))
+        self.assertEqual(sorted(p.name for p in self.store.iterdir()), sorted([code(1) + ".item", code(2) + ".item", NEW + ".class"]))
+        self.assertEqual([e["item_code"] for e in self.events("new_class")], [code(1)])
+
+    def test_a_new_style_number_that_autocount_does_not_take(self):
+        right, refused = ("WAITING", ["new_class_right:STK_ITEMCLASS_NEW"]), ("HELD", ["new_class_refused:" + NEW])
+        for mode, build, status in (("class_no_right", "full", right), ("class_refused", "full", refused), ("class_null", "full", refused),
+                                    ("", "no-class", ("WAITING", ["save_failed"])), ("udf_refused", "full", ("HELD", ["not_taken:UDF_StockSize"]))):
+            with self.subTest(mode=mode, build=build):
+                self.setUp()
+                self.over["new_item_class"] = "send"
+                self.create(row(1, ItemClass=NEW), mode=mode, build=build)
+                self.assertEqual((self.status(1), list(self.store.iterdir())), (status, []))
+
+    def test_a_stop_or_a_failure_after_the_style_and_a_refused_item_leave_one_style(self):
+        for mode, status in (("stops_after_class", ("WAITING", ["save_not_confirmed"])), ("class_times_out", ("WAITING", ["save_failed"])), ("refused_after_class", ("HELD", ["refused_by_autocount"]))):
+            with self.subTest(mode):
+                self.setUp()
+                self.over["new_item_class"] = "send"
+                self.create(row(1, ItemClass=NEW), mode=mode)
+                self.assertEqual((self.status(1), [p.name for p in self.store.iterdir()]), (status, [NEW + ".class"]))
+                self.assertIn("Its item is not in AutoCount yet.", self.events("new_class")[0]["message"])
+                self.now = datetime.now(SGT).replace(microsecond=0) + timedelta(minutes=20)  # past the wait after a stop
+                self.mode = ""
+                for _ in range(2):
+                    self.put(row(1, ItemClass=NEW, Description="Corrected"))
+                    self.main("run")
+                    self.now += timedelta(minutes=16)
+                self.assertEqual((self.status(1), len(self.events("new_class"))), (("CREATED", []), 1))
 
     def test_a_refused_login_and_a_changed_autocount_file_save_nothing(self):
         result = self.create(row(1), password="example-wrong")
@@ -97,6 +148,8 @@ class StoreBook(Book):
         super()._load()
         if self.store is not None:
             self.conn.execute("UPDATE Item SET CreatedUserID = ?", (USER,))
+            self.conn.execute("DELETE FROM ItemClass WHERE ItemClass NOT IN ('', 'CLASS-EX')")
+            self.conn.executemany("INSERT INTO ItemClass VALUES (?)", [(p.stem,) for p in self.store.glob("*.class")])
 
 
 @unittest.skipUnless(powershell(), "Windows PowerShell 5.1 is not installed")
@@ -104,11 +157,12 @@ class Gates(StandInCase):
     script = BRIDGE
 
     def payload(self, book=ap.TEST_BOOK, **fields) -> dict:
-        return {"book": book, "fields": {**row(1), **fields}}
+        return request({**row(1), **fields}, book)
 
     def test_every_gate_refuses_before_any_claim_or_item(self):
         good = self.payload()
         no_cost = {**good, "fields": {k: v for k, v in good["fields"].items() if k != "Cost"}}
+        new_style = request(row(1, ItemClass=NEW), new_class=NEW)
         live = {"book": ap.LIVE_BOOK, "database": ap.LIVE_BOOK}
         cases = {
             "no switch": (good, {"switch": False}, "autocount_adapter_disabled"),
@@ -129,6 +183,14 @@ class Gates(StandInCase):
             "a field the sheet does not have": (self.payload(BarCode="1"), {}, "item_request_invalid"),
             "a value that is no text": (self.payload(Price=1), {}, "item_request_invalid"),
             "no code": (self.payload(ItemCode=""), {}, "item_request_invalid"),
+            "no settings": ({k: v for k, v in good.items() if k != "settings"}, {}, "item_request_invalid"),
+            "a setting of another form": ({**good, "settings": {**good["settings"], "IsCalcBonusPoint": "Yes"}}, {}, "item_request_invalid"),
+            "a setting too many": ({**good, "settings": {**good["settings"], "IsActive": "F"}}, {}, "item_request_invalid"),
+            "a new style number that is not the item's": ({**good, "new_class": NEW}, {}, "item_request_invalid"),
+            "a new style number that is no text": ({**good, "new_class": None}, {}, "item_request_invalid"),
+            "a new style number for an item with another code": (new_style, {"env": {"XB_ITEM_FAKE_MODE": "own_code"}}, "item_not_ours"),
+            "the style class in a file without a hash": (new_style, {"root": "class-moved"}, "sdk_surface_item_unpinned"),
+            "autocount puts another style number": (new_style, {"env": {"XB_ITEM_FAKE_MODE": "class_own_code"}}, "item_class_not_ours"),
             "a code with a line break": (self.payload(ItemCode="A1\n"), {}, "item_request_invalid"),
             "a code that is too long": (self.payload(ItemCode="1" * 31), {}, "item_request_invalid"),
             "autocount puts another code": (good, {"env": {"XB_ITEM_FAKE_MODE": "own_code"}}, "item_not_ours"),
@@ -169,7 +231,9 @@ class Source(unittest.TestCase):
     def test_the_bridge_only_creates_and_names_what_the_engine_names(self):
         source = BRIDGE.read_text(encoding="utf-8")
         self.assertIn('[ValidateSet("create")]', source)
-        self.assertNotRegex(source, r"\.LoadItem|\.Delete|ExecuteNonQuery|SqlCommand")
+        self.assertNotRegex(source, r"\.LoadItem|\.Delete|GetItemClass|DeleteItemClass|ExecuteNonQuery|SqlCommand")
+        for name in poster.ITEM_SETTINGS:
+            self.assertIn(f'"{name}"', source)
         self.assertIn(f'"{ap.TEST_BOOK}"', source)
         self.assertIn(f'"{ap.LIVE_BOOK}"', source)
         self.assertEqual([n for n in ip.FIELDS if n != "BarCode"], list(rows.HEADINGS))

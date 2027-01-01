@@ -24,6 +24,8 @@ Safety, in order:
     exactly the expected ones, and the AutoCount files must match their pinned hashes;
   - a row must read the same in two readings of the sheet, and rows from before the start are never created;
   - a row that is an item under another code is held, unless its code was changed on the sheet (INT-AUT546-18 and -20);
+  - with new_item_class `send`, a style number AutoCount lacks is added right before its item, by AutoCount's own API, and only when
+    everything else on the line is good; one that is nearly the same as another of its brand is held;
   - every item is looked up by SQL right before its save and read back after it. The save goes through AutoCount's own API, one item
     per process (ac2_item_poster_bridge.ps1); SQL only ever reads;
   - a line is written to audit.jsonl before every save, so a run that stops halfway makes no second item: SQL says what happened;
@@ -62,10 +64,16 @@ SGT = ap.SGT
 ROWS_FILE, RESULTS_FILE = Path("rows", "item_rows.json"), Path("results", "item_results.json")
 # For the daily health check: codes only, in a folder of its own, because the results hold cost prices.
 STATUS_FILE = Path("status", "last_run_status.json")
+EMAIL_SHOWS = 105  # so many characters of whole sentences the email shows of a line's message
 STATUS_CODE_RE = re.compile(r"(?!.*[0-9]{4})[a-z0-9_]{1,60}")
 
 WAITING, HELD, READY, WOULD_CREATE, CREATED, CHECK, EXISTS, DIFFERS, OLDER = (
     "WAITING", "HELD", "READY", "WOULD_CREATE", "CREATED", "CHECK", "EXISTS", "DIFFERS", "OLDER_ROW")
+# What the sheet does not carry, set as AutoCount's bulk import sets it: that is how nearly all items are (row 124). Empty: no value.
+ITEM_SETTINGS = {"IsCalcBonusPoint": "F", "AutoUOMConversion": ""}
+RIGHT_NEW_CLASS = "STK_ITEMCLASS_NEW"
+CLASS_SAVE = "ItemClassCommand.SaveItemClass"
+CLASS_CALLS = ("ItemClassCommand.", "ItemClassEntity.")  # how the bridge names the calls that add a style number
 MAX_TRIES = 3
 FAILURES_IN_A_ROW = 3
 LOGIN_TRIES = 3
@@ -80,9 +88,10 @@ PROBLEMS = {
     "rows_file_went_back": "The sheet reader's file is older than the one before.",
     "older_rows_not_listed": "The rows from before the start are not listed yet, so nothing is created.",
     "ac2_rights_differ": "The tool's AutoCount user has other rights than expected, so nothing is created.",
+    "new_class_right": f"The tool's AutoCount user lacks the right {RIGHT_NEW_CLASS}, so items with a new style number wait.",
     ap.LOGIN_REFUSED: "AutoCount refused the login. The next runs try again, after three refusals once a night.",
     "three_failures_in_a_row": "Three items in a row could not be saved, so the run stopped there.",
-    "check_first": "An item reads back different from the sheet, was saved and is not there, or was made under another code. Nothing more is created until a person has looked at it.",
+    "check_first": "An item or its style number reads back different, was saved and is not there, or was made under another code. Nothing more is created until a person has looked at it.",
 }
 
 
@@ -191,6 +200,7 @@ class ItemReader(ap.SqlReader):
         "all_items": "SELECT ItemCode AS code, IsActive, %s FROM Item" % ", ".join(ip.FIELDS[h].column for h in rows.KNOWN_HEADINGS if h != "ItemCode"),
         # All places together, in the item's smallest unit.
         "stock": "SELECT SUM(b.BalQty * COALESCE(u.Rate, 1)) AS qty FROM ItemBatchBalQty b LEFT JOIN ItemUOM u ON u.ItemCode = b.ItemCode AND u.UOM = b.UOM WHERE b.ItemCode = ?",
+        "item_class": "SELECT ItemClass AS code FROM ItemClass WHERE ItemClass = ?",
         "made_by": "SELECT ItemCode AS code FROM Item WHERE CreatedUserID = ?",
         "all_barcodes": "SELECT DISTINCT BarCode AS code FROM ItemUOM WHERE BarCode <> ''",
         "known_UOM": "SELECT DISTINCT UOM AS code FROM ItemUOM WHERE UOM <> ''",
@@ -210,7 +220,12 @@ class ItemReader(ap.SqlReader):
         return rows.BookFacts(
             {key: str(r["code"]).rstrip(" ") for key, r in items.items()}, self._codes("all_barcodes").values(), {n: self._codes("known_" + n) for n in rows.KNOWN_IN_BOOK}, lengths,
             {key: rows.mark_of({h: r[ip.FIELDS[h].column] for h in rows.KNOWN_HEADINGS if h != "ItemCode"}) for key, r in items.items()},
-            frozenset(key for key, r in items.items() if ip._flag(r["IsActive"]) == "F"))
+            frozenset(key for key, r in items.items() if ip._flag(r["IsActive"]) == "F"),
+            frozenset(rows.Style.of({h: r[ip.FIELDS[h].column] for h in rows.ITEM_IS}) for r in items.values()))
+
+    def item_class(self, style: str) -> str | None:
+        """AutoCount's own spelling of a style number; None: it is not in its list."""
+        return next(iter(self._codes("item_class", style).values()), None)
 
     def stock(self, code: str) -> str:
         """How many pieces AutoCount holds of an item, as text."""
@@ -243,6 +258,11 @@ def differences(wanted: Mapping[str, str], item: Mapping[str, Any], units: list[
     return [h for h in rows.HEADINGS if not same[h]]
 
 
+def changed_settings(item: Mapping[str, Any]) -> list[str]:
+    """Those of ITEM_SETTINGS that AutoCount holds in another way."""
+    return [name for name, value in ITEM_SETTINGS.items() if ip._flag(item[name]) != value]
+
+
 def held_values(item: Mapping[str, Any], units: list[dict[str, Any]]) -> dict[str, str]:
     """What AutoCount holds under each heading, as text; a number without zeros at its end."""
 
@@ -263,6 +283,16 @@ def side_by_side(sheet: Mapping[str, str], autocount: Mapping[str, str] | None, 
     replaces; a new item has none."""
 
     return [{"field": h, "sheet": sheet[h], "autocount": autocount[h] if autocount else None, "before": None} for h in headings]
+
+
+def check_user(reader: Any, user: str, expected: list[str]) -> dict[str, Any]:
+    """The AP poster's check_rights, with two differences (row 122): a user without a group is fine when its rights are exactly the
+    expected ones, and `reasons` names everything that is not right."""
+
+    report = ap.check_rights(reader, user, expected)
+    reasons = [*(["expected_rights_not_set"] if not expected else []), *(["in_admins"] if report["in_admins"] else []),
+               *("missing:" + r for r in report["missing"]), *("not_expected:" + r for r in report["extra"])]
+    return {**report, "ok": not reasons, "reasons": reasons}
 
 
 # --------------------------------------------------------------------------
@@ -286,6 +316,14 @@ class ItemBridge(ap.Bridge):
 # --------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class NewClass:
+    """A style number that this tool added, with the line it came from."""
+
+    at: str
+    line: rows.SheetRow
+
+
 @dataclass
 class Made:
     """What the tool did for one code. `status`: open (a save was started and nobody knows its end), created, check, failed."""
@@ -304,6 +342,8 @@ class Made:
     said_saved: bool = False  # AutoCount's own answer to the save
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
+    new_class: str = ""  # the style number that AutoCount lacked right before the save
+    class_made: bool = False
     old: tuple[tuple[str, str], ...] = ()  # the codes under which the sheet had the item before, each with its stock right before the save
 
 
@@ -316,6 +356,7 @@ class Audit:
         self.book: str | None = None
         self.made: dict[str, Made] = {}
         self.older: dict[str, set[str]] | None = None  # match_key -> the database keys listed under it. None: nobody has listed the rows from before the start
+        self.classes: dict[str, NewClass] = {}  # by database key
         self.refused_logins: list[datetime] = []  # since the last login that worked
         for raw in path.read_bytes().splitlines(keepends=True) if path.exists() else ():
             try:
@@ -356,9 +397,18 @@ class Audit:
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
             self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
-                                  old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
+                                  new_class=e.get("new_class", ""), old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
         elif kind == "said_saved":
             self.made[key].said_saved = True
+        elif kind == "class_made":
+            made = self.made[key]
+            made.class_made = True
+            self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind))
+        elif kind == "class_saved_but_not_found":
+            made = self.made[key]
+            # With the item it is the same: AutoCount said that it is saved, and an item without its style number cannot be there.
+            made.status, made.saved_at = "check", e["at"]
+            made.reasons = ["class_saved_but_not_found:" + made.new_class, *(["saved_but_not_found"] if made.said_saved else [])]
         elif kind == "saved_but_not_found":
             made = self.made[key]
             made.status, made.reasons, made.saved_at = "check", ["saved_but_not_found"], e["at"]
@@ -476,10 +526,27 @@ class Verdict:
     words: Mapping[str, str] = field(default_factory=dict)  # reason -> its sentence, where the run knows more than REASONS says
 
 
+def old_codes_sentence(texts: list[str]) -> str:
+    """All old codes in one sentence, so that the email, which shows 105 characters, hides none of two. Of more, it counts what does not fit."""
+    for shown in range(len(texts), 0, -1):
+        parts = texts[:shown] + ([f"{len(texts) - shown} more"] if shown < len(texts) else [])
+        sentence = f"The sheet had this item as {', '.join(parts[:-1])}{' and ' if parts[1:] else ''}{parts[-1]} before."
+        if len(sentence) <= EMAIL_SHOWS:
+            break
+    return sentence
+
+
 def old_code_words(old: Iterable[tuple[str, str]]) -> tuple[list[str], dict[str, str]]:
-    """The reasons, and their sentences, of a line whose code was changed on the sheet: one for each old code with its stock."""
-    words = {(reason := "code_changed:" + code): rows.message(reason) + f" AutoCount still has {stock} in stock under it." for code, stock in old}
-    return list(words), words
+    """The reasons of a line whose code was changed on the sheet, one for each old code, and their sentences. Several old codes share one,
+    those with stock first."""
+    old = sorted(old, key=lambda one: Decimal(one[1]) == 0)
+    reasons = ["code_changed:" + code for code, _stock in old]
+    if len(old) == 1:
+        return reasons, {reasons[0]: rows.message(reasons[0]) + f" AutoCount still has {old[0][1]} in stock under it."}
+    words = dict.fromkeys(reasons, "")
+    if old:
+        words[reasons[0]] = old_codes_sentence([f"{code} ({stock} in stock)" for code, stock in old])
+    return reasons, words
 
 
 class Poster:
@@ -490,6 +557,8 @@ class Poster:
         self._session: tuple[Any, str] | None = None
         self.started = clock()
         self.problems: list[str] = []
+        self.problem_words: dict[str, str] = {}  # code -> its sentence, where the run knows more than PROBLEMS says
+        self._no_class_right = False  # AutoCount refused this user a new style number in this run
         self.verdicts: dict[str, list[Verdict]] = {}  # by database key; more than one: the code is twice in the sheet
         self.read_at: datetime | None = None
         self.in_book: set[str] = set()  # database keys of the items AutoCount has, as far as this run has seen
@@ -544,10 +613,14 @@ class Poster:
         reading, book = self.reading(), self.reader.facts()
         rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
         self._rules, self.in_book = rules, set(book.items)
+        near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
+        self._class_words: dict[int, dict[str, str]] = {}  # by the sheet's row
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             missing, wrong = rules.problems(row)
+            asked, loading = self._class_problems(row, near)
+            missing, wrong = ([*missing, *asked], wrong) if loading else (missing, [*wrong, *asked])  # a cell that loads is waited for
             found[row.row] = missing, [*(["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []),
                                        *(["like_an_older_row"] if rows.match_key(row.code) in (self.audit.older or ()) else []), *wrong]
             by_key.setdefault(ip._key(row.code), []).append(row)
@@ -558,6 +631,22 @@ class Poster:
         self.read_at = reading.read_at
         for key, same in by_key.items():
             self.verdicts[key] = [self._verdict(r, key, digests[key], book, *found[r.row]) for r in same]
+
+    def _class_problems(self, row: rows.SheetRow, near: rows.NearStyles | None) -> tuple[list[str], bool]:
+        """Why the row's new style number is asked about first, and whether that may change once the other line has loaded. `near` is None
+        while the settings hold every new one."""
+        style = self._rules.new_class(row)
+        if not style or not style.isprintable() or near is None:
+            return [], False
+        if not any(c.isdigit() for c in style):
+            return ["class_without_digit:" + style], False
+        other = near.of(row)
+        if other is None:
+            return [], False
+        reason = f"near_class:{other.code}:{style}"  # with its own, so that a correction that is nearly the same again is told
+        place = f"in row {other.row} of the sheet" if other.row else "in AutoCount"
+        self._class_words[row.row] = {reason: f"Style number {style} is new, and nearly the same as {other.code} {place}."}
+        return [reason], other.loading
 
     def _verdict(self, row: rows.SheetRow, key: str, digest: str, book: rows.BookFacts, missing: list[str], wrong: list[str]) -> Verdict:
         made, seen = self.audit.made.get(key), self.memory.value["seen"][key]
@@ -573,26 +662,37 @@ class Poster:
         if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing and self.read_at - datetime.fromisoformat(seen["missing_since"]) < self.settings.wait:
-            return Verdict(row, WAITING, missing)
+            return Verdict(row, WAITING, missing, words=self._class_words.get(row.row, {}))
         if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
         # Only now, for a line that would become an item: items that share a description already are left in peace.
         old = self._same.old_codes(row)
         others = [] if old else self._same.others(row)
         if missing or wrong or others:
-            words = {"same_item:" + o.code: self._other_words(o, others) for o in others}
+            same = {self._other_reason(o, others): self._other_words(o, others) for o in others}
+            words = {**self._class_words.get(row.row, {}), **same}
             if old:
-                words["wrong_check_digit"] = " ".join(rows.message(r) for r in ("wrong_check_digit", *("code_changed:" + code for code in old.codes)))
-            return Verdict(row, HELD, [*missing, *wrong, *("same_item:" + o.code for o in others)], words=words)
+                first = rows.message("wrong_check_digit") if len(old.codes) == 1 else "A digit is wrong."
+                words["wrong_check_digit"] = first + " " + old_codes_sentence(list(old.codes))
+            return Verdict(row, HELD, [*missing, *wrong, *same], words=words)
         if old and self.read_at - old.went < self.settings.settle:  # that row may only be on its way to another place
             return Verdict(row, WAITING, ["seen_once"])
-        if made and made.digest == digest and self._given_up(made):
+        class_added = made and made.reasons == ["new_class_refused:" + row.values["ItemClass"]] and not self._rules.new_class(row)  # by hand
+        if made and made.digest == digest and self._given_up(made) and not class_added:
             return Verdict(row, HELD, made.reasons)
         reasons, words = old_code_words(self._with_stock(old))
+        if style := self._rules.new_class(row):
+            reasons.append("new_class:" + style)
         return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, reasons, since, side_by_side(self._rules.to_write(row), None), words)
 
     def _with_stock(self, old: rows.OldCodes | None) -> list[tuple[str, str]]:
         return [(code, self.reader.stock(code)) for code in old.codes] if old else []
+
+    @staticmethod
+    def _other_reason(other: rows.Other, others: list[rows.Other]) -> str:
+        """Another name when it is not certain, so that a line that was held for a second line, and still is without it, is told again."""
+        certain = not other.maybe_before and (other.row or any(o.row for o in others))
+        return ("same_item:" if certain else "not_certain:") + other.code
 
     def _other_words(self, other: rows.Other, others: list[rows.Other]) -> str:
         """Where the same item is, for the email: within the 105 characters that the email shows, for a code as long as a barcode."""
@@ -627,6 +727,8 @@ class Poster:
     def _made(row: rows.SheetRow, status: str, made: Made, reasons: list[str], fields: list[dict[str, str | None]] | None = None) -> Verdict:
         """An item that this tool made, with the codes that the sheet had for it before."""
         old, words = old_code_words(made.old)
+        if "saved_but_not_found" in reasons[1:]:  # after class_saved_but_not_found: one sentence, so that the email shows both
+            words = {**words, reasons[0]: f"AutoCount saved style number {made.new_class} and its item, but has neither. Both may be in another book.", "saved_but_not_found": ""}
         return Verdict(row, status, [*reasons, *old], fields=side_by_side(made.fields, made.holds) if fields is None else fields, words=words)
 
     def _check(self, row: rows.SheetRow, made: Made) -> Verdict:
@@ -635,7 +737,7 @@ class Poster:
     @staticmethod
     def _given_up(made: Made) -> bool:
         """AutoCount said no to this very row, or it could not be saved three times."""
-        return made.tries >= MAX_TRIES or made.reasons != ["could_not_save"]
+        return made.tries >= MAX_TRIES or made.reasons not in (["could_not_save"], ["new_class_right:" + RIGHT_NEW_CLASS])
 
     # creating -----------------------------------------------------------
 
@@ -651,7 +753,11 @@ class Poster:
             credential = self._credential()  # refuses sa
             if credential.user_id.casefold() in ip.REFUSED_USERS or self.reader.user_is_admin(credential.user_id):
                 raise ap.PosterError("ac2_user_refused")
-            if not ap.check_rights(self.reader, credential.user_id, self.settings.ac2["expected_rights"])["ok"]:
+            report = check_user(self.reader, credential.user_id, self.settings.ac2["expected_rights"])
+            if not report["ok"]:
+                self.problem_words["ac2_rights_differ"] = " ".join([PROBLEMS["ac2_rights_differ"], *(
+                    f"{label}: {', '.join(names[:5])}{f' and {len(names) - 5} more' if names[5:] else ''}."
+                    for label, names in (("Missing", report["missing"]), ("Not expected", report["extra"])) if names)])
                 raise ap.PosterError("ac2_rights_differ")
             self._session = self._bridge_factory(self.settings, credential), credential.user_id
         return self._session
@@ -660,8 +766,14 @@ class Poster:
         ready = sorted((v for vs in self.verdicts.values() for v in vs if v.status == READY), key=lambda v: (v.since, v.row.row))
         if self.audit.older is None:
             raise ap.PosterError("older_rows_not_listed")
-        failures = 0
-        for verdict in ready[:self.settings.max_new_items_per_run]:
+        failures, tried = 0, 0
+        for verdict in ready:
+            if self._no_class_right and self._rules.new_class(verdict.row) and not self.reader.item_class(verdict.row.values["ItemClass"]):
+                self._now(verdict, Verdict(verdict.row, WAITING, ["new_class_right:" + RIGHT_NEW_CLASS]))  # the others go on
+                continue
+            if tried >= self.settings.max_new_items_per_run:
+                return
+            tried += 1
             self.check_stop()
             if any(m.status in ("open", "check") for m in self.audit.made.values()) or self.clock() - self.started >= self.settings.run_budget:
                 return
@@ -680,13 +792,16 @@ class Poster:
         if there := self._already_there(row, row.code):  # somebody made it since this run began
             self._now(verdict, there)
             return True
-        fields = self._rules.to_write(row)
+        fields, new_class = self._rules.to_write(row), ""
+        if self.settings.send_new_class and fields["ItemClass"]:  # an earlier line of this run may have added it
+            known = self.reader.item_class(fields["ItemClass"])
+            fields["ItemClass"], new_class = (known, "") if known else (fields["ItemClass"], fields["ItemClass"])
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
-        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user,
+        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user, new_class=new_class,
                           fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
-            answer = bridge.create(fence, deadline, {"book": self.settings.book, "fields": fields}, self.settings.state_root / "claims")
+            answer = bridge.create(fence, deadline, {"book": self.settings.book, "fields": fields, "settings": ITEM_SETTINGS, "new_class": new_class}, self.settings.state_root / "claims")
         except ap.BridgeOutcomeUnknown as exc:
             unknown = {"code": str(exc), **(exc.detail or {})}
             self.problem(str(exc))
@@ -705,7 +820,7 @@ class Poster:
         elif made.status == "failed" and self._given_up(made):
             self._now(verdict, Verdict(row, HELD, made.reasons))
         else:
-            self._now(verdict, Verdict(row, WAITING, ["save_not_confirmed" if made.status == "open" else "save_failed"]))
+            self._now(verdict, Verdict(row, WAITING, ["save_not_confirmed"] if made.status == "open" else ["save_failed"] if made.reasons == ["could_not_save"] else made.reasons))
         if ap.is_login_refusal(answer):
             raise ap.PosterError(ap.LOGIN_REFUSED)
         return verdict.status not in (HELD, WAITING)
@@ -729,12 +844,15 @@ class Poster:
         code = made.code
         answer = answer or {}
         detail = {**({"refusal": refusal} if (refusal := ip.clean_refusal(answer.get("refusal"))) else {}), **ap.failure_detail(answer), **({"unknown": unknown} if unknown else {})}
+        if made.new_class and not self._settle_class(made, answer.get("new_class"), detail):
+            return
         item, units = self.reader.item(code)
         elsewhere = [c for key, c in sorted(self._not_ours(made.user).items()) if key not in made.others]
         if item is not None:
             if ip._key(item["CreatedUserID"]) == ip._key(made.user) or (made.said_saved and not elsewhere):
                 self.audit.append("created", item_code=code, holds=held_values(item, units), **({"other_codes": elsewhere} if elsewhere else {}), **detail,
-                                  reasons=(["also_under_another_code"] if elsewhere else []) + ["reads_back_different:" + h for h in differences(made.fields, item, units)])
+                                  reasons=(["also_under_another_code"] if elsewhere else []) + ["reads_back_different:" + h for h in differences(made.fields, item, units)]
+                                  + ["setting_different:" + name for name in changed_settings(item)])
             elif elsewhere:
                 self.audit.append("saved_under_another_code", item_code=code, other_codes=elsewhere, **detail)
             else:
@@ -752,13 +870,39 @@ class Poster:
         elif fault:
             self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=True, **detail)
             self.problem(fault)
-        elif not_taken := [h for h in rows.HEADINGS if h in (answer.get("not_taken") or ())]:
+        elif refusal and refusal.get("call", "").startswith(CLASS_CALLS):
+            if refusal["code"] == "ac2_refused_no_access_right" or "access_right" in refusal.get("hints", "").split(","):
+                self._no_class_right = True
+                self.audit.append("not_created", item_code=code, reasons=["new_class_right:" + RIGHT_NEW_CLASS], counts=False, **detail)
+                self.problem("new_class_right")
+            elif self.reader.item_class(made.new_class):  # somebody else added it at the same moment
+                self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=True, **detail)
+            else:
+                self.audit.append("not_created", item_code=code, reasons=["new_class_refused:" + made.new_class], counts=True, **detail)
+        elif not_taken := [h for h in (*rows.HEADINGS, *ITEM_SETTINGS) if h in (answer.get("not_taken") or ())]:
             self.audit.append("not_created", item_code=code, reasons=["not_taken:" + h for h in not_taken], counts=True, **detail)
         elif refusal:
             self.audit.append("not_created", item_code=code, reasons=["refused_by_autocount"], counts=True, **detail)
         elif self.clock() > datetime.fromisoformat(made.deadline):
             self.audit.append("not_created", item_code=code, reasons=["could_not_save"], counts=True, **detail)
         # else: no answer, and the save may still be under way until its deadline. It stays open, and nothing else is saved meanwhile.
+
+    def _settle_class(self, made: Made, said: Any, detail: Mapping[str, Any]) -> bool:
+        """SQL says whether the new style number is in AutoCount's list; that is written down before the item is looked at, so that it is
+        told also when the item was refused or the run stopped in between. False: AutoCount said it is saved, and it is not there."""
+
+        there = self.reader.item_class(made.new_class) is not None
+        refusal = detail.get("refusal", {})
+        said = "saved" if made.said_saved else said  # also when the run stopped right after that answer: an item goes in after its style
+        # No answer, or a save that failed, and the style is there: this tool stored it. Somebody else did when AutoCount had it already
+        # (a duplicate) or refused before the save.
+        ours = said in ("saved", None) or refusal.get("call") == CLASS_SAVE and "duplicate" not in f"{refusal['code']},{refusal.get('hints')}"
+        if there and not made.class_made and ours:
+            self.audit.append("class_made", item_code=made.code)
+        elif not there and said == "saved":
+            self.audit.append("class_saved_but_not_found", item_code=made.code, **detail)
+            return False
+        return True
 
     # telling ------------------------------------------------------------
 
@@ -793,10 +937,19 @@ class Poster:
                 told.add(key)
                 verdict = self._made(rows.SheetRow(made.row, made.fields, made.kind), CREATED, made, made.reasons)
                 memory.tell(key, made.saved_at, {**at, "event": "check" if made.status == "check" else "created", **self._line(verdict)})
-        for key in [k for k in memory.value["told"] if k not in told and k.startswith("made:")]:
+        # And every style number that the tool added, by itself: its item may have been refused.
+        for key, new in self.audit.classes.items():
+            if now - datetime.fromisoformat(new.at) <= KEEP_EVENTS:
+                key = "class:" + key
+                told.add(key)
+                made = self.audit.made.get(ip._key(new.line.code))
+                there = made and made.saved_at or ip._key(new.line.code) in self.in_book
+                reasons = ["class_made:" + new.line.values["ItemClass"], *([] if there else ["class_without_item"])]
+                memory.tell(key, new.at, {**at, "event": "new_class", **self._line(Verdict(new.line, "", reasons, fields=side_by_side(new.line.values, None, ("ItemClass", "ItemBrand"))))})
+        for key in [k for k in memory.value["told"] if k not in told and k.startswith(("made:", "class:"))]:
             memory.tell(key, None)
-        problems = [{"code": c, "message": PROBLEMS.get(c, f"The run stopped with the code {c}.")} for c in self.problems]
-        memory.tell("problems", json.dumps(sorted(self.problems)) if problems else None,
+        problems = [{"code": c, "message": self.problem_words.get(c) or PROBLEMS.get(c, f"The run stopped with the code {c}.")} for c in self.problems]
+        memory.tell("problems", json.dumps([*sorted(self.problems), *sorted(self.problem_words.values())]) if problems else None,
                     {**at, "event": "problem", "reasons": self.problems, "message": " ".join(p["message"] for p in problems)})
         memory.forget_events(now - KEEP_EVENTS)
         memory.save()
@@ -822,7 +975,7 @@ class Poster:
     @staticmethod
     def _line(v: Verdict, copy: int = 1) -> dict[str, Any]:
         return {"row": v.row.row, "kind": v.row.kind, "item_code": v.row.code, "copy": copy, "description": v.row.values["Description"], "reasons": v.reasons,
-                "message": " ".join(v.words.get(r) or rows.message(r) for r in v.reasons), "fields": v.fields}
+                "message": " ".join(filter(None, (v.words.get(r, rows.message(r)) for r in v.reasons))), "fields": v.fields}
 
     # commands beside the run ---------------------------------------------
 
@@ -963,7 +1116,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
             missing = reader.missing_columns()
             return emit(ap.EXIT_ATTENTION if missing else ap.EXIT_OK, {"ok": not missing, "missing_columns": missing})
         if args.command == "check-rights":
-            report = ap.check_rights(reader, args.user, settings.ac2["expected_rights"])
+            report = check_user(reader, args.user, settings.ac2["expected_rights"])
             return emit(ap.EXIT_OK if report["ok"] else ap.EXIT_ATTENTION, report)
         with ap.run_lock(settings.state_root):
             poster = Poster(settings, Audit(settings.state_root / "audit.jsonl", settings, now), Memory(settings.state_root / "state.json"), reader, bridge_factory,

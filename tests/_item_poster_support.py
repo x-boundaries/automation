@@ -74,6 +74,10 @@ class Book(probe.Book):
         for column, length in LENGTHS.items():
             self.conn.execute("UPDATE INFORMATION_SCHEMA.COLUMNS SET CHARACTER_MAXIMUM_LENGTH = ? WHERE COLUMN_NAME = ? AND TABLE_NAME IN ('Item', 'ItemUOM')",
                               (length, column))
+        self.conn.execute("CREATE TABLE Styles (ItemClass TEXT COLLATE NOCASE)")  # as AutoCount's database compares
+        self.conn.execute("INSERT INTO Styles SELECT ItemClass FROM ItemClass")
+        self.conn.execute("DROP TABLE ItemClass")
+        self.conn.execute("ALTER TABLE Styles RENAME TO ItemClass")
         self.conn.execute("CREATE TABLE ItemBatchBalQty (ItemCode TEXT COLLATE NOCASE, UOM, Location, BalQty)")
         self.conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS (TABLE_NAME, COLUMN_NAME) VALUES ('ItemBatchBalQty', ?)", [("ItemCode",), ("UOM",), ("BalQty",)])
 
@@ -98,21 +102,44 @@ class Book(probe.Book):
         self.put(item, unit)
 
 
+# What AutoCount gives an item made one by one, when nobody sets it (trial of 1 January 2027).
+ONE_BY_ONE = {"IsCalcBonusPoint": "T", "AutoUOMConversion": "T"}
+
+
 class FakeBridge:
-    """AutoCount behind the bridge, over the SQLite book. `on(fields)` may answer instead, or raise."""
+    """AutoCount behind the bridge, over the SQLite book. `on(fields)` may answer instead, or raise. `on_class(style)` is the same for
+    a new style number. As in the test book, an item whose style number is not in AutoCount's list is refused."""
 
     def __init__(self, book: Book, on=None, user: str = USER, lose=()):
         self.book, self.on, self.user, self.lose, self.saved, self.deadlines = book, on, user, lose, [], []
+        self.on_class, self.classes, self.payload = None, [], {}
 
     def create(self, fence, deadline, payload, claims):
-        fields = payload["fields"]
+        self.payload, fields = payload, payload["fields"]
         self.saved.append(fields["ItemCode"])
         self.deadlines.append(deadline)
+        new = payload["new_class"]
+        if new:
+            self.classes.append(new)
+            answer = self.on_class(new) if self.on_class else None
+            if answer is not None:
+                return answer
+            self.add_class(new)
         answer = self.on(fields) if self.on else None
-        return answer if answer is not None else self.save(fields)
+        return {"new_class": "saved" if new else "", **(answer if answer is not None else self.save(fields))}
+
+    def add_class(self, style):
+        assert not self.knows(style), "AutoCount refuses a style number that is there"
+        self.book.conn.execute("INSERT INTO ItemClass VALUES (?)", (style,))
+
+    def knows(self, style):
+        return self.book.conn.execute("SELECT 1 FROM ItemClass WHERE LOWER(ItemClass) = LOWER(?)", (style,)).fetchone() is not None
 
     def save(self, fields):
-        self.book.add(fields, by=self.user, **{name: "changed by AutoCount" for name in self.lose})
+        if fields["ItemClass"] and not self.knows(fields["ItemClass"]):
+            return refusal(exception_type="AutoCount.Data.ForeignKeyException")
+        settings = {**ONE_BY_ONE, **{name: value or None for name, value in self.payload["settings"].items()}}
+        self.book.add(fields, by=self.user, **settings, **{name: "changed by AutoCount" for name in self.lose})
         return {"saved": True, "fields": {n: {"set": "property:" + n} for n in fields if fields[n]}, "refusal": None}
 
 

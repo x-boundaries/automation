@@ -34,11 +34,12 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 - every new item, with its brand and retail price;
 - items that were created but need a look in AutoCount;
+- each style number that the poster added to AutoCount, once, with its first item ([when it does that](autocount2-automation/item_poster_runbook.md#a-new-style-number)). It is there also when that item was refused, and says so then;
 - the held lines, with their row in the sheet and what to correct. Newly held lines are all there (up to 300); of the older ones at most 25, as far as the last part has room. The rest is counted.
 
 **When a line is an item under another code** ([the rules](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code)):
 
-- **It is the only line of the item, and the sheet had the item under another code before:** the code was changed, and the new item is made. It has a list of its own, `New items: the code was changed in the sheet`, with the old code and the stock that still stands under it.
+- **It is the only line of the item, and the sheet had the item under another code before:** the code was changed, and the new item is made. It has a list of its own, `New items: the code was changed in the sheet`, with the old code and the stock that still stands under it. Two old codes are both named, each with its stock.
 - **Another line of the item stands too, or the last digit of a barcode is wrong:** the line is held. The email names the other code with its row in the sheet and its stock, and says what to do. When the item has one line again, with the new code, it goes in by itself.
 
 **A held line is emailed also when nothing was imported** (owner decision INT-AUT546-9, 30 Dec 2026), so that nobody waits for an item that will not come. A run with nothing new to say sends no email.
@@ -53,7 +54,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 - **Once each:** the poster numbers its events. The workflow saves which numbers an email holds before it sends it. A second try after a stop sends the same parts under the same references, and the sender drops each one that went already. One case can send an email twice: Gmail took it and gave no answer ([when Gmail cannot be reached](email_design.md#when-gmail-cannot-be-reached)).
 - **40 emails a day at most** (a limit of the sender for this email alone). Later items wait for the next day, without an alert.
 
-**Changed items** come in a later version of the poster. The email has one list for each kind of line (`KINDS` in **Plan Emails**). An item with its old and new values is one more entry there. The results file already has a place for both values. Until then the workflow treats an event it does not know as a file it cannot read, so nothing is passed over in silence.
+**Changed items** come in a later version of the poster. The email has one list for each kind of line (`KINDS` in **Plan Emails**). An item with its old and new values is one more entry there. The results file already has a place for both values. Until then the workflow treats an event it does not know as a file it cannot read, so nothing is passed over in silence. **So this workflow and the poster go live from the same commit, this workflow first:** an older one stops at the first new style number.
 
 ### Who gets them
 

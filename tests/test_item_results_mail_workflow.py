@@ -18,7 +18,7 @@ for folder in (ROOT, ROOT / "tests"):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from _item_poster_support import PosterCase, code, row as poster_row  # noqa: E402
+from _item_poster_support import PosterCase, code, refusal, row as poster_row  # noqa: E402
 from tests import _item_import_support as support  # noqa: E402
 from tests._item_import_support import b64, html_of, load, mails, subjects, text_of  # noqa: E402
 
@@ -166,6 +166,63 @@ class AfterAnImport(MailCase):
         text = " ".join(text_of(self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])).split())
         self.assertIn(f"may have had the code {code(1)} (inactive) before, 1234 in stock. That is not certain.", text)
 
+    def test_both_of_two_old_codes_and_their_stock_are_in_the_email(self):
+        """Row 117."""
+        self.start()
+        old = poster_row(1), {**poster_row(1), "ItemCode": code(2)}
+        for item, stock in zip(old, ("0", "1234.5")):
+            self.book.add(item, IsActive="F")
+            self.book.stock(item["ItemCode"], float(stock))
+        self.known = old
+        self.put()
+        self.main("run")
+        self.later()
+        self.known = ()
+        self.run_twice(poster_row(1, ItemCode=code(11)))
+        self.assertEqual(self.status(11)[0], "CREATED")
+        text = " ".join(text_of(self.import_mail(self.play(at(self.now), results(self.result()), RUN)[0])).split())
+        self.assertRegex(text, rf"The sheet had this item as {code(2)} \(1234.5\d* in stock\) and {code(1)} \(0 in stock\) before\.")
+        self.assertNotIn(" more.", text)
+
+    def test_a_new_style_number_is_told_with_its_first_item(self):
+        """Row 123, from the poster's run to the email: two items of one new style, and a style whose item AutoCount refused."""
+        self.start()
+        self.bridge.on = lambda fields: refusal() if fields["ItemCode"] == code(3) else None
+        self.run_twice(poster_row(1, ItemClass="EX-2001"), poster_row(2, ItemClass="EX-2001"), poster_row(3, ItemClass="EX-7777"), new_item_class="send")
+        self.assertEqual([self.status(n)[0] for n in (1, 2, 3)], ["CREATED", "CREATED", "HELD"])
+        first, quiet = self.play(at(self.now), results(self.result()), RUN, RUN)
+        message = self.import_mail(first)
+        self.assertEqual(str(message["Subject"]), "[ Item Import ] 2 New Items, 2 New Style Numbers, 1 Held")
+        for text in (text_of(message), re.sub(r"<[^>]+>", " ", html_of(message))):
+            flat = " ".join(text.split())
+            for words in ("2 new style numbers were added to AutoCount.", "New style numbers in AutoCount", "The import added them, because AutoCount did not have them.", f"{code(3)}, not in AutoCount yet"):
+                self.assertIn(words.casefold(), flat.casefold())
+            self.assertEqual((flat.count("EX-2001"), flat.count("EX-7777"), flat.count("not in AutoCount yet")), (1, 1, 2 if "Held: not" in flat else 1))
+        self.quiet(quiet)
+
+    def test_a_new_style_number_alone_is_an_email_and_its_item_may_be_in_by_now(self):
+        style = {"message": "x.", "reasons": ["class_made:EX-2001", "class_without_item"], "fields": [{"field": "ItemClass", "sheet": "EX-2001", "autocount": None, "before": None}]}
+        self.tell("new_class", 1, **style)
+        self.assertEqual(self.events_[0]["reasons"], style["reasons"])
+        alone = self.import_mail(self.play(at(self.now), self.file(), RUN)[0])
+        self.assertEqual(str(alone["Subject"]), "[ Item Import ] 1 New Style Number")
+        self.assertIn(code(1) + ", not in AutoCount yet", text_of(alone))
+        self.tell("created", 1)
+        both = self.import_mail(self.play(at(self.now), self.file(), RUN)[0])
+        self.assertEqual(str(both["Subject"]), "[ Item Import ] 1 New Item, 1 New Style Number")
+        self.assertNotIn("not in AutoCount yet", text_of(both))
+
+    def test_a_held_style_number_is_told_what_to_do(self):
+        near, other = ["near_class:EX-2001:EX-2002"], ["not_certain:X"]
+        for reasons, words in (((near,), "Style number: correct it on the sheet. Is it right? Then add it in AutoCount by hand, and the line goes in."),
+                               ((["class_without_digit:TBC"],), "Style number: correct it on the sheet."), ((other,), "Same item: keep one line for it, with the right code."),
+                               ((near, other), "Then add the item or the style number in AutoCount by hand.")):
+            with self.subTest(reasons):
+                self.setUp()
+                for n, one in enumerate(reasons, start=1):
+                    self.tell("held", n, reasons=one)
+                self.assertIn(words, " ".join(text_of(self.import_mail(self.play(at(self.now), self.file(), RUN)[0])).split()))
+
     def test_the_words_about_the_same_item_come_only_with_such_a_line(self):
         self.start()
         self.run_twice(poster_row(1), poster_row(2, Price="0"))
@@ -241,6 +298,13 @@ class AfterAnImport(MailCase):
         self.assertEqual([str(message["Subject"]) for message in sent], [f"[ Item Import ] 320 Lines Held ({n} of 6)" for n in range(1, 7)])
         self.assertEqual(["And 20 more held, not listed here." in text_of(message) for message in sent], [False] * 5 + [True])
 
+    def test_new_style_numbers_take_no_place_of_the_300_held_lines(self):
+        self.tell("new_class", *range(1, 6), fields=[{"field": "ItemClass", "sheet": "EX-2001", "autocount": None, "before": None}])
+        self.tell("held", *range(11, 316))
+        sent = mails(self.play(at(self.now), self.file(*(line(n) for n in range(11, 316))), RUN)[0])
+        self.assertEqual(str(sent[0]["Subject"]), f"[ Item Import ] 5 New Style Numbers, 305 Lines Held (1 of {len(sent)})")
+        self.assertIn("And 5 more held, not listed here.", text_of(sent[-1]))
+
     def test_an_item_that_left_the_rows_is_told_from_its_event(self):
         self.tell("created", 1, fields=[{"field": "Price", "sheet": "20", "autocount": "20", "before": None}])
         self.assertIn("S$20.00", text_of(self.import_mail(self.play(at(self.now), self.file(), RUN)[0])))
@@ -298,11 +362,13 @@ class AfterAnImport(MailCase):
             self.tell("created", n, **each[n])
         for n in range(201, 401):
             self.tell("held", n, **each[n])
+        for n in range(1, 21):  # as many new style numbers as one run can add
+            self.tell("new_class", n, item_code="V" * 30, description="V&" * 50, fields=[{"field": h, "sheet": "&" * 30, "autocount": None, "before": None} for h in ("ItemClass", "ItemBrand")])
         rows = [line(n, "CREATED", **{"message": "", **each[n]}) for n in numbers] + [line(n, message="&" * 100 + ".", **each[n]) for n in range(201, 401)]
         shot, again = self.play(at(self.now), self.file(*rows), RUN, RUN)
         sent = mails(shot)
         self.assertGreater(len(sent), 1)
-        self.assertEqual(str(sent[0]["Subject"]), f"[ Item Import ] 200 New Items, 200 Held (1 of {len(sent)})")
+        self.assertEqual(str(sent[0]["Subject"]), f"[ Item Import ] 200 New Items, 20 New Style Numbers, 200 Held (1 of {len(sent)})")
         everything = ""
         for message in sent:
             self.assertLess(len(html_of(message)), PAGE_LIMIT)
