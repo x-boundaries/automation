@@ -46,7 +46,7 @@ With `--out C:\private\marketplace_checks.json` the result is written to a file 
 - **An order counts in the month it was made.** One from before the first month counts in the month it was paid, for its programme names and its rates. Two sources and Share of a fee leave it out: the run of its own month looks at it.
 - **A line that nobody knows on Shopee's sheet `Adjustment`** makes New or renamed fee, Fee rates, Adds up and Two sources `NOT CHECKED`, in the month of the line. In the month of its order too, but not for Adds up.
 - **Two sources** compares an order from its 40th day, because fees and returns come late. What Shopee booked after the payout is a known reason: SiteGiant shows only some of it. An order that only SiteGiant shows as paid counts when Shopee's files go on to the day of SiteGiant's report.
-- **Changed file** compares the days that an earlier reading had in full. The last day of an earlier file can be half a day, so it counts only when the total of that month was `OK` then. A day that no earlier reading had is `NOT CHECKED`. To compare it next time, run `marketplace_month_files.py` with `--records`.
+- **Changed file** compares the days that an earlier reading had in full. The last day of an earlier file can be half a day, so it counts only when the total of that month was `OK` then. A list that was refused then, for example because a line was missing, is not compared at all. A day that no earlier reading had is `NOT CHECKED`. To compare it next time, run `marketplace_month_files.py` with `--records`.
 - **Share of a fee** looks at the weeks that end in the month. It needs 20 orders in the week, and six whole weeks before it. Weeks with fewer orders are counted, not compared.
 
 ## What the words mean

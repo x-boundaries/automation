@@ -1038,6 +1038,31 @@ class ChangedFileTest(ChecksCase):
         self.assertEqual(self.one(FILE)["saw"], ["Shopee order income, 12 December 2026: S$150.00 in an earlier reading, S$0.00 now"])
         self.assertIn("Shopee withdrawals cannot be read now", self.row(FILE)[1])
 
+    def test_a_list_that_was_refused_is_no_earlier_reading(self):
+        """One of two orders of 12 December is missing in the balance list for one reading. Shopee changed nothing."""
+        self.released("2612FAKE000009", 4000, day="2026-12-12")
+        self.save_pdf("S$340.00")
+        self.save_shopee()
+        self.keep()
+        balance = self.folder / "Shopee" / month_tests.BALANCE
+        rows = month_tests.TotalTest.sheet(balance)
+        base.write_xlsx(balance, {ms.BALANCE_SHEET: [row for row in rows if row[3:4] != ["2612FAKE000002"]]})
+        self.read(expect=1)
+        self.assertEqual(len(list((self.dir / "records").iterdir())), 2)
+        self.save_shopee()
+        self.look(save=False)
+        self.assertEqual(self.row(FILE), (OK, "3 files as always, 5 days as in an earlier reading"))
+
+    def test_only_a_list_that_was_refused_is_no_earlier_reading_either(self):
+        balance = self.folder / "Shopee" / month_tests.BALANCE
+        rows = month_tests.TotalTest.sheet(balance)
+        base.write_xlsx(balance, {ms.BALANCE_SHEET: [row for row in rows if row[3:4] != ["2612FAKE000002"]]})
+        self.read(expect=1)
+        self.save_shopee()
+        self.look(save=False)
+        self.assertEqual(self.row(FILE)[0], NOT_CHECKED)
+        self.assertIn("no earlier reading has 3 days of Shopee order income", self.row(FILE)[1])
+
     def test_a_report_of_sitegiant_that_was_not_given(self):
         for month in ("2026-10", "2026-11", "2026-12"):
             self.shopee_row(f"FAKE{month}", 0, f"{month}-10", status="Cancelled")

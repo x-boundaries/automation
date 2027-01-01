@@ -617,8 +617,9 @@ class ChangedFile(Check):
         if isinstance(listed, ms.StatementError):  # no file is not a file without money
             now[self._list_name(platform)] = None, ()
         for _, record in sorted(kept.items()):
+            lists = record.read_lists()
             for what, (before, whole) in self._by_day(record, platform).items():
-                if now[what][0] is None or before is None:
+                if now[what][0] is None or what not in lists:  # what is left of a list that was refused is no day in full
                     continue
                 compared |= {(what, day) for day in whole}
                 found.update({(what, day): (before[day], now[what][0][day]) for day in whole if before[day] != now[what][0][day]})
