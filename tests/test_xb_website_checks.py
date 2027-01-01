@@ -412,6 +412,13 @@ class RunbookTests(unittest.TestCase):
         self.assertIn("one email `Site check did not run` with `no_internet`", trial, "this email must have left once before the switch-on")
         self.assertEqual(dict(steps)["S4"], "Undo HW5, then deactivate the workflow")
 
+    def test_switching_one_check_off_again_keeps_the_others_watched(self):
+        """`website_checks` `off` in the health settings stops the watch on all four, so no step switches it off on its own (#268 row 200)."""
+        undo = dict(re.findall(r"(?m)^\| ([A-Z]\d) \| .* \| (.+) \|$", self.text))
+        self.assertEqual({step: undo[step] for step in ("W9", "P4", "S4")},
+                         {step: "Undo %s, then deactivate the workflow" % health for step, health in (("W9", "HW2"), ("P4", "HW4"), ("S4", "HW5"))})
+        self.assertNotIn("`website_checks` to `off`", self.text)
+
     def test_the_health_check_can_learn_any_of_the_checks_first(self):
         """The no-stock check may still be off when the price check or the site check goes live; its entry then keeps the placeholder (#268 row 188)."""
         text = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
