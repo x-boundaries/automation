@@ -1069,7 +1069,7 @@ class Poster:
             known = {name: rules.first_good(name) for name in rows.KNOWN_IN_BOOK}
             if None in known.values():
                 raise ap.PosterError("example_rows_no_good_code")
-            made = rows.example_rows(known, int(f"{self.started.astimezone(SGT):%Y%m%d%H%M%S}"))
+            made = rows.example_rows(known, int(f"{self.started.astimezone(SGT):%Y%m%d%H%M%S}"), self.settings.may_be_empty)
         if self.audit.older is None:
             self.audit.append("older_rows", codes=[])
         ap.publish_in_place(target, rows.file_bytes(made, self.started, rows.SCOPE_NEW))

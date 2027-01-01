@@ -624,9 +624,10 @@ def changed_example(made: list[tuple[int, dict[str, str]]]) -> list[tuple[int, d
     return [(number, {**values, "ItemCode": f"{code[:-14]}{int(code[-14:]) + 99:014d}"}), *rest]
 
 
-def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[tuple[int, dict[str, str]]]:
+def example_rows(known: Mapping[str, str], first: int, may_be_empty: Iterable[str] = (), good: int = 21) -> list[tuple[int, dict[str, str]]]:
     """Rows for the proof on the test book: `good` rows that become items, then the rows that the rules hold. `known`: one code
-    of each list, from the book itself. The codes are the item probe's, so its `cleanup --write` removes the items again."""
+    of each list, from the book itself. The codes are the item probe's, so its `cleanup --write` removes the items again. The second
+    row has a third decimal in its cost and a blank after its code; the third one has nothing in `may_be_empty`."""
 
     def make(n: int, **over: str) -> tuple[int, dict[str, str]]:
         code = f"XBPROBE-{first + n:014d}"
@@ -634,7 +635,10 @@ def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[t
                        "LeadTime": "EXAMPLE", "StockControl": "T", "Rate": "1", "Price": f"{100 + n}.9", "Cost": f"{40 + n}.25", "UDF_StockColour": "ExampleColour",
                        "UDF_StockSize": "L", "UDF_StockGender": "M", "UDF_UOM_AutoSync": "T", **over}
 
-    rows = [make(n) for n in range(good)]  # NEW-CLASS below is held whatever new_item_class says: it has no digit
+    rows = [make(n) for n in range(good)]
+    rows[1][1].update(ItemCode=rows[1][1]["ItemCode"] + " ", Cost="41.245")
+    rows[2][1].update(dict.fromkeys(may_be_empty, ""))
+    # NEW-CLASS below is held whatever new_item_class says: it has no digit
     bad = ({"Price": "0"}, {"Cost": ""}, {"ItemGroup": "NO-SUCH-GROUP"}, {"ItemClass": "NEW-CLASS"}, {"Description": "X" * 101}, {"Rate": "2"})
     rows += [make(good + i, **over) for i, over in enumerate(bad)]
     twice = make(good + len(bad))

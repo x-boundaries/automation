@@ -2,7 +2,7 @@
 
 Three n8n workflows around the [item poster](autocount2-automation/item_poster_runbook.md), which makes AutoCount items of the finished rows of the stock master sheet.
 
-**Status: built and tested offline (31 Dec 2026). Not in n8n, switched off.** Nothing on this page is switched on by a merge.
+**Status: in n8n since 1 Jan 2027. The sheet reader and the emails are switched off; only the error alert is on.** Two readings by hand were right. Nothing on this page is switched on by a merge.
 
 | Workflow | Starts | Does |
 | --- | --- | --- |
@@ -23,6 +23,8 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 3. It leaves out every code that AutoCount has. That list is `stock_item_index.json.gz`, which the stock export writes every hour. An older list does no harm: the poster sees by itself that an item is there.
 4. It writes `item_rows.json` in the poster's `rows` folder. Unfinished, doubled and wrong rows are in it too: the poster judges them.
    - The sheet's other rows go along in short: code, description, brand, style number, style name, size, colour and gender, without price and cost. With them the poster sees that a new row is [an item under another code](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code). With about 15,000 rows the file is about 3 MB.
+
+**A service without stock control is handed over at every reading.** AutoCount's hourly item list names only items with stock control (and of the inactive ones only those with stock or a recent movement), so such a row looks new to the reader. The poster reads AutoCount itself, sees that the item is there, and makes nothing: the row is `EXISTS` or `DIFFERS`.
 
 **A row that is still being typed waits.** The poster takes a row only when two readings, at least 10 minutes apart, show the same values. So a new row becomes an item about half an hour after the last change.
 
