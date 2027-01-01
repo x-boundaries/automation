@@ -123,6 +123,33 @@
   // The size as the item list read it, else as typed in AutoCount; a packaging word is no size.
   function sizeOf(size, raw) { return size || (PACKAGING.indexOf(raw.trim().toUpperCase()) >= 0 ? "" : raw); }
 
+  /* ---- One item under several codes (#292 row 310). Vendors change the code of an item now and then, and staff pick either one.
+   * Codes are one item only when the whole item name is the same, letter by letter: the description of the item list, which is the
+   * name on the stock master sheet, and each part of that name as well, so a description that was cut off joins nothing. A part
+   * that is blank, or only AutoCount's filler, proves nothing: that code stands by itself. Nobody keeps a list of codes.
+   * itemName(get) -> the name to compare, or "". get(field) = a field of the item list as text.
+   * joinCodes(byCode, names) writes `codes` on every item of byCode that has more than one: all its codes, in the order of the
+   * alphabet. Such an item has one category too, the one of its first code that has any. -> is there such an item. */
+  var NAME_PARTS = ["description", "brand", "style_code", "style_name", "gender", "size", "size_raw", "colour"];
+  function itemName(get) {
+    var parts = NAME_PARTS.map(function (k) { return get(k).trim(); });
+    if (parts.some(function (p) { return !/[^\s\-_.,\/]/.test(p) || p.toUpperCase() === "DEFAULT"; })) return "";
+    return parts.concat(get("length").trim()).join("\u0001");
+  }
+  function joinCodes(byCode, names) {
+    var by = {}, any = false;
+    Object.keys(names).sort().forEach(function (k) { if (names[k] && byCode[k]) (by[names[k]] = by[names[k]] || []).push(byCode[k]); });
+    Object.keys(by).forEach(function (name) {
+      var list = by[name], codes = list.map(function (it) { return it.code; }), category = list.map(function (it) { return it.category; }).filter(Boolean)[0] || "";
+      if (codes.length < 2) return;
+      any = true;
+      list.forEach(function (it) { it.codes = codes; it.category = category; });
+    });
+    return any;
+  }
+  // The codes of an item as text, for the reader.
+  function codeWords(codes) { return codes.join(" / "); }
+
   function parseStockIndex(raw, feedLocations) {
     if (!raw || raw.schema !== INDEX_SCHEMA) throw fail("index_schema");
     if (parseInt(raw.schema_version, 10) !== INDEX_MAJOR) throw fail("index_version");
@@ -137,7 +164,7 @@
     });
     var hasAttrs = IF.category !== undefined && IF.style_code !== undefined;
     var get = function (r, k) { return IF[k] === undefined ? "" : str(r[IF[k]]); };
-    var byCode = {}, list = [], excluded = 0;
+    var byCode = {}, names = {}, list = [], excluded = 0;
     (raw.items || []).forEach(function (r) {
       var code = get(r, "code");
       if (EXCLUDE_CODES.indexOf(codeKey(code)) >= 0 || (IF.excluded !== undefined && r[IF.excluded] === true)) { excluded++; list.push(null); return; }
@@ -149,8 +176,10 @@
         stockNow: 0
       };
       byCode[codeKey(code)] = it;
+      names[codeKey(code)] = itemName(function (k) { return get(r, k); });
       list.push(it);
     });
+    joinCodes(byCode, names);
     (raw.stock || []).forEach(function (r) {
       var it = list[r[SF.item]], loc = locs[r[SF.location]];
       if (!it || !loc || !loc.sellable) return;
@@ -233,7 +262,8 @@
 
   /* products(index) -> { of(code) -> { key, name, alone: it has no style name or number (or is not in the list), so it stands by itself,
    *   style: which style number of the product it is, styleCode, title: that style in words, colour, size, sizeOrder, category,
-   *   stock and productStock: in stock now, of the item and of all items of the product, null without a figure } }.
+   *   stock and productStock: in stock now, of the item and of all items of the product, null without a figure,
+   *   codes: every code of the item, the first one is its name in a list; its stock is that of all of them } }.
    * index = parseStockIndex() or the buying tools' parseItemIndex(), or null: then every item stands by itself. */
   var GENDERS = { M: "Men", W: "Women", U: "Unisex", K: "Kids" };
   var productsKept = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -262,8 +292,9 @@
     });
     kept = { of: function (code) {
       var x = by[codeKey(code)], it = x && x.it;
-      if (!x) return { key: "I|" + codeKey(code), name: "", alone: true, style: "", styleCode: "", title: "", brief: "", colour: "", size: "", sizeOrder: null, category: "", stock: null, productStock: null };
-      return { key: x.g.key, name: (x.g.alone ? it.description : "") || x.g.name || it.description || it.code, alone: x.g.alone, style: x.style, styleCode: str(it.styleCode), title: [it.styleName || "No style name", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), brief: [str(it.styleName) && codeKey(it.styleName) !== codeKey(x.g.name) ? it.styleName : "", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), colour: str(it.colour), size: str(it.size), sizeOrder: it.sizeOrder === undefined ? null : it.sizeOrder, category: x.g.category, stock: typeof it.stockNow === "number" ? it.stockNow : null, productStock: x.g.stock };
+      if (!x) return { key: "I|" + codeKey(code), name: "", alone: true, style: "", styleCode: "", title: "", brief: "", colour: "", size: "", sizeOrder: null, category: "", stock: null, productStock: null, codes: [code] };
+      var codes = it.codes || [it.code], stocks = codes.map(function (c) { return by[codeKey(c)].it.stockNow; }).filter(function (n) { return typeof n === "number"; });
+      return { key: x.g.key, name: (x.g.alone ? it.description : "") || x.g.name || it.description || it.code, alone: x.g.alone, style: x.style, styleCode: str(it.styleCode), title: [it.styleName || "No style name", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), brief: [str(it.styleName) && codeKey(it.styleName) !== codeKey(x.g.name) ? it.styleName : "", GENDERS[it.gender] || it.gender, it.styleCode].filter(Boolean).join(" \u00b7 "), colour: str(it.colour), size: str(it.size), sizeOrder: it.sizeOrder === undefined ? null : it.sizeOrder, category: x.g.category, stock: stocks.length ? stocks.reduce(function (n, v) { return n + v; }, 0) : null, productStock: x.g.stock, codes: codes };
     } };
     if (index && productsKept) productsKept.set(index, kept);
     return kept;
@@ -322,7 +353,7 @@
 
   function matchesQuery(a, q) {
     if (!q) return true;
-    var hay = [a.code, a.description, a.styleName, a.productName, a.styleCode, a.brand, a.category].join("|").toLowerCase();
+    var hay = [a.code, codeWords(a.of.codes), a.description, a.styleName, a.productName, a.styleCode, a.brand, a.category].join("|").toLowerCase();
     return q.toLowerCase().split(/\s+/).filter(Boolean).every(function (w) { return hay.indexOf(w) >= 0; });
   }
   function selectedChannels(model, names) {
@@ -334,6 +365,19 @@
     return model.rows.filter(function (r) { return r.day >= from && r.day <= to && chans.indexOf(r.channel) >= 0 && EXCLUDE_CODES.indexOf(codeKey(r.item)) < 0; });
   }
 
+  /* skus (one for each code that sold) -> items: the codes of one item added up in one line, with the stock of all its codes. */
+  function bestFirst(x, y) { return y.units - x.units || (x.sizeOrder === null ? 1e9 : x.sizeOrder) - (y.sizeOrder === null ? 1e9 : y.sizeOrder) || x.code.localeCompare(y.code); }
+  function oneEach(skus, days) {
+    var by = {}, out = [];
+    skus.forEach(function (s) {
+      if (s.of.codes.length < 2) { out.push(s); return; }
+      var k = codeKey(s.of.codes[0]), t = by[k];
+      if (!t) out.push(t = by[k] = Object.assign({}, s, zero(), { code: codeWords(s.of.codes) }));
+      add(t, s); t.consignment = t.consignment || s.consignment;
+    });
+    Object.keys(by).forEach(function (k) { finish(by[k], days, by[k].of.stock); });
+    return out.sort(bestFirst);
+  }
   // Which line of the table an item is in. By product, a line is the product itself.
   function groupKey(a, groupBy) { return groupBy === "product" ? a.productKey : groupBy === "brand" ? a.brand : a.category; }
   // Sums per group key -> product key -> SKU over a set of rows.
@@ -419,10 +463,10 @@
             code: code, description: a.description, colour: a.colour, size: a.size, sizeOrder: a.sizeOrder,
             consignment: a.group === CSGN_GROUP, inIndex: a.matched, of: a.of
           });
-        }).sort(function (x, y) { return y.units - x.units || (x.sizeOrder === null ? 1e9 : x.sizeOrder) - (y.sizeOrder === null ? 1e9 : y.sizeOrder) || x.code.localeCompare(y.code); });
+        }).sort(bestFirst), items = oneEach(skus, days);
         return Object.assign(finish(p.t, days, pStock), {
-          key: pk, name: p.a.productName, styles: styles(skus), brand: p.a.brand, category: p.a.of.category || p.a.category, inIndex: p.a.matched, alone: p.a.of.alone,
-          consignment: skus.some(function (s) { return s.consignment; }), skus: skus
+          key: pk, name: p.a.productName, styles: styles(items), brand: p.a.brand, category: p.a.of.category || p.a.category, inIndex: p.a.matched, alone: p.a.of.alone,
+          consignment: skus.some(function (s) { return s.consignment; }), skus: skus, items: items     // skus: one for each code, for its orders; items: what a reader sees
         });
       }).sort(function (x, y) { return y.units - x.units || y.sales - x.sales || x.name.localeCompare(y.name); });
       add(total, g.t);
@@ -514,7 +558,7 @@
       total: measures(Object.assign({ prev: view.prevTotal }, view.total), true, view.showAfterFees),
       rows: byProduct ? "One line for each product: see top_products." : view.groups.map(function (g) { return Object.assign({ name: g.label }, measures(g, true, view.showAfterFees)); }),
       top_products: list.slice(0, top).map(function (x) {
-        return Object.assign({ product: x.p.name, style_code: x.p.styles.map(function (s) { return s.styleCode; }).filter(Boolean).join(", "), brand: x.p.brand, group: x.g, consignment: x.p.consignment, skus: x.p.skus.length }, measures(x.p, false, view.showAfterFees));
+        return Object.assign({ product: x.p.name, style_code: x.p.styles.map(function (s) { return s.styleCode; }).filter(Boolean).join(", "), brand: x.p.brand, group: x.g, consignment: x.p.consignment, skus: x.p.items.length }, measures(x.p, false, view.showAfterFees));
       }),
       products_listed: Math.min(top, list.length) + " of " + list.length,
       vouchers_and_fees_on_no_item_sgd: { discounts: cents(view.unallocated.discounts), fees: cents(view.unallocated.fees), months: view.unallocated.months },
@@ -772,7 +816,7 @@
     // t = the figures of the line: the product's own, or with its change and six months where every line is a product.
     function product(p, id, t, cls, shut) {
       var on = !shut && !!sel.openP[id], more = on ? ui.panel(p) : null, nums = p.styles.map(function (x) { return x.styleCode; }).filter(Boolean);
-      return '<tr class="prod' + cls + '" data-openp="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td data-raw>' + opener(on) + esc(p.name) + '<div class="muted small">' + esc(p.brand) + (nums.length ? " \u00b7 " + esc(nums.slice(0, 3).join(", ")) + (nums.length > 3 ? " and " + (nums.length - 3) + " more" : "") : "") + " \u00b7 " + many(p.skus.length, "size or colour", "sizes and colours") +
+      return '<tr class="prod' + cls + '" data-openp="' + esc(id) + '" tabindex="0" aria-expanded="' + on + '"><td data-raw>' + opener(on) + esc(p.name) + '<div class="muted small">' + esc(p.brand) + (nums.length ? " \u00b7 " + esc(nums.slice(0, 3).join(", ")) + (nums.length > 3 ? " and " + (nums.length - 3) + " more" : "") : "") + " \u00b7 " + many(p.items.length, "size or colour", "sizes and colours") +
         (p.consignment ? ' \u00b7 <span class="pill warn">consignment</span>' : "") + (p.inIndex ? "" : " \u00b7 not in the item list") + "</div>" + partCost(p) + "</td>" + cellsOf(t, cols, ui, flat ? 0 : 1) + "</tr>" +
         (on ? more.wide(n, figures(p.name, t, flat ? 0 : 1, sizes(p), LINES.product[0]) + more.steps + (more.orders || ""), cls) : "");
     }
@@ -789,7 +833,7 @@
     }
     // What a product is, in words. Its style numbers stand over its sizes; without sizes, here.
     function what(p) {
-      return (noGrid(p.styles) ? p.styles.map(function (x) { return x.styleCode; }).filter(Boolean) : []).concat(many(p.skus.length, "size or colour", "sizes and colours"), p.consignment ? "consignment" : [], p.inIndex ? [] : "not in the item list, so no stock figure");
+      return (noGrid(p.styles) ? p.styles.map(function (x) { return x.styleCode; }).filter(Boolean) : []).concat(many(p.items.length, "size or colour", "sizes and colours"), p.consignment ? "consignment" : [], p.inIndex ? [] : "not in the item list, so no stock figure");
     }
     function detail(p, t) {
       var more = ui.panel(p);
@@ -824,7 +868,7 @@
   return {
     html: html, GROUPS: GROUPS, products: products, styles: styles, GENDERS: GENDERS, grids: grids, WORDS: WORDS, CHART: CHART,
     ITEM_DAYS_SCHEMA: ITEM_DAYS_SCHEMA, INDEX_SCHEMA: INDEX_SCHEMA, NOT_YET: NOT_YET, NO_CATEGORY: NO_CATEGORY, CSGN_GROUP: CSGN_GROUP,
-    dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex, sizeOf: sizeOf,
+    dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex, sizeOf: sizeOf, itemName: itemName, joinCodes: joinCodes, codeWords: codeWords,
     presets: presets, previousPeriod: previousPeriod, marginPct: marginPct, marginAfterFeesPct: marginAfterFeesPct,
     weeksOfCover: weeksOfCover, buildView: buildView, monthlyByChannel: monthlyByChannel,
     chatSnapshot: chatSnapshot,

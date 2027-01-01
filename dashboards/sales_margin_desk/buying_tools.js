@@ -171,7 +171,7 @@
     checkSchema(raw, "xb.ac2.stock_item_index", "schema_version", 1, "index");
     var IF = fieldMap(raw.item_fields, ["code", "brand"], "index item");
     var get = function (r, k) { return IF[k] === undefined ? "" : str(r[IF[k]]).trim(); };
-    var byCode = {};
+    var byCode = {}, names = {};
     (raw.items || []).forEach(function (r) {
       var code = get(r, "code");
       if (EXCLUDE_CODES.indexOf(codeKey(code)) >= 0 || (IF.excluded !== undefined && r[IF.excluded] === true)) return;
@@ -181,8 +181,9 @@
         styleCode: get(r, "style_code"), styleName: get(r, "style_name"),
         sizeOrder: IF.size_order !== undefined && typeof r[IF.size_order] === "number" ? r[IF.size_order] : null
       };
+      names[codeKey(code)] = TS.itemName(function (k) { return get(r, k); });
     });
-    return { byCode: byCode };
+    return { byCode: byCode, joined: TS.joinCodes(byCode, names) };
   }
 
   function parseStockState(raw) {
@@ -281,6 +282,44 @@
     return { lines: lines, openByItem: openByItem, openRule: rule };
   }
 
+  /* ---- One item under several codes (XBTopSellers.joinCodes, #292 row 310). Every tool below starts with withItems(): sales, stock
+   * history and purchase orders of all codes of an item then stand under its first code. Nothing is added or left out, so the totals
+   * stay. In each pool the item has the units of its codes together, and it was in stock on a day when any of them was: the file
+   * has no units for each day. A list without such items is handed back as it is. */
+  var itemsKept = typeof WeakMap === "function" ? new WeakMap() : null;
+  function underItems(index, source, make) {
+    if (!source || !index || !index.joined) return source;
+    var had = itemsKept && itemsKept.get(source), out;
+    if (had && had.index === index) return had.out;
+    out = make(source, function (code) { var a = attrsOf(index, code); return a && a.codes ? a.codes[0] : code; });
+    if (itemsKept) { itemsKept.set(source, { index: index, out: out }); itemsKept.set(out, { index: index, out: out }); }
+    return out;
+  }
+  function underOne(list, first) { return list.map(function (r) { var code = first(r.item); return code === r.item ? r : Object.assign({}, r, { item: code }); }); }
+  function salesOfItems(model, first) { return Object.assign({}, model, { rows: underOne(model.rows, first) }); }
+  function ordersOfItems(purchasing, first) {
+    var open = {};
+    Object.keys(purchasing.openByItem).forEach(function (k) { var i = codeKey(first(k)); open[i] = (open[i] || 0) + purchasing.openByItem[k]; });
+    return Object.assign({}, purchasing, { lines: underOne(purchasing.lines, first), openByItem: open });
+  }
+  function stockOfItems(state, first) {
+    var rows = {}, byItem = {}, sum = function (list, k) { return list.reduce(function (n, r) { return n + r[k]; }, 0); };
+    Object.keys(state.byItem).forEach(function (k) { var i = codeKey(first(k)); (rows[i] = rows[i] || []).push(state.byItem[k]); });
+    Object.keys(rows).forEach(function (i) {
+      if (rows[i].length < 2) { byItem[i] = rows[i][0]; return; }
+      var all = [].concat.apply([], rows[i]);
+      byItem[i] = state.pools.map(function (pool) { return all.filter(function (r) { return r.pool === pool; }); }).filter(function (list) { return list.length; }).map(function (list) {
+        var starts = list.map(function (r) { return r.first; }).filter(function (d) { return d !== null; });
+        return { pool: list[0].pool, first: starts.length ? Math.min.apply(null, starts) : null, codes: list, adjustHeavy: list.some(function (r) { return r.adjustHeavy; }),
+          qtyNow: sum(list, "qtyNow"), opening: sum(list, "opening"), received: sum(list, "received") };
+      });
+    });
+    return Object.assign({}, state, { byItem: byItem });
+  }
+  function withItems(index, model, state, purchasing) {
+    return { model: underItems(index, model, salesOfItems), state: underItems(index, state, stockOfItems), purchasing: underItems(index, purchasing, ordersOfItems) };
+  }
+
   // ---- Attributes and filters
   function attrsOf(index, code) { return index ? index.byCode[codeKey(code)] || null : null; }
   var FILTER_KEYS = { brand: "brand", gender: "gender", category: "category", style: "styleCode", colour: "colour", size: "size" };
@@ -314,7 +353,7 @@
         base.size = v(a && a.size); base.sizeOrder = a ? a.sizeOrder : null;
         return { key: sk + " | " + base.size, label: base };
       case "item":
-        base.item = code; base.colour = v(a && a.colour); base.size = v(a && a.size); base.sizeOrder = a ? a.sizeOrder : null;
+        base.item = code; if (a && a.codes) base.codes = a.codes; base.colour = v(a && a.colour); base.size = v(a && a.size); base.sizeOrder = a ? a.sizeOrder : null;
         return { key: codeKey(code), label: base };
       case "brand": return { key: base.brand, label: { brand: base.brand } };
       case "gender": return { key: v(a && a.gender), label: { gender: v(a && a.gender) } };
@@ -387,7 +426,7 @@
   function itemDays(state, code, pools) {
     var rows = rowsIn(state, codeKey(code), pools);
     var len = state.closeDay - state.day0 + 1, days = null;
-    rows.forEach(function (r) {
+    [].concat.apply([], rows.map(function (r) { return r.codes || [r]; })).forEach(function (r) {
       if (r.first === null || r.first > state.closeDay) return;
       var own = new Int8Array(len);
       for (var d = Math.max(r.first, state.day0); d <= state.closeDay; d++) own[d - state.day0] = IN_STOCK;
@@ -465,6 +504,8 @@
   }
   function clearSpeed(model, index, state, purchasing, opts) {
     ruleReady(state);
+    var one = withItems(index, model, state, purchasing);
+    model = one.model; state = one.state; purchasing = one.purchasing;
     var level = opts.level || "style";
     if (["product", "style", "colour", "size", "item"].indexOf(level) < 0) throw fail("level", level);
     var sort = opts.sort || "speed";
@@ -637,6 +678,7 @@
     var from = opts.from ? Math.max(dayNum(opts.from), model.dataFrom) : model.dataFrom;
     var to = opts.to ? Math.min(dayNum(opts.to), model.dataTo) : model.dataTo;
     var groups = {}, tot = { units: 0, returned: 0, giveaway: 0 };
+    model = withItems(index, model).model;
     model.rows.forEach(function (r) {
       if (r.day < from || r.day > to || channels.indexOf(r.channel) < 0) return;
       var a = attrsOf(index, r.item);
@@ -659,6 +701,7 @@
   function seasonHistory(model, index, opts) {
     opts = opts || {};
     var by = opts.by || "size", entries = {}, channels = channelSet(model, opts.channels);
+    model = withItems(index, model).model;
     function entry(season) { return entries[season] = entries[season] || { monthUnits: {}, units: {}, labels: {}, total: 0 }; }
     model.rows.forEach(function (r) {
       if (channels.indexOf(r.channel) < 0) return;
@@ -695,6 +738,7 @@
   function openPoBySize(purchasing, index, opts) {
     opts = opts || {};
     var by = opts.by || "size", groups = {}, tot = { ordered: 0, received: 0, open: 0 };
+    purchasing = withItems(index, null, null, purchasing).purchasing;
     purchasing.lines.forEach(function (l) {
       var a = attrsOf(index, l.item);
       if (!passes(opts.filter, a)) return;
@@ -732,6 +776,8 @@
     var n = opts.seasons || DEFAULTS.splitSeasons, weights = opts.weights || DEFAULTS.splitWeights;
     var minDays = opts.minDays === undefined ? DEFAULTS.minDays : opts.minDays;
     ruleReady(state);
+    var one = withItems(index, model, state);
+    model = one.model; state = one.state;
     var hist = seasonHistory(model, index, opts);
     var picked = hist.seasons.filter(function (s) { return s.complete && s.total > 0; }).reverse().slice(0, n);
     var notes = [], inputs = [];
@@ -855,6 +901,8 @@
     opts = opts || {};
     if (!state) throw fail("stock_state_missing");
     ruleReady(state);
+    var one = withItems(index, model, state, purchasing);
+    model = one.model; state = one.state; purchasing = one.purchasing;
     var by = opts.by || "size", sp = stockPools(model, state, opts.channels), groups = {};
     var tot = { stock: 0, open: purchasing ? 0 : null, ordered: purchasing ? 0 : null, received: purchasing ? 0 : null, negative: 0 };
     function G(code, a) {
@@ -1050,6 +1098,8 @@
     if (!model) throw fail("item_days_missing");
     if (!state) throw fail("stock_state_missing");
     ruleReady(state);
+    var one = withItems(index, model, state, purchasing);
+    model = one.model; state = one.state; purchasing = one.purchasing;
     var cur = targetSeasons(model), target = str(opts.target || cur.defaultTarget), ti = seasonIdx(target);
     if (ti < seasonIdx(cur.current)) throw fail("target_past", target);
     var growth = opts.growthPct === undefined || opts.growthPct === null || opts.growthPct === "" ? 0 : Number(opts.growthPct);
