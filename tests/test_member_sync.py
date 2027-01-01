@@ -6601,8 +6601,9 @@ class Bf2Ac2(FakeAc2):
         self.scans.append(after)
         if self.scan_error:
             raise dl.BridgeError("bridge_read_timeout")
-        # The pinned scan SQL has no CreatedTime column; the lookup has one.
-        rows = sorted((replace(m, created_at=None) for m in self.members), key=self.order)
+        # The pinned scan SQL has only the day of CreatedTime; the lookup has the time.
+        rows = sorted((replace(m, created_at=None, created_day=m.created_at.astimezone(sync.SGT).date() if m.created_at else None) for m in self.members),
+                      key=self.order)
         if after:
             rows = [m for m in rows if self.order(m) > (after.strip().casefold(), after)]
         return rows[:sync.BF2_SCAN_PAGE]

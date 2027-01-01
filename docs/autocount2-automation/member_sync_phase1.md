@@ -1320,6 +1320,8 @@ records of one person, or a record that was corrected later.
 - **Doubts** are questions, one per pair, like all others. A pair that was
   answered, undone or is being asked already is left alone. An inactive record
   is asked about only when a sign-up waits.
+  The question shows the day the member was made in AutoCount, like a
+  question from a sign-up does. It is shown only: nothing is decided with it.
 - **A linked record that is gone or inactive** is a question
   (`match_linked_record_gone`) when another record fits. A pair whose question
   was closed by that link is asked again, with this reason.

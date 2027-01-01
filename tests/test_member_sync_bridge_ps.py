@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -144,7 +144,7 @@ ALLOWED_SQL_TEXTS = {
     # only inside the 0/1 decline flag.
     "sync_member_scan": (
         "SELECT (SELECT TOP 1000 MemberNo AS member_no, Name AS name, MobilePhone AS mobile_phone, EmailAddress AS email_address, "
-        "CONVERT(varchar(10), DOB, 23) AS dob, MemberType AS member_type, IsActive AS is_active, CONVERT(varchar(10), ExpiryDate, 23) AS expiry_date, "
+        "CONVERT(varchar(10), DOB, 23) AS dob, CONVERT(varchar(10), CreatedTime, 23) AS created_day, MemberType AS member_type, IsActive AS is_active, CONVERT(varchar(10), ExpiryDate, 23) AS expiry_date, "
         "CASE WHEN CHARINDEX('XB-NO-SHOPIFY', UPPER(ISNULL(CAST(Note AS nvarchar(max)), ''))) > 0 THEN 1 ELSE 0 END AS no_shopify "
         "FROM Member WHERE MemberNo > ? ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)"
     ),
@@ -173,6 +173,8 @@ def scan_variants() -> list[str]:
         scan.replace("CAST(Note AS nvarchar(max))", "Note"),
         scan.replace("THEN 1 ELSE 0", "THEN Note ELSE 0"),
         scan.replace("ORDER BY MemberNo", "ORDER BY Name"),
+        scan.replace("CONVERT(varchar(10), CreatedTime, 23) AS created_day", "CONVERT(varchar(23), CreatedTime, 126) AS created_time"),
+        scan.replace("CONVERT(varchar(10), CreatedTime, 23) AS created_day, ", ""),
         scan + " ",
         scan.replace("Name AS name, ", "Name AS name, Password AS password, "),
     ]
@@ -447,7 +449,8 @@ class LookupCreatedTimeStaticTests(unittest.TestCase):
         body = bridge.split("function Invoke-XbDirectLocalSyncLookup", 1)[1].split("\nfunction ", 1)[0]
         self.assertEqual("".join(literal[1:-1] for literal in _PS_STRING_RE.findall(body)
                                  if "AS member_no" in literal or "AS dob" in literal or "AS member_type" in literal or "AS no_shopify" in literal), LOOKUP_PREFIX)
-        self.assertEqual(guard.count("CreatedTime"), 1)
+        # The time in the lookup, the day alone in the whole list (#268 row 130), and nowhere else.
+        self.assertEqual([guard.count(text) for text in ("CreatedTime", "CreatedTime, 126) AS created_time", "CreatedTime, 23) AS created_day")], [2, 1, 1])
         self.assertEqual(guard.count(CHANGELOG_PATTERN_LINE + "\n"), 1)  # the ChangeLog read is unchanged
 
 
@@ -713,8 +716,8 @@ class SyncBridgeTests(unittest.TestCase):
     # -- #155 BF2a: sync-member-scan and the email-only lookup ----------------------
     SCAN_ROWS = [
         {"member_no": "A0001", "name": "Alpha Tester", "mobile_phone": None, "email_address": "a1@example.com", "dob": "1990-03-04",
-         "member_type": "MEMBER", "is_active": "T", "expiry_date": None, "no_shopify": 0},
-        {"member_no": "A0002", "name": "Bravo Tester", "mobile_phone": None, "email_address": None, "dob": None,
+         "created_day": "2026-10-21", "member_type": "MEMBER", "is_active": "T", "expiry_date": None, "no_shopify": 0},
+        {"member_no": "A0002", "name": "Bravo Tester", "mobile_phone": None, "email_address": None, "dob": None, "created_day": None,
          "member_type": "GUEST", "is_active": "F", "expiry_date": "2026-12-31", "no_shopify": 1},
     ]
 
@@ -776,6 +779,10 @@ class SyncBridgeTests(unittest.TestCase):
         members = client.member_scan("")
         self.assertEqual([(m.member_no, m.member_type, m.is_active, m.expiry_date, m.no_shopify) for m in members],
                          [("A0001", "MEMBER", "T", None, False), ("A0002", "GUEST", "F", "2026-12-31", True)])
+        # #268 row 130: the day, in its own field; what the rules read stays empty.
+        self.assertEqual([(m.created_day, m.created_at) for m in members], [(date(2026, 10, 21), None), (None, None)])
+        for odd in ("2026-13-01", "2026-10-21T09:00:00", "0001-01-01", "21 Oct 2026", 20261021, True):
+            self.assertIsNone(sync._member_from_row(dict(self.SCAN_ROWS[0], created_day=odd)).created_day, odd)
         self.assertEqual(len(client.lookup(None, [], email="a1@example.com")), 2)
         with self.assertRaises(dl.DirectLocalError):
             client.lookup(sg(9), [], email="a1@example.com")

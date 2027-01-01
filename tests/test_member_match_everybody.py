@@ -16,7 +16,7 @@ import sys
 import time
 import unittest
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,6 +119,45 @@ class EveryMorningTests(EverybodyTestCase):
                     self.assertEqual(self.link_code(1), RULE)
                 self.assert_nothing_made()
                 self.assert_no_pii(result)
+
+    def test_a_question_shows_the_day_the_member_was_made(self):
+        """Row 130: in Singapore time, also in the list made by hand; empty when AutoCount has none."""
+
+        for made, day in ((datetime(2026, 3, 4, 16, 30, tzinfo=timezone.utc), "2026-03-05"), (None, None)):
+            with self.subTest(day=day):
+                self.tearDown()
+                self.setUp()
+                self.member(sg(1), email_address="other@example.com", at=made)
+                self.account(1)
+                listed, = json.loads((self.temp / sync.IMPORT_REPORT_DIR / self.by_hand()["list_file"]).read_text(encoding="utf-8"))["questions"]
+                self.assertEqual(listed["member_created_day"], day)
+                self.at(5)
+                case, = self.report()["open"]
+                self.assertEqual((case["code"], case["member_created_day"]), ("match_same_mobile_other_email", day))
+
+    def test_the_day_the_member_was_made_decides_nothing(self):
+        """Row 130: the same people with any day, or none: the same links, questions, counts and alerts. The member
+        list never fills ``created_at``, the field the rules read."""
+
+        def morning(made) -> tuple:
+            self.tearDown()
+            self.setUp()
+            self.member(sg(1), email_address=em(1), at=made)
+            self.account(1)
+            self.member(sg(2), email_address="other@example.com", at=made)
+            self.account(2)
+            self.member(local(3)[:4] + "*" + local(3)[4:], at=made)  # the sign-up's own mobile, as only the whole list shows it
+            self.signed_up_now(3)
+            result = self.at(5)
+            self.assertEqual([m.created_at for m in sync.scan_all_members(self.ac2)], [None] * len(self.ac2.members))
+            return self.in_use(), self.open(), result["counts"], result["alerts"]
+
+        none = morning(None)
+        self.assertEqual((none[0], {customer for customer, _, _ in none[1]}), ({gid(1): sg(1)}, {gid(2), gid(3)}))
+        now = self.now
+        for made in (now, now - timedelta(minutes=5), now - timedelta(days=4000), datetime(1900, 1, 1, tzinfo=timezone.utc)):
+            with self.subTest(made=made):
+                self.assertEqual(morning(made), none)
 
     def test_a_record_corrected_later_links_the_next_morning(self):
         cases = [("the online mobile was added", {"phone": None, "email": None}, {}, lambda w: w.change(1, phone=plus(sg(1)))),
