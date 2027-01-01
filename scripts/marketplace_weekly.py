@@ -1193,7 +1193,11 @@ class WeeklyJob:
 def _said(code, where="", *more):
     """Say how it ended, in one or two plain lines, and return the exit code."""
     number, sentence = CODES[code]
-    print(f"{sentence} ({code}){': ' + where if where else ''}", *more, sep="\n", file=sys.stderr if number else sys.stdout)
+    stream = sys.stderr if number else sys.stdout
+    text = "\n".join([f"{sentence} ({code}){': ' + where if where else ''}", *more])
+    # A letter that the screen or the file behind it does not have becomes "?": the run is over, and the name of a file must not turn it into an error.
+    letters = getattr(stream, "encoding", None) or "utf-8"
+    print(text.encode(letters, "replace").decode(letters), file=stream)
     return number
 
 

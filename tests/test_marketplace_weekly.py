@@ -1606,6 +1606,22 @@ class MarginTest(WeeklyCase):
             self.assertIn("CHECK: the income files of Shopee, the income files of Lazada could not be read, so some returned items can stand as SiteGiant has them.", self.said)
         self.assertEqual(self.record()["returned_items_not_read"], ["the income files of Shopee", "the income files of Lazada"])
 
+    def test_a_file_name_that_the_screen_cannot_show_does_not_end_the_job_with_an_error(self):
+        """When the output goes to a file, Windows writes it in a set of letters without Chinese ones (#520 row 247)."""
+        folder = self.dir / "Marketplace" / "Lazada"
+        folder.mkdir(parents=True)
+        (folder / "\u6536\u5165_IncomeReport.csv").write_bytes(b"\xff\xfe\x00 not a report")
+        self.settings["returned_items_folder"] = str(folder.parent)
+        self.command("check-settings")  # writes both settings files
+        out = io.BytesIO()
+        screen = io.TextIOWrapper(out, encoding="cp1252", write_through=True)
+        with contextlib.redirect_stdout(screen), contextlib.redirect_stderr(screen):
+            code = weekly.main(["run", "--config", str(self.settings_file)], now=lambda: datetime.fromisoformat(f"{self.read_on}T06:15:00"))
+        said = out.getvalue().decode("cp1252")
+        self.assertEqual(code, 0, said)
+        self.assertIn("CHECK: the income files of Shopee, ??_IncomeReport.csv could not be read", said)
+        self.assertEqual(self.record()["returned_items_not_read"], ["the income files of Shopee", "\u6536\u5165_IncomeReport.csv"])
+
     def test_a_list_that_cannot_be_read_stops_the_run(self):
         self.receives("20261220", ["SR-1", "yesterday", "SKU-A", "1", "yes"])
         self.stops("match_stopped")
