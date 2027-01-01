@@ -2851,6 +2851,105 @@ class BirthdayGuardTests(BirthdayBase):
         self.assertEqual(self.bday_writes(), [])
 
 
+class MonthChangeInOneGoTests(BirthdayBase):
+    """#268 row 196: on the 1st the birthday tags of everybody change in one run. On every other day, and for a number that no
+    month change can have, the caps and the alert stay."""
+
+    FIRST = datetime(2026, 11, 30, 16, 11, tzinfo=timezone.utc)  # 1 Dec 2026, 00:11 in Singapore
+    OFF_CAP = "bday_tag_removes_capped"
+
+    def month(self, leaving: int, coming: int, members: int = 40) -> None:
+        """``members`` tagged members: the first ``leaving`` carry November's tag, the next ``coming`` are born in December."""
+        for n in range(1, members + 1):
+            born = NOV if n <= leaving else month("December") if n <= leaving + coming else MAR
+            self.member(n, tags=[TAG, BDAY] if n <= leaving else [TAG], birthday=born)
+            if n <= leaving:
+                self.done_add(n, BDAY, NOW)
+        self.now = self.FIRST
+
+    def capped(self, **overrides) -> dict:
+        return self.run_tool(**{"max_bday_adds_per_run": 3, "max_bday_removes_per_run": 3, **overrides})
+
+    def sent(self) -> tuple[int, int]:
+        ops = [op for op, _, _ in self.bday_writes()]
+        return ops.count("add"), ops.count("remove")
+
+    def test_on_the_first_everybody_changes_in_one_run_and_nothing_alerts(self):
+        self.month(leaving=8, coming=9)
+        result = self.capped()
+        self.assertEqual(self.sent(), (9, 8))
+        self.assertEqual((result["alerts"], result["stopped"], result["bday_tagged_now"], result["bday_tagged_other_month"]), ([], None, 9, 0))
+        self.assertFalse({self.OFF_CAP, "bday_tag_adds_capped", "bday_month_change_left"} & set(result["counts"]))
+        self.assertEqual(self.capped()["counts"]["bday_kept"], 9)
+        self.assertEqual(self.sent(), (9, 8), "the next run finds nothing left")
+
+    def test_on_every_other_day_the_caps_and_the_alert_stay(self):
+        self.month(leaving=8, coming=9)
+        self.now = self.FIRST + timedelta(days=1)
+        result = self.capped()
+        self.assertEqual(self.sent(), (3, 3))
+        self.assertEqual((result["counts"]["bday_tag_adds_capped"], result["counts"][self.OFF_CAP], result["alerts"]), (6, 5, [self.OFF_CAP]))
+
+    def test_more_than_a_quarter_of_the_members_is_no_month_change(self):
+        with self.subTest("a quarter still is one"):
+            self.month(leaving=10, coming=10)
+            self.assertEqual((self.capped()["alerts"], self.sent()), ([], (10, 10)))
+
+    def test_too_many_coming_on_keep_the_cap_and_alert(self):
+        self.month(leaving=8, coming=11)
+        result = self.capped()
+        self.assertEqual(self.sent(), (3, 8), "the tags that go off are a month change of their own")
+        self.assertEqual((result["counts"]["bday_tag_adds_capped"], result["alerts"]), (8, ["bday_month_change_unexpected"]))
+
+    def test_too_many_going_off_keep_the_cap_and_alert(self):
+        self.month(leaving=11, coming=9)
+        result = self.capped()
+        self.assertEqual(self.sent(), (9, 3))
+        self.assertEqual((result["counts"][self.OFF_CAP], result["alerts"]), (8, ["bday_month_change_unexpected", self.OFF_CAP]))
+
+    def test_few_members_never_alert_below_the_cap(self):
+        self.month(leaving=3, coming=3, members=6)
+        self.assertEqual((self.capped()["alerts"], self.sent()), ([], (3, 3)))
+
+    def test_other_removals_of_that_day_keep_their_cap(self):
+        """A tag that this tool never added is no month change, and takes no room from one."""
+        self.month(leaving=8, coming=0)
+        for n in range(51, 56):
+            self.member(n, tags=[TAG, BDAY], birthday=MAR)
+        result = self.capped()
+        self.assertEqual([gid for _, gid, _ in self.bday_writes()], [customer_gid(n) for n in (*range(1, 9), 51, 52, 53)])
+        self.assertEqual((result["counts"][self.OFF_CAP], result["alerts"]), (2, [self.OFF_CAP]))
+
+    def test_the_run_ends_in_time_and_the_next_one_does_the_rest_without_an_alert(self):
+        self.month(leaving=8, coming=9)
+        self.shopify.after_write = lambda: setattr(self, "now", self.now + timedelta(seconds=100))
+        result = self.capped()
+        self.assertEqual(self.sent(), (9, 0))
+        self.assertEqual((result["counts"]["bday_month_change_left"], result["alerts"], result["stopped"]), (8, [], None))
+        self.shopify.after_write = None
+        self.now = self.FIRST + timedelta(hours=2)
+        result = self.capped()
+        self.assertEqual((self.sent(), result["alerts"], result["bday_tagged_other_month"]), ((9, 8), [], 0))
+
+    def test_the_time_for_it_ends_well_before_the_task_is_stopped(self):
+        import xb_task_run_status as wrapper
+        self.assertLessEqual(mt.MONTH_CHANGE_RUN_TIME.total_seconds() + 180, wrapper.JOBS["member_tags"].timeout)
+
+    def test_the_runbook_names_the_number(self):
+        text = (Path(__file__).resolve().parents[1] / "docs" / "autocount2-automation" / "member_tags_runbook.md").read_text(encoding="utf-8")
+        self.assertEqual((mt.MONTH_CHANGE_SHARE, mt.MONTH_CHANGE_RUN_TIME), (4, timedelta(minutes=15)))
+        for words in ("more than one in four", "`bday_month_change_unexpected`", "`bday_month_change_left`", "15 minutes after it began"):
+            self.assertIn(words, text)
+
+    def test_the_switch_the_pilot_list_and_the_stop_file_hold_it(self):
+        self.month(leaving=8, coming=9)
+        self.assertEqual(self.capped(bday_tag_enabled=False)["counts"]["bday_writes_disabled"], 17)
+        self.assertEqual(self.capped(bday_only_customers=[customer_gid(1), customer_gid(9)])["counts"]["bday_not_in_pilot"], 15)
+        self.assertEqual(self.sent(), (1, 1))
+        self.shopify.after_write = lambda: (self.root / mt.STOP_FILE).write_text("stop", encoding="ascii")
+        self.assertEqual((self.capped()["stopped"], self.sent()), ("stop_file_present", (2, 1)))
+
+
 class SectionNineTests(BirthdayBase):
     """Fix round 1 (G2 section 9): a birthday tag cannot outlive its month.
     Another valid month comes off whatever Q is (not D1, D2); D6 and D7 with
