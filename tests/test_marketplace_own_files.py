@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 for folder in (REPO / "scripts", REPO / "tests"):
@@ -531,6 +532,35 @@ class InSiteGiantsMonths(OwnFilesCase):
         for platform in (SHOPEE, LAZADA):
             self.assertIn(f"CHECK: not used: the income files of {platform} (there is none, or the folder cannot be opened)", self.stdout)
 
+    def test_a_shared_drive_that_goes_away_while_it_is_listed_stops_nothing(self):
+        self.part_of_lazada(["SKU-B"])
+        self.files_there()
+        listed = Path.glob
+        with mock.patch.object(Path, "glob", lambda path, name: listed(path, name) if self.folder not in path.parents else self.gone()):
+            before, after = self.before_and_after(files=False)
+        self.assertEqual(after, before)
+        for platform in (SHOPEE, LAZADA):
+            self.assertIn(f"CHECK: not used: the income files of {platform} (it cannot be read: OSError)", self.stdout)
+
+    def gone(self):
+        raise OSError("the network path was not found")
+
+    def test_files_that_contradict_each_other_stop_nothing(self):
+        """Each can be read by itself. Nobody knows which of the two has the right payout, so none of Shopee's counts. Lazada's still do."""
+        self.part_of_lazada(["SKU-B"])
+        self.part_of_shopee((10900, 0, 0), (5450, -5450, 0))
+        self.files_there()
+        kind, order, *money = (base.SHOPEE_HEADER.index(name) for name in ("View By", "Order ID", ms.SHOPEE_PRICE, ms.SHOPEE_TOTAL))
+        for row in self.shopee:
+            if (row[kind], row[order]) == ("Order", self.ORDER):
+                for cell in money:  # one dollar more, so the row still adds up
+                    row[cell] = base.money(ms.to_cents(row[cell], "") + 100)
+        self.income_workbook(self.folder / SHOPEE / "Income.released.sg.second.xlsx")
+        self.goes_on_without("the income files of Shopee")
+        self.assertIn("this order has two different payouts for the same day", self.stdout)
+        self.assertEqual(self.stdout.count("CHECK: not used"), 1)
+        self.assertIn(self.NOT_KNOWN, self.orders()[self.ORDER]["note"])
+
     def test_a_setting_that_is_no_folder_stops_the_run(self):
         for wrong in ("", " ", 5, ["C:/fake"]):
             with self.subTest(wrong):
@@ -613,6 +643,10 @@ class TheSearchEnds(unittest.TestCase):
     def test_it_gives_up_and_says_not_known(self):
         self.assertEqual(self.search(8, taken_back=300), {})
         self.assertEqual(self.search(8, taken_back=300, units=20), {})
+
+    def test_an_answer_that_was_found_before_the_limit_is_not_taken(self):
+        """All eight came back is the first answer. Another can follow, and the search ends before it knows."""
+        self.assertEqual(self.search(8, taken_back=8 * 2080 - 28), {})
 
     def test_two_rows_that_differ_only_in_their_voucher_can_change_places(self):
         """What Shopee took back is one of the two rows, and nobody knows which item that row is."""

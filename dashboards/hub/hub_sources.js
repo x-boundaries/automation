@@ -230,7 +230,7 @@
   // One month of Shopee or Lazada, by the rule of the Marketplace report: Confirmed only when no order of it can change any more.
   function marketCell(p, m, platform) {
     var x = p.sg.on && p.sg.months.filter(function (y) { return y.month === m.month && y.platform === platform; })[0];
-    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? (shopeeShort(p, x) ? state("info", SHOPEE_SHORT) : state("ok", "Confirmed")) : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : "Not confirmed yet");
+    return !x ? state("idle", "Not compared") : m.status[platform].state === "final" ? (shopeeShort(p, x) ? state("info", SHOPEE_SHORT) : state("ok", "Confirmed")) : state("info", x.open ? x.open.toLocaleString("en-SG") + " of " + count(x.orders, "order", "orders") + " open" : x.waitsFor ? "Waits for a new export" : "Not confirmed yet");
   }
   function named(platforms, of, label) { return platforms.length === of.length ? label : and(platforms) + " of " + label; }
   function soldOn(m) { return MARKET.filter(function (x) { return m.platforms[x].orders || m.platforms[x].sales; }); }
