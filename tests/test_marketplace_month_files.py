@@ -670,7 +670,7 @@ class ReadAgainTest(MonthCase):
         self.drop(LAZADA_BALANCE)
         self.read(expect=2)
         self.assertEqual(len(list((self.dir / "records").iterdir())), 2)
-        self.assertIn("Read for the first time, so its days are not compared: Lazada statements", self.said)
+        self.assertIn("Read for the first time, so there is nothing to compare it with: Lazada statements", self.said)
         self.assertNotIn("S$0.00 before", self.said)
         self.read(expect=2)
         self.assertIn("Nothing has changed since the last reading", self.said)

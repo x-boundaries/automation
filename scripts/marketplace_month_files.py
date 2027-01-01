@@ -519,7 +519,7 @@ class Kept:
                 for platform in (sorted(before.platforms() - now.platforms()) if before else ())]
         said += [f"{text}: {', '.join(names)}" for text, names in (
             ("Not read last time, so compared with the newest reading that had it", [name for name in back if name in known]),
-            ("Read for the first time, so its days are not compared", [name for name in back if name not in known])) if names]
+            ("Read for the first time, so there is nothing to compare it with", [name for name in back if name not in known])) if names]
         said += ["What changed since the last reading:", *(f"  {text}" for text in changes)] if changes else []
         if same_list:
             now.list_version = before.list_version
