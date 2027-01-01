@@ -621,14 +621,19 @@ class Poster:
 
     def _judge(self) -> None:
         reading, book = self.reading(), self.reader.facts()
-        rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
+        rules, twice = self.rules(book), rows.twice_in_sheet(reading.sheet)
         self._rules, self.in_book = rules, set(book.items)
         near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
-        self._class_words: dict[int, dict[str, str]] = {}  # by the sheet's row
+        self._row_words: dict[int, dict[str, str]] = {}  # by the sheet's row
+        # A line that the reader took for a new one while another line with its code is in AutoCount's hourly list (row 139).
+        self._listed = {ip._key(line.code): line.row for line in reading.known}
+        alike = {rows.match_key(line.code): line.row for line in reading.known}
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             missing, wrong = rules.problems(row)
+            if other := self._listed.get(ip._key(row.code)) or alike.get(rows.match_key(row.code)):  # that line has no verdict of its own, so this one names it
+                self._row_words[row.row] = {"duplicate_in_sheet": f"The same item code is in row {other} of the sheet too."}
             asked, loading = self._class_problems(row, near)
             missing, wrong = ([*missing, *asked], wrong) if loading else (missing, [*wrong, *asked])  # a cell that loads is waited for
             found[row.row] = missing, [*(["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []),
@@ -655,7 +660,7 @@ class Poster:
             return [], False
         reason = f"near_class:{other.code}:{style}"  # with its own, so that a correction that is nearly the same again is told
         place = f"in row {other.row} of the sheet" if other.row else "in AutoCount"
-        self._class_words[row.row] = {reason: f"Style number {style} is new, and nearly the same as {other.code} {place}."}
+        self._row_words.setdefault(row.row, {})[reason] = f"Style number {style} is new, and nearly the same as {other.code} {place}."
         return [reason], other.loading
 
     def _verdict(self, row: rows.SheetRow, key: str, digest: str, book: rows.BookFacts, missing: list[str], wrong: list[str]) -> Verdict:
@@ -665,6 +670,8 @@ class Poster:
             return self._check(row, made)
         if made and made.status == "open":
             return Verdict(row, WAITING, ["save_not_confirmed"])
+        if key in self._listed and book.has_item(row.code) and self.read_at - datetime.fromisoformat(since) >= self.settings.settle:
+            return Verdict(row, HELD, ["duplicate_in_sheet"], words=self._row_words[row.row])
         if book.has_item(row.code):  # gone since that list was read: the next run judges it afresh
             return self._already_there(row, book.items[key]) or Verdict(row, WAITING, ["seen_once"])
         if made and made.status == "created":
@@ -672,7 +679,7 @@ class Poster:
         if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing and self.read_at - datetime.fromisoformat(seen["missing_since"]) < self.settings.wait:
-            return Verdict(row, WAITING, missing, words=self._class_words.get(row.row, {}))
+            return Verdict(row, WAITING, missing, words=self._row_words.get(row.row, {}))
         if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
         # Only now, for a line that would become an item: items that share a description already are left in peace.
@@ -680,7 +687,7 @@ class Poster:
         others = [] if old else self._same.others(row)
         if missing or wrong or others:
             same = {self._other_reason(o, others): self._other_words(o, others) for o in others}
-            words = {**self._class_words.get(row.row, {}), **same}
+            words = {**self._row_words.get(row.row, {}), **same}
             if old:
                 first = rows.message("wrong_check_digit") if len(old.codes) == 1 else "A digit is wrong."
                 words["wrong_check_digit"] = first + " " + old_codes_sentence(list(old.codes))
@@ -937,7 +944,7 @@ class Poster:
                 held.setdefault(code_key, []).append(([("dry run: " if self.settings.dry_run else "") + r for r in v.reasons], {**at, "event": "held", **line}))
             elif v.status in (CREATED, EXISTS, DIFFERS):
                 self.in_book.add(code_key)
-        memory.forget_held(self.in_book)
+        memory.forget_held(self.in_book - set(held))
         for key, lines in held.items():
             memory.hold(key, lines)
         # Every item that went in is told from the audit, so that a stop right after a save, or a row the reader leaves out, hides none.

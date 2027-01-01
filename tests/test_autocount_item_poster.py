@@ -212,6 +212,35 @@ class RowRules(PosterCase):
         self.assertEqual(self.status(2), ("HELD", ["same_item:" + code(1)]))
         self.assertIn("in row 500 of the sheet", self.line(2)["message"])
 
+    def test_a_new_line_with_the_code_of_one_of_the_sheets_other_lines_is_held(self):
+        """Row 139. The sheet reader takes a code with a blank in front for a new one; its twin is in AutoCount's hourly list."""
+        line = {**row(2), "ItemCode": " " + code(1)}
+        for deleted in (True, False):  # since that list was read
+            with self.subTest(deleted=deleted):
+                self.setUp()
+                self.known = (row(1),)
+                self.start()
+                if not deleted:
+                    self.book.add(row(1))
+                self.put(line)
+                self.main("run")
+                self.assertEqual(self.events("held"), [])
+                for _ in range(3):
+                    self.later()
+                    self.put(line)
+                    self.main("run")
+                self.assertEqual((self.line(1)["status"], self.line(1)["reasons"]), ("HELD", ["duplicate_in_sheet"]))
+                self.assertEqual((self.line(1)["message"], len(self.events("held"))), ("The same item code is in row 500 of the sheet too.", 1))
+                self.assertEqual(self.bridge.saved, [])
+
+    def test_a_line_whose_code_only_looks_like_another_ones_stays_quiet_while_autocount_has_both(self):
+        """Zeros in front make another code, so these are two items."""
+        self.book.add(row(1))
+        self.book.add({**row(2), "ItemCode": "0" + code(1)})
+        self.known = ({**row(2), "ItemCode": "0" + code(1)},)
+        self.run_twice(row(1))
+        self.assertEqual(self.status(1), ("EXISTS", ["already_there"]))
+
     def test_a_hidden_character_is_held_and_blanks_around_a_text_are_dropped(self):
         self.assert_held(row(1, Desc2="Example\nJacket", UDF_StockSize="L\u200b"), "hidden_character:Desc2", "hidden_character:UDF_StockSize")
         self.run_twice(row(2, Description="  Caf\u00e9 Jacket  "))

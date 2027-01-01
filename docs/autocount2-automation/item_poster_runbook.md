@@ -46,7 +46,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `code_characters` | held | The item code is longer than 30 characters or has a character AutoCount codes do not use. |
 | `example_code` | held | This is a made-up test code. It never goes into the real book. |
 | `hidden_character` + `:<heading>` | held | The value has a hidden character or a line break in it. |
-| `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. |
+| `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. Every line counts, also one whose item AutoCount has: the held line then names that row. |
 | `same_item` + `:<other code>` | held | This item is there already, under the code named. The line says where, and its stock. |
 | `not_certain` + `:<other code>` | held | This item may be there already, under the code named, and no other line of it stands on the sheet. The line says why that is not certain. |
 | `barcode_clash` | held | Another item in AutoCount has this code as its barcode, or has nearly the same code. |
