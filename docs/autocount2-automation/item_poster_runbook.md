@@ -112,9 +112,10 @@ AutoCount refuses an item whose style number (`ItemClass`) is not in its list, a
   - The new lines on the sheet never count as a habit: a number that somebody dragged down the sheet looks the same. So for most brands dragged numbers are held, on every line.
   - **All lines of one new number are held or go in together.**
   - **The first products of a brand that numbers each colour or size apart** are held, as AutoCount knows nothing of that brand yet. Add the style numbers of three such products in AutoCount by hand. Once their items are in, the others go in by themselves.
-  - **What goes in all the same, for a brand that really numbers each colour or size apart:** there a mistake looks just like a good number. The email names the other number beside each of them, and a person must look:
+  - **What goes in all the same, for a brand that really numbers each colour or size apart:** there a mistake looks just like a good number. The email names the other number beside most of them (not when two digits changed, as from 1239 to 1240), and a person must look:
     - one wrong number on all lines of a new colour, when the right number has one colour so far;
     - numbers that somebody dragged down the sizes or colours of one product;
+    - a wrong digit on some of the lines of a product that is all new;
     - a wrong digit in one line, when the right number has only one other line.
   - Two new lines whose style numbers are nearly the same hold each other.
   - **A cell of the other line that still loads or shows an error** (brand, style name, gender, colour or size) could be anything. The new line then waits for it, and is held after 24 hours. That counts also for a line whose item AutoCount has under another style number. While the style number itself is still loading, nothing can be compared, so a new line that is nearly the same can go in at that moment. The other one is held afterwards and names it.
