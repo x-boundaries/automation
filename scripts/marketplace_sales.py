@@ -101,6 +101,9 @@ GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
 KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
 
+# What a month waits for when no order of it is open: a payment report that an earlier run had read cannot show what changed since.
+NEW_EXPORT = "a new export of SiteGiant's payment report"
+
 ENDED = ("cancelled", "lost or damaged")
 COMPLETED = "completed"
 PAID = (COMPLETED, "returned")  # SiteGiant's order status once the platform has settled the order
@@ -1046,6 +1049,7 @@ class MonthlySales:
         self._repeated = data.repeated
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
+        self._returns_listed = {key: len(returns) for key, returns in (data.listed or {}).items()}
         self._coins = {order.number: order.typed_coins for order in data.orders.values() if order.typed_coins is not None}
         self.exports_not_used = []  # (month, platform, the days it lacks) of an order export beside a whole one of an earlier run
         self.exports_not_kept = []  # (month, platform) of an order export for a month that no run with this tool ever read
@@ -1074,6 +1078,11 @@ class MonthlySales:
     def is_over(self, month):
         """AutoCount was read after the month ended. A month that still runs has only a part of its sales."""
         return self._rule.read_on > month.last
+
+    def waits_for(self, month, entry):
+        """What a Provisional month without an open order waits for, or nothing while it still runs. Also for a month of an earlier run:
+        its orders were settled, so only old files can have kept it from being Confirmed (see _mark)."""
+        return NEW_EXPORT if entry["confirmed"] is None and not entry["open"] and self.is_over(month) else ""
 
     def _entry(self, month, platform):
         """What is kept of one channel's month: see Reported."""
@@ -1216,10 +1225,23 @@ class MonthlySales:
 
         Only months this run does not read again: their figures cannot show the return.
         """
+        return self._orders_not_read(lambda key, order: self._accepted.get(key, 0) > order["returns"])
+
+    def returns_taken_back(self):
+        """{(month, platform): orders} with fewer returns given back on the list than when their month was last read, so their sale stands again.
+
+        Only orders with nothing open: of the others `left_open` asks for a new run already. And only when every return is still
+        on the list: one that is not there at all shows that the list is not whole, and a new run with it would bring the sale back wrongly.
+        """
+        return self._orders_not_read(lambda key, order: order["net"] is not None and not order["why"]
+                                     and self._accepted.get(key, 0) < order["returns"] <= self._returns_listed.get(key, 0))
+
+    def _orders_not_read(self, asked):
+        """{(month, platform): how many orders `asked` is true for} of the months reported before that this run does not read again."""
         found = Counter()
         for month, platforms in self._reported.months.items():
             for platform, entry in platforms.items() if month not in self.months else ():
-                found[(month, platform)] += sum(self._accepted.get((platform, number), 0) > o["returns"] for number, o in entry["orders"].items())
+                found[(month, platform)] += sum(asked((platform, number), order) for number, order in entry["orders"].items())
         return {key: found[key] for key in sorted(found, key=str) if found[key]}
 
     def late_deductions(self):
@@ -1272,15 +1294,15 @@ class MonthlySales:
 
     def months_to_run_again(self):
         """The months before the ones this run reads that a new run can settle, oldest first: what the CHECK lines name."""
-        months = {month for month, _ in self.late_returns()} | set(self.late_deductions())
+        months = {month for month, _ in (*self.late_returns(), *self.returns_taken_back())} | set(self.late_deductions())
         return sorted(months | {month for (month, _), (_, _, can_settle) in self.left_open().items() if can_settle}, key=str)
 
     def _new_run_helps(self, platform, number, reported):
         """Whether a new run can settle an order of an earlier run. A closed return stays open in it until Shopee's own files
-        go past its return time, and so does a deduction of theirs that fits no goods. But not when the list has changed since: no longer closed, or a new return beside it.
+        go past its return time, and so does a deduction of theirs that fits no goods. But not when the list has changed since: no longer closed, or a return beside it that is new or was taken back.
         """
         key, why = (platform, number), set(filter(None, reported["why"].split("; ")))
-        same_list = self._accepted.get(key, 0) <= reported["returns"] and (CLOSED_RETURN not in why or key in self._closed)
+        same_list = self._accepted.get(key, 0) == reported["returns"] and (CLOSED_RETURN not in why or key in self._closed)
         waits = why <= {CLOSED_RETURN, ESTIMATE} and same_list and not self._rule.own_files_cover(date.fromisoformat(reported["day"]))
         return bool(why) and not waits
 
@@ -1609,7 +1631,7 @@ def _confirmed_rows(sales):
 def net_sales_json(sales):
     """The same figures and marks for the Performance Hub, in cents without GST. Finance only: it has order numbers.
 
-    A figure is [as shown, status, changed after Confirmed].
+    A figure is [as shown, status, changed after Confirmed]. `waits_for` is there only for a month that is over and Provisional without an open order.
     """
     rule = sales.rule
     returns_to = min(rule.newest_returns.get(platform, date.min) for platform in sales.platforms)  # for every channel
@@ -1618,7 +1640,8 @@ def net_sales_json(sales):
         "schema": NET_SALES_SCHEMA, "version": 1, "autocount_read_on": str(rule.read_on),
         "returns_to": None if returns_to == date.min else str(returns_to), "return_days": rule.return_days,
         "shopee_checked_from": checked[0], "shopee_checked_to": checked[1],  # against Shopee's own files; None when never
-        "months": [month_json(month, platform, entry) for month, platform, entry in _entries(sales)]}
+        "months": [{**month_json(month, platform, entry), **({"waits_for": waits} if (waits := sales.waits_for(month, entry)) else {})}
+                   for month, platform, entry in _entries(sales)]}
 
 
 def month_json(month, platform, entry):

@@ -568,6 +568,27 @@ class RateTest(ChecksCase):
         self.assertEqual((self.row(RATE, "Lazada")[0], self.found(RATE, "Lazada")), (NOT_CHECKED, []))
         self.assertIn("no file has the price of 5 orders", self.row(RATE, "Lazada")[1])
 
+    def test_an_order_in_sitegiant_from_before_the_run_counts_once(self):
+        """Lazada's file has only a part of the price, so SiteGiant's order is taken. It counts in the month of its payout."""
+        self.only_mine()
+        self.every_lazada_day()
+        self.item("880099", listed=True)
+        self.item("880010", price=5000, created="20 Sep 2026")
+        row = self.lazada_row("880010", "2026-09-20")
+        row["Transaction Date"] = "12 Dec 2026"
+        row.update({"Item Price Credit": "100.00", "Commission": "-10.00", "Payment Fee": "-3.00", "SPA program Fee": "-4.00"})
+        self.look()
+        self.assertEqual(self.row(RATE, "Lazada"), (OK, "2 orders compared: 1 from Lazada's file, 1 from SiteGiant"))
+
+    def test_the_first_day_of_the_run_is_in_the_run(self):
+        """Orders of 30 September and 1 October, both paid in December. Only the first is from before the run."""
+        days = {"260930FAKER001": "2026-09-30", "261001FAKER001": "2026-10-01"}
+        for number, day in days.items():
+            self.sold(number, day=day, paid="2026-12-05", listed=False)
+        self.save_all()
+        files = checks.PlatformFiles(self.folder, [checks.Month.parse(month) for month in ("2026-10", "2026-11", "2026-12")])
+        self.assertEqual([str(files.month_of("Shopee", files.shopee.orders[number])) for number in days], ["2026-12", "2026-10"])
+
     def test_lazada_item_by_item(self):
         """What Lazada adds to the price is no part of it, our own vouchers are taken off, and an item that came back is left out."""
         self.every_lazada_day()
@@ -626,6 +647,38 @@ class RateTest(ChecksCase):
         self.read_on = "2026-12-14"
         self.look()
         self.assertIn("SiteGiant's report was made on 14 December 2026, before the month was over", self.row(RATE)[1])
+
+    def lazada_in_sitegiant(self, orders=1):
+        """A month of Lazada that both sources have, with orders only SiteGiant has."""
+        self.only_mine()
+        self.every_lazada_day()
+        for n in range(orders):
+            self.item(f"88009{n}", listed=True)
+
+    def test_a_report_of_lazada_counts_from_the_fifth_day_after_the_month(self):
+        """It has an order only once Lazada booked its price, up to four days later. Shopee's has each from its first day."""
+        self.lazada_in_sitegiant()
+        self.sold("2612FAKER00001")
+        for read_on, lazada in (("2027-01-01", NOT_CHECKED), ("2027-01-04", NOT_CHECKED), ("2027-01-05", OK)):
+            with self.subTest(read_on):
+                self.read_on = read_on
+                self.look()
+                self.assertEqual((self.row(RATE, "Lazada")[0], self.row(RATE)[0]), (lazada, OK))
+        self.read_on = "2027-01-04"
+        self.look()
+        self.assertEqual(self.row(RATE, "Lazada")[1], "1 order compared: 1 from Lazada's file; not checked: SiteGiant's report was made on 4 January 2027. "
+                                                      "It can lack orders of this month until it is made on 5 January 2027 or later")
+
+    def test_a_late_lazada_report_of_another_month_does_not_count_for_this_one(self):
+        """December's own report is from 2 January. The one of January, from March, has no order of December."""
+        self.lazada_in_sitegiant()
+        self.save_all()
+        header, rows = self.headers["Lazada"], list(self.payments["Lazada"])
+        self.lazada_row("880199", "2027-01-20")["SPA program Fee"] = "0"
+        later = self.payments["Lazada"][-1:]
+        self.look("2027-01", save=False, sitegiant=[self.export("dec", header, rows, made="2027-01-02"), self.export("jan", header, later, made="2027-03-01")])
+        self.assertEqual(self.row(RATE, "Lazada", "2026-12")[0], NOT_CHECKED)
+        self.assertIn("SiteGiant's report was made on 2 January 2027", self.row(RATE, "Lazada", "2026-12")[1])
 
     def test_an_income_file_that_ends_before_the_month(self):
         self.sold("2612FAKER00001", day="2026-12-02", paid="2026-12-05")
@@ -984,6 +1037,31 @@ class ChangedFileTest(ChecksCase):
         self.look(save=False)
         self.assertEqual(self.one(FILE)["saw"], ["Shopee order income, 12 December 2026: S$150.00 in an earlier reading, S$0.00 now"])
         self.assertIn("Shopee withdrawals cannot be read now", self.row(FILE)[1])
+
+    def test_a_list_that_was_refused_is_no_earlier_reading(self):
+        """One of two orders of 12 December is missing in the balance list for one reading. Shopee changed nothing."""
+        self.released("2612FAKE000009", 4000, day="2026-12-12")
+        self.save_pdf("S$340.00")
+        self.save_shopee()
+        self.keep()
+        balance = self.folder / "Shopee" / month_tests.BALANCE
+        rows = month_tests.TotalTest.sheet(balance)
+        base.write_xlsx(balance, {ms.BALANCE_SHEET: [row for row in rows if row[3:4] != ["2612FAKE000002"]]})
+        self.read(expect=1)
+        self.assertEqual(len(list((self.dir / "records").iterdir())), 2)
+        self.save_shopee()
+        self.look(save=False)
+        self.assertEqual(self.row(FILE), (OK, "3 files as always, 5 days as in an earlier reading"))
+
+    def test_only_a_list_that_was_refused_is_no_earlier_reading_either(self):
+        balance = self.folder / "Shopee" / month_tests.BALANCE
+        rows = month_tests.TotalTest.sheet(balance)
+        base.write_xlsx(balance, {ms.BALANCE_SHEET: [row for row in rows if row[3:4] != ["2612FAKE000002"]]})
+        self.read(expect=1)
+        self.save_shopee()
+        self.look(save=False)
+        self.assertEqual(self.row(FILE)[0], NOT_CHECKED)
+        self.assertIn("no earlier reading has 3 days of Shopee order income", self.row(FILE)[1])
 
     def test_a_report_of_sitegiant_that_was_not_given(self):
         for month in ("2026-10", "2026-11", "2026-12"):
@@ -1361,6 +1439,14 @@ class TwoSourcesTest(ChecksCase):
         self.look()
         self.assertEqual(self.row(SOURCES), (OK, "1 order the same in both; 1 cancelled or returned without a payout"))
 
+    def test_an_affiliate_fee_alone_still_waits(self):
+        """SiteGiant shows it before the payout. It is no fee that the payout is made of."""
+        self.only_mine()
+        self.sold("2612FAKEV00001")
+        self.waiting("2612FAKEV00002", "2026-12-10").update({"AMS Commission Fee (SGD)": "3.00"})
+        self.look()
+        self.assertEqual(self.row(SOURCES), (NOT_CHECKED, "1 order the same in both; not checked: 1 order has no payout yet"))
+
 
 class ShareTest(ChecksCase):
     """Whole weeks of SiteGiant from Monday 5 October 2026. 25 orders of S$100.00 a week with 4% affiliate commission."""
@@ -1443,6 +1529,49 @@ class ShareTest(ChecksCase):
         self.look()
         self.assertEqual(self.row(SHARE), (OK, "2 whole weeks compared; 2 with too few orders not compared"))
 
+    def test_a_small_week_that_waits(self):
+        """A week with fewer than 20 orders is not compared, so it does not matter that they wait."""
+        self.weeks(("2026-12-07", 400))
+        for n in range(19):
+            self.waiting(f"FAKEZ{n:04d}", "2026-12-15")
+        self.look()
+        self.assertEqual(self.row(SHARE), (OK, "2 whole weeks compared; 2 with too few orders not compared"))
+
+    def lazada_weeks(self, last="2026-12-27"):
+        """25 orders of S$100.00 a week from Monday 5 October 2026 to this day."""
+        self.payments["Lazada"] = []
+        day, n = date(2026, 10, 5), 0
+        while day <= date.fromisoformat(last):
+            for _ in range(4 if day.weekday() < 4 else 3):
+                self.lazada_row(f"8{n:08d}", str(day), price=10000, commission=-1000, affiliate=-400)
+                n += 1
+            day += timedelta(days=1)
+
+    def test_the_last_week_of_a_lazada_report_that_was_made_too_early(self):
+        """The report of 1 January lacks most orders of the last days, so that week must not count as one with few orders."""
+        self.lazada_weeks()
+        self.look()
+        self.assertEqual(self.row(SHARE, "Lazada"), (OK, "4 whole weeks compared"))
+        self.payments["Lazada"] = [row for row in self.payments["Lazada"] if row["Order Date"][:10] < "2026-12-24"]
+        for read_on, status in (("2027-01-01", NOT_CHECKED), ("2027-01-04", NOT_CHECKED), ("2027-01-05", OK)):
+            with self.subTest(read_on):
+                self.read_on = read_on
+                self.look()
+                self.assertEqual(self.row(SHARE, "Lazada")[0], status, self.row(SHARE, "Lazada"))
+
+    def test_the_first_week_after_a_lazada_report_that_was_made_too_early(self):
+        """Its Monday is in November, whose report is from 1 December. December's own report is late enough."""
+        self.lazada_weeks()
+        self.save_all()
+        header, rows = self.headers["Lazada"], self.payments["Lazada"]
+        parts = [[row for row in rows if (row["Order Date"][:7] == "2026-12") == later] for later in (False, True)]
+        for made, text in (("2026-12-01", "1 week that SiteGiant's reports do not have in full"), ("2026-12-05", None)):
+            with self.subTest(made):
+                self.look(save=False, sitegiant=[self.export("nov", header, parts[0], made=made), self.export("dec", header, parts[1])])
+                status, says = self.row(SHARE, "Lazada")
+                self.assertEqual(status, NOT_CHECKED if text else OK, says)
+                self.assertIn(text or "4 whole weeks compared", says)
+
     def test_an_early_report_beside_a_newer_one(self):
         """November's report is from 25 November, so its last weeks are not whole, and December has no six weeks before."""
         self.weeks(("2026-12-14", 1600))
@@ -1506,6 +1635,21 @@ class UnknownLineTest(ChecksCase):
         self.nobody_knows("2612FAKEV00001")
         self.look()
         self.assertIn("has 2 lines that nobody knows: Example Penalty", self.row(ADDS_UP)[1])
+
+    def test_lazada_never_has_shopees_line(self):
+        self.every_lazada_day()
+        self.item("880099", listed=True)
+        self.sold("2612FAKEV00001")
+        self.nobody_knows("2612FAKEV00001")
+        self.look()
+        self.assertEqual({row["platform"] for row in self.result["results"] if "nobody knows" in row["text"]}, {"Shopee"})
+
+    def test_a_line_of_nothing_is_not_checked(self):
+        self.only_mine()
+        self.sold("2612FAKEV00001")
+        self.nobody_knows("2612FAKEV00001", 0)
+        self.look()
+        self.assertEqual([self.row(check)[0] for check in (NEW_FEE, RATE, ADDS_UP, SOURCES)], [NOT_CHECKED] * 4)
 
 
 class WholeRunTest(ChecksCase):

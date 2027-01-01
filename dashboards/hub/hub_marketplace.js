@@ -70,6 +70,9 @@
       // Open is every order that can still change. One that was Confirmed can be open again, for a new return.
       out.open = out.orders.filter(function (o) { return o.why; }).length;
       if (out.orders.length !== m.orders_count || out.open !== m.open) throw bad(what + " orders do not match their count");
+      // What a month that is over waits for, when no order of it is open. A file from before the key has none.
+      out.waitsFor = m.waits_for === undefined ? "" : m.waits_for;
+      if (m.waits_for !== undefined && (typeof m.waits_for !== "string" || !m.waits_for || out.open || out.figure.status !== PROVISIONAL)) throw bad(what + " waits for what");
       // A month is rounded to the cent once and each day too, so they may differ by half a cent for each figure.
       var today = function (f) { return f.cents + f.changed; };
       var days = out.days.reduce(function (n, d) { return n + today(d.figure); }, 0);
@@ -96,7 +99,7 @@
   /* monthRows(data, { month, platform }) -> [{ line, cents, status, changed, ... }]. */
   function monthRows(data, sel) {
     return flat(pick(data, sel || {}).map(function (m) {
-      return rows(m.figure, { month: m.month, label: m.label, platform: m.platform, orders: m.orders.length, open: m.open, noReason: m.noReason });
+      return rows(m.figure, { month: m.month, label: m.label, platform: m.platform, orders: m.orders.length, open: m.open, noReason: m.noReason, waitsFor: m.waitsFor });
     }));
   }
 
@@ -153,7 +156,7 @@
     var orders = flat(list(b.months, "sitegiant months").map(function (m) {
       var what = "sitegiant " + m.month + " " + m.platform, above = data.months.filter(function (x) { return x.month === m.month && x.platform === m.platform; })[0];
       if (!above || months[what]) throw bad(what + (above ? " twice" : " has no net sales"));
-      months[what] = { month: m.month, platform: m.platform, source: above.source, confirmed: above.figure.status === CONFIRMED, open: above.open, orders: above.orders.length };
+      months[what] = { month: m.month, platform: m.platform, source: above.source, confirmed: above.figure.status === CONFIRMED, open: above.open, orders: above.orders.length, waitsFor: above.waitsFor };
       var mine = list(m.orders, what + " orders").map(function (r) {
         var o = { platform: m.platform, source: above.source || SITE, number: r[O.number], day: r[O.day], payout: whole(r[O.payout], what + " payout"), notInPayout: whole(r[O.not_in_payout], what + " not in payout"), note: String(r[O.note] || ""), split: String(r[O.split] || "") };
         var key = o.platform + "|" + o.number, net = whole(r[O.net_sale], what + " net sale");
@@ -206,7 +209,7 @@
   }
 
   /* shared(days, feed, read) -> { on, why, detail, days, orders, first, readOn, received, warning, gst, months }: days = sales_item_days as read, feed = the margin
-   * feed as read, read = items(). months = [{ month, platform, source, confirmed, open, orders }]: the platform's own file it comes from, "" for SiteGiant's, the word and the open orders of each month above. Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
+   * feed as read, read = items(). months = [{ month, platform, source, confirmed, open, orders, waitsFor }]: the platform's own file it comes from, "" for SiteGiant's, the word, the open orders and what each month above waits for without one. Without SiteGiant's part the nightly file comes back untouched (on: false), so the views
    * show AutoCount's figures and say why; that way can go once every file has the key. With it, its orders give the marketplace rows, on the day of the order. An order of the feed that is not in it counts
    * with AutoCount's sale, fees and cost on the day of its first document, so a credit note stays with its order; its gap says why SiteGiant's part
    * has no figures for it: "before" those start, a past "month" that is not in the file, "new", or a month from the platform's own "file", which
@@ -322,7 +325,8 @@
   function snapshot(data, sel) {
     return { autocount_read_on: data.readOn, returns_known_to: data.returnsTo, rule: rule(data),
       months: monthRows(data, sel).map(function (r) {
-        return { month: r.label, platform: r.platform, line: r.line, net_sales_sgd: r.cents / 100, status: r.status, orders: r.orders, orders_still_open: r.open, orders_without_a_reason: r.noReason };
+        return Object.assign({ month: r.label, platform: r.platform, line: r.line, net_sales_sgd: r.cents / 100, status: r.status, orders: r.orders, orders_still_open: r.open, orders_without_a_reason: r.noReason },
+          r.waitsFor ? { month_waits_for: r.waitsFor } : {});
       }), waiting_for: reasons(data, sel || {}) };
   }
 

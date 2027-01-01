@@ -50,6 +50,8 @@ RATE_CENTS, RATE_PART = 10, Fraction(25, 10000)  # a fee is at a rate when it is
 RATE_ORDERS = 5
 SETTLED = timedelta(days=40)  # after so many days most fees and returns of an order are booked
 SITEGIANT_BEHIND = timedelta(days=2)  # the newest entry in a report of SiteGiant can be so old
+# So many days after a day SiteGiant's report has every order of it: Shopee's from the first day, Lazada's only once Lazada booked the price
+SITEGIANT_HAS = {SHOPEE: timedelta(days=1), LAZADA: timedelta(days=5)}
 SOURCES_ORDERS, SOURCES_CENTS = 5, 2000
 WEEKS_BEFORE, WEEK_ORDERS = 6, 20
 SHARES = {"affiliate": ("Affiliate commission", Fraction(3, 100), 30000), "shipping": ("Shipping", Fraction(15, 1000), 20000)}  # points, cents
@@ -256,7 +258,17 @@ class SiteGiant:
         except ms.StatementError as error:
             return [str(error)]
         read_on = self.read_on(platform, month)
-        return [f"SiteGiant's report was made on {_text(read_on)}, before the month was over"] if read_on <= month.last else []
+        if self.has_day(platform, month.last, read_on):
+            return []
+        made = f"SiteGiant's report was made on {_text(read_on)}"
+        if read_on <= month.last:
+            return [f"{made}, before the month was over"]
+        return [f"{made}. It can lack orders of this month until it is made on {_text(month.last + SITEGIANT_HAS[platform])} or later"]
+
+    @staticmethod
+    def has_day(platform, day, read_on):
+        """Whether a report that was made on `read_on` has every order of this day."""
+        return read_on >= day + SITEGIANT_HAS[platform]
 
     def read_on(self, platform, month):
         """The day of the newest report that has orders of this month. None when there is none."""
@@ -605,8 +617,9 @@ class ChangedFile(Check):
         if isinstance(listed, ms.StatementError):  # no file is not a file without money
             now[self._list_name(platform)] = None, ()
         for _, record in sorted(kept.items()):
+            lists = record.read_lists()
             for what, (before, whole) in self._by_day(record, platform).items():
-                if now[what][0] is None or before is None:
+                if now[what][0] is None or what not in lists:  # what is left of a list that was refused is no day in full
                     continue
                 compared |= {(what, day) for day in whole}
                 found.update({(what, day): (before[day], now[what][0][day]) for day in whole if before[day] != now[what][0][day]})
@@ -819,14 +832,14 @@ class Share(Check):
         return [day - 6 * _DAY for day in days if day.weekday() == 6]
 
     def _weeks(self, platform):
-        """{Monday: its orders} of every week that SiteGiant's reports have in full, the oldest first: each day is in a report that was made after it."""
+        """{Monday: its orders} of every week that SiteGiant's reports have in full, the oldest first: each day is in a report that was made late enough."""
         orders, weeks, reports = self._sitegiant.orders(platform), {}, {}
         for order in orders:
             weeks.setdefault(order.day - order.day.weekday() * _DAY, []).append(order)
             reports[Month.of(order.day)] = max(order.exported, reports.get(Month.of(order.day), order.exported))
         first, last = min(weeks), max(reports.values())
         mondays = (first + n * 7 * _DAY for n in range((last - first).days // 7 + 1))
-        whole = lambda day: reports.get(Month.of(day), day) > day  # noqa: E731
+        whole = lambda day: self._sitegiant.has_day(platform, day, reports.get(Month.of(day), day))  # noqa: E731
         return {monday: weeks.get(monday, []) for monday in mondays if all(whole(monday + n * _DAY) for n in range(7))}
 
     @staticmethod

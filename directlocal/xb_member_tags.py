@@ -39,7 +39,7 @@ What one run does (``observe`` or ``apply``)
    left alone with an alert.
 6. ``apply`` only (switch ``tags_write_enabled``, per-run caps, volume guard,
    ``STOP`` file; for the birthday tag also ``bday_tag_enabled``, its own caps,
-   pilot list and volume guard): ``tagsAdd`` / ``tagsRemove`` with exactly one
+   pilot list and volume guard; its caps do not hold the month change on the 1st): ``tagsAdd`` / ``tagsRemove`` with exactly one
    tag, ``["member-qualified"]`` or ``["member-bday-month"]``, on a customer
    this run read by ID. An INTENT row is committed before each mutation; an
    unproven answer stops the run and is settled by the next run's read, never
@@ -1179,6 +1179,13 @@ class TagsLedger:
         return self.conn.execute("SELECT COUNT(*) FROM tag_writes WHERE customer_gid = ? AND tag = ? AND op = 'add' AND state = 'DONE' "
                                  "AND updated_at >= ?", (customer_gid, tag, dl.ts(since))).fetchone()[0]
 
+    def done_since(self, tag: str, op: str, since: datetime) -> int:
+        """DONE writes of ``tag`` in one direction, for all customers, settled
+        at or after ``since`` (the month change of the day)."""
+
+        return self.conn.execute("SELECT COUNT(*) FROM tag_writes WHERE tag = ? AND op = ? AND state = 'DONE' AND updated_at >= ?",
+                                 (tag, op, dl.ts(since))).fetchone()[0]
+
     def last_done_add_at(self, customer_gid: str, tag: str) -> datetime | None:
         """When this tool's last DONE add of ``tag`` for this customer was
         recorded (the month-change exemption), or None if it never added it."""
@@ -1215,6 +1222,13 @@ class TagsLedger:
 MAX_REFS = 200
 FLAP_WINDOW = timedelta(hours=24)
 FLAP_DONE_ADDS = 2
+# The month change (#268 row 196): on the 1st the birthday tags change in one
+# run, past the birthday caps. About one member in twelve is born in each
+# month; more than one in four is no month change, so the caps hold it.
+MONTH_CHANGE_SHARE = 4
+# The task's wrapper stops a run after 19 minutes. A run that is still sending
+# birthday tags after this time ends by itself, and the next one goes on.
+MONTH_CHANGE_RUN_TIME = timedelta(minutes=15)
 
 
 @dataclass
@@ -1274,6 +1288,7 @@ class TagsEngine:
         self.reads = 0
         self.month_now: str | None = None
         self.today: date | None = None
+        self.started: datetime | None = None
         self.unbased_ok = {TAG: False, BDAY_TAG: False}
         self.clock_ok = False  # set by each run from the counts read; nothing is sent before
         self.counts_ok = False
@@ -1298,6 +1313,7 @@ class TagsEngine:
         command = "apply" if apply else "observe"
         if apply and not self.config.tags_write_enabled:
             raise dl.DirectLocalError("tags_write_disabled")
+        self.started = self.now()
         self.ledger.check_binding(self.config)
         # Local inputs first (each refusal records nothing and needs no HTTP call).
         sync_links, claims, voided = self._inputs()
@@ -1579,13 +1595,32 @@ class TagsEngine:
         added_day = added.astimezone(SGT).date()
         return (added_day.year, added_day.month) < (self.today.year, self.today.month)
 
+    def _month_change_removal(self, plan: PlannedWrite) -> bool:
+        return plan.reason == "bday_month_other" and self._month_change(plan.gid)
+
+    def _in_one_go(self, op: str, number: int, cap: int, members: int, summary: RunSummary) -> bool:
+        """Row 196: whether the ``number`` birthday writes still to do in the
+        direction ``op`` are the month change, which the cap does not hold: on
+        the 1st, and together with those already done that day not more than
+        one in ``MONTH_CHANGE_SHARE`` of the ``members`` that this run read
+        with ``member-qualified``. A larger number alerts, in every run that
+        still has one to do (row 197)."""
+
+        if self.today is None or self.today.day != 1 or not number:
+            return False
+        day_began = datetime(self.today.year, self.today.month, self.today.day, tzinfo=SGT)
+        if number + self.ledger.done_since(BDAY_TAG, op, day_began) > max(cap, members // MONTH_CHANGE_SHARE):
+            summary.alert("bday_month_change_unexpected")
+            return False
+        return True
+
     def _bday_volume_guard(self, removes: list[PlannedWrite], states: Mapping[str, CustomerState | None],
                            summary: RunSummary) -> list[PlannedWrite]:
         """Design 2.4: month-change removals are exempt; every other birthday
         removal is withheld as a whole when there are more than
         ``max(5, birthday-tagged // 10)`` of them."""
 
-        exempt = [p for p in removes if p.reason == "bday_month_other" and self._month_change(p.gid)]
+        exempt = [p for p in removes if self._month_change_removal(p)]
         other = [p for p in removes if p not in exempt]
         if exempt:
             summary.counts["bday_month_change_removals"] = len(exempt)
@@ -1596,12 +1631,12 @@ class TagsEngine:
             other = []
         return sorted(exempt + other, key=lambda p: customer_number(p.gid))
 
-    def _bday_sendable(self, adds: list[PlannedWrite], removes: list[PlannedWrite],
+    def _bday_sendable(self, adds: list[PlannedWrite], removes: list[PlannedWrite], members: int,
                        summary: RunSummary) -> tuple[list[PlannedWrite], list[PlannedWrite]]:
         """The birthday writes ``apply`` may send (design 2.3 D14, D15 and
         2.4): none while ``bday_tag_enabled`` is false; only the pilot's
         customers while ``bday_only_customers`` is not empty; then the
-        birthday caps."""
+        birthday caps, which do not hold the month change (``_in_one_go``)."""
 
         if not self.config.bday_tag_enabled:  # D14
             if adds or removes:
@@ -1614,14 +1649,19 @@ class TagsEngine:
                 summary.counts["bday_not_in_pilot"] = len(outside)
             adds = [p for p in adds if p.gid in pilot]
             removes = [p for p in removes if p.gid in pilot]
-        if len(adds) > self.config.max_bday_adds_per_run:
-            summary.counts["bday_tag_adds_capped"] = len(adds) - self.config.max_bday_adds_per_run
-            adds = adds[:self.config.max_bday_adds_per_run]
-        if len(removes) > self.config.max_bday_removes_per_run:
+        add_cap, remove_cap = self.config.max_bday_adds_per_run, self.config.max_bday_removes_per_run
+        if not self._in_one_go("add", len(adds), add_cap, members, summary) and len(adds) > add_cap:
+            summary.counts["bday_tag_adds_capped"] = len(adds) - add_cap
+            adds = adds[:add_cap]
+        month_change = [p for p in removes if self._month_change_removal(p)]
+        if not self._in_one_go("remove", len(month_change), remove_cap, members, summary):
+            month_change = []
+        capped = [p for p in removes if p not in month_change]
+        if len(capped) > remove_cap:
             summary.alert("bday_tag_removes_capped")
-            summary.counts["bday_tag_removes_capped"] = len(removes) - self.config.max_bday_removes_per_run
-            removes = removes[:self.config.max_bday_removes_per_run]
-        return adds, removes
+            summary.counts["bday_tag_removes_capped"] = len(capped) - remove_cap
+            capped = capped[:remove_cap]
+        return adds, sorted(month_change + capped, key=lambda p: customer_number(p.gid))
 
     def _write(self, plans: list[PlannedWrite], states: dict[str, CustomerState | None], summary: RunSummary, *, run_id: str,
                apply: bool) -> None:
@@ -1665,13 +1705,19 @@ class TagsEngine:
             summary.alert("tag_removes_capped")
             summary.counts["tag_removes_capped"] = len(removes) - self.config.max_tag_removes_per_run
             removes = removes[:self.config.max_tag_removes_per_run]
-        bday_adds, bday_removes = self._bday_sendable(bday_adds, bday_removes, summary)
+        bday_adds, bday_removes = self._bday_sendable(bday_adds, bday_removes, tagged, summary)
         # Design 2.3: every member-qualified write first, then the birthday
         # writes, each by customer GID ascending.
-        for plan in adds + removes + bday_adds + bday_removes:
+        queue = adds + removes + bday_adds + bday_removes
+        for place, plan in enumerate(queue):
             if self._stop_requested():
                 summary.stopped = "stop_file_present"
                 summary.alert("stop_file_present")
+                return
+            if plan.tag == BDAY_TAG and self.today.day == 1 and self.now() - self.started >= MONTH_CHANGE_RUN_TIME:
+                summary.counts["bday_month_change_left"] = len(queue) - place
+                if place == len(adds) + len(removes):  # row 198: not one sent, so the next run may end the same way
+                    summary.alert("bday_month_change_not_started")
                 return
             if plan.gid not in states or states[plan.gid] is None:
                 raise dl.DirectLocalError("tags_customer_not_read")

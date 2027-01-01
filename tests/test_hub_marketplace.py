@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +104,22 @@ class HubMarketplaceTest(made_up.SalesCase):
         self.assertEqual((month["figure"]["status"], month["open"], snapshot["months"][0]["orders_still_open"]), ("Provisional", 2, 2))
         self.assertEqual({r["why"]: r["orders"] for r in reasons}, {"not paid out yet": 1, "return not decided yet: still in net sales": 1})
 
+    def test_a_month_that_only_waits_for_a_new_export_says_so(self):
+        """Every order of Lazada is settled, one after the month could be Confirmed, and the run got the payment reports of an earlier one."""
+        open_row = next(r for r in self.payments["Lazada"] if r["Lazada Order No"] == "#" + self.OPEN_ORDER)
+        open_row["Sitegiant Order Status"] = "Completed"
+        self.export_number += 1
+        self.came_back(self.everyday_order("Lazada", date(2026, 11, 10)), "SKU-F", platform="Lazada", status="BUYER_RETURN_ITEM", day="2027-01-29")
+        self.run_sales("three", previous="two")
+        self.returns[-1]["Return Order Status"] = "REFUND_REJECT"
+        self.extra = self.keep_payment_reports()
+        self.run_sales("four", previous="three")
+        month, _ = self.month("Lazada")
+        self.assertEqual((month["figure"]["status"], month["open"]), ("Provisional", 0))
+        rows, snapshot = (run((fn, self.written(), self.NOVEMBER))[0] for fn in ("monthRows", "snapshot"))
+        self.assertEqual({r["platform"]: r["waitsFor"] for r in rows}, {"Shopee": "", "Lazada": "a new export of SiteGiant's payment report"})
+        self.assertEqual([m.get("month_waits_for") for m in snapshot["months"]], [None, None, "a new export of SiteGiant's payment report"])
+
     def test_months_show_the_word_and_the_change_on_a_row_of_its_own(self):
         (rows,) = run(("monthRows", self.raw, self.NOVEMBER))
         self.assertEqual([(r["platform"], r["line"], r["cents"], r["status"], r["orders"], r["open"]) for r in rows], [
@@ -154,7 +171,17 @@ class HubMarketplaceTest(made_up.SalesCase):
         def twice(raw, m): raw["months"].append(m)
         def other_month(_raw, m): m["days"][0][0] = "2026-10-01"
         def another(raw, _m): raw["schema"] = "xb.other"
-        cases = (cents, change_before, count, open_count, no_reason_given, word, part_cent, twice, other_month, another)
+        def waits_and_confirmed(_raw, m): m["waits_for"] = "a new export"
+        def waits_for_nothing(_raw, m): m.update(nothing_open, waits_for="")
+        def waits_for_a_number(_raw, m): m.update(nothing_open, waits_for=1)
+        def waits_with_an_open_order(raw, _m): raw["months"][-1]["waits_for"] = "a new export"
+        november = next(m for m in self.raw["months"] if m["platform"] == "Shopee")
+        self.assertEqual(november["open"], 0)
+        nothing_open = {"figure": [november["figure"][0] + november["figure"][2], "Provisional", 0]}
+        good = run(broken(lambda _raw, m: m.update(nothing_open, waits_for="a new export")))  # so only the empty text is wrong below
+        self.assertNotIn("error", good[0])
+        cases = (cents, change_before, count, open_count, no_reason_given, word, part_cent, twice, other_month, another,
+                 waits_and_confirmed, waits_for_nothing, waits_for_a_number, waits_with_an_open_order)
         for case, got in zip(cases, run(*map(broken, cases))):
             self.assertEqual(got, {"error": "marketplace_unreadable"}, case.__name__)
         (newer,) = run(("parse", {**self.raw, "version": 2}, None))

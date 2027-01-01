@@ -1406,6 +1406,9 @@ class BigMarkdownTests(PriceCase):
             said = " ".join(part.split())
             self.assertIn("Leave these prices as they are. If one is a mistake, put it right in Shopify. " + EMPTY_THERE, said)
         self.assertEqual(shots[1]["sent"], [])
+        # Two of them in one product: the first by its name, the other as a number.
+        two, = prices([product(2, *self.TWO_SIZES[:1], size("100.00", "100.00"), size("100.00", "90.00", "L")), ["run"]])
+        self.assertEqual(self.rows(two, BIG), [["Fake Rain Jacket: S", "INFO", "40%", "2 sizes are at full price, and members get nothing off. " + BEHIND + "M and 1 more"]])
         # When the big markdown ends and the old price is still there, it is a price to put right, as before.
         ended = prices([both, ["run"], product(2, size("100.00", None, "S"), size("100.00", "100.00")), *runs("29 07:10")])
         self.assertEqual(self.rows(ended[1]), [["Fake Rain Jacket: M", "TO DO", "not lowered", LEFT]])
@@ -1997,6 +2000,32 @@ class SiteCheckDidNotRunTests(SiteCase):
         self.assertIn("(no_internet)", self.said(shots[3]))
         self.assertIn("(check_blocked)", self.said(shots[6]))
         self.assertEqual([row["told"] for row in shots[-1]["tables"]["runs"] if row["told"]], ["no_internet", "check_blocked"])
+
+    def test_a_page_that_goes_down_after_the_morning_email_is_told_at_once(self):
+        """#268 row 186: the email of 09:00 that earlier looks cannot be read says nothing of an outage, so it holds no email about one back."""
+        for broken in (["runs get"], ["runs"]):
+            with self.subTest(tables_down=broken):
+                shots = site([["set", {"tablesDown": broken}], *runs("28 09:00"), LOST, *runs("28 09:12"), *every_ten("28 09:20", 7)])
+                self.assertEqual(self.told(shots), [(0, subject(SITE_FAILED)), (1, subject(SITE_FAILED)), (8, subject(SITE_FAILED))])
+                self.assertNotIn("did not open", self.said(shots[0]))
+                for shot, clock in ((shots[1], "09:12"), (shots[8], "10:20")):
+                    self.assertIn("The website did not open at 28 Dec 2026, %s, and the check cannot read what it saw before." % clock, self.said(shot))
+
+    def test_an_email_that_it_works_again_does_not_hide_that_it_stops_again(self):
+        """#268 row 187: the email at 10:30 says "works again now". When the same fault comes back to stay, that is news, once that day."""
+        silent, leaves = ["set", {"senderDown": "Send Did-Not-Run Email"}], ["set", {"senderDown": False}]
+        shots = site([["run"], REFUSED, silent, *every_ten("28 10:10", 2), leaves, UP, *every_ten("28 10:30", 3), REFUSED, *every_ten("28 13:00", 12),
+                      UP, *runs("28 15:00"), REFUSED, *every_ten("28 16:00", 3), UP, *runs("28 16:30")])
+        self.assertEqual(self.told(shots), [(3, subject(SITE_FAILED)), (7, subject(SITE_FAILED))])
+        self.assertIn("It works again now.", self.said(shots[3]))
+        self.assertIn("The check of the website did not work twice in a row, last at 28 Dec 2026, 13:10. An outage would not be seen now.", self.said(shots[7]))
+
+    def test_a_late_email_whose_row_was_lost_is_told_once_beside_one_failed_page(self):
+        """The look at 11:20 tells of the missed looks and sees one page fail; its row is lost. The next good look tells neither."""
+        shots = site([["run"], *OFFLINE, *every_ten("28 11:00", 2), *ONLINE, ONE_PAGE, ["set", {"insertsLost": 2}], *runs("28 11:20"), UP, *every_ten("28 11:30", 9)])
+        self.assertEqual([at_look for at_look, _ in self.told(shots[:3])], [])
+        self.assertIn("Between 28 Dec 2026, 11:00 and 28 Dec 2026, 11:10", " ".join(text_of(emails(shots[3])[0]).split()))
+        self.assertEqual(self.told(shots[4:]), [])
 
     def test_a_fault_that_goes_on_past_midnight_is_told_on_the_new_day_too(self):
         """The sender holds the repeat back for an hour. Held back is not told, so the email of the new day leaves after it."""
