@@ -172,10 +172,16 @@ class HubMarketplaceTest(made_up.SalesCase):
         def other_month(_raw, m): m["days"][0][0] = "2026-10-01"
         def another(raw, _m): raw["schema"] = "xb.other"
         def waits_and_confirmed(_raw, m): m["waits_for"] = "a new export"
-        def waits_for_nothing(raw, _m): raw["months"][-1]["waits_for"] = ""
+        def waits_for_nothing(_raw, m): m.update(nothing_open, waits_for="")
+        def waits_for_a_number(_raw, m): m.update(nothing_open, waits_for=1)
         def waits_with_an_open_order(raw, _m): raw["months"][-1]["waits_for"] = "a new export"
+        november = next(m for m in self.raw["months"] if m["platform"] == "Shopee")
+        self.assertEqual(november["open"], 0)
+        nothing_open = {"figure": [november["figure"][0] + november["figure"][2], "Provisional", 0]}
+        good = run(broken(lambda _raw, m: m.update(nothing_open, waits_for="a new export")))  # so only the empty text is wrong below
+        self.assertNotIn("error", good[0])
         cases = (cents, change_before, count, open_count, no_reason_given, word, part_cent, twice, other_month, another,
-                 waits_and_confirmed, waits_for_nothing, waits_with_an_open_order)
+                 waits_and_confirmed, waits_for_nothing, waits_for_a_number, waits_with_an_open_order)
         for case, got in zip(cases, run(*map(broken, cases))):
             self.assertEqual(got, {"error": "marketplace_unreadable"}, case.__name__)
         (newer,) = run(("parse", {**self.raw, "version": 2}, None))
