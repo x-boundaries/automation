@@ -1285,10 +1285,10 @@ class MonthlySales:
 
     def _new_run_helps(self, platform, number, reported):
         """Whether a new run can settle an order of an earlier run. A closed return stays open in it until Shopee's own files
-        go past its return time, and so does a deduction of theirs that fits no goods. But not when the list has changed since: no longer closed, or a new return beside it.
+        go past its return time, and so does a deduction of theirs that fits no goods. But not when the list has changed since: no longer closed, or a return beside it that is new or was taken back.
         """
         key, why = (platform, number), set(filter(None, reported["why"].split("; ")))
-        same_list = self._accepted.get(key, 0) <= reported["returns"] and (CLOSED_RETURN not in why or key in self._closed)
+        same_list = self._accepted.get(key, 0) == reported["returns"] and (CLOSED_RETURN not in why or key in self._closed)
         waits = why <= {CLOSED_RETURN, ESTIMATE} and same_list and not self._rule.own_files_cover(date.fromisoformat(reported["day"]))
         return bool(why) and not waits
 

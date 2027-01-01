@@ -2243,6 +2243,23 @@ class KeptShareTest(ConfirmedCase):
         self.assertIn("A new run cannot settle it yet\n", self.stdout)
         self.assertNotIn("Run 2026-11 again", self.stdout)
 
+    def test_a_new_run_is_asked_for_when_an_accepted_return_is_taken_back(self):
+        """Beside a closed one. The sale of its unit stands again, which only a new run shows (#520 row 93)."""
+        self.shopee_sold(self.ORDER, 21800, items=[("SKU-A", 2, 21800)])
+        self.came_back(self.ORDER, "SKU-A", status="CLOSED")
+        self.came_back(self.ORDER, "SKU-A", number="R2")["Total Refund Amount"] = "SGD 109.00"
+        coins = CoinsCase.coins(self, f"{self.ORDER},0")
+        self.run_sales("january", more=coins)
+        before, november = self.result(self.ORDER)[1], copy.deepcopy(self.payments)
+        next(r for r in self.returns if r["Return SN"] == "R2")["Return Order Status"] = "CANCELLED"
+        self.february("february", "january")
+        self.assertIn("1 Shopee order of 2026-11 is still open, but this run does not read that month. Run 2026-11 again\n", self.stdout)
+        self.assertNotIn("cannot settle", self.stdout)
+        self.payments = november
+        self.export_number += 1
+        self.run_sales("november", previous="february", month="2026-11", fill=False)
+        self.assertEqual((before, self.result(self.ORDER)[1]), ("100.00", "200.00"))
+
     def test_a_new_run_is_asked_for_when_it_can_settle_one_of_the_orders_or_a_part_of_it(self):
         """Another order that waits, and a closed return whose order waits for something else too."""
         def other_order():
