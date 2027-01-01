@@ -72,6 +72,7 @@ WAITING, HELD, READY, WOULD_CREATE, CREATED, CHECK, EXISTS, DIFFERS, OLDER = (
 # What the sheet does not carry, set as AutoCount's bulk import sets it: that is how nearly all items are (row 124). Empty: no value.
 ITEM_SETTINGS = {"IsCalcBonusPoint": "F", "AutoUOMConversion": ""}
 RIGHT_NEW_CLASS = "STK_ITEMCLASS_NEW"
+CLASS_SAVE = "ItemClassCommand.SaveItemClass"
 CLASS_CALLS = ("ItemClassCommand.", "ItemClassEntity.")  # how the bridge names the calls that add a style number
 MAX_TRIES = 3
 FAILURES_IN_A_ROW = 3
@@ -405,7 +406,9 @@ class Audit:
             self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind))
         elif kind == "class_saved_but_not_found":
             made = self.made[key]
-            made.status, made.reasons, made.saved_at = "check", ["class_saved_but_not_found:" + made.new_class], e["at"]
+            # With the item it is the same: AutoCount said that it is saved, and an item without its style number cannot be there.
+            made.status, made.saved_at = "check", e["at"]
+            made.reasons = ["class_saved_but_not_found:" + made.new_class, *(["saved_but_not_found"] if made.said_saved else [])]
         elif kind == "saved_but_not_found":
             made = self.made[key]
             made.status, made.reasons, made.saved_at = "check", ["saved_but_not_found"], e["at"]
@@ -616,8 +619,10 @@ class Poster:
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             missing, wrong = rules.problems(row)
+            asked, loading = self._class_problems(row, near)
+            missing, wrong = ([*missing, *asked], wrong) if loading else (missing, [*wrong, *asked])  # a cell that loads is waited for
             found[row.row] = missing, [*(["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []),
-                                       *(["like_an_older_row"] if rows.match_key(row.code) in (self.audit.older or ()) else []), *wrong, *self._class_problems(row, near)]
+                                       *(["like_an_older_row"] if rows.match_key(row.code) in (self.audit.older or ()) else []), *wrong]
             by_key.setdefault(ip._key(row.code), []).append(row)
         digests = {key: ap.sha256_hex("".join(sorted(r.digest for r in same)).encode()) for key, same in by_key.items()}
         self.memory.see(reading.read_at, {key: (digests[key], any(found[r.row][0] for r in same)) for key, same in by_key.items()})
@@ -627,20 +632,21 @@ class Poster:
         for key, same in by_key.items():
             self.verdicts[key] = [self._verdict(r, key, digests[key], book, *found[r.row]) for r in same]
 
-    def _class_problems(self, row: rows.SheetRow, near: rows.NearStyles | None) -> list[str]:
-        """Why the row's new style number is asked about first. `near` is None while the settings hold every new one."""
+    def _class_problems(self, row: rows.SheetRow, near: rows.NearStyles | None) -> tuple[list[str], bool]:
+        """Why the row's new style number is asked about first, and whether that may change once the other line has loaded. `near` is None
+        while the settings hold every new one."""
         style = self._rules.new_class(row)
         if not style or not style.isprintable() or near is None:
-            return []
+            return [], False
         if not any(c.isdigit() for c in style):
-            return ["class_without_digit:" + style]
+            return ["class_without_digit:" + style], False
         other = near.of(row)
         if other is None:
-            return []
-        reason = "near_class:" + other.code
+            return [], False
+        reason = f"near_class:{other.code}:{style}"  # with its own, so that a correction that is nearly the same again is told
         place = f"in row {other.row} of the sheet" if other.row else "in AutoCount"
         self._class_words[row.row] = {reason: f"Style number {style} is new, and nearly the same as {other.code} {place}."}
-        return [reason]
+        return [reason], other.loading
 
     def _verdict(self, row: rows.SheetRow, key: str, digest: str, book: rows.BookFacts, missing: list[str], wrong: list[str]) -> Verdict:
         made, seen = self.audit.made.get(key), self.memory.value["seen"][key]
@@ -656,7 +662,7 @@ class Poster:
         if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing and self.read_at - datetime.fromisoformat(seen["missing_since"]) < self.settings.wait:
-            return Verdict(row, WAITING, missing)
+            return Verdict(row, WAITING, missing, words=self._class_words.get(row.row, {}))
         if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
         # Only now, for a line that would become an item: items that share a description already are left in peace.
@@ -884,7 +890,12 @@ class Poster:
         told also when the item was refused or the run stopped in between. False: AutoCount said it is saved, and it is not there."""
 
         there = self.reader.item_class(made.new_class) is not None
-        if there and not made.class_made and said in ("saved", None):  # None: no answer. Otherwise somebody else added it
+        refusal = detail.get("refusal", {})
+        said = "saved" if made.said_saved else said  # also when the run stopped right after that answer: an item goes in after its style
+        # No answer, or a save that failed, and the style is there: this tool stored it. Somebody else did when AutoCount had it already
+        # (a duplicate) or refused before the save.
+        ours = said in ("saved", None) or refusal.get("call") == CLASS_SAVE and "duplicate" not in f"{refusal['code']},{refusal.get('hints')}"
+        if there and not made.class_made and ours:
             self.audit.append("class_made", item_code=made.code)
         elif not there and said == "saved":
             self.audit.append("class_saved_but_not_found", item_code=made.code, **detail)

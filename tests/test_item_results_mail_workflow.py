@@ -213,7 +213,7 @@ class AfterAnImport(MailCase):
         self.assertNotIn("not in AutoCount yet", text_of(both))
 
     def test_a_held_style_number_is_told_what_to_do(self):
-        near, other = ["near_class:EX-2001"], ["not_certain:X"]
+        near, other = ["near_class:EX-2001:EX-2002"], ["not_certain:X"]
         for reasons, words in (((near,), "Style number: correct it on the sheet. Is it right? Then add it in AutoCount by hand, and the line goes in."),
                                ((["class_without_digit:TBC"],), "Style number: correct it on the sheet."), ((other,), "Same item: keep one line for it, with the right code."),
                                ((near, other), "Then add the item or the style number in AutoCount by hand.")):
@@ -297,6 +297,13 @@ class AfterAnImport(MailCase):
         sent = mails(self.play(at(self.now), self.file(*(line(n) for n in range(1, 321))), RUN)[0])
         self.assertEqual([str(message["Subject"]) for message in sent], [f"[ Item Import ] 320 Lines Held ({n} of 6)" for n in range(1, 7)])
         self.assertEqual(["And 20 more held, not listed here." in text_of(message) for message in sent], [False] * 5 + [True])
+
+    def test_new_style_numbers_take_no_place_of_the_300_held_lines(self):
+        self.tell("new_class", *range(1, 6), fields=[{"field": "ItemClass", "sheet": "EX-2001", "autocount": None, "before": None}])
+        self.tell("held", *range(11, 316))
+        sent = mails(self.play(at(self.now), self.file(*(line(n) for n in range(11, 316))), RUN)[0])
+        self.assertEqual(str(sent[0]["Subject"]), f"[ Item Import ] 5 New Style Numbers, 305 Lines Held (1 of {len(sent)})")
+        self.assertIn("And 5 more held, not listed here.", text_of(sent[-1]))
 
     def test_an_item_that_left_the_rows_is_told_from_its_event(self):
         self.tell("created", 1, fields=[{"field": "Price", "sheet": "20", "autocount": "20", "before": None}])

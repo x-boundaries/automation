@@ -114,8 +114,8 @@ class WholeRun(PosterCase, StandInCase):
                 self.create(row(1, ItemClass=NEW), mode=mode, build=build)
                 self.assertEqual((self.status(1), list(self.store.iterdir())), (status, []))
 
-    def test_a_stop_after_the_style_and_a_refused_item_leave_one_style(self):
-        for mode, status in (("stops_after_class", ("WAITING", ["save_not_confirmed"])), ("refused_after_class", ("HELD", ["refused_by_autocount"]))):
+    def test_a_stop_or_a_failure_after_the_style_and_a_refused_item_leave_one_style(self):
+        for mode, status in (("stops_after_class", ("WAITING", ["save_not_confirmed"])), ("class_times_out", ("WAITING", ["save_failed"])), ("refused_after_class", ("HELD", ["refused_by_autocount"]))):
             with self.subTest(mode):
                 self.setUp()
                 self.over["new_item_class"] = "send"
@@ -162,6 +162,7 @@ class Gates(StandInCase):
     def test_every_gate_refuses_before_any_claim_or_item(self):
         good = self.payload()
         no_cost = {**good, "fields": {k: v for k, v in good["fields"].items() if k != "Cost"}}
+        new_style = request(row(1, ItemClass=NEW), new_class=NEW)
         live = {"book": ap.LIVE_BOOK, "database": ap.LIVE_BOOK}
         cases = {
             "no switch": (good, {"switch": False}, "autocount_adapter_disabled"),
@@ -187,7 +188,9 @@ class Gates(StandInCase):
             "a setting too many": ({**good, "settings": {**good["settings"], "IsActive": "F"}}, {}, "item_request_invalid"),
             "a new style number that is not the item's": ({**good, "new_class": NEW}, {}, "item_request_invalid"),
             "a new style number that is no text": ({**good, "new_class": None}, {}, "item_request_invalid"),
-            "a new style number for an item with another code": (request(row(1, ItemClass=NEW), new_class=NEW), {"env": {"XB_ITEM_FAKE_MODE": "own_code"}}, "item_not_ours"),
+            "a new style number for an item with another code": (new_style, {"env": {"XB_ITEM_FAKE_MODE": "own_code"}}, "item_not_ours"),
+            "the style class in a file without a hash": (new_style, {"root": "class-moved"}, "sdk_surface_item_unpinned"),
+            "autocount puts another style number": (new_style, {"env": {"XB_ITEM_FAKE_MODE": "class_own_code"}}, "item_class_not_ours"),
             "a code with a line break": (self.payload(ItemCode="A1\n"), {}, "item_request_invalid"),
             "a code that is too long": (self.payload(ItemCode="1" * 31), {}, "item_request_invalid"),
             "autocount puts another code": (good, {"env": {"XB_ITEM_FAKE_MODE": "own_code"}}, "item_not_ours"),

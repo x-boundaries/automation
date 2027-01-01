@@ -1275,6 +1275,14 @@ class Brakes(PosterCase):
                     self.assertEqual(self.events("problem")[-1]["message"], poster.PROBLEMS["ac2_rights_differ"] + words)
                 self.assertEqual(bool(self.bridge.saved), not reasons)
 
+    def test_other_words_about_the_rights_are_told_again(self):
+        self.start()
+        for extra in ("STK_ITEM_EDIT", "STK_ITEM_EDIT", "STK_ITEM_DELETE"):
+            self.book.conn.execute("DELETE FROM AccessRight WHERE CmdID LIKE 'STK_ITEM_%' AND CmdID <> 'STK_ITEM_NEW'")
+            self.book.conn.execute("INSERT INTO AccessRight VALUES (?, ?)", (extra, USER))
+            self.run_twice(row(1))
+        self.assertEqual([e["message"].rsplit(": ", 1)[1] for e in self.events("problem")], ["STK_ITEM_EDIT.", "STK_ITEM_DELETE."])
+
     def test_a_name_without_any_right_is_not_fine_when_no_rights_are_set(self):
         self.over = {"dry_run": True, "ac2": {"expected_rights": []}}
         self.assertEqual(self.main("check-rights", "--user", "NOBODY")[1]["reasons"], ["expected_rights_not_set"])
@@ -1433,13 +1441,71 @@ class NewStyle(PosterCase):
     def test_a_style_that_staff_add_at_the_same_moment_is_not_ours(self):
         def staff(style):
             self.bridge.add_class(style)
-            return {**refusal(call="ItemClassCommand.SaveItemClass"), "new_class": "refused"}
+            return {**refusal(call="ItemClassCommand.SaveItemClass", hints="duplicate"), "new_class": "refused"}
 
         self.bridge.on_class = staff
         self.run_twice(row(1, ItemClass=self.NEW))
         self.assertEqual(self.status(1), ("WAITING", ["save_failed"]))
         self.again(row(1, ItemClass=self.NEW))
         self.assertEqual((self.status(1), self.told(), self.bridge.classes), (("CREATED", []), [], [self.NEW]))
+
+    def test_a_style_that_a_failed_save_stored_all_the_same_is_told(self):
+        """Row 127: a time-out, or another error after the style was stored. Only a duplicate says that somebody else added it."""
+        for answer in (fault(), refusal(), fault("System.InvalidOperationException")):
+            with self.subTest(answer["refusal"]):
+                self.setUp()
+
+                def stored(style, answer=answer):
+                    self.bridge.add_class(style)
+                    return {"saved": False, "new_class": "refused", "refusal": {**answer["refusal"], "call": "ItemClassCommand.SaveItemClass"}}
+
+                self.bridge.on_class = stored
+                self.run_twice(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.told()), (("WAITING", ["save_failed"]), [(code(1), self.NEW, self.MADE + " Its item is not in AutoCount yet.")]))
+                self.again(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.bridge.classes, len(self.told())), (("CREATED", []), [self.NEW], 1))
+
+    def test_a_refusal_before_the_save_while_staff_add_the_style_is_not_ours(self):
+        for call in ("ItemClassCommand.Create", "ItemClassCommand.NewItemClass"):
+            with self.subTest(call):
+                self.setUp()
+                self.bridge.on_class = lambda style, call=call: self.bridge.add_class(style) or {**refusal(call=call), "new_class": "refused"}
+                self.run_twice(row(1, ItemClass=self.NEW))
+                self.again(row(1, ItemClass=self.NEW))
+                self.assertEqual((self.status(1), self.told()), (("CREATED", []), []))
+
+    def test_an_item_saved_in_another_book_with_its_style_is_named_too(self):
+        """Row 125: the two server names point to two books. Also when the run stopped right after AutoCount's answer."""
+        for stops in (False, True):
+            with self.subTest(stops=stops):
+                self.setUp()
+                self.bridge.add_class = lambda _style: None
+                self.bridge.on = lambda _fields: {"saved": True, "new_class": "saved", "refusal": None}
+                if stops:
+                    with patch.object(poster.Poster, "_settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        self.run_twice(row(1, ItemClass=self.NEW))
+                    self.again(row(1, ItemClass=self.NEW), row(2))
+                else:
+                    self.run_twice(row(1, ItemClass=self.NEW), row(2))
+                self.assertEqual(self.status(1), ("CHECK", ["class_saved_but_not_found:" + self.NEW, "saved_but_not_found"]))
+                self.assertIn("AutoCount saved an item, but no item has this code.", self.events("check")[0]["message"])
+                self.assertEqual((self.bridge.saved, self.told()), ([code(1)], []))
+
+    def test_a_missing_right_lets_a_line_go_on_whose_style_came_in_this_run(self):
+        """The right is taken away in the middle of a run: line 3 has the style that line 1 brought."""
+        other = "EX-5555"
+        self.bridge.on_class = lambda style: {**refusal(call="ItemClassCommand.NewItemClass", hints="access_right"), "new_class": "refused"} if style == other else None
+        self.run_twice(row(1, ItemClass=self.NEW), row(2, ItemClass=other), row(3, ItemClass=self.NEW), row(4, ItemClass=other))
+        right = ("WAITING", ["new_class_right:STK_ITEMCLASS_NEW"])
+        self.assertEqual([self.status(n) for n in (1, 2, 3, 4)], [("CREATED", []), right, ("CREATED", []), right])
+
+    def test_losing_the_memory_tells_the_styles_of_the_last_14_days_again_and_no_older(self):
+        self.run_twice(row(1, ItemClass=self.NEW))
+        self.later(15 * 24 * 60)
+        self.run_twice(row(2, ItemClass="EX-5555"))
+        (self.tmp / "state" / "state.json").unlink()
+        self.again()
+        self.assertEqual([style for _code, style, _message in self.told()], ["EX-5555"])
 
     def test_a_dry_run_names_it_and_adds_nothing(self):
         self.run_twice(row(1, ItemClass=self.NEW), dry_run=True)
@@ -1453,7 +1519,7 @@ class NewStyle(PosterCase):
         self.setUp()
         self.over["may_be_empty"] = ["ItemBrand", "Desc2", "UDF_StockGender"]
         self.book.conn.executemany("INSERT INTO ItemClass VALUES (?)", [(there["ItemClass"],)])
-        self.book.conn.execute("INSERT INTO ItemBrand VALUES ('OTHER-BRAND')")
+        self.book.conn.executemany("INSERT INTO ItemBrand VALUES (?)", [("OTHER-BRAND",), ("OTHER BRAND",)])
         self.book.add(row(1, **{"Desc2": "Example Jacket", **there}))
         line_ = row(2, **{"Desc2": "Example Jacket", **typed})
         self.run_twice(line_)
@@ -1465,12 +1531,12 @@ class NewStyle(PosterCase):
     def test_a_number_that_looks_the_same_is_held_whatever_the_name(self):
         for typed in ("EX 2001", "ex.2001", "EX-2OO1", "EX-200I", "EX-200l", "ＥＸ-2001"):
             with self.subTest(typed):
-                self.near({"ItemClass": "EX-2001"}, {"ItemClass": typed, "Desc2": "Another name"}, "near_class:EX-2001")
+                self.near({"ItemClass": "EX-2001"}, {"ItemClass": typed, "Desc2": "Another name"}, "near_class:EX-2001:" + typed)
 
     def test_one_typing_mistake_with_the_same_name_is_held(self):
         for typed in ("1101243", "1101235", "110123", "11012344", "1101224", "2101234"):
             with self.subTest(typed):
-                self.near({"ItemClass": "1101234"}, {"ItemClass": typed, "Desc2": "EXAMPLE  Jacket."}, "near_class:1101234")
+                self.near({"ItemClass": "1101234"}, {"ItemClass": typed, "Desc2": "EXAMPLE  Jacket."}, "near_class:1101234:" + typed)
         self.assertEqual(self.line(2)["message"], "Style number 2101234 is new, and nearly the same as 1101234 in AutoCount.")
 
     def test_a_neighbour_that_is_another_product_goes_in(self):
@@ -1482,17 +1548,17 @@ class NewStyle(PosterCase):
     def test_what_is_empty_could_be_anything(self):
         for there, typed in (({"Desc2": ""}, {}), ({}, {"Desc2": ""}), ({"ItemBrand": ""}, {}), ({}, {"ItemBrand": ""}), ({"UDF_StockGender": ""}, {}), ({}, {"UDF_StockGender": ""})):
             with self.subTest(there=there, typed=typed):
-                self.near({"ItemClass": "1101234", **there}, {"ItemClass": "1101235", **typed}, "near_class:1101234")
+                self.near({"ItemClass": "1101234", **there}, {"ItemClass": "1101235", **typed}, "near_class:1101234:1101235")
 
     def test_a_style_number_that_no_item_has_counts_when_it_looks_the_same(self):
         self.book.conn.executemany("INSERT INTO ItemClass VALUES (?)", [("EX-9001",), ("EX-7001",)])
         self.run_twice(row(1, ItemClass="EX9001"), row(2, ItemClass="EX-7002"))
-        self.assertEqual((self.status(1), self.status(2)[0]), (("HELD", ["near_class:EX-9001"]), "CREATED"))
+        self.assertEqual((self.status(1), self.status(2)[0]), (("HELD", ["near_class:EX-9001:EX9001"]), "CREATED"))
 
     def test_two_new_ones_that_are_nearly_the_same_name_each_other(self):
         lines = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101243", Desc2="Example Vest")
         self.run_twice(*lines)
-        self.assertEqual((self.status(1), self.status(2)), (("HELD", ["near_class:1101243"]), ("HELD", ["near_class:1101234"])))
+        self.assertEqual((self.status(1), self.status(2)), (("HELD", ["near_class:1101243:1101234"]), ("HELD", ["near_class:1101234:1101243"])))
         self.assertEqual(self.line(2)["message"], "Style number 1101243 is new, and nearly the same as 1101234 in row 100 of the sheet.")
         self.assertEqual((self.bridge.saved, len(self.events("held"))), ([], 2))
         corrected = {**lines[1], "ItemClass": "1101234", "UDF_StockSize": "S"}
@@ -1501,10 +1567,76 @@ class NewStyle(PosterCase):
         self.assertEqual((self.status(1)[0], self.status(2)[0], self.styles()), ("CREATED", "CREATED", ["1101234"]))
 
     def test_a_right_number_goes_in_once_it_is_added_by_hand(self):
-        self.near({"ItemClass": "1101234"}, {"ItemClass": "1101235"}, "near_class:1101234")
+        self.near({"ItemClass": "1101234"}, {"ItemClass": "1101235"}, "near_class:1101234:1101235")
         self.book.conn.execute("INSERT INTO ItemClass VALUES ('1101235')")
         self.again(row(2, ItemClass="1101235", Desc2="Example Jacket"))
         self.assertEqual((self.status(2), self.told()), (("CREATED", []), []))
+
+    def test_a_correction_that_is_nearly_the_same_again_is_told_again(self):
+        """Row 126."""
+        self.near({"ItemClass": "1101234"}, {"ItemClass": "1101243"}, "near_class:1101234:1101243")
+        for _ in range(3):
+            self.again(row(2, ItemClass="1101235", Desc2="Example Jacket"))
+        self.assertEqual(self.status(2), ("HELD", ["near_class:1101234:1101235"]))
+        self.assertEqual([e["message"].split()[2] for e in self.events("held")], ["1101243", "1101235"])
+
+    def test_a_cell_that_loads_lets_no_near_one_in(self):
+        """Row 128: it waits, without an email, and after a day it is held."""
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101243", Desc2="Example Vest")
+        for heading in ("Desc2", "UDF_StockGender", "ItemBrand"):
+            for text in ("Loading...", "#REF!"):
+                with self.subTest(heading=heading, text=text):
+                    self.setUp()
+                    self.run_twice(one, {**other, heading: text})
+                    reason = "near_class:1101243:1101234"
+                    self.assertEqual((self.status(1), self.line(1)["message"]), (("WAITING", [reason]), "Style number 1101234 is new, and nearly the same as 1101243 in row 101 of the sheet."))
+                    self.assertEqual((self.bridge.saved, self.events("held")), ([], []))
+                    self.later(24 * 60)
+                    self.again(one, {**other, heading: text})
+                    self.assertEqual((self.status(1), self.bridge.saved), (("HELD", [reason]), []))
+                    self.assertEqual([e["item_code"] for e in self.events("held") if e["reasons"] == [reason]], [code(1)])
+
+    def test_a_cell_that_loads_holds_another_product_up_for_one_reading_only(self):
+        one, other = row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101235", Desc2="Example Trousers")
+        self.run_twice(one, {**other, "Desc2": "Loading..."})
+        self.assertEqual(self.status(1)[0], "WAITING")
+        self.again(one, other)
+        self.assertEqual((self.status(1), self.events("held")), (("CREATED", []), []))
+
+    def test_a_certain_near_one_is_named_before_one_that_loads(self):
+        self.run_twice(row(1, ItemClass="1101234", Desc2="Example Vest"), row(2, ItemClass="1101233", Desc2="Loading..."), row(3, ItemClass="1101235", Desc2="Example Vest"))
+        self.assertEqual(self.status(1), ("HELD", ["near_class:1101235:1101234"]))
+
+    def test_a_loading_line_of_an_item_that_autocount_has_holds_nothing_up(self):
+        """AutoCount says what that item is: another product."""
+        old = row(1, ItemClass="1101234", Desc2="Example Vest")
+        self.book.conn.execute("INSERT INTO ItemClass VALUES ('1101234')")
+        self.book.add(old)
+        self.known = ({**old, "Desc2": "Loading..."},)
+        self.run_twice(row(2, ItemClass="1101235", Desc2="Example Trousers"))
+        self.assertEqual(self.status(2), ("CREATED", []))
+
+    def test_autocounts_near_one_is_named_before_the_sheets(self):
+        self.near({"ItemClass": "1101239"}, {"ItemClass": "1101234"}, "near_class:1101239:1101234")
+        self.again(row(2, ItemClass="1101234", Desc2="Example Jacket"), row(3, ItemClass="1101230", Desc2="Example Jacket"))
+        self.assertEqual(self.status(2), ("HELD", ["near_class:1101239:1101234"]))
+
+    def test_capitals_and_signs_make_no_other_brand_or_gender(self):
+        self.near({"ItemClass": "1101234", "UDF_StockGender": "M"}, {"ItemClass": "1101235", "UDF_StockGender": "m."}, "near_class:1101234:1101235")
+        self.near({"ItemClass": "1101234", "ItemBrand": "OTHER-BRAND"}, {"ItemClass": "1101235", "ItemBrand": "OTHER BRAND"}, "near_class:1101234:1101235")
+
+    def test_an_error_in_a_style_cell_is_no_style_number(self):
+        """Neither one to compare with, nor one to ask about."""
+        broken = row(1, ItemClass="#REF!", Desc2="Example Vest")
+        self.run_twice(broken, row(2, ItemClass="REF1", Desc2="Example Vest"))
+        self.assertEqual(self.status(2), ("CREATED", []))
+        self.later(24 * 60)
+        self.again(broken)
+        self.assertEqual(self.status(1), ("HELD", ["sheet_error:ItemClass"]))
+
+    def test_a_hidden_character_in_a_style_number_is_the_only_thing_said(self):
+        self.near({"ItemClass": "EX-2001"}, {"ItemClass": "EX-20\u200b01"}, "hidden_character:ItemClass")
+        self.near({"ItemClass": "EX-2001"}, {"ItemClass": "TB\u200bC"}, "hidden_character:ItemClass")
 
     def test_a_word_is_no_style_number(self):
         self.run_twice(*(row(n, ItemClass=text) for n, text in enumerate(("TBC", "-", "Jackets"), start=1)))

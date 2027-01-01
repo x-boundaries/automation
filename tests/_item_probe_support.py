@@ -202,7 +202,7 @@ class StandInCase(unittest.TestCase):
 
 # The stand-in AutoCount folders: "full" has every member the probe looks for, "bare" lacks the user fields and the
 # barcode and has a read-only LeadTime, "no-delete" lacks Delete, "moved" has the item types in a file that the
-# login loads and nobody hashes, "no-class" lacks the class that adds a style number, "nullable" has a yes or no that can be empty,
+# login loads and nobody hashes, "no-class" lacks the class that adds a style number, "class-moved" has it in that file without a hash, "nullable" has a yes or no that can be empty,
 # "no-table" does not show the item's own table, and "pointed" is the same with a type forward to that file in AutoCount.Accounting.dll. As in the installed build (2.2.0.0), the item types are in
 # AutoCount.Accounting.dll and in no other file of the first three. Member names follow AutoCount's Stock Item v2 page; the user
 # fields, the barcode and the refusals are assumptions the test-book run is there to check.
@@ -259,7 +259,10 @@ $class = @'
 using System;
 using System.IO;
 namespace AutoCount.Stock.ItemClass {
-  public class ItemClassEntity { public object ItemClass { get; set; } }
+  public class ItemClassEntity {
+    private object code;
+    public object ItemClass { get { return code; } set { code = Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE") == "class_own_code" ? value + "-1" : value; } }
+  }
   public class ItemClassCommand {
     private static string Mode { get { return Environment.GetEnvironmentVariable("XB_ITEM_FAKE_MODE"); } }
     public static ItemClassCommand Create(AutoCount.Authentication.UserSession userSession, AutoCount.Data.DBSetting dbSetting) { return new ItemClassCommand(); }
@@ -273,6 +276,7 @@ namespace AutoCount.Stock.ItemClass {
       string path = Path.Combine(Environment.GetEnvironmentVariable("XB_ITEM_FAKE_STORE"), entity.ItemClass + ".class");
       if (File.Exists(path)) { throw new AutoCount.AppException("vendor text: already exists."); }
       File.WriteAllText(path, "");
+      if (Mode == "class_times_out") { throw new TimeoutException("vendor text: no answer in time."); }
       if (Mode == "stops_after_class") { System.Diagnostics.Process.GetCurrentProcess().Kill(); }
     }
   }
@@ -437,12 +441,15 @@ Build-XbStandIn -Out $dll -Source $core
 foreach ($part in "Invoicing", "ImportExport", "Tools", "Stock", "StockMaint", "Accounting") {
     Build-XbStandIn -Out (Join-Path $full "AutoCount.$part.dll") -Source "namespace AutoCount.$part { public class Placeholder {} }"
 }
-Copy-Item -Recurse $full (Join-Path $Root "no-class")
+foreach ($name in "no-class", "class-moved") { Copy-Item -Recurse $full (Join-Path $Root $name) }
+$file = Join-Path $Root "class-moved\AutoCount.Invoicing.dll"
+Remove-Item $file
+Build-XbStandIn -Out $file -References $dll -Source $class
 $file = Join-Path $full "AutoCount.StockMaint.dll"
 Remove-Item $file
 Build-XbStandIn -Out $file -References $dll -Source $class
 foreach ($name in "bare", "no-delete", "moved", "pointed", "nullable", "no-table") { Copy-Item -Recurse $full (Join-Path $Root $name) }
-$builds = @{ "no-class" = "#define FULL`n"; "nullable" = "#define FULL`n#define NULLABLE`n"; "no-table" = "#define FULL`n#define NOTABLE`n"; "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
+$builds = @{ "no-class" = "#define FULL`n"; "class-moved" = "#define FULL`n"; "nullable" = "#define FULL`n#define NULLABLE`n"; "no-table" = "#define FULL`n#define NOTABLE`n"; "full" = "#define FULL`n"; "bare" = ""; "no-delete" = "#define FULL`n#define NODELETE`n"; "moved" = "#define FULL`n"; "pointed" = "#define FULL`n" }
 foreach ($name in $builds.Keys) {
     $file = Join-Path $Root $(if ($name -in "moved", "pointed") { "$name\AutoCount.Invoicing.dll" } else { "$name\AutoCount.Accounting.dll" })
     Remove-Item $file

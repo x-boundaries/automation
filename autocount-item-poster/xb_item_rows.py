@@ -257,10 +257,13 @@ class Style:
     name: str = ""
     gender: str = ""
     row: int = 0  # the line of the sheet; 0: an item, or AutoCount's list of style numbers
+    loading: bool = False  # its brand, name or gender shows an error or still loads, and counts as empty here
 
     @staticmethod
     def of(values: Mapping[str, Any], row: int = 0) -> Style:
-        return Style(*(str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender")), row)
+        code, *about = (str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender"))
+        shown = ["" if SHEET_ERROR_RE.match(text) else text for text in about]
+        return Style(code, *shown, row, loading=shown != about)
 
 
 @dataclass
@@ -390,14 +393,17 @@ class NearStyles:
     mistypes a number still writes the right brand, name and gender. So two numbers are nearly the same when they
     - look the same (`look`), whatever the name; or
     - are one typing mistake apart, and have the same style name and no other gender.
-    What is empty could be anything, so it counts as the same: an item without a brand or a name, a style number that no item has."""
+    What is empty could be anything, so it counts as the same: an item without a brand or a name, a style number that no item has, a
+    cell of the sheet that still loads. The answer to such a cell is not final (`loading`): mostly it is there at the next reading."""
 
     def __init__(self, book: BookFacts, lines: Iterable[SheetRow]):
         self._look: dict[str, list[Style]] = {}
         self._name: dict[str, dict[str, list[Style]]] = {}  # by the style name, as letters and digits, then by the look of the number
         in_use = {ip._key(s.code) for s in book.styles}
         unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
-        on_sheet = {(s.code, s.brand, s.name, s.gender): s for s in (Style.of(line.values, line.row) for line in lines)}.values()  # each once
+        said = ((line, Style.of(line.values, line.row)) for line in lines)
+        on_sheet = {(s.code, s.brand, s.name, s.gender, s.loading): s for line, s in said  # each once
+                    if not (s.loading and book.has_item(line.code))}.values()  # AutoCount's own item says what that line is
         for style in (*sorted(book.styles, key=lambda s: (s.code, s.brand, s.name, s.gender)), *on_sheet):
             if style.code and not SHEET_ERROR_RE.match(style.code):
                 seen_as = look(style.code)
@@ -407,16 +413,14 @@ class NearStyles:
             self._look.setdefault(look(style.code), []).append(style)
 
     def of(self, row: SheetRow) -> Style | None:
-        """The other one, AutoCount's first; None: there is none."""
+        """The other one: a certain answer first, then one that looks the same, then AutoCount's. None: there is none."""
         new = Style.of(row.values, row.row)
         mine, name = look(new.code), _plain(new.name)
         by_name = [self._name.get(n, {}) for n in (name, "")] if name else self._name.values()
         slips = (s for looks in by_name for other, styles in looks.items() if one_slip(mine, other) for s in styles if self._may_equal(s.gender, new.gender))
-        for found in (self._look.get(mine, ()), slips):
-            others = [s for s in found if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
-            if others:
-                return min(others, key=lambda s: (s.row > 0, s.code, s.row))
-        return None
+        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(mine, ()), slips)) for s in styles
+                 if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
+        return min(found, key=lambda one: one[:5])[5] if found else None
 
     @staticmethod
     def _may_equal(a: str, b: str) -> bool:

@@ -56,7 +56,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `not_t_or_f` + `:<heading>` | held | The value is neither T nor F. |
 | `unknown` + `:<heading>` | held | AutoCount does not know this value. Add it in AutoCount or correct the sheet. |
 | `too_long` + `:<heading>` | held | The value is longer than AutoCount allows. It is never cut. |
-| `near_class` + `:<other style>` | held | The style number is new, and nearly the same as the one named. The line says where that one is. Only with `send`. |
+| `near_class` + `:<other style>:<own style>` | held | The style number is new, and nearly the same as the one named. The line says where that one is. It waits at first, as for an empty cell, while a cell of that other line still loads. Only with `send`. |
 | `class_without_digit` + `:<style>` | held | The style number has no digit in it, and AutoCount does not know it. Only with `send`. |
 | `new_class` + `:<style>` | made | The style number is new. AutoCount gets it together with this item. In a dry run or for a line whose turn comes later. |
 | `code_changed` + `:<old code>` | made | The sheet had this item under the code named before. No reason to hold: the item is made, and the email says what stock still stands under the old code. One reason for each old code, those with stock first. |
@@ -65,7 +65,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `refused_by_autocount` | held | AutoCount refused this item. Correct the row; a changed row is tried again. |
 | `new_class_refused` + `:<style>` | held | AutoCount refused the new style number. Correct it, or add it in AutoCount by hand. |
 | `new_class_right` + `:<right>` | waits | The tool's AutoCount user may not add a new style number: it lacks the right named. |
-| `class_saved_but_not_found` + `:<style>` | stops everything | AutoCount saved the new style number, but its list does not have it. A person must look: it may be in another book. |
+| `class_saved_but_not_found` + `:<style>` | stops everything | AutoCount saved the new style number, but its list does not have it. A person must look: it may be in another book. When `saved_but_not_found` stands beside it, the item was saved too. |
 | `saved_but_not_found` | stops everything | AutoCount saved an item, but no item has this code. A person must look for it: it may be there under another code, or in another book. |
 | `also_under_another_code` | stops everything | AutoCount has this item, and one more item appeared under another code at the same time. A person must compare that one with the sheet. |
 | `not_taken` + `:<heading or setting>` | held | AutoCount did not take the value, so nothing was saved. |
@@ -104,6 +104,8 @@ AutoCount refuses an item whose style number (`ItemClass`) is not in its list, a
 
   - A brand's next style number is often one digit away, so that alone holds nothing: with another style name, or for the other gender, it is another product and goes in.
   - Two new lines whose style numbers are nearly the same hold each other.
+  - **A cell of the other line that still loads or shows an error** (brand, style name or gender) counts as empty. The new line then waits for it, and is held after 24 hours. While the style number itself is still loading, nothing can be compared, so a new line that is nearly the same can go in at that moment. The other one is held afterwards and names it.
+  - **Corrected to a number that is nearly the same again:** held again, and told again.
 - **Held, and it is right?** Add the style number in AutoCount by hand. The line then goes in by itself.
 - **Refused:** when AutoCount does not take the style number, nothing is saved, and the line is held until it is corrected or the style is there. When the user lacks the right, the import says which one, lines with a new style wait, and all other lines go on.
 - **A wrong one that went in** is corrected by a person, in AutoCount and on the sheet. The tool never changes or deletes a style number.
@@ -414,7 +416,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
 - **`CHECK`, `reads_back_different`:** open the item in AutoCount, compare it with the sheet and correct it by hand. Then `python $p resolve --item-code <code> --settings $s`. Until then no further item is made.
 - **`CHECK`, `setting_different`:** the item is right but for that setting. Correct it in AutoCount by hand, then `resolve` as above. When it happens at every item, set `dry_run` to `true` and report it: AutoCount works in another way than on the test book.
-- **`CHECK`, `class_saved_but_not_found`:** AutoCount said that the new style number is saved, and its list does not have it. No item was made. Compare `ac2.server` with `sql.server`, as in point 2 below; look for the style number in AutoCount. Then `resolve`.
+- **`CHECK`, `class_saved_but_not_found`:** AutoCount said that the new style number is saved, and its list does not have it. Compare `ac2.server` with `sql.server`, as in point 2 below: most likely the style number is in the other AutoCount. **An item can be there as well.** The line then also says `saved_but_not_found`: look for both, and do what the next point says about the item. Only when the cause is gone: `resolve`.
 - **`new_class_right`:** give the user the right named, and put it into `expected_rights`. Or set `new_item_class` to `hold`.
 - **`ac2_rights_differ`:** `python $p check-rights --user <user> --settings $s` names every reason.
 - **`CHECK`, `saved_but_not_found`:** AutoCount saved something, and the code is not there. Nothing is tried again.
@@ -438,7 +440,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
 ### Two known limits
 
-- **Another AutoCount server together with a lost answer:** when `ac2.server` and `sql.server` point to two AutoCounts and the answer to a save is lost too, the row says `refused_by_autocount` or `could_not_save` instead of `saved_but_not_found`, so compare the two server names in the settings before you believe either.
+- **Another AutoCount server together with a lost answer:** when `ac2.server` and `sql.server` point to two AutoCounts and the answer to a save is lost too, the row says `refused_by_autocount` or `could_not_save` instead of `saved_but_not_found`, so compare the two server names in the settings before you believe either. A new style number can be in the other one then, too.
 - **A database fault inside AutoCount's own exception:** when AutoCount wraps a broken connection in its own error, the row says `refused_by_autocount` although the row is right, and `resolve` lets it try again.
 
 | Exit | Meaning |
