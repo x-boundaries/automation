@@ -12,9 +12,10 @@ import re
 import sys
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -46,6 +47,7 @@ NUMBER_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,8})?\Z")  # AutoCount keeps 8 
 ROUNDED_CODE_RE = re.compile(r"\A[0-9](?:\.[0-9]+)?[eE]\+?[0-9]+\Z")
 SHEET_ERROR_RE = re.compile(r"\A(?:#(?:REF!|N/A|VALUE!|NAME\?|DIV/0!|NUM!|NULL!|ERROR!)|Loading\.\.\.)")
 MAX_TEXT = 1000
+CENT = Decimal("0.01")
 NEW = "new"  # the only kind of line this version knows: a new item. Another kind refuses the file
 KINDS = (NEW,)
 KNOWN = "known"  # a line that is only there to compare with: AutoCount had its code when the sheet was read
@@ -57,7 +59,7 @@ REASONS = {
     "seen_once": "New or just changed: waits until two readings of the sheet show the same row.",
     "empty": "{field} is empty.",
     "sheet_error": "{field} shows an error in the sheet.",
-    "code_has_blanks": "The item code has a blank before or after it.",
+    "code_has_blanks": "The item code has a blank inside it.",
     "code_is_a_rounded_number": "The sheet turned the item code into a rounded number. Type it again as text.",
     "wrong_check_digit": "The last digit does not fit, so a digit is wrong.",
     "code_characters": "The item code is longer than 30 characters or has a character AutoCount codes do not use.",
@@ -81,6 +83,7 @@ REASONS = {
     "new_class": "The style number {field} is new. AutoCount gets it together with this item.",
     # about a style number that this tool added
     "class_made": "AutoCount has the new style number {field} now.",
+    "class_is_near": "It is nearly the same as {field}.",
     "class_without_item": "Its item is not in AutoCount yet.",
     # after a try to create it
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
@@ -112,6 +115,11 @@ def match_key(value: Any) -> str:
     """A code in the one form that look-alikes share: capitals, blanks and, when it is all digits, zeros in front make no difference."""
     text = "".join(str(value if value is not None else "").split()).casefold()
     return (text.lstrip("0") or "0") if text.isascii() and text.isdigit() else text
+
+
+def to_cents(cost: Any) -> Decimal:
+    """A cost as the bulk import writes it: two decimals, half a cent up. On exact decimals, never on floating point (row 134)."""
+    return Decimal(str(cost)).quantize(CENT, ROUND_HALF_UP)
 
 
 # --------------------------------------------------------------------------
@@ -213,8 +221,7 @@ def _line_of(row: Any, texts: Any, headings: list[str], kind: Any) -> SheetRow:
     ok = type(row) is int and row > 0 and isinstance(texts, list) and len(texts) == len(headings) and all(isinstance(v, str) and len(v) <= MAX_TEXT for v in texts)
     if not ok:
         raise ap.PosterError("rows_file_row")
-    # Blanks around a value mean nothing, except around a code: that is another code to everyone who looks it up.
-    values = {h: v if h == "ItemCode" else v.strip(" ") for h, v in zip(headings, texts)}
+    values = {h: v.strip(" ") for h, v in zip(headings, texts)}  # blanks around a value mean nothing, around a code neither (row 135)
     if not values["ItemCode"].strip():
         raise ap.PosterError("rows_file_row_without_code")
     return SheetRow(row, values, kind)
@@ -256,12 +263,14 @@ class Style:
     brand: str = ""
     name: str = ""
     gender: str = ""
+    colour: str = ""
+    size: str = ""
     row: int = 0  # the line of the sheet; 0: an item, or AutoCount's list of style numbers
-    loading: bool = False  # its brand, name or gender shows an error or still loads, and counts as empty here
+    loading: bool = False  # one of the others shows an error or still loads, and counts as empty here
 
     @staticmethod
     def of(values: Mapping[str, Any], row: int = 0) -> Style:
-        code, *about = (str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender"))
+        code, *about = (str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender", "UDF_StockColour", "UDF_StockSize"))
         shown = ["" if SHEET_ERROR_RE.match(text) else text for text in about]
         return Style(code, *shown, row, loading=shown != about)
 
@@ -313,15 +322,13 @@ class RowRules:
     def _code(self, code: str) -> list[str]:
         if SHEET_ERROR_RE.match(code):
             return []
-        if code != code.strip():
-            return ["code_has_blanks"]
         if ROUNDED_CODE_RE.match(code):
             return ["code_is_a_rounded_number"]
         if not ap.ITEM_CODE_RE.match(code):
             return ["code_characters"]
         if self.live and ip.ITEM_CODE_RE.match(code):
             return ["example_code"]
-        return [*(["wrong_check_digit"] if barcodes.wrong_check_digit(code) else []), *(["barcode_clash"] if self.book.clashes(code) else [])]
+        return [*(["code_has_blanks"] if " " in code else []), *(["wrong_check_digit"] if barcodes.wrong_check_digit(code) else []), *(["barcode_clash"] if self.book.clashes(code) else [])]
 
     def _value(self, name: str, value: str) -> list[str]:
         if not value.isprintable():
@@ -331,7 +338,7 @@ class RowRules:
                 return ["not_a_number:" + name]
             if name == "Rate":
                 return [] if Decimal(value) == 1 else ["rate_not_1"]
-            return [] if Decimal(value) else ["zero:" + name]
+            return [] if (to_cents(value) if name == "Cost" else Decimal(value)) else ["zero:" + name]
         if name in FLAGS:
             return [] if value in ("T", "F") else ["not_t_or_f:" + name]
         if name in KNOWN_IN_BOOK and ip._key(value) not in self.book.known[name] and not (name == "ItemClass" and self.send_new_class):
@@ -350,8 +357,12 @@ class RowRules:
         return next((c for c in sorted(self.book.known[name].values()) if c == c.strip() and not SHEET_ERROR_RE.match(c) and not self._value(name, c)), None)
 
     def to_write(self, row: SheetRow) -> dict[str, str]:
-        """What AutoCount is given: the sheet's values, with AutoCount's own spelling of the codes it knows."""
-        return {name: self.book.known[name].get(ip._key(value), value) if name in KNOWN_IN_BOOK and value else value for name, value in row.values.items()}
+        """What AutoCount is given: the sheet's values, with AutoCount's own spelling of the codes it knows, and the cost in cents."""
+        given = {name: self.book.known[name].get(ip._key(value), value) if name in KNOWN_IN_BOOK and value else value for name, value in row.values.items()}
+        cost = given["Cost"]
+        if NUMBER_RE.match(cost) and to_cents(cost) != Decimal(cost):
+            given["Cost"] = f"{to_cents(cost).normalize():f}"
+        return given
 
 
 def twice_in_sheet(rows: Iterable[SheetRow]) -> set[str]:
@@ -387,44 +398,139 @@ def one_slip(a: str, b: str) -> bool:
     return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
+NUMBERED_APART = 3  # so many products in AutoCount show that a brand numbers its styles this way
+
+
+def set_apart(mine: Iterable[Style], others: Iterable[Style]) -> tuple[str, bool]:
+    """What sets the lines of one style number apart from those of another one with the same name: their size, their colour, both, or
+    nothing, as soon as they share one size of one colour. And whether the other number has several sizes or colours already, so that
+    these lines look like one more of them."""
+
+    here, there = ({(_variant(s.colour), _variant(s.size)) for s in styles} for styles in (mine, others))
+    colours, sizes = ({pair[n] for pair in there} for n in (0, 1))
+    if here & there:
+        return "nothing", False
+    if any(colour in colours for colour, _size in here):
+        return "size", len(sizes) > 1
+    return ("colour", len(colours) > 1) if any(size in sizes for _colour, size in here) else ("both", False)
+
+
+def _variant(text: str) -> str:
+    """A size or colour to compare; DEFAULT and an empty one both say none."""
+    plain = _plain(text)
+    return "" if plain == "default" else plain
+
+
+def _may_equal(a: str, b: str) -> bool:
+    return not a or not b or _plain(a) == _plain(b)
+
+
+def _one_product(mine: Iterable[Style], others: Iterable[Style]) -> tuple[list[Style], list[Style]]:
+    """Of two style numbers with one name, the lines whose brand and gender may be the same."""
+    pairs = [(a, b) for a in mine for b in others if _may_equal(a.gender, b.gender) and _may_equal(a.brand, b.brand)]
+    return list(dict.fromkeys(a for a, _b in pairs)), list(dict.fromkeys(b for _a, b in pairs))
+
+
 class NearStyles:
     """Whether a new style number is nearly the same as another one of its brand, by what AutoCount and the sheet hold already; nobody
-    keeps a list. Vendors number their styles one after the other, so a number that is one digit away is mostly another style. But who
-    mistypes a number still writes the right brand, name and gender. So two numbers are nearly the same when they
-    - look the same (`look`), whatever the name; or
-    - are one typing mistake apart, and have the same style name and no other gender.
-    What is empty could be anything, so it counts as the same: an item without a brand or a name, a style number that no item has, a
-    cell of the sheet that still loads. The answer to such a cell is not final (`loading`): mostly it is there at the next reading."""
+    keeps a list. Two numbers that look the same (`look`) always are, whatever the name.
+
+    Vendors number their styles one after the other, so one typing mistake apart (`one_slip`) is mostly another style, also with the same
+    name and gender: many brands give each colour or each size a number of its own. It is a likely mistake (row 137) when the name is the
+    same, the gender is no other one, and
+    - the other number has several sizes, or several colours, and the new lines are one more of them; or
+    - AutoCount's own items do not show that the brand numbers its styles that way: fewer than NUMBERED_APART of its products (style
+      names) have numbers that are as near and set apart by the same (`set_apart`). One product counts once, however many numbers it has
+      (row 138). Two digits that changed places are counted by themselves, as numbers that go up by one rarely give such a pair. The
+      sheet's new lines do not count: a number dragged down the sheet looks the same.
+    A near number that is no likely mistake goes in, and is told (`beside`): for such a brand only a person can see whether it is right.
+    All lines of one new number get one answer, as the first one that goes in would bring the number into AutoCount.
+
+    An item without a brand or a name could be anything, so that counts as the same. So does a cell of the sheet that still loads, but
+    then the answer is not final (`loading`): mostly the cell is there at the next reading."""
 
     def __init__(self, book: BookFacts, lines: Iterable[SheetRow]):
         self._look: dict[str, list[Style]] = {}
         self._name: dict[str, dict[str, list[Style]]] = {}  # by the style name, as letters and digits, then by the look of the number
+        self._lines: dict[str, list[Style]] = {}  # the sheet's lines by their style number
+        self._items: dict[str, dict[str, dict[str, list[Style]]]] = {}  # AutoCount's by brand, name and look
+        self._habits: dict[str, Counter[tuple[str, bool]]] = {}
+        self._slips: dict[tuple[str, str], list[tuple[Style, bool]]] = {}
         in_use = {ip._key(s.code) for s in book.styles}
         unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
         said = ((line, Style.of(line.values, line.row)) for line in lines)
-        on_sheet = {(s.code, s.brand, s.name, s.gender, s.loading): s for line, s in said  # each once
-                    if not (s.loading and book.has_item(line.code))}.values()  # AutoCount's own item says what that line is
-        for style in (*sorted(book.styles, key=lambda s: (s.code, s.brand, s.name, s.gender)), *on_sheet):
+        # AutoCount's own item says what a loading line is, unless the sheet gives it another style number (row 130).
+        on_sheet = {astuple(replace(s, row=0)): s for line, s in said  # each once
+                    if not (s.loading and book.has_item(line.code) and ip._key(s.code) in in_use)}.values()
+        for style in (*sorted(book.styles, key=astuple), *on_sheet):
             if style.code and not SHEET_ERROR_RE.match(style.code):
-                seen_as = look(style.code)
+                seen_as, name = look(style.code), _plain(style.name)
                 self._look.setdefault(seen_as, []).append(style)
-                self._name.setdefault(_plain(style.name), {}).setdefault(seen_as, []).append(style)
+                self._name.setdefault(name, {}).setdefault(seen_as, []).append(style)
+                if style.row:
+                    self._lines.setdefault(ip._key(style.code), []).append(style)
+                elif name and not style.loading:
+                    self._items.setdefault(_plain(style.brand), {}).setdefault(name, {}).setdefault(seen_as, []).append(style)
         for style in unused:  # nothing says what they are, so only the look of the number counts
             self._look.setdefault(look(style.code), []).append(style)
 
     def of(self, row: SheetRow) -> Style | None:
         """The other one: a certain answer first, then one that looks the same, then AutoCount's. None: there is none."""
         new = Style.of(row.values, row.row)
-        mine, name = look(new.code), _plain(new.name)
-        by_name = [self._name.get(n, {}) for n in (name, "")] if name else self._name.values()
-        slips = (s for looks in by_name for other, styles in looks.items() if one_slip(mine, other) for s in styles if self._may_equal(s.gender, new.gender))
-        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(mine, ()), slips)) for s in styles
-                 if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
+        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(look(new.code), ()), [s for s, likely in self._one_slip_away(new) if likely])) for s in styles
+                 if ip._key(s.code) != ip._key(new.code) and _may_equal(s.brand, new.brand)]
         return min(found, key=lambda one: one[:5])[5] if found else None
 
-    @staticmethod
-    def _may_equal(a: str, b: str) -> bool:
-        return not a or not b or _plain(a) == _plain(b)
+    def beside(self, row: SheetRow) -> str:
+        """For a line that goes in, as `of` knows nothing against it: the style number of the same product that is nearly the same all the
+        same. Empty: there is none."""
+        return min((s.code for s, _likely in self._one_slip_away(Style.of(row.values, row.row))), default="")
+
+    def _one_slip_away(self, new: Style) -> list[tuple[Style, bool]]:
+        """The same product under a number that is nearly the same, by all lines of this number and brand; and whether this one is a
+        likely mistake."""
+        key = ip._key(new.code), _plain(new.brand)
+        if key not in self._slips:
+            by_name: dict[str, list[Style]] = {}
+            for line in self._lines.get(key[0], ()):
+                if _may_equal(line.brand, new.brand):
+                    by_name.setdefault(_plain(line.name), []).append(line)
+            self._slips[key] = [s for name, lines in by_name.items() for s in self._mistyped(name, lines)]
+        return self._slips[key]
+
+    def _mistyped(self, name: str, lines: list[Style]) -> Iterable[tuple[Style, bool]]:
+        number = look(lines[0].code)
+        near: dict[str, list[Style]] = {}
+        for looks in [self._name.get(n, {}) for n in (name, "")] if name else self._name.values():
+            for other, styles in looks.items():
+                if one_slip(number, other):
+                    near.setdefault(other, []).extend(styles)
+        for other, styles in near.items():
+            mine, others = _one_product(lines, styles)
+            certain = [[s for s in group if not s.loading] for group in (mine, others)]
+            likely = all(certain) and self._likely(*certain, sorted(number) == sorted(other))
+            if likely or certain == [mine, others]:
+                yield from ((s, likely) for s in others if not s.loading)
+            else:
+                yield from ((replace(s, loading=True), True) for s in others)
+
+    def _likely(self, mine: list[Style], others: list[Style], swapped: bool) -> bool:
+        by, one_more = set_apart(mine, others)
+        return one_more or self._numbered_apart(_plain(mine[0].brand))[by, swapped] < NUMBERED_APART
+
+    def _numbered_apart(self, brand: str) -> Counter[tuple[str, bool]]:
+        """How many of the brand's products in AutoCount have numbers that are one slip apart, by what sets those apart."""
+        if brand not in self._habits:
+            self._habits[brand] = Counter()
+            for looks in self._items.get(brand, {}).values():
+                found: set[tuple[str, bool]] = set()
+                for a, b in combinations(looks, 2):
+                    if one_slip(a, b):
+                        mine, others = _one_product(looks[a], looks[b])
+                        ways = {set_apart(mine, others), set_apart(others, mine)} if mine else ()
+                        found |= {(by, sorted(a) == sorted(b)) for by, one_more in ways if not one_more}
+                self._habits[brand].update(found)
+        return self._habits[brand]
 
 
 # --------------------------------------------------------------------------
@@ -530,9 +636,10 @@ def changed_example(made: list[tuple[int, dict[str, str]]]) -> list[tuple[int, d
     return [(number, {**values, "ItemCode": f"{code[:-14]}{int(code[-14:]) + 99:014d}"}), *rest]
 
 
-def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[tuple[int, dict[str, str]]]:
+def example_rows(known: Mapping[str, str], first: int, may_be_empty: Iterable[str] = (), good: int = 21) -> list[tuple[int, dict[str, str]]]:
     """Rows for the proof on the test book: `good` rows that become items, then the rows that the rules hold. `known`: one code
-    of each list, from the book itself. The codes are the item probe's, so its `cleanup --write` removes the items again."""
+    of each list, from the book itself. The codes are the item probe's, so its `cleanup --write` removes the items again. The second
+    row has a third decimal in its cost and a blank after its code; the third one has nothing in `may_be_empty`."""
 
     def make(n: int, **over: str) -> tuple[int, dict[str, str]]:
         code = f"XBPROBE-{first + n:014d}"
@@ -540,7 +647,10 @@ def example_rows(known: Mapping[str, str], first: int, good: int = 21) -> list[t
                        "LeadTime": "EXAMPLE", "StockControl": "T", "Rate": "1", "Price": f"{100 + n}.9", "Cost": f"{40 + n}.25", "UDF_StockColour": "ExampleColour",
                        "UDF_StockSize": "L", "UDF_StockGender": "M", "UDF_UOM_AutoSync": "T", **over}
 
-    rows = [make(n) for n in range(good)]  # NEW-CLASS below is held whatever new_item_class says: it has no digit
+    rows = [make(n) for n in range(good)]
+    rows[1][1].update(ItemCode=rows[1][1]["ItemCode"] + " ", Cost="41.245")
+    rows[2][1].update(dict.fromkeys(may_be_empty, ""))
+    # NEW-CLASS below is held whatever new_item_class says: it has no digit
     bad = ({"Price": "0"}, {"Cost": ""}, {"ItemGroup": "NO-SUCH-GROUP"}, {"ItemClass": "NEW-CLASS"}, {"Description": "X" * 101}, {"Rate": "2"})
     rows += [make(good + i, **over) for i, over in enumerate(bad)]
     twice = make(good + len(bad))

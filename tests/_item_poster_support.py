@@ -154,7 +154,7 @@ def fault(exception="System.Data.SqlClient.SqlException", **over) -> dict:
 
 def settings(tmp: Path, **over) -> dict:
     value = json.loads((ROOT / "autocount-item-poster" / "settings.example.json").read_text(encoding="utf-8"))
-    value.update(queue_root=str(tmp / "queue"), state_root=str(tmp / "state"), dry_run=False)
+    value.update(queue_root=str(tmp / "queue"), state_root=str(tmp / "state"), dry_run=False, may_be_empty=[])
     value["ac2"]["assembly_pins"] = dict(probe.PINS)
     for block in ("ac2", "sql"):
         value[block].update(over.pop(block, {}))

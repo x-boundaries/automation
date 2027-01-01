@@ -11,7 +11,7 @@
   "rows_max_age_minutes": 60,
   "run_budget_seconds": 150,
   "new_item_class": "hold",
-  "may_be_empty": [],
+  "may_be_empty": ["UDF_StockSize", "UDF_StockColour", "UDF_StockGender", "ItemClass"],
   "ac2": {
     "assembly_root": "C:\\Program Files\\AutoCount\\Accounting 2.2",
     "server": "(local)\\EXAMPLE",

@@ -2,7 +2,7 @@
 
 Tool: `autocount-item-poster/xb_item_poster.py`, its rules `xb_item_rows.py` and its AutoCount bridge `ac2_item_poster_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login and file checks, and on the item calls the [item probe](item_create_runbook.md) proved on the test book.
 
-**Status: tried on the test book (1 Jan 2027). Not installed, never run against the live book.** What the trial taught is built in and tested offline only: a new style number, the two settings, a user without a group, and the words for two old codes. Steps 2 to 5 below prove it on the test book. Nothing on this page is switched on by a merge.
+**Status: tried twice on the test book (1 Jan 2027), and compared with the live book, reading only. Not installed, no live item made yet.** Proven there: new items, a changed code, a new style number, and the two settings. Built after that and tested offline only: the cost in cents, blanks around a code, an empty size, colour, gender or style number, and when a near style number is asked about. Steps 4, 7 and 9 below prove those. Nothing on this page is switched on by a merge.
 
 ## What it does
 
@@ -19,6 +19,7 @@ Every 15 minutes, on the AutoCount server:
 - **What it never does:** delete an item, write by SQL, write to the sheet, send an email, or make a purchase order.
 - **This version makes new items only.** An item AutoCount already has is not touched: it is listed as `EXISTS`, or as `DIFFERS` with each field that is not the same. The next version will also write those fields, and then the sheet always wins over a value changed directly in AutoCount.
 - **Two settings the sheet does not carry:** `IsCalcBonusPoint` (F, no bonus points) and `AutoUOMConversion` (empty) are set as the bulk import sets them, so that a new item equals the others. An item made one by one would have both on.
+- **The cost goes in with two decimals,** rounded half up, as the bulk import does. It is compared the same way, so a third decimal on either side is never a difference. A price is never rounded.
 - **Barcodes:** the item code is the barcode here. AutoCount's separate barcode field stays empty, as on today's items.
 - **Auto-sync to the web shops stays a separate step.** The tool writes `UDF_UOM_AutoSync` as the sheet says. A change of Auto Sync on the item card (off to on, or a new item saved with it on) puts the item on the plugin's list. An import that brings it does not. This tool saves items without the plugin, so its items are not expected on that list either: somebody still ticks them in Unicart+, as today. The [auto-sync list](auto_sync_list_runbook.md) names those that wait.
 
@@ -26,7 +27,7 @@ Every 15 minutes, on the AutoCount server:
 
 All of these must be true:
 
-- **Complete:** all 18 AutoCount columns are filled. `may_be_empty` in the settings can name exceptions.
+- **Complete:** all 18 AutoCount columns are filled, but for those that `may_be_empty` in the settings names. Size, colour, gender and style number are sometimes empty on purpose, so none of them holds a line by itself (INT-AUT546-25): the example settings name these four. **Fill in size, colour, gender and style number together with the rest.** A line is complete without them, so its item goes in about half an hour later. What somebody types after that does not reach AutoCount, and nobody is told: this version changes no item. Then type it in AutoCount too.
 - **Settled:** two readings of the sheet, at least 10 minutes apart, show the same values. Any change starts the wait again. Moving the row does not.
 - **Correct:** no rule below holds it.
 - **New:** AutoCount has no item with that code, inactive ones included, and the row is not on the list of older rows, nor nearly the same as one there.
@@ -39,24 +40,24 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `seen_once` | waits | New or just changed: waits until two readings of the sheet show the same row. |
 | `empty` + `:<heading>` | waits | The value is empty. |
 | `sheet_error` + `:<heading>` | waits | The value shows an error in the sheet. |
-| `code_has_blanks` | held | The item code has a blank before or after it. |
+| `code_has_blanks` | held | The item code has a blank inside it. One in front or at the end is cut off before any check, and holds nothing. |
 | `code_is_a_rounded_number` | held | The sheet turned the item code into a rounded number. Type it again as text. |
 | `wrong_check_digit` | held | The last digit does not fit, so a digit is wrong. |
 | `code_characters` | held | The item code is longer than 30 characters or has a character AutoCount codes do not use. |
 | `example_code` | held | This is a made-up test code. It never goes into the real book. |
 | `hidden_character` + `:<heading>` | held | The value has a hidden character or a line break in it. |
-| `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. |
+| `duplicate_in_sheet` | held | The same item code is on more than one row of the sheet. Every line counts, also one whose item AutoCount has: the held line then names that row. |
 | `same_item` + `:<other code>` | held | This item is there already, under the code named. The line says where, and its stock. |
 | `not_certain` + `:<other code>` | held | This item may be there already, under the code named, and no other line of it stands on the sheet. The line says why that is not certain. |
 | `barcode_clash` | held | Another item in AutoCount has this code as its barcode, or has nearly the same code. |
 | `like_an_older_row` | held | The code is nearly the same as that of a row from before the start. Correct it, or have that row taken off the list of older rows. |
 | `not_a_number` + `:<heading>` | held | The value is not a plain number. |
-| `zero` + `:<heading>` | held | The value is 0. |
+| `zero` + `:<heading>` | held | The value is 0. For the cost: 0 once it is rounded to two decimals. |
 | `rate_not_1` | held | Rate is not 1. |
 | `not_t_or_f` + `:<heading>` | held | The value is neither T nor F. |
 | `unknown` + `:<heading>` | held | AutoCount does not know this value. Add it in AutoCount or correct the sheet. |
 | `too_long` + `:<heading>` | held | The value is longer than AutoCount allows. It is never cut. |
-| `near_class` + `:<other style>:<own style>` | held | The style number is new, and nearly the same as the one named. The line says where that one is. It waits at first, as for an empty cell, while a cell of that other line still loads. Only with `send`. |
+| `near_class` + `:<other style>:<own style>` | held | The style number is new, and looks like [a typing mistake](#a-new-style-number) of the one named. The line says where that one is. It waits at first, as for an empty cell, while a cell of that other line still loads. Only with `send`. |
 | `class_without_digit` + `:<style>` | held | The style number has no digit in it, and AutoCount does not know it. Only with `send`. |
 | `new_class` + `:<style>` | made | The style number is new. AutoCount gets it together with this item. In a dry run or for a line whose turn comes later. |
 | `code_changed` + `:<old code>` | made | The sheet had this item under the code named before. No reason to hold: the item is made, and the email says what stock still stands under the old code. One reason for each old code, those with stock first. |
@@ -64,7 +65,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `save_failed` | waits | The item could not be saved this time. The next run tries again, three times in all. |
 | `refused_by_autocount` | held | AutoCount refused this item. Correct the row; a changed row is tried again. |
 | `new_class_refused` + `:<style>` | held | AutoCount refused the new style number. Correct it, or add it in AutoCount by hand. |
-| `new_class_right` + `:<right>` | waits | The tool's AutoCount user may not add a new style number: it lacks the right named. |
+| `new_class_right` + `:<right>` | waits | The tool's AutoCount user may not add a new style number: it lacks the right named. AutoCount asked for no such right on the test book. |
 | `class_saved_but_not_found` + `:<style>` | stops everything | AutoCount saved the new style number, but its list does not have it. A person must look: it may be in another book. When `saved_but_not_found` stands beside it, the item was saved too. |
 | `saved_but_not_found` | stops everything | AutoCount saved an item, but no item has this code. A person must look for it: it may be there under another code, or in another book. |
 | `also_under_another_code` | stops everything | AutoCount has this item, and one more item appeared under another code at the same time. A person must compare that one with the sheet. |
@@ -77,6 +78,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `reads_back_different` + `:<heading>` | stops everything | The item was created, but AutoCount holds another value than the sheet. |
 | `setting_different` + `:<setting>` | stops everything | The item was created, but AutoCount did not keep one of the two settings as the import sets it. |
 | `class_made` + `:<style>` | told | AutoCount has the new style number now. Only in the `new_class` event. |
+| `class_is_near` + `:<other style>` | told | It is nearly the same as the style number named, and the rules let it in. Also on the line of a dry run or of an item whose turn comes later. |
 | `class_without_item` | told | Its item is not in AutoCount yet. Only in the `new_class` event. |
 
 - A row that misses something waits quietly for 24 hours, then it is held, so a half-typed row bothers nobody.
@@ -93,21 +95,34 @@ AutoCount refuses an item whose style number (`ItemClass`) is not in its list, a
 - **How:** AutoCount's own API (`ItemClassCommand`), with the style number only, never by SQL.
 - **When:** right before the first item that has it, and only when everything else on the line is good. A dry run adds nothing and names it (`new_class`).
 - **Once:** right before each save the tool looks in AutoCount's list. So two items of one new style in one run add it once, and the next run finds a style whose item was refused, or whose run stopped in between.
-- **Told:** the email names each new style number with its first item, so a typing mistake is seen the same day. When the item is not in yet, the email says that too.
+- **Told:** the email names each new style number with its first item, and the other one when it is nearly the same as another (`class_is_near`), so a typing mistake is seen the same day. When the item is not in yet, the email says that too.
 - **Asked about first (held):** nobody keeps a list for this. The tool compares with the style numbers and items in AutoCount and with the other lines of the sheet.
 
   | The new style number | Is held when |
   | --- | --- |
   | Looks the same as another one: only capitals, blanks, signs, `O` and `0`, or `I`, `L` and `1` differ | Always |
-  | Is one typing mistake away: one character more, less or another, or two neighbours swapped | Brand, style name and gender are the same as well, or one of them is empty |
+  | Is one typing mistake away: one character more, less or another, or two neighbours swapped | Brand, style name and gender are the same as well, or one of them is empty, **and** the rest points to the same product: see below |
   | Has no digit in it, such as `TBC` | Always |
 
   - A brand's next style number is often one digit away, so that alone holds nothing: with another style name, or for the other gender, it is another product and goes in.
+  - **The rest points to the same product** in either of these cases:
+    - **One more size or colour:** the other number has several sizes already, and the new line brings one more in the same colour. Or it has several colours, and the new line brings one more.
+    - **Not how this brand numbers its styles:** some brands give each colour or each size a style number of its own. The tool sees that in the brand's own items in AutoCount: three products whose numbers are as near, and differ in the same way (only the colour, only the size, both, or neither). One product counts once, however many numbers it has. Fewer than three, and the line is held. Two digits that changed places are counted by themselves, because numbers that go up by one rarely give such a pair.
+  - A new number with a size and colour that the other one has too is a new edition, not one more size of it.
+  - The new lines on the sheet never count as a habit: a number that somebody dragged down the sheet looks the same. So for most brands dragged numbers are held, on every line.
+  - **All lines of one new number are held or go in together.**
+  - **The first products of a brand that numbers each colour or size apart** are held, as AutoCount knows nothing of that brand yet. Add the style numbers of three such products in AutoCount by hand. Once their items are in, the others go in by themselves.
+  - **What goes in all the same, for a brand that really numbers each colour or size apart:** there a mistake looks just like a good number. The email names the other number beside most of them (not when two digits changed, as from 1239 to 1240), and a person must look:
+    - one wrong number on all lines of a new colour, when the right number has one colour so far;
+    - numbers that somebody dragged down the sizes or colours of one product;
+    - a wrong digit on some of the lines of a product that is all new;
+    - a wrong digit in one line, when the right number has only one other line.
   - Two new lines whose style numbers are nearly the same hold each other.
-  - **A cell of the other line that still loads or shows an error** (brand, style name or gender) counts as empty. The new line then waits for it, and is held after 24 hours. While the style number itself is still loading, nothing can be compared, so a new line that is nearly the same can go in at that moment. The other one is held afterwards and names it.
+  - **A cell of the other line that still loads or shows an error** (brand, style name, gender, colour or size) could be anything. The new line then waits for it, and is held after 24 hours. That counts also for a line whose item AutoCount has under another style number. While the style number itself is still loading, nothing can be compared, so a new line that is nearly the same can go in at that moment. The other one is held afterwards and names it.
   - **Corrected to a number that is nearly the same again:** held again, and told again.
 - **Held, and it is right?** Add the style number in AutoCount by hand. The line then goes in by itself.
-- **Refused:** when AutoCount does not take the style number, nothing is saved, and the line is held until it is corrected or the style is there. When the user lacks the right, the import says which one, lines with a new style wait, and all other lines go on.
+- **Refused:** when AutoCount does not take the style number, nothing is saved, and the line is held until it is corrected or the style is there.
+- **No right is needed for it:** on the test book AutoCount added a style number for a user without the right to add item classes (1 Jan 2027). So that right does not protect the list. What holds a wrong style number back is `new_item_class` and the rules above. Should AutoCount ask for the right one day, the import says which one, lines with a new style wait, and all other lines go on.
 - **A wrong one that went in** is corrected by a person, in AutoCount and on the sheet. The tool never changes or deletes a style number.
 
 ### The same item under another code
@@ -221,7 +236,7 @@ One file, always the newest reading of the sheet:
 | `known_headings`, `known` | The sheet's other lines, whose code AutoCount's item list has: `[row, one text for each of these 8 headings]`. No price and no cost. They only serve to compare with. With `scope` `all` the list is empty |
 | `payload_sha256` | SHA-256, in small hex letters, of `payload` as JSON in UTF-8 with every object's keys sorted, no blanks between parts, and non-English letters left as they are |
 
-- **Values are the cells' values, not how they look.** A number has a point and at most 8 decimals, no thousands comma and no exponent: `1299.5`, not `1,299.50`. A code stays exactly as it is, blanks included. An error cell is its error text, such as `#REF!`.
+- **Values are the cells' values, not how they look.** A number has a point and at most 8 decimals, no thousands comma and no exponent: `1299.5`, not `1,299.50`. A code stays exactly as it is, blanks included: this tool cuts off those around it. An error cell is its error text, such as `#REF!`.
 - **Send every copy** of a code that is on two rows, so that both are held.
 - Leave out rows without a code. At most 5,000 rows (`all`: 100,000). One wrong row refuses the whole file.
 - A reading that failed writes nothing. The tool then says `rows_file_too_old` after an hour.
@@ -294,11 +309,11 @@ Copy `autocount-item-poster\settings.example.json` to a private folder outside e
 | `settle_minutes`, `wait_hours` | 10, 24 | The two waits above |
 | `rows_max_age_minutes`, `run_budget_seconds` | 60, 150 | |
 | `new_item_class` | `hold` | `send`: the tool adds [a style number that AutoCount lacks](#a-new-style-number). `hold`: the line waits until somebody has added it |
-| `may_be_empty` | none | Any of `Desc2`, `ItemBrand`, `ItemCategory`, `ItemClass`, `LeadTime`, `UDF_StockColour`, `UDF_StockSize`, `UDF_StockGender`. Not `ItemGroup`, `ItemType` or `UOM`: AutoCount fills in an empty one by itself |
+| `may_be_empty` | none; in the example: size, colour, gender and style number | Any of `Desc2`, `ItemBrand`, `ItemCategory`, `ItemClass`, `LeadTime`, `UDF_StockColour`, `UDF_StockSize`, `UDF_StockGender`. Not `ItemGroup`, `ItemType` or `UOM`: AutoCount fills in an empty one by itself |
 | `ac2.server` | | The server name AutoCount itself signs in to |
 | `ac2.credential_target` | | The name of the Windows Credential Manager entry with the AutoCount user and password |
 | `ac2.assembly_pins` | | The four file hashes from the item probe's `members` command |
-| `ac2.expected_rights` | `STK_ITEM_NEW` | The AutoCount rights the user must have, exactly these, by itself or through a group. A user without a group is fine; one in `ADMINS` never is. `send` needs `STK_ITEMCLASS_NEW` besides |
+| `ac2.expected_rights` | `STK_ITEM_NEW` | The AutoCount rights the user must have, exactly these, by itself or through a group. A user without a group is fine; one in `ADMINS` never is. The same with `send`: leave `STK_ITEMCLASS_NEW` out, as AutoCount asks for no right to add a style number |
 | `sql.server` | | The SQL Server the tool reads from. **It must be the one behind `ac2.server`**: with another one the tool saves in one place and looks in the other, and stops with `saved_but_not_found` |
 | `sql.identity` | the Windows login | On the AutoCount server always the read-only SQL login: `auth_mode` `sql_login` with `sql_login` and `credential_target` (step 1 shows them). A login that is a SQL Server administrator is refused (`sql_identity_privileged`) unless `allow_privileged_identity` is `true` |
 
@@ -327,7 +342,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    - **Undo:** delete the two folders.
 2. **User (OK).** Step 3 needs no user, so it can be done first. A test-book user that is not in `ADMINS`, in a group or in none, with the rights to add, edit and delete stock items (edit and delete are for the clean-up). [Check the book](item_create_runbook.md#check-the-book-before-every-save-by-hand) before every save by hand. The person who knows the password stores it in Windows Credential Manager under the name in `ac2.credential_target`.
    - **Read back:** `python $p check-rights --user <user> --settings $s` lists what the user has. Copy `granted` into `expected_rights` once it is right; then the command says `"ok": true`. When it does not, `reasons` says why: `in_admins`, `missing:<right>`, `not_expected:<right>` or `expected_rights_not_set`.
-   - **Leave out the right to add an item class** (`STK_ITEMCLASS_NEW`) for now: step 5 starts without it.
+   - **Leave out the right to add an item class** (`STK_ITEMCLASS_NEW`): step 5 works without it.
    - **Undo:** make the user inactive and remove the credential.
 3. **Dry run** with 34 made-up rows, read twice. On this book `example-rows` also starts the list of older rows, empty:
 
@@ -343,6 +358,8 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    - **Read back:** the second run says 21 `WOULD_CREATE`, 12 `HELD` and 1 `WAITING`, and the test book has no `XBPROBE-` item. Three rows are held for a style number that AutoCount lacks (`unknown:ItemClass`), and three for the rules above: two lines for one item, each naming the other with its row (`same_item`), and a barcode with a wrong last digit (`wrong_check_digit`).
 4. **Create (OK).** Set `dry_run` to `false`. Run `example-rows --again` and then `run`, and repeat both until every good row is there.
    - **Read back:** the first run makes 20 at most and leaves the rest `READY`; in the end 21 `CREATED`, 12 `HELD`, 1 `WAITING`, none `CHECK`. Compare one item with the sheet row by eye in AutoCount.
+   - **The second row** has a cost of 41.245 and a blank after its code on the sheet. **Expected:** the item has the code without the blank and the cost 41.25, and is `CREATED`, not `CHECK`.
+   - **The third row** has no size, colour, gender and style number. **Expected:** `CREATED`, and the four are empty in AutoCount. `WAITING` with `empty:` means that `may_be_empty` in the settings is not as in the example.
    - **Write down which exception really comes** when AutoCount refuses an item: `exception_type` in the last lines of `audit.jsonl`. The offline tests use a stand-in; see the second [known limit](#two-known-limits).
    - **Write down:** the seconds per item (does the budget of 150 seconds fit 20?), and what AutoCount puts in the other columns the sheet does not have (costing method, flags).
    - **Then a changed code.** Write another code over that of the first row, whose item is there by now:
@@ -363,12 +380,10 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
      - `not_taken:AutoUOMConversion` or `setting_different` means that AutoCount does not take the empty value this way. Nothing goes live before that is solved.
    - **Undo:** the probe's `cleanup --write` deletes every `XBPROBE-` item.
 5. **A new style number (OK).** Three of the held example rows have one: two sizes of one new style, `XBPROBE-` with 12 digits, and one with the word `NEW-CLASS`. Set `new_item_class` to `send`. Without `--again` the rows are too old after an hour (`rows_file_too_old`).
-   1. **Without the right:** `example-rows --again`, then `run`.
-      - **Expected:** the problem `new_class_right`, the two rows `WAITING` with `new_class_right:STK_ITEMCLASS_NEW`, and nothing new in AutoCount's list of item classes. The row with `NEW-CLASS` is held: `class_without_digit`.
-      - **Another answer?** `CREATED`: AutoCount asks for no right here, so leave it out of `expected_rights` for good. `new_class_refused`: `exception_type` and `hints` in the last lines of `audit.jsonl` say what AutoCount answered. Report it before going on.
-   2. **With the right:** give the user the right to add an item class, and nothing else. `check-rights` now says `not_expected:` with the right's real name: add that name to `expected_rights`. If it is not `STK_ITEMCLASS_NEW`, report it. Then `example-rows --again` and `run`.
-      - **Expected:** both rows `CREATED`, and the style once in AutoCount's list. The results file has one `new_class` event, with the first of the two items. In the end 23 `CREATED`, 10 `HELD`, 1 `WAITING`.
-      - **Another run** changes nothing and gives no second event.
+   - **Run** `example-rows --again`, then `run`. The user keeps the rights of step 2.
+   - **Expected:** both rows `CREATED`, and the style once in AutoCount's list, with its code only. The results file has one `new_class` event, with the first of the two items. The row with `NEW-CLASS` is held: `class_without_digit`. In the end 23 `CREATED`, 10 `HELD`, 1 `WAITING`.
+   - **Another run** changes nothing and gives no second event.
+   - **Another answer?** `new_class_right`: this AutoCount does ask for the right. Report it, before giving the user any right. `new_class_refused`: `exception_type` and `hints` in the last lines of `audit.jsonl` say what AutoCount answered. Report it before going on.
    - **Decide here, before the switch-on:** `hold` or `send` for the live book. New products come with a new style most of the time, so `hold` holds most of them until somebody has added the style in AutoCount.
    - **Undo:** the probe's `cleanup --write` for the items. Then delete the item class by hand in AutoCount: the probe deletes items only.
 6. **Stopped halfway (OK).** Make new example rows and let them settle: `example-rows`, `run`, 10 minutes later `example-rows --again`, `run`. End the Python and PowerShell processes of that last run while it saves. Wait 5 minutes, then `example-rows --again` and `run`, until every good row is there.
@@ -386,6 +401,7 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    - It takes every item made since that date and compares, field by field, what the tool would have written with what AutoCount holds. This replaces two days of dry runs.
    - **Read back:** the screen shows counts only. The items are in `compare_<time>.json` in the state folder: keep that file private.
    - **Look at:** `differs_by_field` (each difference needs an explanation), `rules_would_hold` (a rule that would have held many good items is too strict: `may_be_empty` is the answer for fields staff leave empty; `wrong_check_digit` and `same_item` show how many of those items the two rules would have held, and `same_item` also counts vendors' new codes, which go in when the item has one line), and `columns_the_sheet_does_not_carry`, next to what step 4 wrote down.
+   - **Expected since the comparison of 1 Jan 2027:** no `Cost` under `differs_by_field` that is only a third decimal. Under `rules_would_hold` no `empty:` for the four fields of `may_be_empty`, and `code_has_blanks` only for a code with a blank inside.
    - **What it cannot say:** how many products a new style number would hold. `rules_would_hold` never shows `unknown` or `near_class`, because by now AutoCount's lists have everything that was added for those items. A missing line there is no good news.
    - **Undo:** nothing to undo; delete the file when done.
 8. **Older rows (OK).** `python $p older-rows --settings $s` counts the rows AutoCount lacks today; with `--write` it lists them, and they are never created. **Do this once.** A second `--write` after the start also lists the new rows that are waiting at that moment, and then they are never made either. The rows file must be younger than an hour: with the reader's timer still off, run the reader by hand right before this step.
@@ -398,8 +414,9 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
    ```
 
    - **Read back:** the results file is new every 15 minutes, with `result` `ok`. Read every `WOULD_CREATE` and `HELD` row next to the sheet.
+   - **With `new_item_class` `send`,** look at each `near_class` line: is it a typing mistake, or a good number? **Expected:** few of the new styles have one. Many good ones of one brand: AutoCount has too few items of it yet (see [a new style number](#a-new-style-number)).
    - **Undo:** `Disable-ScheduledTask -TaskPath \XB\ -TaskName XB-ItemPoster`.
-10. **Live user (OK).** Its own user on the live book, not in `ADMINS`, in a group or in none, with **only** the right to add stock items, and with `send` also the right to add an item class. And its credential.
+10. **Live user (OK).** Its own user on the live book, not in `ADMINS`, in a group or in none, with **only** the right to add stock items (`STK_ITEM_NEW`), also with `send`. And its credential.
     - **Read back:** `check-rights` says `"ok": true`; else `reasons` says why.
     - **Undo:** make the user inactive and remove the credential.
 11. **Create on the live book (the owner's OK, on the dry run's list).** Set `dry_run` to `false`.
@@ -416,8 +433,8 @@ Each step marked **OK** changes something and needs the owner's OK. Run on the A
 
 - **`CHECK`, `reads_back_different`:** open the item in AutoCount, compare it with the sheet and correct it by hand. Then `python $p resolve --item-code <code> --settings $s`. Until then no further item is made.
 - **`CHECK`, `setting_different`:** the item is right but for that setting. Correct it in AutoCount by hand, then `resolve` as above. When it happens at every item, set `dry_run` to `true` and report it: AutoCount works in another way than on the test book.
-- **`CHECK`, `class_saved_but_not_found`:** AutoCount said that the new style number is saved, and its list does not have it. Compare `ac2.server` with `sql.server`, as in point 2 below: most likely the style number is in the other AutoCount. **An item can be there as well.** The line then also says `saved_but_not_found`: look for both, and do what the next point says about the item. Only when the cause is gone: `resolve`.
-- **`new_class_right`:** give the user the right named, and put it into `expected_rights`. Or set `new_item_class` to `hold`.
+- **`CHECK`, `class_saved_but_not_found`:** AutoCount said that the new style number is saved, and its list does not have it. Compare `ac2.server` with `sql.server`, as in point 2 below: most likely the style number is in the other AutoCount. **An item can be there as well.** The line then also says `saved_but_not_found`: look for both, and do for the item what the point `saved_but_not_found` below says. Only when the cause is gone: `resolve`.
+- **`new_class_right`:** AutoCount asks for a right that it did not ask for on the test book. Give the user the right named, and put it into `expected_rights`. Or set `new_item_class` to `hold`.
 - **`ac2_rights_differ`:** `python $p check-rights --user <user> --settings $s` names every reason.
 - **`CHECK`, `saved_but_not_found`:** AutoCount saved something, and the code is not there. Nothing is tried again.
   1. Look for the item under another code: `other_codes` in the last lines of `audit.jsonl` names what the tool's user made at that moment, and [this search](item_create_runbook.md#find-an-item-saved-under-another-code) finds it by its time.
