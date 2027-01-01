@@ -1049,6 +1049,7 @@ class MonthlySales:
         self._repeated = data.repeated
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
         self._accepted, self._closed = data.accepted, data.closed
+        self._returns_listed = {key: len(returns) for key, returns in (data.listed or {}).items()}
         self._coins = {order.number: order.typed_coins for order in data.orders.values() if order.typed_coins is not None}
         self.exports_not_used = []  # (month, platform, the days it lacks) of an order export beside a whole one of an earlier run
         self.exports_not_kept = []  # (month, platform) of an order export for a month that no run with this tool ever read
@@ -1224,10 +1225,23 @@ class MonthlySales:
 
         Only months this run does not read again: their figures cannot show the return.
         """
+        return self._orders_not_read(lambda key, order: self._accepted.get(key, 0) > order["returns"])
+
+    def returns_taken_back(self):
+        """{(month, platform): orders} with fewer returns given back on the list than when their month was last read, so their sale stands again.
+
+        Only orders with nothing open: of the others `left_open` asks for a new run already. And only when every return is still
+        on the list: one that is not there at all shows that the list is not whole, and a new run with it would bring the sale back wrongly.
+        """
+        return self._orders_not_read(lambda key, order: order["net"] is not None and not order["why"]
+                                     and self._accepted.get(key, 0) < order["returns"] <= self._returns_listed.get(key, 0))
+
+    def _orders_not_read(self, asked):
+        """{(month, platform): how many orders `asked` is true for} of the months reported before that this run does not read again."""
         found = Counter()
         for month, platforms in self._reported.months.items():
             for platform, entry in platforms.items() if month not in self.months else ():
-                found[(month, platform)] += sum(self._accepted.get((platform, number), 0) > o["returns"] for number, o in entry["orders"].items())
+                found[(month, platform)] += sum(asked((platform, number), order) for number, order in entry["orders"].items())
         return {key: found[key] for key in sorted(found, key=str) if found[key]}
 
     def late_deductions(self):
@@ -1280,7 +1294,7 @@ class MonthlySales:
 
     def months_to_run_again(self):
         """The months before the ones this run reads that a new run can settle, oldest first: what the CHECK lines name."""
-        months = {month for month, _ in self.late_returns()} | set(self.late_deductions())
+        months = {month for month, _ in (*self.late_returns(), *self.returns_taken_back())} | set(self.late_deductions())
         return sorted(months | {month for (month, _), (_, _, can_settle) in self.left_open().items() if can_settle}, key=str)
 
     def _new_run_helps(self, platform, number, reported):

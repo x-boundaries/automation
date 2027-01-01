@@ -984,6 +984,18 @@ class MatchTest(WeeklyCase):
         self.assertEqual((self.record()["month"], self.status()["run_again"]), ("2027-02", ["2026-11"]))
         self.assertIn("CHECK: 2026-11 can settle now.", self.said)
 
+    def test_an_older_month_whose_return_was_taken_back_is_named(self):
+        self.months.append("2027-02")
+        self.every_day()
+        self.pull("2027-01-11", returned=[ORDER])
+        self.command("run")
+        self.assertEqual(self.on_hub(ORDER)[:2], [0, "Confirmed"])
+        next(row for row in self.returns if row["COID"] == ORDER)["Return Order Status"] = "CANCELLED"
+        self.pull("2027-02-08")
+        self.command("run")
+        self.assertEqual((self.record()["month"], self.status()["run_again"]), ("2027-02", ["2026-11"]))
+        self.assertIn("CHECK: 2026-11 can settle now.", self.said)
+
     def test_nothing_private_is_said(self):
         """Row 28, over a good run and every kind of stop."""
         said = []
