@@ -175,13 +175,15 @@ LINK_WRITTEN_QUERY = (
     "WHERE u.database_id = DB_ID() AND u.object_id = OBJECT_ID(N'dbo.TD_SG_ISku')"
 )
 # The lines of the shops' orders: the shop's own SKU beside the product that SiteGiant took. Value also holds the customer
-# and the prices: only these two codes are ever read from it. An order that cannot be read still gives one row, without
-# codes, so that it is seen. Cancelled orders count too: their link is as wrong.
+# and the prices: only these two codes and the word for a cancelled line are ever read from it. SiteGiant does not mark the
+# lines of a cancelled order, nor the order of a cancelled line, so both are asked. An order that cannot be read still
+# gives one row, without codes, so that it is seen.
 ORDER_LINE_QUERY = (
-    "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku FROM dbo.TD_SG_SalesOrder AS o "
+    "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku, "
+    "CASE WHEN o.OrderStatus = N'Cancelled' OR LOWER(p.LineCancelled) = N'true' THEN 1 ELSE 0 END AS Cancelled FROM dbo.TD_SG_SalesOrder AS o "
     "LEFT JOIN dbo.TD_SG_Channel AS c ON c.ChannelId = o.ChannelId "
     "OUTER APPLY OPENJSON(CASE WHEN ISJSON(o.Value) = 1 THEN o.Value END, '$.Products') "
-    "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku') AS p "
+    "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku', LineCancelled nvarchar(10) '$.is_cancelled') AS p "
     "WHERE o.OrderTime >= DATEADD(day, -%d, GETDATE())" % ORDER_DAYS
 )
 QUERIES = {
@@ -442,7 +444,7 @@ class Orders:
 
     def __init__(self, rows, book, now):
         self.wrong, self.same_item = {}, 0  # {key: entry}; options linked to the same item under another code
-        newest, count = {}, Counter()  # only the newest line of an option says how it is linked now
+        newest, count = {}, Counter()  # only the newest line of an option says how it is linked now; a cancelled one says nothing
         lines, readable = Counter(), Counter()  # shop: lines of the last ORDER_GAP_DAYS days
         self.last_line = None
         for row in rows:
@@ -454,6 +456,8 @@ class Orders:
                 continue
             readable[channel] += lately
             self.last_line = max(self.last_line or at, at)
+            if row["Cancelled"]:
+                continue
             count[channel, shop, linked] += 1
             if (channel, shop) not in newest or at >= newest[channel, shop][0]:
                 newest[channel, shop] = at, linked
@@ -469,6 +473,11 @@ class Orders:
             self.wrong["|".join((channel, shop, linked))] = {
                 "channel": channel, **book.named(shop), "linked": book.named(linked), "last_order_at": minute(at),
                 "orders": count[channel, shop, linked], "todo": TODO_LINK}
+        self.options = {"|".join(option) for option in newest}
+
+    def corrected(self, key):
+        """Whether a newer order shows that the wrong link ``key`` is gone. Without an order of that option nobody knows."""
+        return key not in self.wrong and key.rpartition("|")[0] in self.options
 
 
 def number(value):
@@ -559,7 +568,7 @@ def plan_email(entries, orders, source, state, gone, new, goods, today, repeat_d
     Named: items with stock that were never told, or not for repeat_days; and what is new since the last email. An item
     that is switched off on its card is named once, when it has stock. More items with stock than fit stay untold, so the
     next day's email names them. An item that SiteGiant does not have at a place is named once for each such place.
-    So is a shop option with a wrong link, and again after repeat_days when one more order came in that way.
+    A shop option with a wrong link is named once, however many orders come in that way.
     ``state``: the memory; ``gone`` and ``new``: the places of the shops that changed; ``goods``: how consignment stock counts."""
     rows = sorted(entries.values(), key=lambda e: (-(e.get("pieces") or 0), e["code"]))
     stocked = [e for e in rows if e["part"] == IN_STOCK]
@@ -572,11 +581,7 @@ def plan_email(entries, orders, source, state, gone, new, goods, today, repeat_d
     ask_refresh = any(due(state["source_told"].get(reason), today, repeat_days) for reason in source["reasons"])
     ask_orders = orders.unread if due(state["source_told"].get(ORDERS_UNREAD), today, repeat_days) else []
 
-    def untold(key, entry):
-        told = state["links_told"].get(key)
-        return told is None or entry["last_order_at"] > told["last_order_at"] and due(told["on"], today, repeat_days)
-
-    wrong = sorted((pair for pair in orders.wrong.items() if untold(*pair)), key=lambda pair: (pair[1]["last_order_at"], pair[0]), reverse=True)
+    wrong = sorted((pair for pair in orders.wrong.items() if pair[0] not in state["links_told"]), key=lambda pair: (pair[1]["last_order_at"], pair[0]), reverse=True)
     if not (due_stock or new_empty or new_links or new_off or new_missing or gone or new or goods or wrong or ask_refresh or ask_orders):
         return None
     return {"in_stock": due_stock[:MAX_NAMED], "in_stock_waiting": len(due_stock[MAX_NAMED:]),
@@ -595,7 +600,7 @@ def mark_told(plan, source, online, supplier_goods, state, today):
     for part in PARTS:
         for entry in plan[part]:
             entry["told"][part] = today.isoformat()
-    state["links_told"].update({key: {"on": today.isoformat(), "last_order_at": entry["last_order_at"]} for key, entry in plan["wrong_link"]})
+    state["links_told"].update({key: today.isoformat() for key, _ in plan["wrong_link"]})
     state["source_told"] = {reason: today.isoformat() for reason in [*source["reasons"], *([ORDERS_UNREAD] if plan["orders_unread"] else [])]}
 
 
@@ -641,9 +646,8 @@ def load_state(path):
                 raise ValueError("without_product_days")
         if state.setdefault("places", None) is not None and not all(isinstance(name, str) for name in state["places"].values()):
             raise ValueError("places")
-        for told in state.setdefault("links_told", {}).values():
-            date.fromisoformat(told["on"])
-            datetime.strptime(told["last_order_at"], MINUTE)
+        for told_on in state.setdefault("links_told", {}).values():
+            date.fromisoformat(told_on)
         # A memory from before this key: how consignment stock counts today is no news.
         goods = state.setdefault("supplier_goods", None)
         if goods is not None and not all(type(value) is bool for value in [goods["some"], *goods["places"].values()]):
@@ -822,9 +826,8 @@ def make_list(settings, result, send, source, environ, clock, sleep, transport, 
               "written_at": judged["written_at"], "away": away,
               # The places of the last email, so that a change is told until an email was sent.
               "places": known_places if gone or new else online, "supplier_goods": known_goods if goods else supplier_goods,
-              # Kept as long as an order line can come back: a day without order lines must not make it news again.
-              "links_told": {key: told for key, told in (state["links_told"] if state else {}).items()
-                             if key in orders.wrong or not due(told["on"], today, ORDER_DAYS)},
+              # Kept until a newer order shows the right link: a day without order lines must not make it news again.
+              "links_told": {key: told_on for key, told_on in (state["links_told"] if state else {}).items() if not orders.corrected(key)},
               # The best count of each day: a later run of the same day must not forget what the list fell from.
               "linked_days": {**days, today.isoformat(): max(judged["linked"], days.get(today.isoformat(), 0))},
               "without_product_days": {**without_days, today.isoformat(): min(judged["without_product"],

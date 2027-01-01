@@ -35,7 +35,7 @@ Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGian
 - **Never type a stock number into SiteGiant.** The list asks nobody to. Stock comes from AutoCount through Unicart+ only.
 - **Missing at a place** is worked out from the plugin's product list: each product names the SiteGiant warehouses it is set up in, and each place of the shops names its warehouse. The plugin's own log of refused sends is not used, because an old refusal stays there after it was solved. Only active items that are on auto-sync and not switched off on the card are looked at. The case is solved when the product list has the warehouse; the plugin writes that list when somebody refreshes it, so the email gives its date.
 - **After the product was added to the warehouse, its stock must be sent once by hand:** Unicart+, stock listing, Inquiry, tick the item, Confirm. By itself the plugin sends only when the stock changes.
-- **A wrong link** is judged by the newest order line of each shop option in the last 30 days, so one that was corrected is gone with the next order. Both codes must be AutoCount items. **A newer code of the same goods is no wrong link:** when brand, style, size, colour and gender in AutoCount say the same thing (the item import's own rule), the option is only counted, as `link_to_same_item`. When AutoCount says too little about one of them, the option is named, and the email says to leave it if both are the same goods. A wrong link is told again only after `rule.repeat_days` days and when another order came in that way.
+- **A wrong link** is judged by the newest order line of each shop option in the last 30 days, so one that was corrected is gone with the next order. Both codes must be AutoCount items. **A newer code of the same goods is no wrong link:** when brand, style, size, colour and gender in AutoCount say the same thing (the item import's own rule), the option is only counted, as `link_to_same_item`. When AutoCount says too little about one of them, the option is named, and the email says to leave it if both are the same goods. Lines that were cancelled, or whose order was, say nothing about a link. Each wrong link is told once, however many orders come in that way; it stays in the file, and the email's small print counts it. When a newer order showed the right link and it is wrong again later, it is told again.
 - Capitals and spaces at the end of a code do not matter. A space in front makes another code, as in AutoCount.
 - Only active stock items count (`IsActive` and `StockControl` both `T`).
 
@@ -72,7 +72,7 @@ One email to the operations inbox when at least one of these is true. Nothing to
 - An item with stock is on the list and was not told in the last `rule.repeat_days` days.
 - Something new came onto the list, in any part. An item that is switched off on its card counts only when it has stock.
 - An item is missing at a place that was not told yet.
-- A shop option has a wrong link that was not told yet, or not in the last `rule.repeat_days` days and another order came in that way since.
+- A shop option has a wrong link that was not told yet.
 - The order lines of a shop cannot be read, and that was not told in the last `rule.repeat_days` days.
 - A place of the shops is gone or new since the last email, or consignment stock counts in another way.
 - The list cannot know, for a reason that was not told in the last `rule.repeat_days` days, or because it was written again since the last run and is old again.
@@ -96,7 +96,7 @@ An item counts as told only after the email was really sent. A lost email is the
 | `without_item` | Every open `no_item` entry: `code` (as SiteGiant has it), `part`, `todo` (`import_item`, or `correct_code` when the code starts with a space), `name` (as SiteGiant has it), `kit`, `item_without_space` (the AutoCount code that it has without that space, else `null`), `first_seen` |
 | `switched_off` | Every item that is switched off on its card, with the keys of `items` and `todo` `check_item_card`. It is not on auto-sync either, so a reader must not take it for one that is |
 | `missing_place` | Every item that SiteGiant does not have at a place where it has stock, with the keys of `items` and `todo` `add_to_place`. `places` and `pieces` are those places only. It is on auto-sync |
-| `wrong_link` | Every shop option with a wrong link: `channel`, `code`, `name`, `size` and `colour` (the item of the shop's SKU), `linked` (the same four of the item that SiteGiant took), `last_order_at`, `orders` (how many order lines in 30 days), `todo` (`check_link`). No order number, customer or price |
+| `wrong_link` | Every shop option with a wrong link: `channel`, `code`, `name`, `size` and `colour` (the item of the shop's SKU), `linked` (the same four of the item that SiteGiant took), `last_order_at`, `orders` (how many order lines in 30 days, without cancelled ones), `todo` (`check_link`). No order number, customer or price |
 | `orders` | `complete` (`false`: **a wrong link may be missing from the file**), `unread` (the shops of which no order line could be read in the last 3 days; an empty name means all of them), `last_line_at` |
 
 `first_seen` is the day an entry came onto the list. A reader checks `schema`, `list_of` (today?) and `complete` before it says anything about an item that is not in the file, and then only up to `source.written_at`.
@@ -149,7 +149,7 @@ python scripts\autocount_auto_sync_list.py run --config C:\path\to\autocount_aut
 
 The `source` and `identity` settings follow the same pattern as the other extract jobs ([read-only SQL login](readonly_sql_login_runbook.md)), and so do their checks: never `sa`. When SQL Server gives no write time, for whatever reason, the list says `no_write_time` and goes on.
 
-From the plugin's product column `Value` only the product's name and the ids of its warehouses are read. The same column holds a cost price, which is never read, logged or sent. From the plugin's orders (`TD_SG_SalesOrder`) only the time, the shop and two codes of each line are read: the shop's SKU and the linked product. Customer, order number, price and quantity are never read. Beside the plugin's tables the job reads `Item` (code, name, size, colour, brand, class, second description and gender), `ItemUOM` (the field Auto Sync only), `Location`, `ItemBatchBalQty` and `CSGNItemBalQty` (item, place and balance; never the supplier).
+From the plugin's product column `Value` only the product's name and the ids of its warehouses are read. The same column holds a cost price, which is never read, logged or sent. From the plugin's orders (`TD_SG_SalesOrder`) only the time, the shop, the status (cancelled or not) and two codes of each line are read: the shop's SKU and the linked product. Customer, order number, price and quantity are never read. Beside the plugin's tables the job reads `Item` (code, name, size, colour, brand, class, second description and gender), `ItemUOM` (the field Auto Sync only), `Location`, `ItemBatchBalQty` and `CSGNItemBalQty` (item, place and balance; never the supplier).
 
 ## Switch on
 

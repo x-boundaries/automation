@@ -53,7 +53,7 @@ PINNED_QUERY_SHA256 = {
     "links_written": "a6877af47f5866926df23abe5a2beed4db11f4d3b02023f8f1ff94379be00490",
     "multi_uom": "6009384a934acd182a0bf39218113836ba326c50eeecd1dfcabacd84df9e73ca",
     "online_places": "f72f0a44d9b2fbd04a19108a529a54ebaea29be615b35126627efc5dbaea321c",
-    "order_lines": "12de4ce52868f3f41db0070c177784031657b5e25ae0866e545594a28cd0e2d9",
+    "order_lines": "d332c5efe8f835244320fa1f46a2723e6631a5535f9f86afbe0698e64ef2008a",
     "sql_time": "55ea2791766679fd010ed952b66c92c99af438d8d8b1f972a256b83a251217bd",
     "supplier_stock": "d9e17ab4f279a88f9be9902f2b9e2780bb7945f14ab949c4773d58ceff7eff11",
 }
@@ -104,14 +104,14 @@ class FakeBook:
     def tick(self, code):
         self.auto_sync.append({"ItemCode": code, "IsActive": "T"})
 
-    def order(self, sku, linked, day=1, channel="Shopee", hour=5):
+    def order(self, sku, linked, day=1, channel="Shopee", hour=5, cancelled=False):
         """An order line of that day: the shop's own SKU, and the product that SiteGiant linked it to."""
         self.orders.append({"Channel": channel, "OrderedAt": DAY_1.replace(tzinfo=None, hour=hour, minute=0, second=0) + timedelta(days=day - 1),
-                            "ShopSku": sku, "LinkedSku": linked})
+                            "ShopSku": sku, "LinkedSku": linked, "Cancelled": int(cancelled)})
 
     def order_lines(self):
         now = self.now.replace(tzinfo=None)
-        healthy = [{"Channel": "Shopify", "OrderedAt": now - timedelta(hours=1), "ShopSku": "OK-1", "LinkedSku": "OK-1"}]
+        healthy = [{"Channel": "Shopify", "OrderedAt": now - timedelta(hours=1), "ShopSku": "OK-1", "LinkedSku": "OK-1", "Cancelled": 0}]
         first = now - timedelta(days=job.ORDER_DAYS)
         return [dict(row) for row in self.orders if first <= row["OrderedAt"] <= now] + healthy * self.healthy_order
 
@@ -797,12 +797,28 @@ class WrongLinkTests(JobCase):
         self.book.order("BELL-BLUE", "BELL-BLUE", day=-1)
         self.assertEqual(self.named(1), [[("Lazada", "BELL-BLUE", "BELL-GREEN")]])
 
-    def test_told_again_after_a_week_only_when_one_more_order_came_in_that_way(self):
+    def test_it_is_told_once_however_many_orders_come_in_that_way(self):
+        for day in (1, 3, 12, 50):  # day 50: more than ORDER_DAYS after the one before
+            self.book.order("BELL-BLUE", "BELL-GREEN", day=day)
+        self.assertEqual([event is not None for event in self.emails(1, 3, 12, 45, 50)], [True, False, False, False, False])
+        self.assertEqual(self.file()["wrong_link"][0]["orders"], 1)
+
+    def test_one_that_was_corrected_and_is_wrong_again_is_news(self):
         self.book.order("BELL-BLUE", "BELL-GREEN", day=1)
-        self.run_day(1)
-        self.book.order("BELL-BLUE", "BELL-GREEN", day=3)
-        self.assertEqual([event is not None for event in self.emails(3, 7, 8, 9, 16)], [False, False, True, False, False])
-        self.assertEqual(self.file()["wrong_link"][0]["orders"], 2)
+        self.book.order("BELL-BLUE", "BELL-BLUE", day=3)
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=5)
+        self.assertEqual([event is not None for event in self.emails(1, 3, 5, 6)], [True, False, True, False])
+
+    def test_a_cancelled_order_says_nothing_about_a_link_but_shows_that_orders_are_read(self):
+        self.book.healthy_order = 0
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=1, cancelled=True)
+        self.assertEqual(self.emails(1), [None])
+        self.assertEqual((self.file()["wrong_link"], self.file()["orders"]["complete"]), ([], True))
+        # Nor does one hide a wrong link that an order before it shows.
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=2)
+        self.book.order("BELL-BLUE", "BELL-BLUE", day=2, hour=6, cancelled=True)
+        self.assertEqual(self.named(2), [[("Shopee", "BELL-BLUE", "BELL-GREEN")]])
+        self.assertEqual(self.file()["wrong_link"][0]["orders"], 1)
 
     def test_a_lost_email_names_it_again(self):
         self.book.order("BELL-BLUE", "BELL-GREEN")
@@ -1445,7 +1461,7 @@ class FailureTests(JobCase):
                json.dumps(dict(good, places={"HQ": 1})).encode(), json.dumps(dict(good, open=[dict(good["open"][0], off="no")])).encode(),
                json.dumps(dict(good, open=[dict(good["open"][0], told_places="SHOP")])).encode(),
                json.dumps(dict(good, supplier_goods={"some": "yes", "places": {}})).encode(), json.dumps(dict(good, supplier_goods={"some": True})).encode(),
-               json.dumps(dict(good, links_told={"x": "2026-12-07"})).encode(), json.dumps(dict(good, links_told={"x": {"on": "2026-12-07", "last_order_at": ""}})).encode(),
+               json.dumps(dict(good, links_told=["2026-12-07"])).encode(), json.dumps(dict(good, links_told={"x": ""})).encode(),
                json.dumps({k: v for k, v in good.items() if k != "away"}).encode()]
         for data in bad:
             with self.subTest(data[:40]):
@@ -1565,12 +1581,13 @@ class SettingsAndSqlTests(unittest.TestCase):
         """The same column holds the customer and the prices."""
         rest = job.ORDER_LINE_QUERY
         for known in ("OPENJSON(CASE WHEN ISJSON(o.Value) = 1 THEN o.Value END, '$.Products') "
-                      "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku')",):
+                      "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku', LineCancelled nvarchar(10) '$.is_cancelled')",):
             self.assertIn(known, rest)
             rest = rest.replace(known, "")
         for word in ("Value", "$", "*"):
             self.assertNotIn(word, rest)
-        self.assertEqual(rest[:rest.index(" FROM ")], "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku")
+        self.assertEqual(rest[:rest.index(" FROM ")], "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku, "
+                         "CASE WHEN o.OrderStatus = N'Cancelled' OR LOWER(p.LineCancelled) = N'true' THEN 1 ELSE 0 END AS Cancelled")
         # An order that cannot be read must still give a row: an inner join would hide it, and that reads as "no wrong link".
         self.assertIn("OUTER APPLY", rest)
         self.assertIn("DATEADD(day, -%d, GETDATE())" % job.ORDER_DAYS, rest)
