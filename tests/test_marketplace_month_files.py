@@ -502,12 +502,64 @@ class ReadAgainTest(MonthCase):
         self.read()
         self.assertEqual(len(self.lists()), 1)
 
-    def test_a_platform_that_cannot_be_read_any_more_changes_nothing(self):
+    def test_a_platform_that_cannot_be_read_any_more_makes_a_new_list_and_so_does_its_return(self):
+        """Else the accountant reads the old list as complete. That one stays as it is, with the withdrawals."""
+        self.read()
+        first = (self.folder / LIST.format(1)).read_bytes()
+        self.drop(BALANCE)
+        for _ in range(2):
+            self.read(expect=2)
+            self.assertEqual((self.lists(), (self.folder / LIST.format(1)).read_bytes()), ([LIST.format(1), LIST.format(2)], first))
+        self.assertEqual([row[:3] for row in self.rows(2) if row[1] == "Shopee"], [["", "Shopee", f"NOT IN THIS LIST: {BALANCE.replace('20261125', '20261201')} is missing"]])
+        self.save_shopee()
+        self.read()
+        self.assertEqual(self.rows(3), self.rows(1))
+
+    def test_what_the_screen_says_when_a_platform_cannot_be_read_any_more(self):
+        """Its withdrawals are not gone, and its days are not zero: nobody knows them now."""
         self.read()
         self.drop(BALANCE)
         self.read(expect=2)
-        self.assertEqual((self.lists(), len(list((self.dir / "records").iterdir()))), ([LIST.format(1)], 1))
-        self.assertIn("Shopee was read last time and not now", self.said)
+        self.assertIn(f"Shopee was read last time and not now: its withdrawals are only in {LIST.format(1)}", self.said)
+        self.assertNotIn("No longer in the list", self.said)
+        self.assertNotIn("S$0.00 now", self.said)
+
+    def test_neither_platform_can_be_read(self):
+        """Without an earlier list there is nothing to correct."""
+        self.drop(BALANCE)
+        self.drop(LAZADA_BALANCE)
+        self.read(expect=2)
+        self.assertEqual(self.lists(), [])
+        self.assertIn("No list: the withdrawals of neither platform could be read", self.said)
+        self.save_shopee()
+        self.read(expect=2)
+        self.drop(BALANCE)
+        self.read(expect=2)
+        self.assertEqual([row[1:3] for row in self.rows(2)[1:]], [["Shopee", f"NOT IN THIS LIST: {BALANCE.replace('20261125', '20261201')} is missing"], ["Lazada", f"NOT IN THIS LIST: {LAZADA_BALANCE} is missing"]])
+
+    def test_a_list_that_is_less_sure_than_before_is_a_new_one_and_so_is_a_sure_one(self):
+        """A withdrawal that is still in process is no withdrawal yet, so the amounts are the same (#520 row 226)."""
+        self.read()
+        self.lines_out.append(("2026-12-30", "Withdrawals, Processing", "Withdrawal", "", -3000))
+        self.save_shopee()
+        for _ in range(2):
+            self.read(expect=2)
+            self.assertEqual(self.lists(), [LIST.format(1), LIST.format(2)])
+        self.assertEqual([row for row in self.rows(2) if "NOT COMPLETE" not in row[2] and "NOT PROVEN" not in row[2]], self.rows(1))
+        self.assertIn("NOT COMPLETE: a kind of line nobody has seen yet: 'Withdrawals, Processing'", [row[2] for row in self.rows(2)])
+        self.lines_out.pop()
+        self.save_shopee()
+        self.read()
+        self.assertEqual(self.rows(3), self.rows(1))
+
+    def test_a_missing_file_that_has_no_withdrawal_completes_the_list_too(self):
+        self.drop(LAZADA_BALANCE)
+        self.read(expect=2)
+        self.settled = [line for line in self.settled if line[1] != "Withdrawal"]
+        self.save_lazada()
+        self.read()
+        self.assertEqual(self.lists(), [LIST.format(1), LIST.format(2)])
+        self.assertEqual([row for row in self.rows(2) if row[1] == "Lazada"], [])
 
     def test_a_missing_file_that_arrives_completes_the_list(self):
         self.drop(LAZADA_BALANCE)

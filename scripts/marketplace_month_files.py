@@ -41,6 +41,7 @@ PROOF = {SHOPEE: STATEMENT, LAZADA: SETTLED}  # the check that shows that a plat
 LIST_COLUMNS = ("Date", "Platform", "Reference", "Amount per platform", "Amount per bank", "Difference", "Matched (Y/N)")
 LIST_NAME, RECORD_NAME = "{}_XB_Marketplace_Payouts_v{}.csv", "{}_marketplace_month_v{}.json"
 RECORD_SCHEMA = "xb.marketplace_month.v1"
+NOT_IN_LIST, NOT_COMPLETE = "NOT IN THIS LIST", "NOT COMPLETE"  # the start of a line of the list that lacks withdrawals
 SHOPEE_DAYS, SETTLED_DAYS = "Shopee order income", "Lazada statements"
 SHOPEE_STATEMENT, SHOPEE_INCOME, SHOPEE_BALANCE, LAZADA_INCOME, LAZADA_BALANCE = KINDS = kinds.FILES
 SHOWN = 10  # days or changes on one screen
@@ -384,13 +385,13 @@ class MonthCheck:
     def _payouts(self, platform, ledger):
         """One row for each withdrawal, and one for each thing that is not sure."""
         if problem := ledger if isinstance(ledger, ms.StatementError) else ledger.problem:
-            return [Payout("", platform, f"NOT IN THIS LIST: {problem}")]
+            return [Payout("", platform, f"{NOT_IN_LIST}: {problem}")]
         lines = ledger.of(self._month)
         rows = [Payout(str(line.day), platform, " ".join(filter(None, (line.text, line.number or line.time))), -line.cents) for line in lines if line.what == ms.WITHDRAWAL]
         try:
             self._need_known(lines)
         except ms.StatementError as error:
-            rows.append(Payout("", platform, f"NOT COMPLETE: {error}"))
+            rows.append(Payout("", platform, f"{NOT_COMPLETE}: {error}"))
         proof = next(check for check in self.checks if check.name == PROOF[platform])
         return rows if proof.status == OK else [*rows, Payout("", platform, f"NOT PROVEN YET: {proof.name}: {proof.status}")]
 
@@ -416,7 +417,11 @@ class Record:
 
     def platforms(self):
         """The platforms whose withdrawals could be read."""
-        return {platform for platform in PLATFORMS if not any(row[1] == platform and row[2].startswith("NOT IN THIS LIST") for row in self.payouts)}
+        return set(PLATFORMS) - {platform for platform, word in self.lacks() if word == NOT_IN_LIST}
+
+    def lacks(self):
+        """{(platform, word)} of the platforms whose withdrawals are not all in the list, or not at all. The reason behind the word can change."""
+        return {(row.platform, word) for row in self._rows() if row.cents is None for word in (NOT_IN_LIST, NOT_COMPLETE) if row.reference.startswith(word)}
 
     def withdrawals(self):
         return Counter(row for row in self._rows() if row.cents is not None)
@@ -429,8 +434,11 @@ class Record:
         return [Payout(*row) for row in self.payouts]
 
     def changes(self, before):
-        """What is not as in the reading `before`, in words. Only the days are cut off, so a withdrawal always shows."""
-        rows, old_rows = self.withdrawals(), before.withdrawals()
+        """What is not as in the reading `before`, in words. Only the days are cut off, so a withdrawal always shows.
+
+        Of a platform that could be read then and not now nobody knows what changed, so nothing of it is called gone."""
+        gone = before.platforms() - self.platforms()
+        rows, old_rows = self.withdrawals(), Counter({row: times for row, times in before.withdrawals().items() if row.platform not in gone})
         found = [f"New in the list: {row.says()}" for row in (rows - old_rows).elements()]
         found += [f"No longer in the list: {row.says()}" for row in (old_rows - rows).elements()]
         old_checks = {(platform, name): (status, text) for platform, name, status, text in before.checks}
@@ -438,6 +446,8 @@ class Record:
                   for platform, name, status, _ in self.checks if old_checks.get((platform, name), ("",))[0] != status]
         by_day = []
         for name, days in self.days.items():
+            if name == SHOPEE_DAYS and SHOPEE in gone:  # they are from the same file as its withdrawals
+                continue
             old = before.days.get(name, {})
             by_day += [f"{name}, {_text(date.fromisoformat(day))}: {_money(old.get(day, 0))} before, {_money(days.get(day, 0))} now"
                        for day in sorted(days.keys() | old.keys()) if days.get(day, 0) != old.get(day, 0)]
@@ -480,17 +490,18 @@ class Kept:
         """Keep the record `now` when it is not as the last one. Returns what was done, in words."""
         before = self._before
         name = lambda version: LIST_NAME.format(self._month, version)  # noqa: E731
-        if not now.platforms():
+        if not before and not now.platforms():
             return ["No list: the withdrawals of neither platform could be read"]
-        if before and (gone := before.platforms() - now.platforms()):
-            return [f"Nothing was written: {' and '.join(sorted(gone))} was read last time and not now. {name(before.list_version)} stays the newest list"]
         newest = self._newest(self._list_folder, LIST_NAME)
-        same_list = before and before.withdrawals() == now.withdrawals() and newest >= before.list_version
+        # A list that lacks withdrawals says so, and so does one that lacks none any more: nobody reads an older one as complete.
+        same_list = before and (before.withdrawals(), before.lacks()) == (now.withdrawals(), now.lacks()) and newest >= before.list_version
         changes = now.changes(before) if before else []
         notes = now.notes()
         if same_list and not changes and before.notes() == notes:
             return [f"Nothing has changed since the last reading. The newest list is {name(before.list_version)}"]
-        said = ["What changed since the last reading:", *(f"  {text}" for text in changes)] if changes else []
+        said = [f"{platform} was read last time and not now: its withdrawals are only in {name(before.list_version)}"
+                for platform in (sorted(before.platforms() - now.platforms()) if before else ())]
+        said += ["What changed since the last reading:", *(f"  {text}" for text in changes)] if changes else []
         if same_list:
             now.list_version = before.list_version
             said.append(f"The withdrawals are the same, so {name(now.list_version)} stays the newest list. "
