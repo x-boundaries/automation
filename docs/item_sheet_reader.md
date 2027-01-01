@@ -26,7 +26,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 **A service without stock control is handed over at every reading.** AutoCount's hourly item list names only items with stock control (and of the inactive ones only those with stock or a recent movement), so such a row looks new to the reader. The poster reads AutoCount itself, sees that the item is there, and makes nothing: the row is `EXISTS` or `DIFFERS`.
 
-**A row that is still being typed waits.** The poster takes a row only when two readings, at least 10 minutes apart, show the same values. So a new row becomes an item about half an hour after the last change.
+**A row that is still being typed waits.** The poster takes a row only when two readings, at least 10 minutes apart, show the same values. So a new row becomes an item about half an hour after the last change. **Tell staff: fill in size, colour, gender and style number together with the rest.** An item goes in without them when they are empty, and what is typed later does not reach AutoCount.
 
 **Every row of the sheet, for the poster's `compare`:** set `by_hand_scope` in **Reader Settings** to `all`, run **Run Once By Hand**, and set it back to `new`. It writes `item_rows_all.json`, a file the poster's runs never read. The timer writes the new rows only, whatever the setting says.
 
@@ -36,7 +36,7 @@ The poster itself runs on the AutoCount server at :12, :27, :42 and :57. All tim
 
 - every new item, with its brand and retail price;
 - items that were created but need a look in AutoCount;
-- each style number that the poster added to AutoCount, once, with its first item ([when it does that](autocount2-automation/item_poster_runbook.md#a-new-style-number)). It is there also when that item was refused, and says so then;
+- each style number that the poster added to AutoCount, once, with its first item, and with the other number when it is nearly the same as one ([when it does that](autocount2-automation/item_poster_runbook.md#a-new-style-number)). It is there also when that item was refused, and says so then;
 - the held lines, with their row in the sheet and what to correct. Newly held lines are all there (up to 300); of the older ones at most 25, as far as the last part has room. The rest is counted.
 
 **When a line is an item under another code** ([the rules](autocount2-automation/item_poster_runbook.md#the-same-item-under-another-code)):

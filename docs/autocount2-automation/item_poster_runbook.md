@@ -27,7 +27,7 @@ Every 15 minutes, on the AutoCount server:
 
 All of these must be true:
 
-- **Complete:** all 18 AutoCount columns are filled, but for those that `may_be_empty` in the settings names. Size, colour, gender and style number are sometimes empty on purpose, so none of them holds a line by itself (INT-AUT546-25): the example settings name these four.
+- **Complete:** all 18 AutoCount columns are filled, but for those that `may_be_empty` in the settings names. Size, colour, gender and style number are sometimes empty on purpose, so none of them holds a line by itself (INT-AUT546-25): the example settings name these four. **Fill in size, colour, gender and style number together with the rest.** A line is complete without them, so its item goes in about half an hour later. What somebody types after that does not reach AutoCount, and nobody is told: this version changes no item. Then type it in AutoCount too.
 - **Settled:** two readings of the sheet, at least 10 minutes apart, show the same values. Any change starts the wait again. Moving the row does not.
 - **Correct:** no rule below holds it.
 - **New:** AutoCount has no item with that code, inactive ones included, and the row is not on the list of older rows, nor nearly the same as one there.
@@ -78,6 +78,7 @@ The rows that have waited longest go first, at most **20 a run**. The rest follo
 | `reads_back_different` + `:<heading>` | stops everything | The item was created, but AutoCount holds another value than the sheet. |
 | `setting_different` + `:<setting>` | stops everything | The item was created, but AutoCount did not keep one of the two settings as the import sets it. |
 | `class_made` + `:<style>` | told | AutoCount has the new style number now. Only in the `new_class` event. |
+| `class_is_near` + `:<other style>` | told | It is nearly the same as the style number named, and the rules let it in. Also on the line of a dry run or of an item whose turn comes later. |
 | `class_without_item` | told | Its item is not in AutoCount yet. Only in the `new_class` event. |
 
 - A row that misses something waits quietly for 24 hours, then it is held, so a half-typed row bothers nobody.
@@ -94,7 +95,7 @@ AutoCount refuses an item whose style number (`ItemClass`) is not in its list, a
 - **How:** AutoCount's own API (`ItemClassCommand`), with the style number only, never by SQL.
 - **When:** right before the first item that has it, and only when everything else on the line is good. A dry run adds nothing and names it (`new_class`).
 - **Once:** right before each save the tool looks in AutoCount's list. So two items of one new style in one run add it once, and the next run finds a style whose item was refused, or whose run stopped in between.
-- **Told:** the email names each new style number with its first item, so a typing mistake is seen the same day. When the item is not in yet, the email says that too.
+- **Told:** the email names each new style number with its first item, and the other one when it is nearly the same as another (`class_is_near`), so a typing mistake is seen the same day. When the item is not in yet, the email says that too.
 - **Asked about first (held):** nobody keeps a list for this. The tool compares with the style numbers and items in AutoCount and with the other lines of the sheet.
 
   | The new style number | Is held when |
@@ -106,12 +107,15 @@ AutoCount refuses an item whose style number (`ItemClass`) is not in its list, a
   - A brand's next style number is often one digit away, so that alone holds nothing: with another style name, or for the other gender, it is another product and goes in.
   - **The rest points to the same product** in either of these cases:
     - **One more size or colour:** the other number has several sizes already, and the new line brings one more in the same colour. Or it has several colours, and the new line brings one more.
-    - **Not how this brand numbers its styles:** some brands give each colour or each size a style number of its own. The tool sees that in the brand's own items in AutoCount: three pairs of numbers that are as near, have one name, and differ in the same way (only the colour, only the size, both, or neither). Fewer than three, and the line is held. Two digits that changed places are counted by themselves, because numbers that go up by one rarely give such a pair.
+    - **Not how this brand numbers its styles:** some brands give each colour or each size a style number of its own. The tool sees that in the brand's own items in AutoCount: three products whose numbers are as near, and differ in the same way (only the colour, only the size, both, or neither). One product counts once, however many numbers it has. Fewer than three, and the line is held. Two digits that changed places are counted by themselves, because numbers that go up by one rarely give such a pair.
   - A new number with a size and colour that the other one has too is a new edition, not one more size of it.
-  - The new lines on the sheet never count as a habit: a number that somebody dragged down the sheet looks the same.
+  - The new lines on the sheet never count as a habit: a number that somebody dragged down the sheet looks the same. So for most brands dragged numbers are held, on every line.
   - **All lines of one new number are held or go in together.**
-  - **The first products of a brand that numbers each colour or size apart** are held, as AutoCount knows nothing of that brand yet. Add a few of its style numbers in AutoCount by hand. Once their items are in, the others go in by themselves.
-  - **Not noticed:** a wrong digit, for a brand that numbers each colour or size apart, when the right number has only one line besides the wrong one. The email names every new style number, so somebody can still see it the same day.
+  - **The first products of a brand that numbers each colour or size apart** are held, as AutoCount knows nothing of that brand yet. Add the style numbers of three such products in AutoCount by hand. Once their items are in, the others go in by themselves.
+  - **What goes in all the same, for a brand that really numbers each colour or size apart:** there a mistake looks just like a good number. The email names the other number beside each of them, and a person must look:
+    - one wrong number on all lines of a new colour, when the right number has one colour so far;
+    - numbers that somebody dragged down the sizes or colours of one product;
+    - a wrong digit in one line, when the right number has only one other line.
   - Two new lines whose style numbers are nearly the same hold each other.
   - **A cell of the other line that still loads or shows an error** (brand, style name, gender, colour or size) could be anything. The new line then waits for it, and is held after 24 hours. That counts also for a line whose item AutoCount has under another style number. While the style number itself is still loading, nothing can be compared, so a new line that is nearly the same can go in at that moment. The other one is held afterwards and names it.
   - **Corrected to a number that is nearly the same again:** held again, and told again.

@@ -332,6 +332,7 @@ class NewClass:
 
     at: str
     line: rows.SheetRow
+    near: str  # the style number that it is nearly the same as; empty: there is none
 
 
 @dataclass
@@ -353,6 +354,7 @@ class Made:
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
     new_class: str = ""  # the style number that AutoCount lacked right before the save
+    near_class: str = ""  # the one that this is nearly the same as
     class_made: bool = False
     old: tuple[tuple[str, str], ...] = ()  # the codes under which the sheet had the item before, each with its stock right before the save
 
@@ -407,13 +409,13 @@ class Audit:
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
             self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
-                                  new_class=e.get("new_class", ""), old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
+                                  new_class=e.get("new_class", ""), near_class=e.get("near_class", ""), old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
         elif kind == "said_saved":
             self.made[key].said_saved = True
         elif kind == "class_made":
             made = self.made[key]
             made.class_made = True
-            self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind))
+            self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind), made.near_class)
         elif kind == "class_saved_but_not_found":
             made = self.made[key]
             # With the item it is the same: AutoCount said that it is saved, and an item without its style number cannot be there.
@@ -623,7 +625,7 @@ class Poster:
         reading, book = self.reading(), self.reader.facts()
         rules, twice = self.rules(book), rows.twice_in_sheet(reading.sheet)
         self._rules, self.in_book = rules, set(book.items)
-        near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
+        self._near = near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
         self._row_words: dict[int, dict[str, str]] = {}  # by the sheet's row
         # A line that the reader took for a new one while another line with its code is in AutoCount's hourly list (row 139).
         self._listed = {ip._key(line.code): line.row for line in reading.known}
@@ -699,8 +701,12 @@ class Poster:
             return Verdict(row, HELD, made.reasons)
         reasons, words = old_code_words(self._with_stock(old))
         if style := self._rules.new_class(row):
-            reasons.append("new_class:" + style)
+            reasons += ["new_class:" + style, *self._is_near(self._near.beside(row))]
         return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, reasons, since, side_by_side(self._rules.to_write(row), None), words)
+
+    @staticmethod
+    def _is_near(other: str) -> list[str]:
+        return ["class_is_near:" + other] if other else []
 
     def _with_stock(self, old: rows.OldCodes | None) -> list[tuple[str, str]]:
         return [(code, self.reader.stock(code)) for code in old.codes] if old else []
@@ -814,7 +820,7 @@ class Poster:
             known = self.reader.item_class(fields["ItemClass"])
             fields["ItemClass"], new_class = (known, "") if known else (fields["ItemClass"], fields["ItemClass"])
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
-        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user, new_class=new_class,
+        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user, new_class=new_class, near_class=self._near.beside(row) if new_class else "",
                           fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
@@ -961,7 +967,7 @@ class Poster:
                 told.add(key)
                 made = self.audit.made.get(ip._key(new.line.code))
                 there = made and made.saved_at or ip._key(new.line.code) in self.in_book
-                reasons = ["class_made:" + new.line.values["ItemClass"], *([] if there else ["class_without_item"])]
+                reasons = ["class_made:" + new.line.values["ItemClass"], *self._is_near(new.near), *([] if there else ["class_without_item"])]
                 memory.tell(key, new.at, {**at, "event": "new_class", **self._line(Verdict(new.line, "", reasons, fields=side_by_side(new.line.values, None, ("ItemClass", "ItemBrand"))))})
         for key in [k for k in memory.value["told"] if k not in told and k.startswith(("made:", "class:"))]:
             memory.tell(key, None)

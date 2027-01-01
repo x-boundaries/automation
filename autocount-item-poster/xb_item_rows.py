@@ -83,6 +83,7 @@ REASONS = {
     "new_class": "The style number {field} is new. AutoCount gets it together with this item.",
     # about a style number that this tool added
     "class_made": "AutoCount has the new style number {field} now.",
+    "class_is_near": "It is nearly the same as {field}.",
     "class_without_item": "Its item is not in AutoCount yet.",
     # after a try to create it
     "save_not_confirmed": "AutoCount gave no answer to the save. The next run looks whether the item is there.",
@@ -397,7 +398,7 @@ def one_slip(a: str, b: str) -> bool:
     return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
-NUMBERED_APART = 3  # so many pairs of style numbers in AutoCount show that a brand numbers its styles this way
+NUMBERED_APART = 3  # so many products in AutoCount show that a brand numbers its styles this way
 
 
 def set_apart(mine: Iterable[Style], others: Iterable[Style]) -> tuple[str, bool]:
@@ -438,9 +439,11 @@ class NearStyles:
     name and gender: many brands give each colour or each size a number of its own. It is a likely mistake (row 137) when the name is the
     same, the gender is no other one, and
     - the other number has several sizes, or several colours, and the new lines are one more of them; or
-    - AutoCount's own items do not show that the brand numbers its styles that way: fewer than NUMBERED_APART pairs of its numbers are
-      as near, with one name, and set apart by the same (`set_apart`). Two digits that changed places are counted by themselves, as
-      numbers that go up by one rarely give such a pair. The sheet's new lines do not count: a number dragged down the sheet looks the same.
+    - AutoCount's own items do not show that the brand numbers its styles that way: fewer than NUMBERED_APART of its products (style
+      names) have numbers that are as near and set apart by the same (`set_apart`). One product counts once, however many numbers it has
+      (row 138). Two digits that changed places are counted by themselves, as numbers that go up by one rarely give such a pair. The
+      sheet's new lines do not count: a number dragged down the sheet looks the same.
+    A near number that is no likely mistake goes in, and is told (`beside`): for such a brand only a person can see whether it is right.
     All lines of one new number get one answer, as the first one that goes in would bring the number into AutoCount.
 
     An item without a brand or a name could be anything, so that counts as the same. So does a cell of the sheet that still loads, but
@@ -451,8 +454,8 @@ class NearStyles:
         self._name: dict[str, dict[str, list[Style]]] = {}  # by the style name, as letters and digits, then by the look of the number
         self._lines: dict[str, list[Style]] = {}  # the sheet's lines by their style number
         self._items: dict[str, dict[str, dict[str, list[Style]]]] = {}  # AutoCount's by brand, name and look
-        self._pairs: dict[str, Counter[tuple[str, bool]]] = {}
-        self._slips: dict[tuple[str, str], list[Style]] = {}
+        self._habits: dict[str, Counter[tuple[str, bool]]] = {}
+        self._slips: dict[tuple[str, str], list[tuple[Style, bool]]] = {}
         in_use = {ip._key(s.code) for s in book.styles}
         unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
         said = ((line, Style.of(line.values, line.row)) for line in lines)
@@ -474,12 +477,17 @@ class NearStyles:
     def of(self, row: SheetRow) -> Style | None:
         """The other one: a certain answer first, then one that looks the same, then AutoCount's. None: there is none."""
         new = Style.of(row.values, row.row)
-        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(look(new.code), ()), self._one_slip_away(new))) for s in styles
+        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(look(new.code), ()), [s for s, likely in self._one_slip_away(new) if likely])) for s in styles
                  if ip._key(s.code) != ip._key(new.code) and _may_equal(s.brand, new.brand)]
         return min(found, key=lambda one: one[:5])[5] if found else None
 
-    def _one_slip_away(self, new: Style) -> list[Style]:
-        """The likely mistakes of this number, by all its lines of this brand."""
+    def beside(self, row: SheetRow) -> str:
+        """The style number that this one is nearly the same as, although it is no likely mistake. Empty: there is none."""
+        return min((s.code for s, likely in self._one_slip_away(Style.of(row.values, row.row)) if not likely), default="")
+
+    def _one_slip_away(self, new: Style) -> list[tuple[Style, bool]]:
+        """The same product under a number that is nearly the same, by all lines of this number and brand; and whether this one is a
+        likely mistake."""
         key = ip._key(new.code), _plain(new.brand)
         if key not in self._slips:
             by_name: dict[str, list[Style]] = {}
@@ -489,7 +497,7 @@ class NearStyles:
             self._slips[key] = [s for name, lines in by_name.items() for s in self._mistyped(name, lines)]
         return self._slips[key]
 
-    def _mistyped(self, name: str, lines: list[Style]) -> Iterable[Style]:
+    def _mistyped(self, name: str, lines: list[Style]) -> Iterable[tuple[Style, bool]]:
         number = look(lines[0].code)
         near: dict[str, list[Style]] = {}
         for looks in [self._name.get(n, {}) for n in (name, "")] if name else self._name.values():
@@ -499,26 +507,29 @@ class NearStyles:
         for other, styles in near.items():
             mine, others = _one_product(lines, styles)
             certain = [[s for s in group if not s.loading] for group in (mine, others)]
-            if all(certain) and self._likely(*certain, sorted(number) == sorted(other)):
-                yield from certain[1]
-            elif certain != [mine, others]:
-                yield from (replace(s, loading=True) for s in others)
+            likely = all(certain) and self._likely(*certain, sorted(number) == sorted(other))
+            if likely or certain == [mine, others]:
+                yield from ((s, likely) for s in others if not s.loading)
+            else:
+                yield from ((replace(s, loading=True), True) for s in others)
 
     def _likely(self, mine: list[Style], others: list[Style], swapped: bool) -> bool:
         by, one_more = set_apart(mine, others)
         return one_more or self._numbered_apart(_plain(mine[0].brand))[by, swapped] < NUMBERED_APART
 
     def _numbered_apart(self, brand: str) -> Counter[tuple[str, bool]]:
-        """How many pairs of the brand's numbers in AutoCount are one slip apart and have one name, by what sets them apart."""
-        if brand not in self._pairs:
-            self._pairs[brand] = Counter()
+        """How many of the brand's products in AutoCount have numbers that are one slip apart, by what sets those apart."""
+        if brand not in self._habits:
+            self._habits[brand] = Counter()
             for looks in self._items.get(brand, {}).values():
+                found: set[tuple[str, bool]] = set()
                 for a, b in combinations(looks, 2):
                     if one_slip(a, b):
                         mine, others = _one_product(looks[a], looks[b])
                         ways = {set_apart(mine, others), set_apart(others, mine)} if mine else ()
-                        self._pairs[brand].update({(by, sorted(a) == sorted(b)) for by, one_more in ways if not one_more})
-        return self._pairs[brand]
+                        found |= {(by, sorted(a) == sorted(b)) for by, one_more in ways if not one_more}
+                self._habits[brand].update(found)
+        return self._habits[brand]
 
 
 # --------------------------------------------------------------------------
