@@ -48,11 +48,12 @@ PINNED_QUERY_SHA256 = {
     "balances": "a61359d4a7bfd9951b0103278d4305bcbb48ce18dbab32d5c55e53343b3c95d2",
     "cards": "15f4cc21d72e89947e96ef76d5ffd0eab9d8445fa0bd00a386dbce50ff7e6868",
     "identity": "5429df38941a267a8ece8d3c8e3a6b4b9543974ee4e11d13d0386b1d17ba36f6",
-    "items": "9c51dee5933cdf2e7d4a5433baeb250c6ee85358c1dd286629ff9522c9004f01",
-    "links": "115bfddde5be4b94f022d733aff5817f44ec2ee588dbdd0459b504fd9b6c433c",
+    "items": "290f0ecf99a2b56f4933f3c48d70f678206b3a5d38dc24513e0f91c8b25fcc1c",
+    "links": "99f3ce0ec093c24823d40bd76d03fb7a6c1ab9207018531b14bc25964355035d",
     "links_written": "a6877af47f5866926df23abe5a2beed4db11f4d3b02023f8f1ff94379be00490",
     "multi_uom": "6009384a934acd182a0bf39218113836ba326c50eeecd1dfcabacd84df9e73ca",
-    "online_places": "7045c09ca07a049ad18b816910effadda873710ad15b9d4a33971ab30013a602",
+    "online_places": "f72f0a44d9b2fbd04a19108a529a54ebaea29be615b35126627efc5dbaea321c",
+    "order_lines": "12de4ce52868f3f41db0070c177784031657b5e25ae0866e545594a28cd0e2d9",
     "sql_time": "55ea2791766679fd010ed952b66c92c99af438d8d8b1f972a256b83a251217bd",
     "supplier_stock": "d9e17ab4f279a88f9be9902f2b9e2780bb7945f14ab949c4773d58ceff7eff11",
 }
@@ -1560,6 +1561,20 @@ class SettingsAndSqlTests(unittest.TestCase):
         self.assertNotIn("$", rest)
         self.assertNotIn("*", rest)
 
+    def test_the_orders_are_read_for_their_two_codes_only(self):
+        """The same column holds the customer and the prices."""
+        rest = job.ORDER_LINE_QUERY
+        for known in ("OPENJSON(CASE WHEN ISJSON(o.Value) = 1 THEN o.Value END, '$.Products') "
+                      "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku')",):
+            self.assertIn(known, rest)
+            rest = rest.replace(known, "")
+        for word in ("Value", "$", "*"):
+            self.assertNotIn(word, rest)
+        self.assertEqual(rest[:rest.index(" FROM ")], "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku")
+        # An order that cannot be read must still give a row: an inner join would hide it, and that reads as "no wrong link".
+        self.assertIn("OUTER APPLY", rest)
+        self.assertIn("DATEADD(day, -%d, GETDATE())" % job.ORDER_DAYS, rest)
+
     def test_the_check_command_reads_no_data_and_a_bad_file_fails(self):
         for path, code in ((EXAMPLE, 0), (ROOT / "config" / "no_such_file.json", 1)):
             done = subprocess.run([sys.executable, str(ROOT / "scripts" / "autocount_auto_sync_list.py"), "check-settings", "--config", str(path)],
@@ -1614,6 +1629,8 @@ class InstallerAndDocsTests(unittest.TestCase):
                      job.LIST_NAME, job.LIST_SCHEMA, job.STATE_NAME, job.STATUS_NAME, job.TODO_TICK, job.TODO_IMPORT, job.TODO_CODE, job.TODO_CARD,
                      INSTALLER.name, "`switched_off_still_listed`", "`without_product`", "`consigned`", "`item_without_space`", "`rose`",
                      "autocount_auto_sync_list.py", "auto_sync_list_email.workflow.json", "`complete`", "`without_item`", "`first_seen`", "`linked`", "clear_fall",
+                     "`places_unknown`", "`wrong_link`", "`link_to_same_item`", "`unread`", "`last_line_at`", job.TODO_PLACE, job.TODO_LINK,
+                     "Never type a stock number into SiteGiant", "`orders.complete` must be `true`",
                      "Complete up to `written_at`", "`true`: complete up to `source.written_at`",
                      "-DryRun", "--no-send", "check-settings", "Undo"):
             self.assertIn(word, runbook)

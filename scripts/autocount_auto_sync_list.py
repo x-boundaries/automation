@@ -1,4 +1,4 @@
-"""Daily list of AutoCount items that need auto-sync (#546 rows 3, 82, 84, 85, 94 to 96, 98 and 99). Read-only.
+"""Daily list of AutoCount items that need auto-sync (#546 rows 3, 82, 84 to 86, 94 to 96, 98, 99, 103, 105 and 106). Read-only.
 
 Stock goes from AutoCount to the web shops through the plugin Unicart+ (SiteGiant), and only for items on
 the plugin's auto-sync list. An item whose shop side was made before its AutoCount side stays off that list
@@ -11,7 +11,13 @@ until a person ticks it, and the shops show it as sold out. This job reads AutoC
              in front is told apart: it has to be corrected in SiteGiant, never imported;
 * switched_off  like in_stock and no_stock, but Auto Sync is off on the item card: on purpose, or by mistake. Counted,
              never asked for, and named once when it has stock for the shops;
+* missing_place  on auto-sync, but SiteGiant does not have the product in the warehouse of a place where it has stock, so
+             it refuses the stock there. Judged by the warehouses in the plugin's product list, never by its log, which
+             keeps old refusals;
+* wrong_link the newest order line of a shop option has the SKU of one AutoCount item, and SiteGiant took another. The
+             same goods under another code are only counted. When no order line can be read, the job says so;
 * places     a place that the shops sell from is gone from the plugin's table, or new in it: only stock there counts;
+* goods      consignment stock counts in another way than in the last email: none left at all, or a place leaves it out;
 * source     whether the plugin's own list of SiteGiant products (iSKUs) in AutoCount can be trusted today. When it is
              older than the newest item or than rule.source_max_age_days, when nobody can tell its age, when it is
              empty or clearly shorter than in the last days, or when clearly more items on auto-sync have no product in
@@ -168,8 +174,16 @@ LINK_WRITTEN_QUERY = (
     "SELECT MAX(u.last_user_update) AS LastWritten FROM sys.dm_db_index_usage_stats AS u "
     "WHERE u.database_id = DB_ID() AND u.object_id = OBJECT_ID(N'dbo.TD_SG_ISku')"
 )
-# PENDING order lines
-ORDER_LINE_QUERY = "SELECT 1"
+# The lines of the shops' orders: the shop's own SKU beside the product that SiteGiant took. Value also holds the customer
+# and the prices: only these two codes are ever read from it. An order that cannot be read still gives one row, without
+# codes, so that it is seen. Cancelled orders count too: their link is as wrong.
+ORDER_LINE_QUERY = (
+    "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku FROM dbo.TD_SG_SalesOrder AS o "
+    "LEFT JOIN dbo.TD_SG_Channel AS c ON c.ChannelId = o.ChannelId "
+    "OUTER APPLY OPENJSON(CASE WHEN ISJSON(o.Value) = 1 THEN o.Value END, '$.Products') "
+    "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku') AS p "
+    "WHERE o.OrderTime >= DATEADD(day, -%d, GETDATE())" % ORDER_DAYS
+)
 QUERIES = {
     "identity": stock.IDENTITY_QUERY, "sql_time": stock.SQL_TIME_QUERY, "balances": stock.BALANCE_QUERY,
     "multi_uom": stock.MULTI_UOM_QUERY, "items": ITEM_QUERY, "links": LINK_QUERY, "auto_sync": AUTO_SYNC_QUERY,
