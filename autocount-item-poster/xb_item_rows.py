@@ -14,7 +14,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -46,6 +46,7 @@ NUMBER_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,8})?\Z")  # AutoCount keeps 8 
 ROUNDED_CODE_RE = re.compile(r"\A[0-9](?:\.[0-9]+)?[eE]\+?[0-9]+\Z")
 SHEET_ERROR_RE = re.compile(r"\A(?:#(?:REF!|N/A|VALUE!|NAME\?|DIV/0!|NUM!|NULL!|ERROR!)|Loading\.\.\.)")
 MAX_TEXT = 1000
+CENT = Decimal("0.01")
 NEW = "new"  # the only kind of line this version knows: a new item. Another kind refuses the file
 KINDS = (NEW,)
 KNOWN = "known"  # a line that is only there to compare with: AutoCount had its code when the sheet was read
@@ -57,7 +58,7 @@ REASONS = {
     "seen_once": "New or just changed: waits until two readings of the sheet show the same row.",
     "empty": "{field} is empty.",
     "sheet_error": "{field} shows an error in the sheet.",
-    "code_has_blanks": "The item code has a blank before or after it.",
+    "code_has_blanks": "The item code has a blank inside it.",
     "code_is_a_rounded_number": "The sheet turned the item code into a rounded number. Type it again as text.",
     "wrong_check_digit": "The last digit does not fit, so a digit is wrong.",
     "code_characters": "The item code is longer than 30 characters or has a character AutoCount codes do not use.",
@@ -112,6 +113,11 @@ def match_key(value: Any) -> str:
     """A code in the one form that look-alikes share: capitals, blanks and, when it is all digits, zeros in front make no difference."""
     text = "".join(str(value if value is not None else "").split()).casefold()
     return (text.lstrip("0") or "0") if text.isascii() and text.isdigit() else text
+
+
+def to_cents(cost: Any) -> Decimal:
+    """A cost as the bulk import writes it: two decimals, half a cent up. On exact decimals, never on floating point (row 134)."""
+    return Decimal(str(cost)).quantize(CENT, ROUND_HALF_UP)
 
 
 # --------------------------------------------------------------------------
@@ -213,8 +219,7 @@ def _line_of(row: Any, texts: Any, headings: list[str], kind: Any) -> SheetRow:
     ok = type(row) is int and row > 0 and isinstance(texts, list) and len(texts) == len(headings) and all(isinstance(v, str) and len(v) <= MAX_TEXT for v in texts)
     if not ok:
         raise ap.PosterError("rows_file_row")
-    # Blanks around a value mean nothing, except around a code: that is another code to everyone who looks it up.
-    values = {h: v if h == "ItemCode" else v.strip(" ") for h, v in zip(headings, texts)}
+    values = {h: v.strip(" ") for h, v in zip(headings, texts)}  # blanks around a value mean nothing, around a code neither (row 135)
     if not values["ItemCode"].strip():
         raise ap.PosterError("rows_file_row_without_code")
     return SheetRow(row, values, kind)
@@ -313,15 +318,13 @@ class RowRules:
     def _code(self, code: str) -> list[str]:
         if SHEET_ERROR_RE.match(code):
             return []
-        if code != code.strip():
-            return ["code_has_blanks"]
         if ROUNDED_CODE_RE.match(code):
             return ["code_is_a_rounded_number"]
         if not ap.ITEM_CODE_RE.match(code):
             return ["code_characters"]
         if self.live and ip.ITEM_CODE_RE.match(code):
             return ["example_code"]
-        return [*(["wrong_check_digit"] if barcodes.wrong_check_digit(code) else []), *(["barcode_clash"] if self.book.clashes(code) else [])]
+        return [*(["code_has_blanks"] if " " in code else []), *(["wrong_check_digit"] if barcodes.wrong_check_digit(code) else []), *(["barcode_clash"] if self.book.clashes(code) else [])]
 
     def _value(self, name: str, value: str) -> list[str]:
         if not value.isprintable():
@@ -331,7 +334,7 @@ class RowRules:
                 return ["not_a_number:" + name]
             if name == "Rate":
                 return [] if Decimal(value) == 1 else ["rate_not_1"]
-            return [] if Decimal(value) else ["zero:" + name]
+            return [] if (to_cents(value) if name == "Cost" else Decimal(value)) else ["zero:" + name]
         if name in FLAGS:
             return [] if value in ("T", "F") else ["not_t_or_f:" + name]
         if name in KNOWN_IN_BOOK and ip._key(value) not in self.book.known[name] and not (name == "ItemClass" and self.send_new_class):
@@ -350,8 +353,12 @@ class RowRules:
         return next((c for c in sorted(self.book.known[name].values()) if c == c.strip() and not SHEET_ERROR_RE.match(c) and not self._value(name, c)), None)
 
     def to_write(self, row: SheetRow) -> dict[str, str]:
-        """What AutoCount is given: the sheet's values, with AutoCount's own spelling of the codes it knows."""
-        return {name: self.book.known[name].get(ip._key(value), value) if name in KNOWN_IN_BOOK and value else value for name, value in row.values.items()}
+        """What AutoCount is given: the sheet's values, with AutoCount's own spelling of the codes it knows, and the cost in cents."""
+        given = {name: self.book.known[name].get(ip._key(value), value) if name in KNOWN_IN_BOOK and value else value for name, value in row.values.items()}
+        cost = given["Cost"]
+        if NUMBER_RE.match(cost) and to_cents(cost) != Decimal(cost):
+            given["Cost"] = f"{to_cents(cost).normalize():f}"
+        return given
 
 
 def twice_in_sheet(rows: Iterable[SheetRow]) -> set[str]:

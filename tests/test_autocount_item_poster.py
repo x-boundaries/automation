@@ -118,7 +118,8 @@ class RowRules(PosterCase):
     def test_a_blank_inside_a_code_makes_no_new_code(self):
         self.book.add(row(1))
         self.run_twice({**row(1), "ItemCode": code(1)[:7] + " " + code(1)[7:]}, {**row(2), "ItemCode": "AB 1"}, {**row(3), "ItemCode": "AB1"})
-        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", ["barcode_clash"])] + [("HELD", ["duplicate_in_sheet"])] * 2)
+        self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]],
+                         [("HELD", ["code_has_blanks", "barcode_clash"]), ("HELD", ["duplicate_in_sheet", "code_has_blanks"]), ("HELD", ["duplicate_in_sheet"])])
         self.assertEqual(self.bridge.saved, [])
 
     def test_a_zero_price_or_cost_is_held_also_without_stock_control(self):
@@ -128,6 +129,31 @@ class RowRules(PosterCase):
         for text in ("1,299.00", "$12", "-5", "1e3", "12.123456789", "abc"):
             with self.subTest(text):
                 self.assert_held(row(1, Price=text), "not_a_number:Price")
+
+    def test_the_cost_goes_in_with_two_decimals_rounded_half_up(self):
+        """Row 134: as the bulk import does. Exact decimals: 1.005 and 2.675 are a little less as floating point numbers."""
+        cases = {"1.005": "1.01", "2.675": "2.68", "61.245": "61.25", "61.2449": "61.24", "61.24999999": "61.25", "0.005": "0.01", "99.995": "100", "100": "100",
+                 "61.2": "61.2", "61.25": "61.25", "61.20000000": "61.2", "999999999.99499999": "999999999.99"}
+        self.run_twice(*(row(n, Cost=text) for n, text in enumerate(cases, start=1)))
+        self.assertEqual(self.result()["counts"], {"CREATED": len(cases)})
+        sent = [e["fields"]["Cost"] for e in self.audit() if e["event"] == "create_intent"]
+        self.assertEqual(sent, [wanted if text != "61.20000000" else text for text, wanted in cases.items()])
+        held = {r["item_code"]: f for r in self.result()["rows"] for f in r["fields"] if f["field"] == "Cost"}
+        self.assertEqual([held[code(n)]["autocount"] for n in range(1, len(cases) + 1)], list(cases.values()))
+
+    def test_a_cost_that_rounds_to_nothing_is_held_and_a_price_is_never_rounded(self):
+        self.assert_held(row(1, Cost="0.004"), "zero:Cost")
+        self.run_twice(row(2, Price="129.995"))
+        self.assertEqual([e["fields"]["Price"] for e in self.audit() if e["event"] == "create_intent"], ["129.995"])
+
+    def test_a_third_decimal_of_the_cost_is_never_a_difference(self):
+        """Whichever side has it: some items hold more than two decimals in AutoCount. A cent is a difference."""
+        cases = (("61.245", "61.25", None), ("61.25", "61.245", None), ("61.245", "61.245", None), ("61.245", "61.24", "61.25"), ("61.25", "61.244", "61.25"))
+        for n, (_sheet, holds, _differs) in enumerate(cases, start=1):
+            self.book.add(row(n), Cost=holds)
+        self.run_twice(*(row(n, Cost=sheet) for n, (sheet, _holds, _differs) in enumerate(cases, start=1)))
+        self.assertEqual([self.status(n) for n in range(1, 6)], [("EXISTS", ["already_there"])] * 3 + [("DIFFERS", ["differs:Cost"])] * 2)
+        self.assertEqual([self.line(n)["fields"][0]["sheet"] for n in (4, 5)], ["61.25"] * 2)
 
     def test_a_rate_other_than_1_is_held(self):
         self.assert_held(row(1, Rate="12"), "rate_not_1")
@@ -150,12 +176,41 @@ class RowRules(PosterCase):
         self.assert_held(row(1), "too_long:Description")
 
     def test_codes_that_are_not_codes_are_held(self):
-        for text, reason in ((" " + code(1), "code_has_blanks"), (code(1) + " ", "code_has_blanks"), ("2.0E+12", "code_is_a_rounded_number"),
-                             ("AB\u00e91", "code_characters"), ("9" * 31, "code_characters")):
+        for text, reason in ((code(1)[:7] + " " + code(1)[7:], "code_has_blanks"), ("AB 1", "code_has_blanks"), ("2.0E+12", "code_is_a_rounded_number"),
+                             ("AB\u00e91", "code_characters"), ("AB1\u00a0", "code_characters"), ("9" * 31, "code_characters")):
             with self.subTest(text):
                 self.run_twice({**row(1), "ItemCode": text})
                 self.assertEqual([(r["status"], r["reasons"]) for r in self.result()["rows"]], [("HELD", [reason])])
         self.assertEqual(self.bridge.saved, [])
+
+    def test_blanks_around_a_code_are_cut_off(self):
+        """Row 135: AutoCount has such codes without the blank."""
+        self.run_twice(*({**row(n), "ItemCode": text} for n, text in ((1, code(1) + " "), (2, "  " + code(2)), (3, " " + code(3) + "  "))))
+        self.assertEqual([self.status(n) for n in (1, 2, 3)], [("CREATED", [])] * 3)
+        self.assertEqual((sorted(self.bridge.saved), sorted(self.book.codes())), ([code(1), code(2), code(3)],) * 2)
+        self.assertEqual([r["item_code"] for r in self.result()["rows"]], [code(1), code(2), code(3)])
+
+    def test_every_check_on_doubles_sees_the_code_without_the_blanks(self):
+        for spelled in (" {}", "{} ", " {} "):
+            with self.subTest(spelled):
+                self.setUp()
+                self.start({**row(5), "ItemCode": code(5) + " "})
+                self.book.add(row(3))
+                self.book.add(row(50), BarCode=code(4))
+                typed = {n: {**row(n), "ItemCode": spelled.format(code(n))} for n in (1, 2, 3, 4, 5)}
+                self.run_twice(row(1), typed[1], {**typed[2], "ItemCode": spelled.format(code(2)[:-1] + "0")}, typed[3], typed[4], typed[5])
+                found = [(r["item_code"], r["status"], r["reasons"]) for r in self.result()["rows"]]
+                self.assertEqual(found, [(code(1), "HELD", ["duplicate_in_sheet"])] * 2 + [(code(2)[:-1] + "0", "HELD", ["wrong_check_digit"]), (code(3), "EXISTS", ["already_there"]),
+                                         (code(4), "HELD", ["barcode_clash"]), (code(5), "OLDER_ROW", ["older_row"])])
+                self.assertEqual(self.bridge.saved, [])
+
+    def test_the_sheets_other_lines_lose_the_blanks_of_their_code_too(self):
+        """So the line of an item that AutoCount has still stands for it, and no second one goes in."""
+        self.book.add(row(1))
+        self.known = ({**row(1), "ItemCode": " " + code(1) + " "},)
+        self.run_twice({**row(2), "Desc2": row(1)["Desc2"]})
+        self.assertEqual(self.status(2), ("HELD", ["same_item:" + code(1)]))
+        self.assertIn("in row 500 of the sheet", self.line(2)["message"])
 
     def test_a_hidden_character_is_held_and_blanks_around_a_text_are_dropped(self):
         self.assert_held(row(1, Desc2="Example\nJacket", UDF_StockSize="L\u200b"), "hidden_character:Desc2", "hidden_character:UDF_StockSize")
@@ -2194,6 +2249,14 @@ class Compare(PosterCase):
         self.assertEqual(details["columns_the_sheet_does_not_carry"]["IsCalcBonusPoint"], {"(empty)": 2, "T": 1})
         self.assertEqual((self.book.conn.total_changes, self.sessions), (before, 0))
         self.assertNotIn(code(2), self.text)
+
+    def test_a_cost_with_more_decimals_and_a_blank_after_a_code_are_no_difference(self):
+        """Rows 134 and 135. A cost that is no number stays as it is."""
+        for n, holds in enumerate(("61.25", "61.24", "61.25"), start=1):
+            self.book.add(row(n), Cost=holds)
+        self.put({**row(1, Cost="61.24995"), "ItemCode": code(1) + " "}, row(2, Cost="61.245"), row(3, Cost="#REF!"), name="all.json", scope="all")
+        _exit, out = self.main("compare", "--rows", str(self.tmp / "queue" / "rows" / "all.json"), "--since", "2026-08-01")
+        self.assertEqual((out["in_sheet"], out["all_fields_equal"], out["differs_by_field"], out["rules_would_hold"]), (3, 1, {"Cost": 2}, {"sheet_error:Cost": 1}))
 
     def test_the_options_are_checked(self):
         for args, error in ((("compare", "--rows", "x"), "since_invalid"), (("compare", "--since", "2026-08-01"), "option_missing"), (("resolve",), "option_missing"),

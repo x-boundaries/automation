@@ -249,11 +249,21 @@ def number_text(value: Any) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def matches(heading: str, found: Any, wanted: str) -> bool:
+    """A cost is compared in cents: some items hold more decimals in AutoCount, and that is no difference (row 134)."""
+    if heading == "Cost" and found is not None:
+        try:
+            return rows.to_cents(found) == rows.to_cents(wanted)
+        except InvalidOperation:  # one of them is no number
+            return False
+    return ip._matches(heading, found, wanted)
+
+
 def differences(wanted: Mapping[str, str], item: Mapping[str, Any], units: list[dict[str, Any]]) -> list[str]:
     """The headings under which AutoCount holds something else than `wanted`. An item has one unit, and that is its base unit."""
 
     unit = units[0] if len(units) == 1 else {}
-    same = {h: ip._matches(h, found, wanted[h]) if wanted[h] else found in (None, "") for h in rows.HEADINGS for found in (ip._cell(h, item, unit),)}
+    same = {h: matches(h, found, wanted[h]) if wanted[h] else found in (None, "") for h in rows.HEADINGS for found in (ip._cell(h, item, unit),)}
     same["UOM"] = same["UOM"] and ip._key(item["BaseUOM"]) == ip._key(wanted["UOM"])
     return [h for h in rows.HEADINGS if not same[h]]
 
