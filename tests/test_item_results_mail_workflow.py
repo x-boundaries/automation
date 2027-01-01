@@ -212,6 +212,16 @@ class AfterAnImport(MailCase):
         self.assertEqual(str(both["Subject"]), "[ Item Import ] 1 New Item, 1 New Style Number")
         self.assertNotIn("not in AutoCount yet", text_of(both))
 
+    def test_a_new_style_number_names_the_one_it_is_nearly_the_same_as(self):
+        """Row 138."""
+        for n, near in ((1, ["class_is_near:EX-2002"]), (2, [])):
+            self.tell("new_class", n, reasons=[f"class_made:EX-200{n}", *near], fields=[{"field": "ItemClass", "sheet": f"EX-200{n}", "autocount": None, "before": None}])
+        message = self.import_mail(self.play(at(self.now), self.file(), RUN)[0])
+        for text in (text_of(message), " ".join(re.sub(r"<[^>]+>", "", html_of(message)).split())):
+            self.assertEqual(text.count("EX-2001, nearly the same as EX-2002"), 1)
+            self.assertEqual(text.count("nearly the same as EX"), 1)
+            self.assertIn("Look at each one", " ".join(text.split()))
+
     def test_a_held_style_number_is_told_what_to_do(self):
         near, other = ["near_class:EX-2001:EX-2002"], ["not_certain:X"]
         for reasons, words in (((near,), "Style number: correct it on the sheet. Is it right? Then add it in AutoCount by hand, and the line goes in."),
@@ -363,7 +373,7 @@ class AfterAnImport(MailCase):
         for n in range(201, 401):
             self.tell("held", n, **each[n])
         for n in range(1, 21):  # as many new style numbers as one run can add
-            self.tell("new_class", n, item_code="V" * 30, description="V&" * 50, fields=[{"field": h, "sheet": "&" * 30, "autocount": None, "before": None} for h in ("ItemClass", "ItemBrand")])
+            self.tell("new_class", n, item_code="V" * 30, description="V&" * 50, reasons=["class_made:X", "class_is_near:" + "&" * 30], fields=[{"field": h, "sheet": "&" * 30, "autocount": None, "before": None} for h in ("ItemClass", "ItemBrand")])
         rows = [line(n, "CREATED", **{"message": "", **each[n]}) for n in numbers] + [line(n, message="&" * 100 + ".", **each[n]) for n in range(201, 401)]
         shot, again = self.play(at(self.now), self.file(*rows), RUN, RUN)
         sent = mails(shot)

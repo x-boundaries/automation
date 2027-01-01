@@ -249,11 +249,21 @@ def number_text(value: Any) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def matches(heading: str, found: Any, wanted: str) -> bool:
+    """A cost is compared in cents: some items hold more decimals in AutoCount, and that is no difference (row 134)."""
+    if heading == "Cost" and found is not None:
+        try:
+            return rows.to_cents(found) == rows.to_cents(wanted)
+        except InvalidOperation:  # one of them is no number
+            return False
+    return ip._matches(heading, found, wanted)
+
+
 def differences(wanted: Mapping[str, str], item: Mapping[str, Any], units: list[dict[str, Any]]) -> list[str]:
     """The headings under which AutoCount holds something else than `wanted`. An item has one unit, and that is its base unit."""
 
     unit = units[0] if len(units) == 1 else {}
-    same = {h: ip._matches(h, found, wanted[h]) if wanted[h] else found in (None, "") for h in rows.HEADINGS for found in (ip._cell(h, item, unit),)}
+    same = {h: matches(h, found, wanted[h]) if wanted[h] else found in (None, "") for h in rows.HEADINGS for found in (ip._cell(h, item, unit),)}
     same["UOM"] = same["UOM"] and ip._key(item["BaseUOM"]) == ip._key(wanted["UOM"])
     return [h for h in rows.HEADINGS if not same[h]]
 
@@ -322,6 +332,7 @@ class NewClass:
 
     at: str
     line: rows.SheetRow
+    near: str  # the style number that it is nearly the same as; empty: there is none
 
 
 @dataclass
@@ -343,6 +354,7 @@ class Made:
     saved_at: str = ""
     holds: Mapping[str, str] = field(default_factory=dict)  # what AutoCount held right after the save
     new_class: str = ""  # the style number that AutoCount lacked right before the save
+    near_class: str = ""  # the one that this is nearly the same as
     class_made: bool = False
     old: tuple[tuple[str, str], ...] = ()  # the codes under which the sheet had the item before, each with its stock right before the save
 
@@ -397,13 +409,13 @@ class Audit:
             before = self.made.get(key)
             tries = before.tries if before and before.digest == e["digest"] else 0
             self.made[key] = Made(e["item_code"], "open", e["row"], e["fields"], e["digest"], e["user"], e["deadline"], tries, kind=e["kind"],
-                                  new_class=e.get("new_class", ""), old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
+                                  new_class=e.get("new_class", ""), near_class=e.get("near_class", ""), old=tuple((code, stock) for code, stock in e["old"]), others=frozenset(ip._key(c) for c in e["others"]))
         elif kind == "said_saved":
             self.made[key].said_saved = True
         elif kind == "class_made":
             made = self.made[key]
             made.class_made = True
-            self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind))
+            self.classes[ip._key(made.new_class)] = NewClass(e["at"], rows.SheetRow(made.row, made.fields, made.kind), made.near_class)
         elif kind == "class_saved_but_not_found":
             made = self.made[key]
             # With the item it is the same: AutoCount said that it is saved, and an item without its style number cannot be there.
@@ -611,14 +623,19 @@ class Poster:
 
     def _judge(self) -> None:
         reading, book = self.reading(), self.reader.facts()
-        rules, twice = self.rules(book), rows.twice_in_sheet(reading.rows)
+        rules, twice = self.rules(book), rows.twice_in_sheet(reading.sheet)
         self._rules, self.in_book = rules, set(book.items)
-        near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
-        self._class_words: dict[int, dict[str, str]] = {}  # by the sheet's row
+        self._near = near = rows.NearStyles(book, reading.sheet) if self.settings.send_new_class else None
+        self._row_words: dict[int, dict[str, str]] = {}  # by the sheet's row
+        # A line that the reader took for a new one while another line with its code is in AutoCount's hourly list (row 139).
+        self._listed = {ip._key(line.code): line.row for line in reading.known}
+        alike = {rows.match_key(line.code): line.row for line in reading.known}
         found = {}
         by_key: dict[str, list[rows.SheetRow]] = {}
         for row in reading.rows:
             missing, wrong = rules.problems(row)
+            if other := self._listed.get(ip._key(row.code)) or alike.get(rows.match_key(row.code)):  # that line has no verdict of its own, so this one names it
+                self._row_words[row.row] = {"duplicate_in_sheet": f"The same item code is in row {other} of the sheet too."}
             asked, loading = self._class_problems(row, near)
             missing, wrong = ([*missing, *asked], wrong) if loading else (missing, [*wrong, *asked])  # a cell that loads is waited for
             found[row.row] = missing, [*(["duplicate_in_sheet"] if rows.match_key(row.code) in twice else []),
@@ -641,11 +658,11 @@ class Poster:
         if not any(c.isdigit() for c in style):
             return ["class_without_digit:" + style], False
         other = near.of(row)
-        if other is None:
+        if other is None or other.loading and rows.Style.of(row.values).loading:  # its own cell that loads is waited for already
             return [], False
         reason = f"near_class:{other.code}:{style}"  # with its own, so that a correction that is nearly the same again is told
         place = f"in row {other.row} of the sheet" if other.row else "in AutoCount"
-        self._class_words[row.row] = {reason: f"Style number {style} is new, and nearly the same as {other.code} {place}."}
+        self._row_words.setdefault(row.row, {})[reason] = f"Style number {style} is new, and nearly the same as {other.code} {place}."
         return [reason], other.loading
 
     def _verdict(self, row: rows.SheetRow, key: str, digest: str, book: rows.BookFacts, missing: list[str], wrong: list[str]) -> Verdict:
@@ -655,6 +672,8 @@ class Poster:
             return self._check(row, made)
         if made and made.status == "open":
             return Verdict(row, WAITING, ["save_not_confirmed"])
+        if key in self._listed and book.has_item(row.code) and self.read_at - datetime.fromisoformat(since) >= self.settings.settle:
+            return Verdict(row, HELD, ["duplicate_in_sheet"], words=self._row_words[row.row])
         if book.has_item(row.code):  # gone since that list was read: the next run judges it afresh
             return self._already_there(row, book.items[key]) or Verdict(row, WAITING, ["seen_once"])
         if made and made.status == "created":
@@ -662,7 +681,7 @@ class Poster:
         if key in (self.audit.older or {}).get(rows.match_key(row.code), ()):
             return Verdict(row, OLDER, ["older_row"])
         if missing and self.read_at - datetime.fromisoformat(seen["missing_since"]) < self.settings.wait:
-            return Verdict(row, WAITING, missing, words=self._class_words.get(row.row, {}))
+            return Verdict(row, WAITING, missing, words=self._row_words.get(row.row, {}))
         if not missing and self.read_at - datetime.fromisoformat(since) < self.settings.settle:
             return Verdict(row, WAITING, ["seen_once"])
         # Only now, for a line that would become an item: items that share a description already are left in peace.
@@ -670,7 +689,7 @@ class Poster:
         others = [] if old else self._same.others(row)
         if missing or wrong or others:
             same = {self._other_reason(o, others): self._other_words(o, others) for o in others}
-            words = {**self._class_words.get(row.row, {}), **same}
+            words = {**self._row_words.get(row.row, {}), **same}
             if old:
                 first = rows.message("wrong_check_digit") if len(old.codes) == 1 else "A digit is wrong."
                 words["wrong_check_digit"] = first + " " + old_codes_sentence(list(old.codes))
@@ -682,8 +701,12 @@ class Poster:
             return Verdict(row, HELD, made.reasons)
         reasons, words = old_code_words(self._with_stock(old))
         if style := self._rules.new_class(row):
-            reasons.append("new_class:" + style)
+            reasons += ["new_class:" + style, *self._is_near(self._near.beside(row))]
         return Verdict(row, WOULD_CREATE if self.settings.dry_run else READY, reasons, since, side_by_side(self._rules.to_write(row), None), words)
+
+    @staticmethod
+    def _is_near(other: str) -> list[str]:
+        return ["class_is_near:" + other] if other else []
 
     def _with_stock(self, old: rows.OldCodes | None) -> list[tuple[str, str]]:
         return [(code, self.reader.stock(code)) for code in old.codes] if old else []
@@ -797,7 +820,7 @@ class Poster:
             known = self.reader.item_class(fields["ItemClass"])
             fields["ItemClass"], new_class = (known, "") if known else (fields["ItemClass"], fields["ItemClass"])
         fence, deadline = "fence-" + secrets.token_hex(16), self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
-        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user, new_class=new_class,
+        self.audit.append("create_intent", item_code=row.code, old=self._with_stock(self._same.old_codes(row)), kind=row.kind, row=row.row, fields=fields, digest=self.memory.value["seen"][key]["digest"], user=user, new_class=new_class, near_class=self._near.beside(row) if new_class else "",
                           fence=fence, deadline=deadline.isoformat(), others=sorted(self._not_ours(user).values()))
         answer, unknown = None, None
         try:
@@ -927,7 +950,7 @@ class Poster:
                 held.setdefault(code_key, []).append(([("dry run: " if self.settings.dry_run else "") + r for r in v.reasons], {**at, "event": "held", **line}))
             elif v.status in (CREATED, EXISTS, DIFFERS):
                 self.in_book.add(code_key)
-        memory.forget_held(self.in_book)
+        memory.forget_held(self.in_book - set(held))
         for key, lines in held.items():
             memory.hold(key, lines)
         # Every item that went in is told from the audit, so that a stop right after a save, or a row the reader leaves out, hides none.
@@ -944,7 +967,7 @@ class Poster:
                 told.add(key)
                 made = self.audit.made.get(ip._key(new.line.code))
                 there = made and made.saved_at or ip._key(new.line.code) in self.in_book
-                reasons = ["class_made:" + new.line.values["ItemClass"], *([] if there else ["class_without_item"])]
+                reasons = ["class_made:" + new.line.values["ItemClass"], *self._is_near(new.near), *([] if there else ["class_without_item"])]
                 memory.tell(key, new.at, {**at, "event": "new_class", **self._line(Verdict(new.line, "", reasons, fields=side_by_side(new.line.values, None, ("ItemClass", "ItemBrand"))))})
         for key in [k for k in memory.value["told"] if k not in told and k.startswith(("made:", "class:"))]:
             memory.tell(key, None)
@@ -1059,7 +1082,7 @@ class Poster:
             known = {name: rules.first_good(name) for name in rows.KNOWN_IN_BOOK}
             if None in known.values():
                 raise ap.PosterError("example_rows_no_good_code")
-            made = rows.example_rows(known, int(f"{self.started.astimezone(SGT):%Y%m%d%H%M%S}"))
+            made = rows.example_rows(known, int(f"{self.started.astimezone(SGT):%Y%m%d%H%M%S}"), self.settings.may_be_empty)
         if self.audit.older is None:
             self.audit.append("older_rows", codes=[])
         ap.publish_in_place(target, rows.file_bytes(made, self.started, rows.SCOPE_NEW))
