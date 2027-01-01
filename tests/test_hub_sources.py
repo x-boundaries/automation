@@ -400,6 +400,13 @@ class TheStateFollowsTheFiles(Case):
         self.assertEqual(self.cells(got, SHOP)["Oct"], ("ok", "Confirmed"))
         self.assertEqual(self.state(got, "market"), ("info", "Partly confirmed"))
 
+    def test_a_month_that_only_waits_for_a_new_export_says_so(self):
+        fx = checked(figures.Files())
+        fx.confirm("2026-09", SHOP)
+        month = next(m for m in fx.net["months"] if (m["month"], m["platform"]) == ("2026-09", SHOP))
+        month["figure"][1], month["waits_for"] = "Provisional", "a new export of SiteGiant's payment report"
+        self.assertEqual(self.cells(self.page(files=fx), SHOP)["Sep"], ("info", "Waits for a new export"))
+
     def test_a_month_with_orders_that_only_autocount_has_is_not_confirmed(self):
         fx = figures.Files()
         fx.confirm("2026-10", SHOP)

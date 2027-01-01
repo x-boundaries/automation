@@ -1610,6 +1610,7 @@ class ConfirmedTest(ConfirmedCase):
         self.assertEqual({r["Status"] for r in self.table("net_sales_by_day.csv", None)}, {"Confirmed"})
         self.assertEqual(self.lines(), [("Net sales", "90.00", "Provisional")])
         self.assertIn("2026-11 Shopee: Provisional, the month is not over", self.stdout)
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})  # the rest of the month, no export
 
     # --- after Confirmed
     def confirmed_first(self):
@@ -1861,6 +1862,37 @@ class ConfirmedTest(ConfirmedCase):
         self.run_sales("two", previous="one")
         self.assertEqual(self.mark(), ("Provisional", "a payment report of an earlier run was given again"))
         self.assertEqual(self.mark("FAKES1101")[0], "Confirmed")  # it was before
+
+    def test_the_file_for_the_hub_says_when_a_month_only_waits_for_a_new_export(self):
+        """Every order of November is settled, but the last run got the payment reports of an earlier one, so it cannot be Confirmed."""
+        self.sold_on_lazada("900000000001", 10900)
+        row = self.sold_on_lazada("900000000002", 5450)
+        row["Sitegiant Order Status"] = "Shipped"
+        self.run_sales("one")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})  # one is Confirmed, one has an open order
+        row["Sitegiant Order Status"] = "Completed"
+        self.export_number += 1
+        self.came_back("900000000001", "SKU-A", platform="Lazada", status="BUYER_RETURN_ITEM", day="2027-01-29")
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": None})
+        self.returns[-1]["Return Order Status"] = "REFUND_REJECT"
+        self.extra = self.keep_payment_reports()
+        self.run_sales("three", previous="two")
+        self.assertEqual(self.lines(channel="Lazada")[0][2], "Provisional")
+        self.assertEqual(self.waits_for(), {"Shopee": None, "Lazada": "a new export of SiteGiant's payment report"})
+        self.extra = []
+        self.export_number += 1
+        self.run_sales("four", previous="three")
+        self.assertEqual((self.lines(channel="Lazada")[0][2], self.waits_for()), ("Confirmed", {"Shopee": None, "Lazada": None}))
+
+    def sold_on_lazada(self, order, cents):
+        row = self.lazada_row(order, price=cents)
+        self.invoice("Lazada", order, f"IV-{order[-4:]}", "2026-11-10", [("SKU-A", 1, cents)])
+        return row
+
+    def waits_for(self):
+        data = json.loads((self.out / "marketplace_net_sales.json").read_text(encoding="utf-8"))
+        return {m["platform"]: m.get("waits_for") for m in data["months"] if m["month"] == "2026-11"}
 
     def test_the_file_for_the_hub_has_the_same_figures(self):
         self.confirmed_first()

@@ -422,6 +422,18 @@ class MonthStatus(unittest.TestCase):
         self.assertEqual(raw["status"][SHOP]["restated"], [], "AutoCount's own corrections are on Data issues")
         self.assertEqual(self.fx.get({"fn": "ask", "month": "2026-09"})[0]["month_summary"][0]["status_reasons"], ["no order of it can change any more"])
 
+    def test_a_month_without_an_open_order_says_what_it_waits_for(self):
+        """Without the key the month still runs: the weekly tool names a new export once the month is over."""
+        self.fx.confirm("2026-09", SHOP)
+        month = next(m for m in self.fx.net["months"] if (m["month"], m["platform"]) == ("2026-09", SHOP))
+        month["figure"][1] = "Provisional"
+        for waits, says in (("a new export of SiteGiant's payment report", "it waits for a new export of SiteGiant's payment report"), (None, "the month is not over yet")):
+            with self.subTest(says):
+                month.pop("waits_for", None)
+                month.update({"waits_for": waits} if waits else {})
+                got = self.fx.get({"fn": "feed", "month": "2026-09"})[0]["status"][SHOP]
+                self.assertEqual((got["state"], got["reasons"]), ("provisional", [says]))
+
     def test_autocounts_held_orders_are_said_of_its_own_months_only(self):
         for m in self.fx.feed["months"]:
             m["held_orders"] = {LAZ: {"stored": False, "text": "Lazada is not matched yet", "orders": []}}

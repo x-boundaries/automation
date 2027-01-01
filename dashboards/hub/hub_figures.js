@@ -132,7 +132,7 @@
     if (net && net.open) why.push(net.open + " of " + plural(net.orders, "order", "orders") + " can still change, cancelled ones included");
     if (t.site && t.fresh) why.push(plural(t.fresh, "new order still uses", "new orders still use") + " AutoCount's fees");
     if (!t.site) why.push("no sales yet");
-    if (!why.length && !net.confirmed) why.push("the month is not over yet");
+    if (!why.length && !net.confirmed) why.push(net.waitsFor ? "it waits for " + net.waitsFor : "the month is not over yet");
     return { state: why.length ? "provisional" : "final", final_since: "", reason: why[0] || "no order of it can change any more", reasons: why, restated: [] };
   }
 

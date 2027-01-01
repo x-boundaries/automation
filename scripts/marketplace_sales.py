@@ -101,6 +101,9 @@ GAVE_BACK = "taken back and given back by Shopee: the sale stands"
 NOT_TAKEN = "on SiteGiant's list, but Shopee took nothing back: taken off net sales"
 KEPT_AT_MOST = 1000  # cents. Shopee takes back the sale less its fees, plus something for the parcel: less than half of this on every return looked at
 
+# What a month waits for when no order of it is open: a payment report that an earlier run had read cannot show what changed since.
+NEW_EXPORT = "a new export of SiteGiant's payment report"
+
 ENDED = ("cancelled", "lost or damaged")
 COMPLETED = "completed"
 PAID = (COMPLETED, "returned")  # SiteGiant's order status once the platform has settled the order
@@ -1075,6 +1078,11 @@ class MonthlySales:
         """AutoCount was read after the month ended. A month that still runs has only a part of its sales."""
         return self._rule.read_on > month.last
 
+    def waits_for(self, month, entry):
+        """What a Provisional month without an open order waits for, or nothing while it still runs. Also for a month of an earlier run:
+        its orders were settled, so only old files can have kept it from being Confirmed (see _mark)."""
+        return NEW_EXPORT if entry["confirmed"] is None and not entry["open"] and self.is_over(month) else ""
+
     def _entry(self, month, platform):
         """What is kept of one channel's month: see Reported."""
         rows, before = self.of(month, platform), self._reported.entry(month, platform) or {"confirmed": None, "days": {}, "orders": {}}
@@ -1609,7 +1617,7 @@ def _confirmed_rows(sales):
 def net_sales_json(sales):
     """The same figures and marks for the Performance Hub, in cents without GST. Finance only: it has order numbers.
 
-    A figure is [as shown, status, changed after Confirmed].
+    A figure is [as shown, status, changed after Confirmed]. `waits_for` is there only for a month that is over and Provisional without an open order.
     """
     rule = sales.rule
     returns_to = min(rule.newest_returns.get(platform, date.min) for platform in sales.platforms)  # for every channel
@@ -1618,7 +1626,8 @@ def net_sales_json(sales):
         "schema": NET_SALES_SCHEMA, "version": 1, "autocount_read_on": str(rule.read_on),
         "returns_to": None if returns_to == date.min else str(returns_to), "return_days": rule.return_days,
         "shopee_checked_from": checked[0], "shopee_checked_to": checked[1],  # against Shopee's own files; None when never
-        "months": [month_json(month, platform, entry) for month, platform, entry in _entries(sales)]}
+        "months": [{**month_json(month, platform, entry), **({"waits_for": waits} if (waits := sales.waits_for(month, entry)) else {})}
+                   for month, platform, entry in _entries(sales)]}
 
 
 def month_json(month, platform, entry):
