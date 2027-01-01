@@ -412,16 +412,23 @@ class RunbookTests(unittest.TestCase):
         self.assertIn("one email `Site check did not run` with `no_internet`", trial, "this email must have left once before the switch-on")
         self.assertEqual(dict(steps)["S4"], "Undo HW5, then deactivate the workflow")
 
+    def test_switching_one_check_off_again_keeps_the_others_watched(self):
+        """`website_checks` `off` in the health settings stops the watch on all four, so no step switches it off on its own (#268 row 200)."""
+        undo = dict(re.findall(r"(?m)^\| ([A-Z]\d) \| .* \| (.+) \|$", self.text))
+        self.assertEqual({step: undo[step] for step in ("W9", "P4", "S4")},
+                         {step: "Undo %s, then deactivate the workflow" % health for step, health in (("W9", "HW2"), ("P4", "HW4"), ("S4", "HW5"))})
+        self.assertNotIn("`website_checks` to `off`", self.text)
+
     def test_the_health_check_can_learn_any_of_the_checks_first(self):
-        """The no-stock check may still be off when the price check or the site check goes live; its ID is then left out."""
+        """The no-stock check may still be off when the price check or the site check goes live; its entry then keeps the placeholder (#268 row 188)."""
         text = (ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
         steps = {name: re.search(r"(?m)^\| %s \| .*website_checks\.md.*$" % name, text).group(0) for name in ("HW2", "HW4", "HW5")}
+        self.assertIn("**When the no-stock check is not switched on yet,** its entry in the same copy reads `REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID` with `bind_later: true`", steps["HW4"])
+        self.assertIn("what HW4 says about the no-stock check holds here too", steps["HW5"])
         for name in ("HW4", "HW5"):
-            self.assertIn("**when the no-stock check is not switched on yet,** its ID in the `WATCH` list is `''` in the same copy", steps[name].replace("**When", "**when"))
-            self.assertIn("each morning until step HW2 that orders without stock are not watched", steps[name])
             self.assertNotIn("on the day of HW2 when that comes later", steps[name])
-        self.assertIn("unless HW4 or HW5 came first", steps["HW2"])
-        self.assertIn("read the `WATCH` list back: no ID of a check that is switched on is `''`", steps["HW2"])
+        self.assertIn("with the ID of that workflow in place of `REPLACE_WITH_WEBSITE_CHECKS_WORKFLOW_ID`", steps["HW2"])
+        self.assertIn("each check that is switched on has its workflow ID, and none is `''`", steps["HW2"])
         self.assertIn("set to `on` at step HW2, HW4 or HW5", text)
 
     def test_the_limits_of_the_price_check_are_the_ones_of_the_runbook(self):
