@@ -1800,6 +1800,14 @@ class NewStyle(PosterCase):
                 self.run_twice(row(1, ItemClass="1101235", Desc2="Example Vest", UDF_StockColour="Another"))
                 self.assertEqual(self.status(1)[0], status)
 
+    def test_items_without_a_name_are_no_third_product(self):
+        self.product("UDF_StockColour")
+        self.product("UDF_StockColour", first=63, name="Example Mug")
+        self.product("UDF_StockColour", first=66, name="")
+        self.there({"ItemClass": "1101234"})
+        self.run_twice(row(1, ItemClass="1101235", Desc2="Example Vest", UDF_StockColour="Another"))
+        self.assertEqual(self.status(1)[0], "HELD")
+
     def test_capitals_and_signs_make_no_other_size_or_colour(self):
         self.vendor()
         self.there(*({"ItemClass": "1101234", "UDF_StockSize": size, "UDF_StockColour": "Dark Blue"} for size in ("S", "M")))

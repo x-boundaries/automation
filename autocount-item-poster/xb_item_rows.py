@@ -482,8 +482,9 @@ class NearStyles:
         return min(found, key=lambda one: one[:5])[5] if found else None
 
     def beside(self, row: SheetRow) -> str:
-        """The style number that this one is nearly the same as, although it is no likely mistake. Empty: there is none."""
-        return min((s.code for s, likely in self._one_slip_away(Style.of(row.values, row.row)) if not likely), default="")
+        """For a line that goes in, as `of` knows nothing against it: the style number of the same product that is nearly the same all the
+        same. Empty: there is none."""
+        return min((s.code for s, _likely in self._one_slip_away(Style.of(row.values, row.row))), default="")
 
     def _one_slip_away(self, new: Style) -> list[tuple[Style, bool]]:
         """The same product under a number that is nearly the same, by all lines of this number and brand; and whether this one is a
