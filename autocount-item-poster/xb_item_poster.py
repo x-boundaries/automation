@@ -651,7 +651,7 @@ class Poster:
         if not any(c.isdigit() for c in style):
             return ["class_without_digit:" + style], False
         other = near.of(row)
-        if other is None:
+        if other is None or other.loading and rows.Style.of(row.values).loading:  # its own cell that loads is waited for already
             return [], False
         reason = f"near_class:{other.code}:{style}"  # with its own, so that a correction that is nearly the same again is told
         place = f"in row {other.row} of the sheet" if other.row else "in AutoCount"

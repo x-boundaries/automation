@@ -12,9 +12,10 @@ import re
 import sys
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -261,12 +262,14 @@ class Style:
     brand: str = ""
     name: str = ""
     gender: str = ""
+    colour: str = ""
+    size: str = ""
     row: int = 0  # the line of the sheet; 0: an item, or AutoCount's list of style numbers
-    loading: bool = False  # its brand, name or gender shows an error or still loads, and counts as empty here
+    loading: bool = False  # one of the others shows an error or still loads, and counts as empty here
 
     @staticmethod
     def of(values: Mapping[str, Any], row: int = 0) -> Style:
-        code, *about = (str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender"))
+        code, *about = (str(values[h] if values[h] is not None else "").strip() for h in ("ItemClass", "ItemBrand", "Desc2", "UDF_StockGender", "UDF_StockColour", "UDF_StockSize"))
         shown = ["" if SHEET_ERROR_RE.match(text) else text for text in about]
         return Style(code, *shown, row, loading=shown != about)
 
@@ -394,44 +397,128 @@ def one_slip(a: str, b: str) -> bool:
     return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
+NUMBERED_APART = 3  # so many pairs of style numbers in AutoCount show that a brand numbers its styles this way
+
+
+def set_apart(mine: Iterable[Style], others: Iterable[Style]) -> tuple[str, bool]:
+    """What sets the lines of one style number apart from those of another one with the same name: their size, their colour, both, or
+    nothing, as soon as they share one size of one colour. And whether the other number has several sizes or colours already, so that
+    these lines look like one more of them."""
+
+    here, there = ({(_variant(s.colour), _variant(s.size)) for s in styles} for styles in (mine, others))
+    colours, sizes = ({pair[n] for pair in there} for n in (0, 1))
+    if here & there:
+        return "nothing", False
+    if any(colour in colours for colour, _size in here):
+        return "size", len(sizes) > 1
+    return ("colour", len(colours) > 1) if any(size in sizes for _colour, size in here) else ("both", False)
+
+
+def _variant(text: str) -> str:
+    """A size or colour to compare; DEFAULT and an empty one both say none."""
+    plain = _plain(text)
+    return "" if plain == "default" else plain
+
+
+def _may_equal(a: str, b: str) -> bool:
+    return not a or not b or _plain(a) == _plain(b)
+
+
+def _one_product(mine: Iterable[Style], others: Iterable[Style]) -> tuple[list[Style], list[Style]]:
+    """Of two style numbers with one name, the lines whose brand and gender may be the same."""
+    pairs = [(a, b) for a in mine for b in others if _may_equal(a.gender, b.gender) and _may_equal(a.brand, b.brand)]
+    return list(dict.fromkeys(a for a, _b in pairs)), list(dict.fromkeys(b for _a, b in pairs))
+
+
 class NearStyles:
     """Whether a new style number is nearly the same as another one of its brand, by what AutoCount and the sheet hold already; nobody
-    keeps a list. Vendors number their styles one after the other, so a number that is one digit away is mostly another style. But who
-    mistypes a number still writes the right brand, name and gender. So two numbers are nearly the same when they
-    - look the same (`look`), whatever the name; or
-    - are one typing mistake apart, and have the same style name and no other gender.
-    What is empty could be anything, so it counts as the same: an item without a brand or a name, a style number that no item has, a
-    cell of the sheet that still loads. The answer to such a cell is not final (`loading`): mostly it is there at the next reading."""
+    keeps a list. Two numbers that look the same (`look`) always are, whatever the name.
+
+    Vendors number their styles one after the other, so one typing mistake apart (`one_slip`) is mostly another style, also with the same
+    name and gender: many brands give each colour or each size a number of its own. It is a likely mistake (row 137) when the name is the
+    same, the gender is no other one, and
+    - the other number has several sizes, or several colours, and the new lines are one more of them; or
+    - AutoCount's own items do not show that the brand numbers its styles that way: fewer than NUMBERED_APART pairs of its numbers are
+      as near, with one name, and set apart by the same (`set_apart`). Two digits that changed places are counted by themselves, as
+      numbers that go up by one rarely give such a pair. The sheet's new lines do not count: a number dragged down the sheet looks the same.
+    All lines of one new number get one answer, as the first one that goes in would bring the number into AutoCount.
+
+    An item without a brand or a name could be anything, so that counts as the same. So does a cell of the sheet that still loads, but
+    then the answer is not final (`loading`): mostly the cell is there at the next reading."""
 
     def __init__(self, book: BookFacts, lines: Iterable[SheetRow]):
         self._look: dict[str, list[Style]] = {}
         self._name: dict[str, dict[str, list[Style]]] = {}  # by the style name, as letters and digits, then by the look of the number
+        self._lines: dict[str, list[Style]] = {}  # the sheet's lines by their style number
+        self._items: dict[str, dict[str, dict[str, list[Style]]]] = {}  # AutoCount's by brand, name and look
+        self._pairs: dict[str, Counter[tuple[str, bool]]] = {}
+        self._slips: dict[tuple[str, str], list[Style]] = {}
         in_use = {ip._key(s.code) for s in book.styles}
         unused = (Style(code) for key, code in book.known["ItemClass"].items() if key not in in_use)
         said = ((line, Style.of(line.values, line.row)) for line in lines)
-        on_sheet = {(s.code, s.brand, s.name, s.gender, s.loading): s for line, s in said  # each once
-                    if not (s.loading and book.has_item(line.code))}.values()  # AutoCount's own item says what that line is
-        for style in (*sorted(book.styles, key=lambda s: (s.code, s.brand, s.name, s.gender)), *on_sheet):
+        # AutoCount's own item says what a loading line is, unless the sheet gives it another style number (row 130).
+        on_sheet = {astuple(replace(s, row=0)): s for line, s in said  # each once
+                    if not (s.loading and book.has_item(line.code) and ip._key(s.code) in in_use)}.values()
+        for style in (*sorted(book.styles, key=astuple), *on_sheet):
             if style.code and not SHEET_ERROR_RE.match(style.code):
-                seen_as = look(style.code)
+                seen_as, name = look(style.code), _plain(style.name)
                 self._look.setdefault(seen_as, []).append(style)
-                self._name.setdefault(_plain(style.name), {}).setdefault(seen_as, []).append(style)
+                self._name.setdefault(name, {}).setdefault(seen_as, []).append(style)
+                if style.row:
+                    self._lines.setdefault(ip._key(style.code), []).append(style)
+                elif name and not style.loading:
+                    self._items.setdefault(_plain(style.brand), {}).setdefault(name, {}).setdefault(seen_as, []).append(style)
         for style in unused:  # nothing says what they are, so only the look of the number counts
             self._look.setdefault(look(style.code), []).append(style)
 
     def of(self, row: SheetRow) -> Style | None:
         """The other one: a certain answer first, then one that looks the same, then AutoCount's. None: there is none."""
         new = Style.of(row.values, row.row)
-        mine, name = look(new.code), _plain(new.name)
-        by_name = [self._name.get(n, {}) for n in (name, "")] if name else self._name.values()
-        slips = (s for looks in by_name for other, styles in looks.items() if one_slip(mine, other) for s in styles if self._may_equal(s.gender, new.gender))
-        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(mine, ()), slips)) for s in styles
-                 if ip._key(s.code) != ip._key(new.code) and self._may_equal(s.brand, new.brand)]
+        found = [(s.loading, n, s.row > 0, s.code, s.row, s) for n, styles in enumerate((self._look.get(look(new.code), ()), self._one_slip_away(new))) for s in styles
+                 if ip._key(s.code) != ip._key(new.code) and _may_equal(s.brand, new.brand)]
         return min(found, key=lambda one: one[:5])[5] if found else None
 
-    @staticmethod
-    def _may_equal(a: str, b: str) -> bool:
-        return not a or not b or _plain(a) == _plain(b)
+    def _one_slip_away(self, new: Style) -> list[Style]:
+        """The likely mistakes of this number, by all its lines of this brand."""
+        key = ip._key(new.code), _plain(new.brand)
+        if key not in self._slips:
+            by_name: dict[str, list[Style]] = {}
+            for line in self._lines.get(key[0], ()):
+                if _may_equal(line.brand, new.brand):
+                    by_name.setdefault(_plain(line.name), []).append(line)
+            self._slips[key] = [s for name, lines in by_name.items() for s in self._mistyped(name, lines)]
+        return self._slips[key]
+
+    def _mistyped(self, name: str, lines: list[Style]) -> Iterable[Style]:
+        number = look(lines[0].code)
+        near: dict[str, list[Style]] = {}
+        for looks in [self._name.get(n, {}) for n in (name, "")] if name else self._name.values():
+            for other, styles in looks.items():
+                if one_slip(number, other):
+                    near.setdefault(other, []).extend(styles)
+        for other, styles in near.items():
+            mine, others = _one_product(lines, styles)
+            certain = [[s for s in group if not s.loading] for group in (mine, others)]
+            if all(certain) and self._likely(*certain, sorted(number) == sorted(other)):
+                yield from certain[1]
+            elif certain != [mine, others]:
+                yield from (replace(s, loading=True) for s in others)
+
+    def _likely(self, mine: list[Style], others: list[Style], swapped: bool) -> bool:
+        by, one_more = set_apart(mine, others)
+        return one_more or self._numbered_apart(_plain(mine[0].brand))[by, swapped] < NUMBERED_APART
+
+    def _numbered_apart(self, brand: str) -> Counter[tuple[str, bool]]:
+        """How many pairs of the brand's numbers in AutoCount are one slip apart and have one name, by what sets them apart."""
+        if brand not in self._pairs:
+            self._pairs[brand] = Counter()
+            for looks in self._items.get(brand, {}).values():
+                for a, b in combinations(looks, 2):
+                    if one_slip(a, b):
+                        mine, others = _one_product(looks[a], looks[b])
+                        ways = {set_apart(mine, others), set_apart(others, mine)} if mine else ()
+                        self._pairs[brand].update({(by, sorted(a) == sorted(b)) for by, one_more in ways if not one_more})
+        return self._pairs[brand]
 
 
 # --------------------------------------------------------------------------

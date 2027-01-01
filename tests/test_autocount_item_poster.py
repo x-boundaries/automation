@@ -1604,6 +1604,129 @@ class NewStyle(PosterCase):
             with self.subTest(there=there, typed=typed):
                 self.near({"ItemClass": "1101234", **there}, {"ItemClass": "1101235", **typed}, None)
 
+    def vendor(self, *split: str, name: str = "Example Cap", brand: str = "BRAND-EX", first: int = 60) -> None:
+        """Items of a vendor that numbers its styles one after the other: 5501231, 5501232 and so on have one name. `split`: the heading
+        that differs from one number to the next, such as the colour."""
+        for n in range(4):
+            style = f"550{first}{n + 1}"
+            self.book.conn.execute("INSERT INTO ItemClass VALUES (?)", (style,))
+            self.book.add(row(first + n, ItemClass=style, Desc2=name, ItemBrand=brand, **{h: f"{h[-4:]} {n}" for h in split}))
+
+    def there(self, *items: dict) -> None:
+        for n, item in enumerate(items, start=40):
+            self.book.conn.execute("INSERT INTO ItemClass SELECT ? WHERE NOT EXISTS (SELECT 1 FROM ItemClass WHERE ItemClass = ?)", (item["ItemClass"],) * 2)
+            self.book.add(row(n, **{"Desc2": "Example Vest", **item}))
+
+    WAYS = (("UDF_StockColour",), ("UDF_StockSize",), ("UDF_StockColour", "UDF_StockSize"), ())
+
+    def test_a_vendor_that_gives_each_colour_or_size_its_own_number_is_not_asked_about(self):
+        """Row 137. AutoCount's own items say how a brand numbers its styles; nobody keeps a list."""
+        for split in self.WAYS:
+            other = {h: "Another" for h in split}
+            for known in (False, True):
+                with self.subTest(split=split, known=known):
+                    self.setUp()
+                    if known:
+                        self.vendor(*split)
+                    self.there({"ItemClass": "1101234"})
+                    self.run_twice(row(1, ItemClass="1101235", Desc2="Example Vest", **other))
+                    self.assertEqual(self.status(1), ("CREATED", []) if known else ("HELD", ["near_class:1101234:1101235"]))
+
+    def test_only_what_the_brand_itself_does_in_the_same_way_counts(self):
+        line = {"ItemClass": "1101235", "Desc2": "Example Vest", "UDF_StockColour": "Another"}
+        for what, vendor in (("another brand", {"split": ("UDF_StockColour",), "brand": "OTHER-BRAND"}), ("another way", {"split": ("UDF_StockSize",)}), ("no name", {"split": ("UDF_StockColour",), "name": ""})):
+            with self.subTest(what):
+                self.setUp()
+                self.vendor(*vendor.pop("split"), **vendor)
+                self.there({"ItemClass": "1101234"})
+                self.run_twice(row(1, **line))
+                self.assertEqual(self.status(1)[0], "HELD")
+
+    def test_two_pairs_are_no_habit_and_the_lines_own_numbers_do_not_count(self):
+        for numbers, status in ((("1101234", "1101236"), "HELD"), (("1101234", "1101236", "1101237"), "CREATED")):  # 1 and 3 pairs without 1101235
+            with self.subTest(numbers):
+                self.setUp()
+                self.there(*({"ItemClass": n, "UDF_StockColour": "Colour " + n} for n in numbers))
+                self.run_twice(row(1, ItemClass="1101235", Desc2="Example Vest", UDF_StockColour="Another"))
+                self.assertEqual(self.status(1)[0], status)
+
+    def test_a_wrong_digit_in_one_line_of_a_style_is_held_however_the_vendor_numbers(self):
+        """The other number has several sizes, or several colours, and the line is one more of them."""
+        sizes = [{"ItemClass": "1101234", "UDF_StockSize": size} for size in ("S", "M")]
+        colours = [{"ItemClass": "1101234", "UDF_StockColour": colour} for colour in ("Red", "Green")]
+        for what, items, line in (("size", sizes, {"UDF_StockSize": "L"}), ("colour", colours, {"UDF_StockColour": "Blue"})):
+            for typed in ("1101235", "1101243", "1101224", "110123", "2101234"):
+                with self.subTest(what=what, typed=typed):
+                    self.setUp()
+                    self.vendor("UDF_StockColour")
+                    self.vendor("UDF_StockSize", first=70, name="Example Bag")
+                    self.there(*items)
+                    self.run_twice(row(1, ItemClass=typed, Desc2="Example Vest", **line))
+                    self.assertEqual(self.status(1), ("HELD", ["near_class:1101234:" + typed]))
+
+    def test_two_digits_that_changed_places_are_held_however_the_vendor_numbers(self):
+        """Its numbers go up by one, so its items show no such pair."""
+        self.vendor("UDF_StockColour")
+        self.there({"ItemClass": "1101234"})
+        self.run_twice(row(1, ItemClass="1101243", Desc2="Example Vest", UDF_StockColour="Another"), row(2, ItemClass="1101235", Desc2="Example Vest", UDF_StockColour="Another"))
+        self.assertEqual((self.status(1), self.status(2)), (("HELD", ["near_class:1101234:1101243"]), ("CREATED", [])))
+
+    def test_a_number_that_was_dragged_down_the_sheet_is_held_on_every_line(self):
+        """Each line has the next number. The new lines themselves say nothing about how the vendor numbers."""
+        self.run_twice(*(row(n, ItemClass=f"110123{n}", Desc2="Example Vest", UDF_StockSize=f"Size {n}") for n in range(1, 7)))
+        self.assertEqual(({self.status(n)[0] for n in range(1, 7)}, self.styles()), ({"HELD"}, []))
+
+    def test_all_lines_of_one_new_number_are_held_together(self):
+        """Else the first one that goes in brings the number into AutoCount, and the others follow."""
+        self.vendor("UDF_StockColour", "UDF_StockSize")
+        self.there(*({"ItemClass": "1101234", "UDF_StockSize": size} for size in ("S", "M")))
+        new = {"ItemClass": "1101235", "Desc2": "Example Vest"}
+        lines = row(1, **new, UDF_StockColour="Another", UDF_StockSize="XXL"), row(2, **new, UDF_StockSize="L")
+        self.run_twice(*lines)
+        self.assertEqual([self.status(n) for n in (1, 2)], [("HELD", ["near_class:1101234:1101235"])] * 2)
+        self.setUp()
+        self.vendor("UDF_StockColour", "UDF_StockSize")
+        self.there(*({"ItemClass": "1101234", "UDF_StockSize": size} for size in ("S", "M")))
+        self.run_twice(lines[0])
+        self.assertEqual(self.status(1), ("CREATED", []))
+
+    def test_a_number_with_a_size_that_the_other_one_has_too_is_another_product(self):
+        """A mistyped line brings a size that is missing there. A new edition of the product brings all its sizes again."""
+        self.vendor()
+        self.there(*({"ItemClass": "1101234", "UDF_StockSize": size} for size in ("S", "M")))
+        self.run_twice(*(row(n, ItemClass="1101235", Desc2="Example Vest", UDF_StockSize=size) for n, size in enumerate(("S", "M", "L"), start=1)))
+        self.assertEqual([self.status(n) for n in (1, 2, 3)], [("CREATED", [])] * 3)
+
+    def test_an_empty_size_or_colour_holds_nothing_by_itself(self):
+        """INT-AUT546-25: and DEFAULT is the same as empty."""
+        empty = {"UDF_StockSize": "", "UDF_StockColour": "", "UDF_StockGender": ""}
+        self.over["may_be_empty"] = list(empty)
+        self.there({"ItemClass": "1101234"}, {"ItemClass": "1109999", "Desc2": "Example Mug", **empty})
+        self.run_twice(row(1, ItemClass="1105678", Desc2="Example Vest", **empty), row(2, ItemClass="1105679", Desc2="Example Scarf", **empty),
+                       row(3, ItemClass="1109998", Desc2="Example Mug", UDF_StockSize="DEFAULT", UDF_StockColour="default"))
+        self.assertEqual([self.status(n)[0] for n in (1, 2, 3)], ["CREATED", "CREATED", "HELD"])
+
+    def test_a_size_or_colour_that_loads_is_waited_for(self):
+        self.vendor("UDF_StockColour")
+        one, other = (row(n, ItemClass=f"110123{n}", Desc2="Example Vest", UDF_StockColour=f"Colour {n}") for n in (1, 2))
+        for heading in ("UDF_StockColour", "UDF_StockSize"):
+            with self.subTest(heading):
+                self.setUp()
+                self.vendor("UDF_StockColour")
+                self.run_twice(one, {**other, heading: "Loading..."})
+                self.assertEqual((self.status(1), self.bridge.saved), (("WAITING", ["near_class:1101232:1101231"]), []))
+                self.again(one, other)
+                self.assertEqual((self.status(1), self.events("held")), (("CREATED", []), []))
+
+    def test_a_loading_line_of_an_item_counts_while_its_style_number_is_new(self):
+        """Row 130: AutoCount has the item under its old style number, so it cannot say what the new one is."""
+        self.book.add(row(1))
+        for typed in ("EX2001", "EX-2002"):
+            with self.subTest(typed):
+                self.known = (row(1, ItemClass="EX-2001", Desc2="Loading..."),)
+                self.run_twice(row(2, ItemClass=typed))
+                self.assertEqual((self.status(2), self.styles()), (("WAITING", ["near_class:EX-2001:" + typed]), []))
+
     def test_what_is_empty_could_be_anything(self):
         for there, typed in (({"Desc2": ""}, {}), ({}, {"Desc2": ""}), ({"ItemBrand": ""}, {}), ({}, {"ItemBrand": ""}), ({"UDF_StockGender": ""}, {}), ({}, {"UDF_StockGender": ""})):
             with self.subTest(there=there, typed=typed):
