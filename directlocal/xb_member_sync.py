@@ -2241,11 +2241,13 @@ class MemberLink:
 class SyncLinks:
     """What this sync's files say about links: the ones in use, the pairs a
     person took apart and the pairs whose import link was voided, each with
-    the last time (UTC, as ``dl.ts``)."""
+    the last time (UTC, as ``dl.ts``). ``made_at``: when the ledger was made
+    (#268 row 128: what was linked before then may have been in a lost one)."""
 
     links: tuple[MemberLink, ...] = ()
     apart: Mapping[Pair, str] = field(default_factory=dict)
     voided: Mapping[Pair, str] = field(default_factory=dict)
+    made_at: str = ""
 
     def __repr__(self) -> str:
         return "SyncLinks()"
@@ -2266,12 +2268,14 @@ def read_sync_links(conn: sqlite3.Connection, root: str | Path) -> SyncLinks:
     that moment is seen as it is, never as half of each. (An email taken back
     on half an answer is never written again.)"""
 
+    made_at = conn.execute("SELECT created_at FROM main.meta WHERE id = 1").fetchone()[0]
     links = read_effective_links(conn, root)
     for _ in range(5):
         apart, voided = read_answered_pairs(conn, root), read_voided_pairs(conn, root)
         before, links = links, read_effective_links(conn, root)
         if links == before:
-            return SyncLinks(tuple(MemberLink(gid, member_no, origin, code, at) for gid, member_no, _key, origin, code, at in links), apart, voided)
+            return SyncLinks(tuple(MemberLink(gid, member_no, origin, code, at) for gid, member_no, _key, origin, code, at in links), apart, voided,
+                             made_at)
     raise dl.DirectLocalError("sync_links_changing")
 
 

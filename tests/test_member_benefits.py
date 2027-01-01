@@ -388,7 +388,7 @@ class Base(unittest.TestCase):
     DIGEST_KEYS = frozenset({"schema", "status", "autocount_book", "hours", "runs", "counts", "alerts", "alert_refs", "receipts", "shadow",
                              "gift_cards", "open", "rule_settings_match"})
     DIGEST_OPTIONAL_KEYS = frozenset({"email_fill"})  # #268 row 57: only once the email step made its record
-    EMAIL_FILL_KEYS = frozenset({"mode", "pairs", "uncertain_writes", "held_writes", "shop_email_domains", "max_saves_per_run"})
+    EMAIL_FILL_KEYS = frozenset({"mode", "pairs", "link_gone", "uncertain_writes", "held_writes", "shop_email_domains", "max_saves_per_run"})
     DIGEST_PART_KEYS = {"runs": frozenset({"completed", "unfinished"}), "shadow": frozenset({"would_upgrade", "would_extend"}),
                         "open": frozenset({"uncertain_writes", "held_writes", "waiting_member", "claim_links", "claim_links_voided"})}
     WRITE_STATES = ("INTENT", "DONE", "SKIPPED", "NOT_WRITTEN", "UNCERTAIN", "HELD")
