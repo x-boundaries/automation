@@ -188,6 +188,19 @@ class BuyingViews(unittest.TestCase):
         self.assertRegex(stock, r'data-key="qtyNow"[^>]*aria-sort="descending"')
         self.assertNotIn("Fastest first.", stock, "a pressed column is the order")
 
+    def test_styles_that_sold_can_show_every_style(self):
+        """#292 row 314: it stopped at 100 styles and did not say so."""
+        raw = self.many()
+        f = raw["index"]["item_fields"]
+        raw["index"]["items"] = [[{"code": "ZZ-%03d" % k, "brand": "FAKEBRAND", "style_code": "ZZS%03d" % k, "style_name": "Fake Style %03d" % k, "size": "M", "excluded": False}.get(x, "") for x in f] for k in range(120)]
+        few, every = self.run_(*(dict(fn="sizes", s=s) for s in ({}, {"showAll": {"szStyles": True}})), raw=raw)
+        listed = [re.findall(r'data-pickstyle="ZZS(\d+)"', h) for h in (few, every)]
+        self.assertEqual([len(x) for x in listed], [10, 120])
+        self.assertEqual(listed[1][:3], ["119", "118", "117"])
+        self.assertEqual([h.count('data-showall="szStyles"') for h in (few, every)], [1, 2], "over the list, and under it when it is long")
+        self.assertIn("All 120 styles are listed.", words(every))
+        self.assertNotIn("styles are listed", words(few))
+
     def test_clear_speed_can_show_every_row_and_go_back(self):
         s = {"level": "item"}
         few, every = self.run_(*(dict(fn="speed", s=dict(s, **x)) for x in ({}, {"showAll": {"bSpeed": True}})), raw=self.many())

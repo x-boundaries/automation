@@ -485,12 +485,48 @@ class OnTheChecksPage(unittest.TestCase):
         self.assertEqual(troubles(self.checks(net=net)), {"moved": [{"platform": SHOP, "what": "Day", "order_id": "", "date": day[0], "was": day[1] / 100, "change": 7}]})
 
     def test_a_day_that_changed_by_more_than_its_order_is_named_too(self):
-        """An order that turns up late in a Confirmed day is all of it a change of the day, and never one of its own."""
+        """Another order of that day went back to the amount that it was Confirmed at, so it has no change left and its day has."""
         def change(orders, days):
             self.moved(orders[0], -250)
             self.moved(next(d for d in days if d[0] == orders[0][1]), 5000)
         net, m = self.still_open(change)
         self.assertEqual([(r["what"], r["change"]) for r in troubles(self.checks(net=net))["moved"]], [("Order", -2.5), ("Day", 50)])
+
+    def confirmed_month(self, cents, *parts):
+        """The month is Confirmed too and changed by `cents`. parts: ("order" or "day", which one, cents)."""
+        def change(orders, days):
+            for what, n, c in parts:
+                self.moved({"order": orders, "day": days}[what][n], c)
+        net, m = self.still_open(change)
+        m["orders"][-1][3], m["orders"][-1][5], m["open"] = "Confirmed", "", 0
+        m["figure"] = [m["figure"][0] - cents, "Confirmed", cents]
+        return [(r["what"], r["order_id"] or r["date"], r["change"]) for r in troubles(self.checks(net=net)).get("moved", [])], m
+
+    def test_a_confirmed_month_that_changed_by_one_order_is_one_change(self):
+        rows, m = self.confirmed_month(-250, ("order", 0, -250), ("day", 0, -250))
+        self.assertEqual(m["orders"][0][1], m["days"][0][0], "the order is one of that day")
+        self.assertEqual(rows, [("Order", m["orders"][0][0], -2.5)], "not the month, the day and the order")
+        rows, m = self.confirmed_month(700, ("day", 1, 700))
+        self.assertEqual(rows, [("Day", m["days"][1][0], 7)], "nor the month and the day")
+
+    def test_an_order_that_turned_up_late_is_named_itself(self):
+        net, m = self.still_open(lambda orders, days: None)
+        late, day = m["orders"][0], m["days"][0]
+        for figure, cents in ((late, late[2]), (day, late[2])):
+            self.moved(figure, cents)
+        self.assertEqual(troubles(self.checks(net=net))["moved"], [{"platform": SHOP, "what": "Order", "order_id": late[0], "date": late[1], "was": 0, "change": late[4] / 100}])
+
+    def test_a_month_with_more_than_its_orders_and_days_explain_is_named_beside_them(self):
+        rows, m = self.confirmed_month(450, ("order", 0, -250), ("day", 0, -250))
+        self.assertEqual(rows, [("Month", "", 4.5), ("Order", m["orders"][0][0], -2.5)])
+        rows, m = self.confirmed_month(5000, ("order", 0, -250), ("day", 0, 5000))
+        self.assertEqual(rows, [("Order", m["orders"][0][0], -2.5), ("Day", m["days"][0][0], 50)], "the change of the order is in that of its day")
+        rows, m = self.confirmed_month(0, ("order", 0, -250), ("day", 0, -250))
+        self.assertEqual([r[0] for r in rows], ["Order"], "a month that was Confirmed after the change has none")
+
+    def test_each_is_rounded_by_itself_so_a_cent_or_two_over_many_orders_is_no_change(self):
+        rows, _ = self.confirmed_month(-752, *((what, n, -250) for n in (0, 1, 2) for what in ("order", "day")))
+        self.assertEqual([r[0] for r in rows], ["Order"] * 3)
 
     def test_one_cent_is_rounding_and_no_change(self):
         def change(orders, days):

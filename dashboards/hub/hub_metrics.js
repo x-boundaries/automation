@@ -1263,17 +1263,21 @@
     var days = to - from + 1, no = (index.placeholders || []);
     var low = opts.lowCoverWeeks || DEFAULTS.lowCoverWeeks;
     var rule = "Weeks of cover = stock now / (units sold in the period / (days in the period / 7)); low = under " + low + " weeks.";
+    var of = function (code) { return index.byCode[codeKey(code)] || null; }, sold = {}, sum = function (codes, get) { return codes.reduce(function (n, c) { return n + get(c); }, 0); };
+    // The codes of one item count together (XBTopSellers.joinCodes, #292 row 310): what sold, the stock and what is on order.
+    Object.keys(units).forEach(function (c) { var ix = of(c), code = ix && ix.codes ? ix.codes[0] : c; sold[code] = (sold[code] || 0) + units[c]; });
+    units = sold;
     var rows = Object.keys(units).filter(function (c) { return units[c] > 0 && no.indexOf(codeKey(c)) < 0; })
       .sort(function (a, b) { return units[b] - units[a] || (a < b ? -1 : 1); }).slice(0, opts.top || DEFAULTS.topSellers)
       .map(function (code) {
-        var ix = index.byCode[codeKey(code)], stock = ix ? ix.stockNow : null;
+        var ix = of(code), codes = ix && ix.codes ? ix.codes : [code], stock = ix ? sum(codes, function (c) { return of(c).stockNow; }) : null;
         var cover = stock === null ? null : stock <= 0 ? 0 : stock / (units[code] / (days / 7));
         var state = stock === null ? "not_in_item_list" : stock < 0 ? "below_zero" : stock === 0 ? "zero" : cover < low ? "low" : "ok";
         var h = stock === null ? how("Not in the item list, so its stock is not known.")
           : stock <= 0 ? how("Stock now is 0 or below, so there is no cover.", ["stock now " + tu(stock)])
           : how(rule, ["cover " + tu(stock) + " / (" + tu(units[code]) + " / (" + days + " / 7)) = " + cover.toFixed(2) + " weeks"]);
-        return { item: code, description: ix ? ix.description : "", name: itemName(ix, code), brand: ix ? str(ix.brand) : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state,
-          onOrder: opts.onOrder ? opts.onOrder[codeKey(code)] || 0 : null, how: h };
+        return { item: codes.join(" / "), description: ix ? ix.description : "", name: itemName(ix, code), brand: ix ? str(ix.brand) : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state,
+          onOrder: opts.onOrder ? sum(codes, function (c) { return opts.onOrder[codeKey(c)] || 0; }) : null, how: h };
       });
     return { from: dayIso(from), to: dayIso(to), lowCoverWeeks: low, rows: rows,
       counts: { belowZero: rows.filter(function (r) { return r.state === "below_zero"; }).length, zero: rows.filter(function (r) { return r.state === "zero"; }).length,
@@ -1286,7 +1290,7 @@
   function rowName(row) {
     var l = row && row.label;
     if (!l || typeof l !== "object") throw fail("row_label", "a buying tool row is needed");
-    var code = l.item || (!l.style && /^item /.test(str(row.key)) ? row.key.slice(5).split(" | ")[0] : "");
+    var code = (l.codes ? l.codes.join(" / ") : l.item) || (!l.style && /^item /.test(str(row.key)) ? row.key.slice(5).split(" | ")[0] : "");
     return [code, [l.brand, l.style, l.styleName].filter(Boolean).join(" "), l.colour, l.size].filter(Boolean).join(" \u00b7 ");
   }
 

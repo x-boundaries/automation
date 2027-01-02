@@ -36,6 +36,8 @@ A place, or the total, is **low** when its stock is at or below its level.
 - **What to order:** low in total says order, once, for the total. Otherwise the places with the answer Order.
 - **On order** (open purchase orders) is shown, never added to the stock.
 
+**One item under an old and a new code is one item.** A vendor changes the code of an item now and then, and staff pick either one. Codes whose whole name in AutoCount is the same (description, brand, style number, style name, gender, size, length and colour) count together: their stock by place and what is on order are added up. The level can stand on the row of either code; on both rows it must be the same. The old code may be switched off in AutoCount, as long as one of them is active. Nobody keeps a list of codes, and AutoCount's codes stay as they are. A name with a blank part, another colour name or one other letter joins nothing, and consignment never joins. The Hub goes by the same rule ([one item under two codes](autocount2-automation/sales_margin_runbook.md#one-item-under-two-codes)). In `restock_list.json`, `code` is the first code and `codes` has all of them.
+
 Made-up examples, with a level of 3 for the shop and 6 for the marketplaces:
 
 | Main store | Shop | Marketplaces | On the way | Answer |

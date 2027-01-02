@@ -63,6 +63,8 @@ STOCK_MANIFEST = "latest_manifest.json"
 STOCK_FILE, STOCK_FILE_SCHEMA = "stock_item_index.json.gz", "xb.ac2.stock_item_index"
 ORDERS_MANIFEST, ORDERS_MANIFEST_SCHEMA = "purchase_orders_manifest.json", "xb.ac2.purchase_orders_manifest"
 ORDERS_FILE, ORDERS_FILE_SCHEMA = "purchase_orders_open.json.gz", "xb.ac2.purchase_orders_open"
+# The parts of an item's whole name: the same as NAME_PARTS in dashboards/sales_margin_desk/top_sellers.js (see one_item).
+NAME_PARTS = ("description", "brand", "style_code", "style_name", "gender", "size", "size_raw", "colour")
 
 LIST_FILE = "restock_list.json"
 STATE_FILE = "restock_list_state.json"
@@ -127,6 +129,8 @@ Place = namedtuple("Place", "id label code header in_total gives on_the_way")
 Levels = namedtuple("Levels", "read_at rows")                       # rows: [sheet row, code cell, level cells...]
 # units: {code: {location code: quantity}}; moved: {(code, location code): last movement day or None}
 Stock = namedtuple("Stock", "as_of run_id items locations units moved")
+# One item under several AutoCount codes. lead: {code: the first of its codes}; codes: {first code: all of them}.
+Joined = namedtuple("Joined", "stock on_order lead codes")
 Problem = namedtuple("Problem", "row place code reason")
 EmailRow = namedtuple("EmailRow", "label sub_start sizes stock level more new")
 
@@ -354,8 +358,8 @@ def read_stock(settings, now):
     _need(payload.get("schema") == STOCK_FILE_SCHEMA and payload.get("schema_version") == 1, sw.HOLD_UNREADABLE, part)
     _need(payload.get("run_id") == manifest.get("run_id"), sw.HOLD_TIE_OUT, part)
     fields, rows = _table(payload, "item", part)
-    wanted = {"code", "description", "group", "brand", "active", "size", "size_raw", "size_order", "length", "colour",
-              "style_code", "style_name", "excluded"}
+    wanted = {"code", "description", "group", "brand", "active", "size", "size_raw", "size_order", "length", "gender",
+              "colour", "style_code", "style_name", "excluded"}
     _need(wanted <= set(fields), sw.HOLD_UNREADABLE, part)
     items = [dict(zip(fields, row)) for row in rows]
     by_code = {item["code"]: item for item in items if isinstance(item["code"], str)}
@@ -407,6 +411,47 @@ def read_on_order(settings, run_id):
     counts = payload.get("counts")
     _need(isinstance(counts, dict) and counts.get("order_items") == len(lines), sw.HOLD_TIE_OUT, part)
     return on_order
+
+
+# --------------------------------------------------------------------------------------------- #
+# One item under an old and a new code (pure, #292 row 310)
+# --------------------------------------------------------------------------------------------- #
+
+def item_name(item):
+    """The whole name of an item to compare, or "" when a part of it is blank or only AutoCount's filler.
+
+    The same rule as itemName in dashboards/sales_margin_desk/top_sellers.js; tests/test_restock_list.py holds both to it.
+    """
+    parts = [str(item[part] or "").strip() for part in NAME_PARTS]
+    if any(not re.search(r"[^\s\-_.,/]", part) or part.upper() == "DEFAULT" for part in parts):
+        return ""
+    return "\x01".join([*parts, str(item["length"] or "").strip()])
+
+
+def one_item(settings, stock, on_order):
+    """The stock and the open orders with the codes of one item added up under the first of them.
+
+    A vendor changes the code of an item now and then, and staff pick either one. Nobody keeps a list: codes whose whole
+    name is the same, letter by letter, are one item. Consignment stock is not ours, so those codes never join.
+    """
+    by_name = defaultdict(list)
+    for code, item in sorted(stock.items.items(), key=lambda pair: (pair[0].strip().upper(), pair[0])):
+        name = item_name(item)
+        if name and item["excluded"] is False and item["group"] not in settings["consignment_groups"]:
+            by_name[name].append(code)
+    joined = {codes[0]: codes for codes in by_name.values() if len(codes) > 1}
+    items, units, moved, coming = dict(stock.items), dict(stock.units), dict(stock.moved), dict(on_order)
+    for first, codes in joined.items():
+        # Watched while AutoCount has one of its codes active: the old one is often switched off.
+        items[first] = {**stock.items[first], "active": any(stock.items[c]["active"] is True for c in codes)}
+        places = {place for c in codes for place in stock.units.get(c, {})}
+        units[first] = {place: sum(stock.units.get(c, {}).get(place, 0) for c in codes) for place in places}
+        for place in places:      # when goods last moved there: of the codes that have some there now
+            days = [stock.moved.get((c, place)) for c in codes if stock.units.get(c, {}).get(place)]
+            moved[first, place] = max((d for d in days if d), default=None)
+        coming[first] = sum(on_order.get(c, 0) for c in codes)
+    return Joined(stock._replace(items=items, units=units, moved=moved), coming,
+                  {c: first for first, codes in joined.items() for c in codes}, joined)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -462,8 +507,11 @@ def _whole_units(settings, code, stock, on_order):
     return all(float(n).is_integer() for n in (on_order.get(code, 0), *(units.get(p.code, 0) for p in settings["places"])))
 
 
-def usable_levels(settings, rows, stock, on_order):
-    """({item code: {TOTAL or place id: level}}, problems): every cell checked, every one that is not used named."""
+def usable_levels(settings, rows, joined):
+    """({item code: {TOTAL or place id: level}}, problems): every cell checked, every one that is not used named.
+
+    A level typed at any code of an item counts for the item, under its first code."""
+    stock, on_order = joined.stock, joined.on_order
     keys = [key for key, _ in level_columns(settings)]
     levels, clashes, problems = {}, set(), []
     for row in rows:
@@ -477,20 +525,21 @@ def usable_levels(settings, rows, stock, on_order):
                 found[key] = level
         if not found:
             continue
-        item = stock.items.get(code)
+        first = joined.lead.get(code, code)
+        item = stock.items.get(first)
         if not code:
             problems.append(Problem(row[0], None, None, "no_item_code"))
         elif item is None or item["active"] is not True or item["excluded"] is not False:
             problems.append(Problem(row[0], None, code, "not_in_autocount"))
         elif item["group"] in settings["consignment_groups"]:
             problems.append(Problem(row[0], None, code, "consignment"))
-        elif not _whole_units(settings, code, stock, on_order):
+        elif not _whole_units(settings, first, stock, on_order):
             problems.append(Problem(row[0], None, code, "part_units"))
         else:
-            mine = levels.setdefault(code, {})
+            mine = levels.setdefault(first, {})
             for key, level in found.items():
                 if mine.setdefault(key, level) != level:
-                    clashes.add((code, key))
+                    clashes.add((first, key))
                     problems.append(Problem(row[0], key, code, "two_levels"))
     for code, key in clashes:
         del levels[code][key]
@@ -523,7 +572,8 @@ def is_low(size):
     return size["total"]["low"] or any(a not in ("not_watched", "fine") for a in size["answer"].values())
 
 
-def _size_entry(settings, code, levels, stock, on_order, today):
+def _size_entry(settings, code, levels, joined, today):
+    stock, on_order = joined.stock, joined.on_order
     places, item = settings["places"], stock.items[code]
     units = {p.id: int(stock.units.get(code, {}).get(p.code, 0)) for p in places}  # whole: usable_levels has checked
     way = [stock.moved.get((code, p.code)) for p in places if p.on_the_way]
@@ -531,7 +581,7 @@ def _size_entry(settings, code, levels, stock, on_order, today):
     result = judge(places, units, levels, recent)
     answers = result["places"]
     return {
-        "code": code, "name": _shown(item["style_name"], item["description"], code) or code, "brand": item["brand"] or "",
+        "code": code, "codes": joined.codes.get(code, [code]), "name": _shown(item["style_name"], item["description"], code) or code, "brand": item["brand"] or "",
         "style": item["style_code"] or "", "colour": item["colour"] or "", "size": _size_label(item),
         "size_order": item["size_order"], "levels": levels, "units": units,
         "total": {"stock": result["stock"], "level": levels.get(TOTAL), "low": result["total_low"]},
@@ -566,11 +616,12 @@ def _iso(moment):
 
 def build_list(settings, levels, stock, on_order, now, run_id, filled):
     """The list file: every size with a usable level, and every cell that could not be used."""
-    watched, problems = usable_levels(settings, levels.rows, stock, on_order)
+    joined = one_item(settings, stock, on_order)
+    watched, problems = usable_levels(settings, levels.rows, joined)
     # No usable level at all is a wiped column or the wrong tab, never "nothing to do".
     _need(watched, sw.HOLD_UNREADABLE, "levels", "no_levels")
     problems = emptied_columns(settings, levels.rows, filled, now.date()) + problems
-    sizes = [_size_entry(settings, code, mine, stock, on_order, now.date()) for code, mine in watched.items()]
+    sizes = [_size_entry(settings, code, mine, joined, now.date()) for code, mine in watched.items()]
     sizes.sort(key=lambda s: (s["name"], s["colour"], s["size_order"] is None, s["size_order"] or 0, s["code"]))
     places = settings["places"]
     return {
@@ -628,10 +679,10 @@ def write_list(folder, payload):
 # --------------------------------------------------------------------------------------------- #
 
 def low_keys(payload):
-    """What was low, for next week's "New" tags: "<code>|<total or place>"."""
-    return sorted(["%s|%s" % (s["code"], TOTAL) for s in payload["sizes"] if s["total"]["low"]]
-                  + ["%s|%s" % (s["code"], place) for s in payload["sizes"] for place, answer in s["answer"].items()
-                     if answer not in ("not_watched", "fine")])
+    """What was low, for next week's "New" tags: "<code>|<total or place>", for each code of an item."""
+    return sorted(["%s|%s" % (code, TOTAL) for s in payload["sizes"] if s["total"]["low"] for code in s["codes"]]
+                  + ["%s|%s" % (code, place) for s in payload["sizes"] for place, answer in s["answer"].items()
+                     if answer not in ("not_watched", "fine") for code in s["codes"]])
 
 
 def item_label(size):
@@ -686,7 +737,7 @@ def email_rows(payload, heading, low_last_week):
         if heading == MOVE:
             start = "To %s, from %s" % (start, ", ".join("%s %s" % (labels[g], sw.qty_text(n)) for g, n in spare.items()))
         more = {ORDER_NEW: [], ORDER_WAITING: [sum(s["on_order"] for s in sizes)], MOVE: [sum(spare.values())]}[heading]
-        new = low_last_week is not None and not any("%s|%s" % (s["code"], target) in low_last_week for s in sizes)
+        new = low_last_week is not None and not any("%s|%s" % (code, target) in low_last_week for s in sizes for code in s["codes"])
         rows.append(EmailRow(item_label(sizes[0]), start, parts, stock, level, more, new))
     return sorted(rows, key=lambda r: (Decimal(r.stock) / (r.level + 1), r.label, r.sub_start))
 

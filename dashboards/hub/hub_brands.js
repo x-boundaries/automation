@@ -259,10 +259,12 @@
       part.offItem = feed ? (m ? cents(m.platforms[part.key].sales) : 0) - part.total.net : input.rows.off.reduce(function (n, u) { return n + (u.month === ym && u.part === part.key ? u.cents : 0); }, 0);
       if (prev) Object.keys(prev).forEach(function (b) { sumPrev[b] = (sumPrev[b] || 0) + prev[b]; });
       its.forEach(function (i) {
-        var k = keyOf(i.code), t = by[k] = by[k] || rec({ code: i.code, description: i.description, brand: i.brand, by: {} });
+        // The codes of one item are one line (XBTopSellers.joinCodes, #292 row 310): same = all of them, also one that did not sell here.
+        var it = input.catalogue[keyOf(i.code)], same = it && it.of && it.of.codes && it.of.codes.length > 1 ? it.of.codes : null, k = keyOf(same ? same[0] : i.code);
+        var t = by[k] = by[k] || rec({ code: same ? same[0] : i.code, same: same, description: i.description, brand: i.brand, by: {}, of: (it || {}).of || { key: "I|" + k, name: "", alone: true, style: "" } });
         add(t, i);
         t.description = t.description || i.description;
-        t.by[part.key] = finish(i, one);
+        t.by[part.key] = finish(t.by[part.key] ? add(t.by[part.key], i) : i, one);
       });
     });
     if (input.channel === ALL) {
@@ -276,21 +278,23 @@
     }
     parts.forEach(function (part) { part.brands.forEach(function (b) { finish(b, one); }); });
     var inside = { from: p.from, to: p.to, market: parts.some(function (part) { return part.marketplace; }), keep: function (r) { return keys[r.part] === 1; } };
-    Object.keys(by).forEach(function (k) { by[k].of = (input.catalogue[k] || {}).of || { key: "I|" + k, name: "", alone: true, style: "" }; });
     var out = { month: ym, label: HM.monthLabel(ym), channel: input.channel, partial: p.partial ? +HM.dayIso(p.to).slice(8) + " " + HM.monthLabel(ym) : "", hasFeed: !!m, from: p.from, to: p.to,
       channelLabel: channels(model, raw.platforms).filter(function (c) { return c.value === input.channel; })[0].label,
       parts: parts, together: together, items: Object.keys(by).map(function (k) { return finish(by[k], one); }), offItem: parts.reduce(function (n, x) { return n + x.offItem; }, 0),
       facts: facts(input.rows, input.shared, inside),
-      orders: function (item, open, ui, part) { return ordersOf(input.rows, input.shared, Object.assign({ codes: item.codes || [item.code], id: item.key || item.code, order: open }, inside, part ? { market: part.marketplace, keep: function (r) { return r.part === part.key; } } : {}), ui); },
+      orders: function (item, open, ui, part) { return ordersOf(input.rows, input.shared, Object.assign({ codes: item.codes || codesOf(item), id: item.key || item.code, order: open }, inside, part ? { market: part.marketplace, keep: function (r) { return r.part === part.key; } } : {}), ui); },
       file: function (id, sel) { return viewFile(out, input.rows, input.shared, keys, id, sel); },
       compare: cp ? { label: range(cp), sameDays: cp.sameDays } : null };
     return out;
   }
 
+  // Every code of an item, and the same as text for the reader.
+  function codesOf(i) { return i.same || [i.code]; }
+  function codeText(i) { return codesOf(i).join(" / "); }
   /* itemRows(view, { query, brand, sort, dir }) -> the items on screen, in order. */
   function itemRows(v, sel) {
     var q = String(sel.query || "").trim().toLowerCase();
-    return ordered(v.items.filter(function (i) { return (!sel.brand || i.brand === sel.brand) && (!q || (i.code + " " + i.description + " " + i.of.name).toLowerCase().indexOf(q) >= 0); }), sel);
+    return ordered(v.items.filter(function (i) { return (!sel.brand || i.brand === sel.brand) && (!q || (codesOf(i).join(" ") + " " + i.description + " " + i.of.name).toLowerCase().indexOf(q) >= 0); }), sel);
   }
   function ordered(list, sel) {
     var key = sel.sort || "net", dir = sel.dir || -1, val = function (i) { return key === "cost" ? costOf(i) : i[key]; };
@@ -309,7 +313,7 @@
     var by = {};
     list.forEach(function (i) {
       var t = by[i.of.key] = by[i.of.key] || rec({ key: i.of.key, code: i.of.name || i.description || i.code, brand: i.brand, of: i.of, codes: [], list: [], by: {} });
-      add(t, i); t.codes.push(i.code); t.list.push(i);
+      add(t, i); t.codes = t.codes.concat(codesOf(i)); t.list.push(i);
       Object.keys(i.by).forEach(function (p) { add(t.by[p] = t.by[p] || rec(), i.by[p]); });
     });
     return Object.keys(by).map(function (k) { var t = by[k]; Object.keys(t.by).forEach(function (p) { finish(t.by[p], one); }); return finish(t, one); });
@@ -483,7 +487,7 @@
     if (v.together) out.brands = v.together.brands.map(function (b) { return Object.assign({ brand: b.brand }, line(b), { net_sale_by_channel_sgd: named(b.by) }); }).concat([Object.assign({ brand: "Total" }, line(brandTotal(v.together.brands, v.together.total, v.facts.shared)))]);
     else out.brands_by_channel = v.parts.map(function (p) { return { channel: p.label, brands: p.brands.map(function (b) { return Object.assign({ brand: b.brand }, line(b)); }), total: line(brandTotal(p.brands, p.total, v.facts.shared)) }; });
     var whole = rows.length > 0 && !!rows[0].codes, said = rows.slice(0, cap).map(function (i) {
-      var o = margins(Object.assign(whole ? { product: i.code, style_numbers: numbers(i).join(", "), sizes_and_colours: i.list.length } : { item_code: i.code, description: i.description }, { brand: i.brand, units: i.units, net_sale_sgd: sgd(i.net), cost_sgd: i.without ? NO : sgd(i.cost) }), i);
+      var o = margins(Object.assign(whole ? { product: i.code, style_numbers: numbers(i).join(", "), sizes_and_colours: i.list.length } : { item_code: codeText(i), description: i.description }, { brand: i.brand, units: i.units, net_sale_sgd: sgd(i.net), cost_sgd: i.without ? NO : sgd(i.cost) }), i);
       MAYBE.forEach(function (k) { if (k !== "fees" && i[k]) o[(FE.KINDS[k] ? FE.KINDS[k].name.toLowerCase().replace(/ /g, "_") : k) + "_sgd"] = sgd(i[k]); });
       if (i.notBack) o.returned_not_seen_back_in_stock = i.notBack;
       if (partCost(i)) o.sales_without_cost_sgd = sgd(i.noCost);
@@ -592,7 +596,7 @@
     var list = sel.tab;
     return ui.charts.beside({ id: lineId(list), label: "Best " + (list === "products" ? "products" : "items"), items: chart.items, more: chart.more, side: sideOf(sel, list), stack: true, panel: function (key) {
       var t = rows.filter(function (x) { return (x.key || x.code) === key; })[0];
-      return { title: t.list ? t.code : t.description || t.code, about: [[t.list ? "" : t.code, t.brand, t.of.category].filter(Boolean).join(" \u00b7 ")].concat(about(t)), big: big(t, stockOf(t)), html: detail(v, t, null, sel, list, ui) };
+      return { title: t.list ? t.code : t.description || t.code, about: [[t.list ? "" : codeText(t), t.brand, t.of.category].filter(Boolean).join(" \u00b7 ")].concat(about(t)), big: big(t, stockOf(t)), html: detail(v, t, null, sel, list, ui) };
     } });
   }
   // The items of one brand on one channel (part "": all), as whole products with the figures of that channel only.
@@ -655,7 +659,7 @@
     var chart = itemLines(v, list, sel, whole, ui.charts), drawn = chart.items.length > 0 && ui.charts.view(CHARTS.lines) === "chart";
     function row(i, n) {
       var id = whole ? i.key : i.code, on = !drawn && sel.open === id, note = [i.gift ? "free gift" : "", back(i), partCost(i)].filter(Boolean).join(" \u00b7 ");
-      return '<tr class="item' + (n >= LONG ? " older" : "") + '" data-openi="' + ui.esc(id) + '" tabindex="0" aria-expanded="' + on + '">' + cells(i, '<td data-raw><span class="tw" data-xskip>' + (on ? "\u25be" : "\u25b8") + "</span> " + ui.esc(i.code) + '<div class="muted small">' + (whole ? '<span data-xsub="Brand">' + ui.esc(i.brand) + "</span>" + (numbers(i).length ? ' \u00b7 <span data-xsub="Style number">' + ui.esc(some(numbers(i))) + "</span>" : "") + ' \u00b7 <span data-xsub="Sizes and colours" data-xnum>' + i.list.length + '</span><span data-xskip> ' + (i.list.length === 1 ? "size or colour" : "sizes and colours") + "</span>"
+      return '<tr class="item' + (n >= LONG ? " older" : "") + '" data-openi="' + ui.esc(id) + '" tabindex="0" aria-expanded="' + on + '">' + cells(i, '<td data-raw><span class="tw" data-xskip>' + (on ? "\u25be" : "\u25b8") + "</span> " + ui.esc(codeText(i)) + '<div class="muted small">' + (whole ? '<span data-xsub="Brand">' + ui.esc(i.brand) + "</span>" + (numbers(i).length ? ' \u00b7 <span data-xsub="Style number">' + ui.esc(some(numbers(i))) + "</span>" : "") + ' \u00b7 <span data-xsub="Sizes and colours" data-xnum>' + i.list.length + '</span><span data-xskip> ' + (i.list.length === 1 ? "size or colour" : "sizes and colours") + "</span>"
           : '<span data-xsub="Description">' + ui.esc(i.description) + '</span> \u00b7 <span data-xsub="Brand">' + ui.esc(i.brand) + "</span>") + "</div>" +
         (note ? '<div class="small">' + ui.esc(note) + "</div>" : "") + "</td>") + "</tr>" + (on ? wide(cols.length, itemPanel(v, i, sel, ui), n >= LONG ? " older" : "") : "");
     }
@@ -765,7 +769,7 @@
   // The same for one table of Items and brands, by the table's id.
   function viewFile(v, r, sh, keys, id, sel) {
     var one = v.parts.filter(function (p) { return id === "brands-" + p.key.toLowerCase(); })[0], items = id === "items";
-    return fileParts(r, sh, { from: v.from, to: v.to, leftOut: items ? null : leftOut(v, one), codes: items ? itemRows(v, sel).map(function (i) { return i.code; }) : null, picked: items && !!(sel.brand || String(sel.query || "").trim()),
+    return fileParts(r, sh, { from: v.from, to: v.to, leftOut: items ? null : leftOut(v, one), codes: items ? [].concat.apply([], itemRows(v, sel).map(codesOf)) : null, picked: items && !!(sel.brand || String(sel.query || "").trim()),
       market: one ? one.marketplace : v.facts.market, keep: function (x) { return one ? x.part === one.key : keys[x.part] === 1; } });
   }
   function stepsOf(v, i, ui) { return steps(withTotal(v.parts.map(function (p) { return { label: p.label, sum: i.by[p.key] || null }; }), v.facts.shared), ui); }
@@ -778,7 +782,7 @@
     return "<h4>" + (styles.length > 1 ? "Styles, sizes and colours" : "Sizes and colours") + "</h4>" + table("itemSizes", "Sizes and colours") + '<thead><tr><th data-nosort>Size or colour</th><th class="n" data-nosort>Units</th><th class="n" data-nosort>Net sale</th><th class="n px" data-nosort>Profit</th><th class="n" data-nosort>Margin ' + (after ? "after" : "before") + " fees</th></tr></thead><tbody>" + styles.map(function (st) {
       return (styles.length > 1 ? '<tr class="book"><td colspan="5" data-raw>' + ui.esc(st.title) + ' <span class="muted small">' + many(st.units, "unit", "units") + "</span></td></tr>" : "") + ordered(st.list, { sort: "units" }).map(function (i) {
         var name = [i.of.colour, i.of.size].filter(Boolean).join(" \u00b7 ");
-        return "<tr><td data-raw>" + ui.esc(name || i.description || i.code) + '<div class="muted small">' + ui.esc(i.code) + "</div></td>" + step(ui, i, "units", "units") + step(ui, i, "net") + step(ui, i, "profitAfterFees", "", " px") + step(ui, i, after ? "marginAfterFees" : "margin", "pct") + "</tr>";
+        return "<tr><td data-raw>" + ui.esc(name || i.description || i.code) + '<div class="muted small">' + ui.esc(codeText(i)) + "</div></td>" + step(ui, i, "units", "units") + step(ui, i, "net") + step(ui, i, "profitAfterFees", "", " px") + step(ui, i, after ? "marginAfterFees" : "margin", "pct") + "</tr>";
       }).join("");
     }).join("") + "</tbody></table></div>";
   }

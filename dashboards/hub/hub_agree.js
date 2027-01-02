@@ -227,16 +227,18 @@
   }
 
   // ---- What the Checks page says.
-  /* What changed after it was Confirmed: the month, each order, and each day whose change its orders do not explain. An order that turns up
-   * late in a Confirmed day is all of it a change of the day, and never one of its own. A month can be Provisional and hold such orders and days. */
+  /* What changed after it was Confirmed, each change once: every order, each day whose change its orders do not explain, and the month when its
+   * orders and days do not explain it. An order that turned up late is named itself: it was Confirmed at 0. A day, or the month, is named when
+   * an order went back to the amount that it was Confirmed at: that order has no change left, and the day does. A month can be Provisional and
+   * hold such orders and days. */
   function changesOf(m) {
     var row = function (what, number, day, f) { return { platform: m.platform, what: what, order_id: number, date: day, was: f.cents / 100, change: f.changed / 100 }; };
     var real = function (x) { return Math.abs(x.figure.changed) > CENT; }, orders = m.orders.filter(real);
-    var days = m.days.filter(real).filter(function (d) {
-      var own = orders.filter(function (o) { return o.day === d.day; });
-      return Math.abs(d.figure.changed - sum(own, function (o) { return o.figure.changed; })) > Math.max(CENT, (own.length + 1) / 2);      // each is rounded by itself
-    });
-    return (real(m) ? [row("Month", "", "", m.figure)] : []).concat(orders.map(function (o) { return row("Order", o.number, o.day, o.figure); }), days.map(function (d) { return row("Day", "", d.day, d.figure); }));
+    var left = function (x, parts) { return real(x) && Math.abs(x.figure.changed - sum(parts, function (p) { return p.figure.changed; })) > Math.max(CENT, (parts.length + 1) / 2); };      // each is rounded by itself
+    var days = m.days.filter(function (d) { return left(d, orders.filter(function (o) { return o.day === d.day; })); });
+    // A day that is named has the change of its orders in it, so they do not count beside it.
+    var parts = days.concat(orders.filter(function (o) { return !days.some(function (d) { return d.day === o.day; }); }));
+    return (left(m, parts) ? [row("Month", "", "", m.figure)] : []).concat(orders.map(function (o) { return row("Order", o.number, o.day, o.figure); }), days.map(function (d) { return row("Day", "", d.day, d.figure); }));
   }
   function anyConfirmed(m) { return [m].concat(m.days, m.orders).some(function (x) { return x.figure.status === "Confirmed"; }); }
   // What the weekly file does not have, in one calm line: a new month waits for the next weekly run, and that is no trouble.
@@ -286,7 +288,7 @@
       { key: "payout", title: "Payout that does not lead to our net sales and margin", level: "warn", noun: ["platform", "platforms"], help: "SiteGiant's payout, with its fees, must lead to the sales and the margin on Home, to the cent.", cols: [who, what], rows: no },
       { key: "oddFees", title: "Fees that differ from SiteGiant's payment report", level: "warn", noun: ["order", "orders"], help: "The Hub has other fees for these orders than the report, and no reason is given. S$ with GST.", cols: order.concat([["amount", "Difference", 1]]), rows: orders },
       { key: "export", title: "Order export that does not lead to our net sales", level: "warn", noun: ["order", "orders"], help: "The orders of SiteGiant's export, less what was cancelled or given back, must lead to our net sales. These have no reason. S$ with GST.", cols: order.concat([["amount", "Difference", 1], what]), rows: steps },
-      { key: "moved", title: "Net sales that changed after they were Confirmed", level: "crit", noun: ["change", "changes"], help: "An order, a day or the month that was Confirmed is now another amount, so a figure that was used before may differ. The figures of the Hub have the change. S$ without GST.", cols: [who, what, order[1], order[2], ["was", "When Confirmed", 1], ["change", "Changed since", 1]], rows: Array.prototype.concat.apply([], held.map(changesOf)) },
+      { key: "moved", title: "Net sales that changed after they were Confirmed", level: "crit", noun: ["change", "changes"], help: "An order, a day or the month that was Confirmed is now another amount, so a figure that was used before may differ. Each change is said once: a day or the month is listed only when its orders do not explain it. The figures of the Hub have the change. S$ without GST.", cols: [who, what, order[1], order[2], ["was", "When Confirmed", 1], ["change", "Changed since", 1]], rows: Array.prototype.concat.apply([], held.map(changesOf)) },
       { key: "notCompared", title: "Payout or order export not compared", level: "idle", noun: ["line", "lines"], help: "A report that is not here yet, or a part of it that cannot be read. The figures of the Hub are not affected.", cols: [who, what], rows: gone },
       { key: "notYet", title: "Payout, order export and Confirmed net sales", level: "idle", word: "Not compared", says: yet, cols: [], rows: [] }
     ].filter(function (c) { return c.rows.length || c.says || done[c.key]; });
