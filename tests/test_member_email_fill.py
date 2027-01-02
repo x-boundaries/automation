@@ -632,18 +632,31 @@ class TakeBackTests(Base):
         """E2: a new, empty sync ledger in the old one's place takes nothing back."""
 
         no = self.filled()
+        backup = self.root.parent / "backup-of-the-sync"
+        self.addCleanup(shutil.rmtree, backup, True)
+        self.close_sync(self.sync_ledger)
+        shutil.copytree(self.sync_root, backup)
         self.lose_the_sync_ledger()
-        self.run_apply()
-        self.assertEqual((self.email_of(no), self.pair_state()[0]), (email(1), "filled"))
+        self.assert_kept_and_told_once(no)
+        # The right file put back: an ordinary pair again, and nothing is counted any more.
+        self.close_sync(self.sync_ledger)
+        shutil.rmtree(self.sync_root)
+        shutil.copytree(backup, self.sync_root)
+        self.open_the_sync_ledger()
+        self.assertEqual(self.run_apply()["alerts"], [])
+        self.assertEqual((self.email_of(no), self.pair_state()), (email(1), ("filled", "email_filled")))
 
     def lose_the_sync_ledger(self) -> None:
         self.close_sync(self.sync_ledger)
         shutil.rmtree(self.sync_root)
         self.sync_root.mkdir()
-        self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.now, check_custody=False)
-        self.addCleanup(self.close_sync, self.sync_ledger)
+        self.open_the_sync_ledger()
         self.sync_ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=core.STORE_GID, shop_domain=core.SHOP)
         self.sync_ledger.mark_undo_readers_ready()
+
+    def open_the_sync_ledger(self) -> None:
+        self.sync_ledger = sync.SyncLedger(self.sync_root, clock=lambda: self.now, check_custody=False)
+        self.addCleanup(self.close_sync, self.sync_ledger)
 
     def claimed_and_unlinked(self) -> str:
         """This tool's own claim of the pair, voided by hand a day ago."""
@@ -671,6 +684,96 @@ class TakeBackTests(Base):
             self.later()
             self.run_apply()
         self.assertEqual((self.email_of(no), self.pair_state()[0]), (email(1), "filled"))
+
+    # -- #268 row 128: undone after the email, linked again, and that link is lost with the sync's file
+    def filled_then_unlinked(self) -> str:
+        """Written on this tool's own claim, which a person voids later."""
+
+        no = self.signed_up(linked=False)
+        self.engine()
+        self.ledger.add_claim(core.customer_gid(1), no, "order", "claimed")
+        self.settings()
+        self.run_apply()
+        self.assertEqual(self.email_of(no), email(1))
+        self.later()
+        self.unlink_claim(no)
+        self.advance(minutes=1)
+        return no
+
+    def link_by_hand(self, no: str) -> None:
+        sync._add_hand_link(self.sync_ledger, core.customer_gid(1), no, lambda: None)
+        self.advance(minutes=1)
+
+    def assert_kept_and_told_once(self, no: str) -> None:
+        told = []
+        for _ in range(3):
+            self.later()
+            told.append(self.run_apply()["alerts"])
+        self.assertEqual((self.email_of(no), self.pair_state()), (email(1), ("filled", ef.LINK_GONE_CODE)))
+        self.assertEqual(told, [[ef.LINK_GONE_CODE], [], []])
+        digest = bm.ledger_digest(self.root, hours=1, now=self.now, config=self.cfg())
+        self.assertEqual(digest["email_fill"]["link_gone"], 1)  # the daily look still shows it when the alert is old
+
+    def test_a_link_made_after_the_undo_and_lost_with_the_file_takes_nothing_back(self):
+        for seen in (True, False):
+            with self.subTest(a_run_saw_the_new_link=seen):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                no = self.filled_then_unlinked()
+                self.link_by_hand(no)
+                if seen:
+                    self.assertEqual(self.run_apply()["alerts"], [])
+                self.lose_the_sync_ledger()
+                self.assert_kept_and_told_once(no)
+
+    def test_an_older_backup_without_the_new_link_takes_nothing_back(self):
+        """The ledger that is put back is as old as before: only the last time the pair was seen linked tells."""
+
+        no = self.filled_then_unlinked()
+        backup = self.root.parent / "backup-of-the-sync"
+        self.addCleanup(shutil.rmtree, backup, True)
+        self.close_sync(self.sync_ledger)
+        shutil.copytree(self.sync_root, backup)
+        self.open_the_sync_ledger()
+        self.link_by_hand(no)
+        self.assertEqual(self.run_apply()["alerts"], [])
+        self.close_sync(self.sync_ledger)
+        shutil.rmtree(self.sync_root)
+        shutil.copytree(backup, self.sync_root)
+        self.open_the_sync_ledger()
+        self.assert_kept_and_told_once(no)
+
+    def test_a_kept_email_is_settled_by_a_person(self):
+        """Linked again: it is an ordinary pair. Undone after that, or ``email-undo``: the email goes."""
+
+        for how in ("undone again", "email-undo"):
+            with self.subTest(how):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                no = self.filled_then_unlinked()
+                self.link_by_hand(no)
+                self.lose_the_sync_ledger()
+                self.assert_kept_and_told_once(no)
+                if how == "email-undo":
+                    self.undo_email()
+                else:
+                    self.link_by_hand(no)
+                    self.run_apply()
+                    self.assertEqual((self.email_of(no), self.pair_state()), (email(1), ("filled", "email_filled")))
+                    self.later()
+                    self.undo_link(1)
+                    self.run_apply()
+                self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
+
+    def test_an_undo_after_a_run_saw_the_pair_linked_again_takes_the_email_back(self):
+        no = self.filled_then_unlinked()
+        self.link_by_hand(no)
+        self.run_apply()
+        self.undo_link(1)  # in the same second as that run began
+        self.assertEqual(self.run_apply()["alerts"], [])
+        self.assertEqual((self.email_of(no), self.pair_state()[0]), (None, "taken_back"))
 
     def test_a_new_undo_after_an_old_one_takes_the_email_back(self):
         no = self.claimed_and_unlinked()
@@ -1371,7 +1474,7 @@ class CommandTests(Base):
         self.assertEqual(self.main("apply")[0], 3)
         (self.root / bm.STOP_UPGRADES_FILE).touch()
         status = self.main("status")[1]
-        self.assertEqual(status["email_fill"], {"mode": "on", "pairs": {"open": 1}, "uncertain_writes": 0, "held_writes": 1})
+        self.assertEqual(status["email_fill"], {"mode": "on", "pairs": {"open": 1}, "link_gone": 0, "uncertain_writes": 0, "held_writes": 1})
         self.assertEqual((status["stop_file_present"], status["stop_upgrades_file_present"]), (False, True))
         digest = self.main("digest")[1]
         self.assertEqual((digest["open"]["held_writes"], digest["open"]["uncertain_writes"]), (1, 0))  # the daily check reads these

@@ -396,6 +396,17 @@ class BenefitsBridgeTests(unittest.TestCase):
         for m in state["members"]:
             self.assertEqual((m["MemberType"], m["ExpiryDate"], m["RegisterDate"]), ("MEMBER", NEW_EXPIRY + ".000", "2024-07-01T00:00:00.000"))
 
+    def test_an_upgrade_does_not_ask_whether_the_end_date_is_past(self):
+        # #268 row 35: "still valid on the order day" refuses an extend only. A GUEST or traveller with a later end date is upgraded.
+        later = ("2028-01-31T00:00:00.000", "2026-11-18T00:00:00.000")
+        self.set_state(members=[member(1, expiry=later[0]), member(2, expiry=later[1]), member(3, member_type="TRIPX", expiry=later[0])],
+                       member_types=["Default", "MEMBER", "GUEST", "TRIPX"])
+        for n, expiry, source in ((1, later[0], "GUEST"), (2, later[1], "GUEST"), (3, later[0], "TRIPX")):
+            with self.subTest(n=n):
+                code, out, _, _ = self.save(n, payload(n, from_type=source, expected_expiry=expiry))
+                self.assertEqual((code, out.get("status"), out.get("error")), (0, "saved", None))
+        self.assertEqual([(m["MemberType"], m["ExpiryDate"]) for m in self.fake()["members"]], [("MEMBER", NEW_EXPIRY + ".000")] * 3)
+
     def test_s3_a_traveller_type_upgrades_to_member_like_a_guest(self):
         """#355 slice S3: the traveller type (a fake name here) is an upgrade
         source in the child; the same claim, single save and read-back."""

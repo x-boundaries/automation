@@ -176,6 +176,8 @@ MEMBER_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$")
 # Round 7: AC2 Member.CreatedTime as the bridge sends it
 # (CONVERT(varchar(23), CreatedTime, 126); style 126 drops a zero fraction).
 AC2_CREATED_TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?$")
+# #268 row 130: the day alone, as the whole member list gives it.
+AC2_CREATED_DAY_RE = re.compile(r"^[12][0-9]{3}-[0-9]{2}-[0-9]{2}\Z")
 # Round 7c: watermarks of the one-off initial link. Shopify -> AC2 waits
 # until an applied pass has read every pre-cutover customer.
 INITIAL_LINK_DONE_MARK = "initial_link_completed_at"
@@ -974,6 +976,10 @@ class Ac2Member:
     is_active: str | None = None
     expiry_date: str | None = None
     no_shopify: bool | None = None
+    # #268 row 130: the day of CreatedTime, the one thing the whole list
+    # (sync-member-scan) says about it. Shown with a question, never decided
+    # with: every rule reads ``created_at``, which the whole list leaves empty.
+    created_day: date | None = None
 
     def __repr__(self) -> str:  # never render member data
         return "Ac2Member()"
@@ -993,6 +999,18 @@ def ac2_created_time(value: Any) -> datetime | None:
     except ValueError:
         return None
     return local.replace(tzinfo=SGT).astimezone(timezone.utc)
+
+
+def ac2_created_day(value: Any) -> date | None:
+    """#268 row 130: the day as the whole list gives it (``yyyy-mm-dd``,
+    Singapore). None when absent or in any other shape."""
+
+    if not isinstance(value, str) or not AC2_CREATED_DAY_RE.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -2241,11 +2259,13 @@ class MemberLink:
 class SyncLinks:
     """What this sync's files say about links: the ones in use, the pairs a
     person took apart and the pairs whose import link was voided, each with
-    the last time (UTC, as ``dl.ts``)."""
+    the last time (UTC, as ``dl.ts``). ``made_at``: when the ledger was made
+    (#268 row 128: what was linked before then may have been in a lost one)."""
 
     links: tuple[MemberLink, ...] = ()
     apart: Mapping[Pair, str] = field(default_factory=dict)
     voided: Mapping[Pair, str] = field(default_factory=dict)
+    made_at: str = ""
 
     def __repr__(self) -> str:
         return "SyncLinks()"
@@ -2266,12 +2286,14 @@ def read_sync_links(conn: sqlite3.Connection, root: str | Path) -> SyncLinks:
     that moment is seen as it is, never as half of each. (An email taken back
     on half an answer is never written again.)"""
 
+    made_at = conn.execute("SELECT created_at FROM main.meta WHERE id = 1").fetchone()[0]
     links = read_effective_links(conn, root)
     for _ in range(5):
         apart, voided = read_answered_pairs(conn, root), read_voided_pairs(conn, root)
         before, links = links, read_effective_links(conn, root)
         if links == before:
-            return SyncLinks(tuple(MemberLink(gid, member_no, origin, code, at) for gid, member_no, _key, origin, code, at in links), apart, voided)
+            return SyncLinks(tuple(MemberLink(gid, member_no, origin, code, at) for gid, member_no, _key, origin, code, at in links), apart, voided,
+                             made_at)
     raise dl.DirectLocalError("sync_links_changing")
 
 
@@ -6676,9 +6698,11 @@ class EverybodyLook:
         first, waiting, summary = self._mark(LOOK_FIRST_MARK) is None, self._waiting(look), self.engine.summary
         for answer in questions:
             customer, member = look.customers[answer.customer], look.members[answer.member]
+            made = member.created_day  # row 130: shown only
             self.ledger.record_missed_match(
                 answer.customer, member.member_no, answer.question, signed_up=customer.registration_at or customer.created_at,
-                member_created=member.created_at, names_match=answer.name in (member_match.CLOSE, member_match.PART),
+                member_created=datetime(made.year, made.month, made.day, tzinfo=SGT) if made is not None else None,
+                names_match=answer.name in (member_match.CLOSE, member_match.PART),
                 backlog=first and answer.customer not in waiting)
             if not first:
                 self.ledger.leave_backlog(answer.customer, answer.member)  # an old question, open again for a new reason
@@ -6773,7 +6797,8 @@ class EverybodyLook:
         member = look.members[answer.member]
         return {"customer_id": answer.customer.rsplit("/", 1)[-1], "member_no": member.member_no, "customer_ref": self.ledger.ref("c", answer.customer),
                 "member_ref": self.ledger.ref("m", answer.member), "case_ref": self.ledger.ref("c", f"match:{answer.customer}:{answer.member}"),
-                "code": answer.code, "email": answer.email, "mobile": answer.mobile, "name": answer.name}
+                "code": answer.code, "email": answer.email, "mobile": answer.mobile, "name": answer.name,
+                "member_created_day": None if member.created_day is None else member.created_day.isoformat()}
 
 
 class ShopifyCreateRejected(dl.DirectLocalError):
@@ -7292,7 +7317,7 @@ def _member_from_row(row: Any) -> Ac2Member:
         member_type=row.get("member_type") if isinstance(row.get("member_type"), str) else None,
         is_active=row.get("is_active") if isinstance(row.get("is_active"), str) else None,
         expiry_date=row.get("expiry_date") if isinstance(row.get("expiry_date"), str) else None,
-        no_shopify=no_shopify,
+        no_shopify=no_shopify, created_day=ac2_created_day(row.get("created_day")),
     )
 
 
@@ -8595,7 +8620,7 @@ def _find_member(desk: MatchDesk, ref: str) -> Ac2Member:
         raise dl.DirectLocalError("link_pair_memberno_conflict")  # two records whose numbers differ only in spaces or capitals
     if key is not None:
         return found[0]
-    # The whole list has no CreatedTime: that one field comes from the record's own read.
+    # The whole list has only the day of CreatedTime: the time itself comes from the record's own read.
     again = [m.created_at for m in desk.ac2.lookup(None, [found[0].member_no]) if m.member_no == found[0].member_no]
     return replace(found[0], created_at=again[0]) if again else found[0]
 
@@ -8850,7 +8875,9 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
     root = dl.validate_state_root(config.state_root)
     dl.verify_private_state(root)
     if command == "import-sitting-status":
-        core = None if config.member_core_state_root is None else dl.validate_state_root(config.member_core_state_root)
+        def stopped(folder: str | None) -> bool | None:
+            return None if folder is None else (dl.validate_state_root(folder) / STOP_FILE).exists()  # both tools' stop file has this name too
+
         status = sitting.sitting_status(root)
         record = status["sitting"]
         if record is not None and record["mode"] == "apply" and record["held_from"] is not None and record["phase"] != sitting.PHASE_ENDED:
@@ -8859,7 +8886,7 @@ def import_sitting_command(config: SyncConfig, command: str, *, apply: bool, max
             except dl.DirectLocalError:
                 record["created"] = None  # unknown; the hold must still be shown
         _emit({**status, "import_stop_file": import_stop_requested(root),
-               "member_core_stop_file": None if core is None else (core / STOP_FILE).exists()})
+               "member_core_stop_file": stopped(config.member_core_state_root), "member_tags_stop_file": stopped(config.member_tags_state_root)})
         return 0
     if command == "import-sitting-end":
         _emit(sitting.request_end(root))

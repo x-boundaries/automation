@@ -388,7 +388,7 @@ class Base(unittest.TestCase):
     DIGEST_KEYS = frozenset({"schema", "status", "autocount_book", "hours", "runs", "counts", "alerts", "alert_refs", "receipts", "shadow",
                              "gift_cards", "open", "rule_settings_match"})
     DIGEST_OPTIONAL_KEYS = frozenset({"email_fill"})  # #268 row 57: only once the email step made its record
-    EMAIL_FILL_KEYS = frozenset({"mode", "pairs", "uncertain_writes", "held_writes", "shop_email_domains", "max_saves_per_run"})
+    EMAIL_FILL_KEYS = frozenset({"mode", "pairs", "link_gone", "uncertain_writes", "held_writes", "shop_email_domains", "max_saves_per_run"})
     DIGEST_PART_KEYS = {"runs": frozenset({"completed", "unfinished"}), "shadow": frozenset({"would_upgrade", "would_extend"}),
                         "open": frozenset({"uncertain_writes", "held_writes", "waiting_member", "claim_links", "claim_links_voided"})}
     WRITE_STATES = ("INTENT", "DONE", "SKIPPED", "NOT_WRITTEN", "UNCERTAIN", "HELD")
@@ -648,6 +648,9 @@ class RuleTests(Base):
             (dict(member_type="GUEST", expiry_local=None), "upgrade", "would_upgrade"),
             (dict(member_type="GUEST", expiry_local="2025-01-31T00:00:00.000"), "upgrade", "would_upgrade"),
             (dict(member_type="GUEST", expiry_local="2029-01-01T00:00:00.000"), "hold", "guest_expiry_already_later"),
+            # #268 row 35: a GUEST whose end date is not past yet still gets the upgrade; "still valid" is about a MEMBER only.
+            (dict(member_type="GUEST", expiry_local="2028-01-31T00:00:00.000"), "upgrade", "would_upgrade"),
+            (dict(member_type="GUEST", expiry_local="2026-11-18T00:00:00.000"), "upgrade", "would_upgrade"),
             # INT-AUT268-011: a MEMBER still valid on the order day is never extended; a blank, placeholder or past date is.
             (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), "no_change", "membership_still_valid"),
             (dict(member_type="MEMBER", expiry_local="2026-11-18T00:00:00.000"), "no_change", "membership_still_valid"),
@@ -678,6 +681,8 @@ class RuleTests(Base):
         bm.check_save_payload(good)
         for expired in (None, "2026-11-17T00:00:00.000", "2000-01-01T00:00:00.000", "2019-12-31T00:00:00.000"):
             bm.check_save_payload({**good, "kind": "extend", "from_type": "MEMBER", "expected_expiry_local": expired})
+        for not_past in ("2028-01-31T00:00:00.000", "2026-11-18T00:00:00.000"):  # #268 row 35: fine for an upgrade, never for an extend
+            bm.check_save_payload({**good, "expected_expiry_local": not_past})
         cases = {
             "benefit_type_not_allowed": [{"to_type": "GUEST"}, {"to_type": "Default"}, {"to_type": "member"}, {"from_type": "Default"},
                                          {"from_type": "MEMBER"}, {"kind": "extend", "from_type": "GUEST"}],
@@ -814,6 +819,18 @@ class ClosureRowTests(Base):
         self.assertEqual([(self.receipt(n)["state"], self.receipt(n)["code"]) for n in (1, 2, 3)],
                          [("no_change", "membership_still_valid"), ("no_change", "membership_still_valid"), ("applied", "extend")])
         self.assertEqual((self.book.saves, out["counts"]["membership_still_valid"], out["alerts"]), (1, 2, []))
+
+    def test_q08d_a_guest_or_traveller_with_an_end_date_not_past_yet_is_upgraded(self):
+        """#268 row 35: the still-valid rule is for a MEMBER only, in the choice and at the write."""
+        for n, member_type in ((1, "GUEST"), (2, TRAVELLER)):
+            with self.subTest(member_type=member_type):
+                later = fake_member(sg(n), member_type=member_type, expiry="2028-01-31T00:00:00.000")
+                read = bm.MemberRead(True, member_type=member_type, is_active="T", last_modified_local=LM, expiry_local=later["expiry"])
+                self.assertEqual(bm.decide(read, date(2026, 11, 18), TRAVELLER).code, "would_upgrade")
+        self.guest_with_order(1, member=fake_member(sg(1), expiry="2028-01-31T00:00:00.000"))
+        out = self.engine().run(apply=True)
+        self.assertEqual((self.receipt(1)["state"], self.receipt(1)["code"], out["alerts"]), ("applied", "upgrade", []))
+        self.assertEqual((self.book.members[sg(1)]["type"], self.book.members[sg(1)]["expiry"]), ("MEMBER", NEW_EXPIRY + ".000"))
 
     def test_q08c_the_placeholder_floor_is_the_removals_and_tags_one(self):
         import xb_member_removals as mr
@@ -6387,7 +6404,8 @@ class ClassifySaveTests(unittest.TestCase):
         for skip in sorted(bm.SAVE_SKIP_CODES):
             self.assertEqual(c(self.run_of({"status": "skipped", "code": skip}), claim_exists=False), bm.SaveOutcome("SKIPPED", skip))
         self.assertEqual(c(self.run_of({"status": "skipped", "code": "changed_since_read"}), claim_exists=True).state, "UNCERTAIN")
-        self.assertEqual(c(self.run_of({"error": "benefit_type_not_allowed"}, 1), claim_exists=False), bm.SaveOutcome("NOT_WRITTEN", "benefit_type_not_allowed"))
+        for refusal in ("benefit_type_not_allowed", "benefit_member_still_valid"):  # #268 row 35: a refusal before the claim keeps its own name
+            self.assertEqual(c(self.run_of({"error": refusal}, 1), claim_exists=False), bm.SaveOutcome("NOT_WRITTEN", refusal))
         self.assertEqual(c(self.run_of({"error": "bridge_failed"}, 1), claim_exists=True).state, "UNCERTAIN")
         self.assertEqual(c(dl.WriteRun(started=True, timed_out=True, exited=False), claim_exists=False).state, "UNCERTAIN")
 
@@ -6774,6 +6792,23 @@ class NetAmountTests(Base):
             with self.subTest(minutes=minutes):
                 self.assertEqual(out["alerts"], ["order_amount_unverifiable"] if minutes == 15 else [])
                 self.assertEqual((self.receipt(1)["state"], self.receipt(1)["net_cents"]), ("applied", 34000))
+
+    def test_a_receipt_that_gave_nothing_stays_quiet_when_its_order_can_no_longer_be_measured(self):
+        """#268 row 35: the alert above is about an upgrade that was made. An order decided without one
+        (a member still valid, a person's hold) has no basis to check."""
+        lines = (("100.00", 4, 4, False, ("60.00",)),)
+        self.guest_with_order(1, lines=lines, member=fake_member(sg(1), member_type="MEMBER", expiry="2028-01-31T00:00:00.000"))
+        self.guest_with_order(2, lines=lines, member=fake_member(sg(2), expiry="2029-01-01T00:00:00.000"))
+        self.guest_with_order(3, lines=lines, member=fake_member(sg(3), member_type="VIP"))
+        self.engine().run(apply=True)
+        before = [(self.receipt(n)["state"], self.receipt(n)["code"]) for n in (1, 2, 3)]
+        self.assertEqual(before, [("no_change", "membership_still_valid"), ("held", "guest_expiry_already_later"), ("not_in_scope", "member_not_in_scope")])
+        for n in (1, 2, 3):
+            self.shopify.add(order_node(n, lines=(("100.00", 4, 3, False, ("60.00",)),), subtotal="255.00", updated="2026-11-18T03:30:00Z"))
+        self.advance(minutes=15)
+        out = self.engine().run(apply=True)
+        self.assertEqual((out["alerts"], out["counts"].get("order_amount_unverifiable", 0), out["counts"]["receipt_replayed"]), ([], 0, 3))
+        self.assertEqual([(self.receipt(n)["state"], self.receipt(n)["code"]) for n in (1, 2, 3)], before)
 
     def test_the_before_discount_setting_is_gone_and_the_rule_version_moved(self):
         self.assertFalse(self.cfg().amount_before_discounts)

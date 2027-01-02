@@ -14,7 +14,10 @@ What it promises:
 * An email is taken back only when it is exactly the one written here and an
   undo, void or unlink row proves the link was undone since the run that wrote
   it began. A missing link proves nothing, nor does an older row (the pair was
-  linked again before the email), so a lost or replaced file takes nothing back.
+  linked again before the email). An undo also proves nothing once the pair was
+  seen linked after it, or when the sync's ledger was made after it (row 128):
+  the link made since may be in a file that was lost. So a lost or replaced file
+  takes nothing back; the step says ``email_link_gone`` instead.
 * A save is never sent again. An unknown result is settled by reading.
 * The email itself is never kept: the record holds a salted fingerprint.
 
@@ -84,6 +87,9 @@ NOT_COVERED_LINK_CODES = frozenset({sync.XT_CREATED_LINK_CODE, "linked_existing_
 CREATED_ORIGINS = frozenset({"created_in_ac2", "created_in_shopify"})
 
 KINDS = ("fill", "take_back")
+# #268 row 128: our email is there, the link is not, and nothing on record says
+# a person undid it since. Kept, and shown until a person settles it.
+LINK_GONE_CODE = "email_link_gone"
 SAVE_SKIP_CODES = frozenset({"member_not_found", "type_not_in_scope_now", "changed_since_read", "email_not_blank_now", "email_not_ours_now"})
 CHILD_CODES = frozenset({"benefit_email_not_allowed"})
 REFUSALS_BEFORE_CLAIM = frozenset({"production_book_not_authorised", "benefit_request_invalid", "benefit_email_not_allowed"})
@@ -190,23 +196,25 @@ class Links:
     the time of the last one (UTC, as ``dl.ts``). Both come from the member
     core (``BenefitsEngine._email_links``): this module reads no link itself,
     so no email is written on a link the member core does not count (#268 row
-    154)."""
+    154). ``made_at``: when the sync's ledger was made; a link from before then
+    may have been in a ledger that was lost (row 128)."""
 
     in_use: Mapping[Pair, tuple[Link, ...]]
     undone: Mapping[Pair, str]
+    made_at: str = ""
 
     def __repr__(self) -> str:
         return "Links()"
 
     @classmethod
-    def of(cls, links: Iterable[Link], *undone: Mapping[Pair, str]) -> "Links":
+    def of(cls, links: Iterable[Link], *undone: Mapping[Pair, str], made_at: str = "") -> "Links":
         in_use: dict[Pair, tuple[Link, ...]] = {}
         for link in links:
             in_use[link.pair] = in_use.get(link.pair, ()) + (link,)
         last: dict[Pair, str] = {}
         for pair, at in (item for pairs in undone for item in pairs.items()):
             last[pair] = max(at, last.get(pair, ""))
-        return cls(in_use, last)
+        return cls(in_use, last, made_at)
 
 
 # --------------------------------------------------------------------------
@@ -420,18 +428,28 @@ class EmailRecord:
         return {(row["customer_gid"], row["member_no_key"]): row for row in self.conn.execute("SELECT * FROM pairs ORDER BY rowid")}
 
     def set_pair(self, pair: Pair, member_no: str, state: str, code: str, *, checked: bool = True, conn: sqlite3.Connection | None = None) -> None:
-        """``checked`` False: due again on the next run."""
+        """``checked`` False: due again on the next run. A filled pair is never
+        due; its ``checked_at`` is the last time it was seen linked after an
+        undo (``note_link``)."""
 
         now = self.stamp()
         statement = ("INSERT INTO pairs(customer_gid, member_no, member_no_key, state, code, checked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
                      "ON CONFLICT(customer_gid, member_no_key) DO UPDATE SET state = excluded.state, code = excluded.code, "
                      "checked_at = excluded.checked_at, updated_at = excluded.updated_at")
-        values = (pair[0], member_no, pair[1], state, code, now if checked else None, now)
+        values = (pair[0], member_no, pair[1], state, code, now if checked and state != "filled" else None, now)
         if conn is not None:
             conn.execute(statement, values)
         else:
             with self.tx() as own:
                 own.execute(statement, values)
+
+    def note_link(self, pair: Pair, code: str, *, seen_at: str | None = None) -> None:
+        """#268 row 128, a filled pair: seen linked at ``seen_at``, or not
+        linked any more (``LINK_GONE_CODE``)."""
+
+        with self.tx() as conn:
+            conn.execute("UPDATE pairs SET code = ?, checked_at = COALESCE(?, checked_at), updated_at = ? WHERE customer_gid = ? AND member_no_key = ? "
+                         "AND state = 'filled'", (code, seen_at, self.stamp(), *pair))
 
     def open_writes(self) -> list[sqlite3.Row]:
         return self.conn.execute(f"SELECT * FROM writes WHERE {_OPEN} ORDER BY rowid").fetchall()
@@ -488,7 +506,8 @@ class EmailRecord:
 
     def totals(self) -> dict[str, Any]:
         states = Counter(row[0] for row in self.conn.execute("SELECT state FROM pairs"))
-        return {"pairs": dict(sorted(states.items())), "uncertain_writes": len(self.open_writes()), "held_writes": len(self.held_writes())}
+        gone = self.conn.execute("SELECT COUNT(*) FROM pairs WHERE state = 'filled' AND code = ?", (LINK_GONE_CODE,)).fetchone()[0]
+        return {"pairs": dict(sorted(states.items())), "link_gone": gone, "uncertain_writes": len(self.open_writes()), "held_writes": len(self.held_writes())}
 
 
 def released_state(write: sqlite3.Row, finding: str) -> str:
@@ -548,6 +567,7 @@ class EmailFill:
 
     @cached_property
     def links(self) -> Links:
+        self.links_read_at = dl.ts(self.c.now())  # before the read: an undo made since is newer, or shows in it
         return self.c.load_links()
 
     # -- 1. saves with an unknown result (read only) -----------------------------
@@ -602,21 +622,32 @@ class EmailFill:
         filled = [(pair, row) for pair, row in self._pairs().items() if row["state"] == "filled"]
         if not filled or self._stopped():
             return
-        undone = [row for pair, row in filled if pair not in self.links.in_use and self._undone_since_the_fill(pair)]
+        undone = []
+        for pair, row in filled:
+            at, since = self.links.undone.get(pair), self._undo_counts_from(pair, row)
+            if pair in self.links.in_use:
+                if row["code"] == LINK_GONE_CODE or (at is not None and at >= since):  # linked again after the undo
+                    self.c.record.note_link(pair, "email_filled", seen_at=self.links_read_at)
+            elif at is not None and at >= max(since, self.links.made_at):
+                undone.append(row)
+            elif row["code"] != LINK_GONE_CODE:  # said once with its ref; the totals show it every day until it is settled
+                self.c.record.note_link(pair, LINK_GONE_CODE)
+                self.c.summary.alert(LINK_GONE_CODE, self.c.ref(pair[0]), row["member_no"])
         for row in undone[:TAKE_BACKS_PER_RUN]:
             self.take_back(row)
 
-    def _undone_since_the_fill(self, pair: Pair) -> bool:
-        """#268 row 76: an undo counts from the start of the run that wrote
-        the email. That run read the links after it began, so an older undo
-        was over by then (the pair was linked again); one made while the email
-        was being saved is not older. A run no longer on record: from the save."""
+    def _undo_counts_from(self, pair: Pair, row: sqlite3.Row) -> str:
+        """An undo of this pair from before this moment (UTC, as ``dl.ts``)
+        was followed by another link, so it proves nothing. Row 128: the last
+        time the pair was seen linked after an undo. Row 76: else the start of
+        the run that wrote the email. That run read the links after it began,
+        so an older undo was over by then; one made while the email was being
+        saved is not older. A run no longer on record: from the save."""
 
-        at = self.links.undone.get(pair)
-        if at is None:
-            return False
+        if row["checked_at"] is not None:
+            return row["checked_at"]
         fill = self.c.record.landed_fill(pair)
-        return dl.parse_ts(at) >= dl.parse_ts(self.c.run_started(fill["run_id"]) or fill["created_at"])
+        return self.c.run_started(fill["run_id"]) or fill["created_at"]
 
     def take_back(self, row: sqlite3.Row) -> None:
         """Only an email that is still exactly the one written here."""

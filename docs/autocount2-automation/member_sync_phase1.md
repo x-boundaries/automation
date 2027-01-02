@@ -1320,6 +1320,8 @@ records of one person, or a record that was corrected later.
 - **Doubts** are questions, one per pair, like all others. A pair that was
   answered, undone or is being asked already is left alone. An inactive record
   is asked about only when a sign-up waits.
+  The question shows the day the member was made in AutoCount, like a
+  question from a sign-up does. It is shown only: nothing is decided with it.
 - **A linked record that is gone or inactive** is a question
   (`match_linked_record_gone`) when another record fits. A pair whose question
   was closed by that link is asked again, with this reason.
@@ -2492,7 +2494,9 @@ call until the Controller says.
 
 - **How to see it.** `import-sitting-status` (read only) shows `running`,
   `holding`, `left_behind`, since when and until when at the latest, and
-  whether a person's stop file is there.
+  whether a person's stop file is there: for the import (`import_stop_file`),
+  the member core (`member_core_stop_file`) and the tags tool
+  (`member_tags_stop_file`). A sitting never removes one.
 - **What else shows.** A held task's last result is 2, and the daily health
   check warns about it until that task's next normal run (the tags task runs
   every 2 hours). The error alert stays quiet for a member sync run held by a

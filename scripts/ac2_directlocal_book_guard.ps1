@@ -186,8 +186,10 @@ $script:XbDlSqlText = [ordered]@{
     member_type_exists = "SELECT COUNT_BIG(*) FROM MemberType WHERE MemberType = ?"
     # #155 BF2a sync-member-scan: exactly one parameter (the MemberNo cursor).
     # The decline marker is read only as 0/1; Note is never selected.
+    # #268 row 130: the day the member was made, never the time, under a name of its own, for
+    # the questions of the morning look; no rule decides with it.
     sync_member_scan = ("SELECT (SELECT TOP 1000 MemberNo AS member_no, Name AS name, MobilePhone AS mobile_phone, EmailAddress AS email_address, " +
-        "CONVERT(varchar(10), DOB, 23) AS dob, MemberType AS member_type, IsActive AS is_active, CONVERT(varchar(10), ExpiryDate, 23) AS expiry_date, " +
+        "CONVERT(varchar(10), DOB, 23) AS dob, CONVERT(varchar(10), CreatedTime, 23) AS created_day, MemberType AS member_type, IsActive AS is_active, CONVERT(varchar(10), ExpiryDate, 23) AS expiry_date, " +
         "CASE WHEN CHARINDEX('XB-NO-SHOPIFY', UPPER(ISNULL(CAST(Note AS nvarchar(max)), ''))) > 0 THEN 1 ELSE 0 END AS no_shopify " +
         "FROM Member WHERE MemberNo > ? ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)")
 }

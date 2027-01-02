@@ -578,7 +578,8 @@ A pair that fails check 2, 4, 5, 6 or 8, or that waits for a take-back, is looke
 
 ### Taking an email back
 
-- **By itself:** when a link is undone (`link-pair --undo`, an import link void, or this tool's `unlink`), the next `on` run clears the email it wrote. It needs the undo record itself, from after the run that wrote the email began: a link that is only missing takes nothing back, and an older undo (the pair was linked again before the email) does not count.
+- **By itself:** when a link is undone (`link-pair --undo`, an import link void, or this tool's `unlink`), the next `on` run clears the email it wrote. It needs the undo record itself, from after the run that wrote the email began: a link that is only missing takes nothing back, and an undo that was followed by a new link does not count.
+- **When it cannot know, the email stays (`email_link_gone`).** Our email is there, the link is not, and no undo made since is on record. That only happens when a file of the sync was lost, or an older backup was put back. The run alerts once with the `c-` ref, and `link_gone` in `digest` and `status` counts these pairs every day until each is settled: link the pair again (`link-pair` in the sync) if it is right, or `email-undo` if it is not.
 - **By hand:** `email-undo` for one pair, or `--all` (at most 50 a run). It works in every mode and keeps the link.
 - **Only its own email.** If staff changed or cleared it since, theirs stays.
 - **Once.** A pair whose email was taken back never gets one again, also when it is linked again. Staff type it.
@@ -604,7 +605,7 @@ The step keeps its own record `member_email_fills.sqlite3` in the same folder: t
 - `email-fill` without `--apply` is a dry run over at most `--max` links: counts per check, and the `c-` refs of the pairs that `would_fill_email`. It needs the settings file, in any mode, and changes nothing.
 - `email-fill --customer-ref <c-ref> --member-last3 <3> --apply` writes one named pair (`attended` or `on`). Without a name it needs mode `on`.
 - `email-undo` as above. Dry run first.
-- `status` shows `email_fill`: the mode, pairs per state (`open`, `filled`, `taken_back`, `closed`) and unclear or held saves. `check-config` shows the settings in use. `digest` adds the step once it has a record.
+- `status` shows `email_fill`: the mode, pairs per state (`open`, `filled`, `taken_back`, `closed`), `link_gone` (emails kept although the link is gone, above; 0 is right) and unclear or held saves. `check-config` shows the settings in use. `digest` adds the step once it has a record.
 
 Refusals: `email_fill_settings_missing`, `email_fill_mode_not_allowed`, `email_fill_arguments_invalid`, `email_fill_max_invalid`, `email_fill_pair_not_linked`, `email_undo_not_ours` (this tool has no email of its own on that pair), `email_fill_uncertain_unresolved`, `email_fill_held_rows_present`, `email_fill_record_unreadable`, `email_fill_record_not_recognised`, `email_fill_record_binding_mismatch`.
 
@@ -614,6 +615,9 @@ Refusals: `email_fill_settings_missing`, `email_fill_mode_not_allowed`, `email_f
 - **Held** (`email_write_held`): our email is there but another column changed, the member is gone, or something was queued to go out. Every `apply` run refuses with `email_fill_held_rows_present`. Look at the member in AutoCount, then `release-held --customer-ref <c-ref> --member-last3 <3> --finding as_intended|not_as_intended`, dry run first. `as_intended`: AutoCount shows what the save meant (the email there after a fill, none after a take-back), and the pair goes on as if the save had landed. `not_as_intended` closes the pair.
 - **A take-back released as `not_as_intended`:** an email is still on the member, and no command removes it any more (`email-undo` answers `email_undo_not_ours`). The right person's link is closed too when the step next looks at it, because the box is not empty. If the email is the wrong one, clear it in AutoCount by hand and type the right one.
 - **`email_fill_failed`**: a read for the step failed. The S$300 part of the run still ran, and the run ends as failed (exit 2). The next run tries again.
+
+- **`email_link_gone`**: see "Taking an email back". Nothing was changed.
+- **After a backup of the sync's files was put back:** give the links made after that backup again before the member core's next run (its `STOP` in place until then). A link that no run of this step ever saw cannot be told from one that was never made.
 
 ### Going back to older code
 

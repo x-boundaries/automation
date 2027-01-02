@@ -307,9 +307,40 @@ class SittingEndsTests(SittingTestCase):
         path.write_text(json.dumps({**record, "phase": sitting.PHASE_CALLS, "ended_at": None, "created": 0}), encoding="utf-8")
         status = self.command("import-sitting-status")[1][0]
         self.assertEqual((status["left_behind"], status["sitting"]["created"]), (True, 3))
-        with mock.patch.object(sync, "sitting_creates", side_effect=dl.DirectLocalError("sync_ledger_unreadable")):
-            code, (status,) = self.command("import-sitting-status")
+        # The number is unknown when the ledger cannot be read; that there was a crash is still said (#268 row 62: with the database's own error).
+        (self.sync_root / sync.LEDGER_FILE).write_bytes(b"not a database " * 300)
+        code, (status,) = self.command("import-sitting-status")
         self.assertEqual((code, status["left_behind"], status["sitting"]["created"]), (0, True, None))
+
+    def test_an_open_create_is_not_counted_until_it_is_found(self):
+        """#268 row 62: the shop made the customer, but its answer never came. The count is what the ledger
+        knows: nothing while the create is open, one more once a later call has found the customer. A create
+        cut off by Ctrl+C stays open for the next run of the sync, so a sitting after it finds nothing."""
+        for lost, found in ((ms.direct.ShopifyDirectError("shopify_transport_failed"), 1), (KeyboardInterrupt(), 0)):
+            with self.subTest(lost=type(lost).__name__):
+                self.tearDown()
+                self.setUp()
+                self.members(3)
+                real = self.shopify.create_customer
+
+                def create(value, lost=lost, real=real):
+                    made = real(value)
+                    if len(self.shopify.created) == 2:
+                        raise lost
+                    return made
+                self.shopify.create_customer, self.on_sleep = create, self.end
+                if isinstance(lost, KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.command("import-sitting", "--apply", "--max", "5")
+                else:
+                    self.assertEqual(self.command("import-sitting", "--apply", "--max", "5")[1][1]["stopped"], "bf2_create_uncertain")
+                first = self.status()["sitting"]
+                self.assertEqual((len(self.shopify.created), first["created"], sync.sitting_creates(self.sync_root, first["held_from"])), (2, 1, 1))
+                time.sleep(1.1)  # the ledger's times are whole seconds
+                lines = self.command("import-sitting", "--apply", "--max", "5")[1]
+                self.assertEqual(lines[1]["counts"].get("uncertain_write_resolved_linked", 0), found)
+                self.assertEqual((len(self.shopify.created), lines[-1]["created"]), (3, 1))  # the next sitting made one itself
+                self.assertEqual(sync.sitting_creates(self.sync_root, first["held_from"]), 2 + found)
 
     def test_only_this_sittings_customers_are_counted(self):
         self.members(4)
@@ -334,13 +365,20 @@ class SittingEndsTests(SittingTestCase):
         self.assert_free()
 
     def test_one_lock_that_will_not_let_go_does_not_keep_the_others(self):
-        real = dl._OwnerLock.release
+        real, seen = dl._OwnerLock.release, []
 
         def release(lock):
+            seen.append(lock)
             real(lock)
             raise OSError("release failed")
-        with mock.patch.object(dl._OwnerLock, "release", release):
+        take = dl._OwnerLock.__init__
+
+        def remember(lock, path):
+            seen.append(lock)  # kept: a lock that nobody holds on to lets go by itself, and would hide one left out (#268 row 62)
+            take(lock, path)
+        with mock.patch.object(dl._OwnerLock, "release", release), mock.patch.object(dl._OwnerLock, "__init__", remember):
             self.command("import-sitting")
+            self.assertGreaterEqual(len(seen), 8)  # four locks, each taken and let go
         self.assert_free()
 
     def test_a_hung_sitting_is_ended_by_its_watchdog(self):
@@ -401,14 +439,22 @@ class SittingProcessGoneTests(SittingTestCase):
 
 class SittingPersonStopTests(SittingTestCase):
     def test_a_tool_a_person_stopped_stays_stopped(self):
-        stop = self.core_root / mb.STOP_FILE
-        stop.write_text("stopped by a person", encoding="utf-8")
-        before = (stop.read_bytes(), stop.stat().st_mtime_ns)
-        self.members(2)
-        self.on_sleep = self.end
-        self.assertEqual(self.command("import-sitting", "--apply", "--max", "5")[0], 0)
-        self.assertEqual((stop.read_bytes(), stop.stat().st_mtime_ns), before)
-        self.assertTrue(self.command("import-sitting-status")[1][0]["member_core_stop_file"])
+        for name, stop, key in (("core", self.core_root / mb.STOP_FILE, "member_core_stop_file"), ("tags", self.tags_root / tags.STOP_FILE, "member_tags_stop_file")):
+            with self.subTest(tool=name):
+                stop.write_text("stopped by a person", encoding="utf-8")
+                before = (stop.read_bytes(), stop.stat().st_mtime_ns)
+                self.members(2)
+                self.on_sleep = self.end
+                self.assertEqual(self.command("import-sitting", "--apply", "--max", "5")[0], 0)
+                self.assertEqual((stop.read_bytes(), stop.stat().st_mtime_ns), before)
+                status = self.command("import-sitting-status")[1][0]
+                self.assertEqual({k: v for k, v in status.items() if k.endswith("_stop_file")},
+                                 {"import_stop_file": False, "member_core_stop_file": False, "member_tags_stop_file": False, key: True})
+                stop.unlink()
+
+    def test_the_status_says_nothing_of_a_tool_whose_folder_is_not_set(self):
+        status = self.command("import-sitting-status", config=self.config(member_tags_state_root=None))[1][0]
+        self.assertEqual((status["member_core_stop_file"], status["member_tags_stop_file"]), (False, None))
 
     def test_an_import_stop_file_refuses_a_sitting_before_anything_is_held(self):
         (self.sync_root / sync.BF2_STOP_FILE).write_text("", encoding="utf-8")
@@ -471,6 +517,7 @@ class SittingStartTests(SittingTestCase):
 
     def test_the_names_are_the_tools_own(self):
         self.assertEqual((sync.MEMBER_CORE_LEDGER_FILE, sync.MEMBER_CORE_LOCK_FILE, sync.MEMBER_CORE_TOOL), (mb.LEDGER_FILE, mb.LOCK_FILE, mb.TOOL))
+        self.assertEqual({sync.STOP_FILE, mb.STOP_FILE, tags.STOP_FILE}, {"STOP"})
         self.assertEqual((sync.MEMBER_TAGS_LEDGER_FILE, sync.MEMBER_TAGS_LOCK_FILE, sync.MEMBER_TAGS_TOOL), (tags.LEDGER_FILE, tags.LOCK_FILE, tags.TOOL))
 
 
@@ -478,7 +525,7 @@ class SittingStatusTests(SittingTestCase):
     def test_no_sitting_yet(self):
         self.assertEqual(self.command("import-sitting-status"), (0, [{
             "status": "ok", "running": False, "holding": False, "left_behind": False, "sitting": None, "import_stop_file": False,
-            "member_core_stop_file": False}]))
+            "member_core_stop_file": False, "member_tags_stop_file": False}]))
         self.assertFalse((self.sync_root / sitting.SITTING_LOCK_FILE).exists())  # looking makes nothing
 
     def test_a_running_sitting_says_until_when(self):

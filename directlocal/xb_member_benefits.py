@@ -2400,12 +2400,12 @@ class BenefitsEngine:
     def _email_links(self) -> ef.Links:
         """The links that count, by the same rule as ``_load_links`` (#268 row
         154), and when each pair was last undone. Read again here, after the
-        run is on record: ``_undone_since_the_fill`` needs an undo made before
+        run is on record: ``_undo_counts_from`` needs an undo made before
         this read to be older than the run, or to show in it."""
 
         links = self._sync_links()
         claims, unlinked = sync.read_member_core_claims(self.ledger.conn)
-        return ef.Links.of(sync.links_that_count(links, claims, unlinked)[0], links.apart, links.voided, unlinked)
+        return ef.Links.of(sync.links_that_count(links, claims, unlinked)[0], links.apart, links.voided, unlinked, made_at=links.made_at)
 
     def _email_step(self, settings: ef.Settings, record: ef.EmailRecord | None, summary: RunSummary, run_id: str, *, apply: bool = True,
                     named: bool = False) -> ef.EmailFill:
