@@ -1,4 +1,5 @@
-"""Offline contract of the inactive "Auto-sync List - Daily Email" n8n export (#546 rows 3, 82, 84, 85, 94 to 96 and 99).
+"""Offline contract of the inactive "Auto-sync List - Daily Email" n8n export (#546 rows 3, 82, 84 to 86, 94 to 96,
+99, 103, 105 and 106).
 
 No n8n instance, Gmail account or AutoCount server. The committed Code node runs under the local Node runtime on the
 event that the real job builds (tests/fixtures/auto_sync_list_event.fake.fixture, pinned by the job's own test), and a
@@ -35,8 +36,9 @@ SYSTEM = "AUTO-SYNC"
 # This workflow's names -> the names in the reviewed AR/AP alert, whose shape it has.
 NAMES = {"Auto-sync List Webhook": "AC2 ARAP Alert Webhook", CODE_NODE: "Validate Alert Event", "Send List Email": "Send Alert Email",
          "Email Was Sent": "Email Was Handled", "Respond Email Sent": "Respond Alert Sent"}
-FRESH = {"state": "fresh", "reasons": [], "written_at": "2026-12-08T05:55", "linked": 900, "fell": 0, "without_product": 0, "rose": 0}
-NO_COUNTS = {"in_stock": 0, "no_stock": 0, "no_item": 0, "switched_off": 0, "pieces": 0}
+FRESH = {"state": "fresh", "reasons": [], "written_at": "2026-12-08T05:55", "linked": 900, "fell": 0, "without_product": 0, "rose": 0,
+         "places_unknown": 0}
+NO_COUNTS = {"in_stock": 0, "no_stock": 0, "no_item": 0, "switched_off": 0, "missing_place": 0, "pieces": 0, "wrong_link": 0}
 
 HARNESS = r"""
 const fs = require('fs');
@@ -75,6 +77,7 @@ def event(**change):
 def only(**change):
     """An event with nothing in it but ``change``."""
     empty = {"in_stock": [], "switched_off": [], "no_stock": [], "no_item": [], "space_code": [], "places_gone": [], "places_new": [], "source": FRESH,
+             "missing_place": [], "wrong_link": [], "orders_unread": [], "goods": [],
              "counts": NO_COUNTS}
     return event(**{**empty, **change})
 
@@ -121,7 +124,9 @@ class ShapeTests(unittest.TestCase):
             for reason in reasons:
                 self.assertIn("%s: '%s'" % (reason, state), code)
         self.assertIn("const MAX_NAMED = %d;" % job.MAX_NAMED, code)
-        for name in ("MAX_FEW", "MAX_PLACES"):
+        for change in job.GOODS_CHANGES:
+            self.assertIn("  %s: [" % change, code)
+        for name in ("MAX_FEW", "MAX_PLACES", "MAX_SHOPS", "MAX_MISSING", "MAX_LINKS", "MAX_SPACE"):
             self.assertIn("const %s = %d;" % (name, getattr(job, name)), code)
         self.assertNotIn("headers", re.sub(r"//.*", "", code))
 
@@ -159,22 +164,27 @@ class EmailTests(unittest.TestCase):
     def test_the_jobs_own_event_becomes_one_email_with_the_numbers_on_top(self):
         report, lines, html = self.mail(event(), "3 items in stock not on auto-sync")
         self.assertEqual([(tile["label"], tile["value"], tile.get("note")) for tile in report["kpis"]],
-                         [("In stock, not on auto-sync", "3", "10 pieces"), ("No stock, not on auto-sync", "1", None),
-                          ("In SiteGiant, not in AutoCount", "2", None), ("Switched off on the item card", "1", None)])
+                         [("In stock, not on auto-sync", "3", "10 pieces"), ("In stock, not at that place in SiteGiant", "1", None),
+                          ("No stock, not on auto-sync", "1", None), ("In SiteGiant, not in AutoCount", "2", None)])
+        self.assertEqual(report["notes"][1], "Open: 1 switched off, 1 wrong link.")
         self.assertEqual([(s["heading"], s["rows"][0]["cells"]) for s in report["sections"]], [
             ("In stock, not on auto-sync", ["Fake Rain Jacket Blue, L (1 on consignment)", "JKT-1", "7", "HQ 5, SHOP 2"]),
             ("In stock, but switched off on the item card", ["Fake Gift Card", "OFF-1", "4", "HQ 4"]),
             ("New: no stock for the shops yet, not on auto-sync", ["Fake Cap", "ZERO-1"]),
             ("New: in SiteGiant, not in AutoCount", ["Shop GHOST-1", "GHOST-1"]),
-            ("New: a SiteGiant code starts with a space", ["Shop JKT-1", '" JKT-1"', "Yes, as JKT-1"]),
+            ("To correct in SiteGiant", ["Fake Gloves", "ADD-1", "Not in the warehouse of SHOP 3", "Add it there, if that shop sells it. Then send its stock"]),
             ("Items may be missing from this list today, and the places of the shops changed",
              ["Unicart+'s list of SiteGiant products was last written on 7 Dec 2026, before the newest item in AutoCount",
               "Refresh the SiteGiant products in Unicart+."])])
         self.assertEqual([row["cells"][0] for row in report["sections"][0]["rows"][1:]],
                          ["Fake Tent (consignment stock only)", "Fake GONE-1, BLUE, M (not in SiteGiant's list today)"])
+        self.assertTrue(report["sections"][4]["intro"].startswith("As of 7 Dec 2026. Add the item to that warehouse in SiteGiant."))
+        self.assertEqual([row["cells"] for row in report["sections"][4]["rows"][1:]], [
+            ["Fake Gloves XL", "ADD-2", "Shopee: linked to ADD-1 (Fake Gloves), last order 8 Dec 2026", "Link it to this code. If both are the same goods, leave it"],
+            ["Shop JKT-1", '" JKT-1"', "The code starts with a space. In AutoCount it is JKT-1", "Take out the space"]])
         self.assertEqual(report["sections"][5]["rows"][1]["cells"],
                          ["THIRD (THIRD store) is gone: its stock no longer counts", "If this is a mistake, correct the places in Unicart+."])
-        for part in ("tick auto-sync", "Import each item into AutoCount", "sold out", "JKT-1", "switch it on there and save", "take out the space in front"):
+        for part in ("tick auto-sync", "Import each item into AutoCount", "sold out", "JKT-1", "switch it on there and save", "Take out the space"):
             self.assertIn(part, html)
         self.assertLess(html.index("10 pieces"), html.index("JKT-1"))
         self.assertEqual(lines[0], "- Fake Rain Jacket Blue, L (1 on consignment) | JKT-1 | 7 | HQ 5, SHOP 2")
@@ -194,10 +204,52 @@ class EmailTests(unittest.TestCase):
         rows = [EVENT["space_code"][0], {"code": " GHOST-9", "name": "", "kit": True, "item": None}]
         report, lines, html = self.mail(only(space_code=rows, counts={**NO_COUNTS, "no_item": 2}), "SiteGiant codes to correct")
         self.assertEqual([row["cells"] for row in report["sections"][0]["rows"]],
-                         [["Shop JKT-1", '" JKT-1"', "Yes, as JKT-1"], ["- (kit)", '" GHOST-9"', "No, not without the space either"]])
+                         [["Shop JKT-1", '" JKT-1"', "The code starts with a space. In AutoCount it is JKT-1", "Take out the space"],
+                          ["- (kit)", '" GHOST-9"', "The code starts with a space. Not in AutoCount without it either", "Take out the space"]])
         self.assertIn("Correct the code in SiteGiant", report["next"])
         for text in (json.dumps(report), "\n".join(lines), html):
             self.assertNotRegex(text, r"(?i)\bimport")
+
+    def test_an_item_that_sitegiant_does_not_have_at_a_place(self):
+        counts = {**NO_COUNTS, "missing_place": 41}
+        report, _, html = self.mail(only(missing_place=EVENT["missing_place"], missing_place_waiting=8, counts=counts), "9 items in stock to add in SiteGiant")
+        self.assertEqual(report["headline"], "9 items have stock at a place where SiteGiant does not have them, so that shop shows them as sold out.")
+        self.assertEqual([tile["value"] for tile in report["kpis"]], ["0", "41", "0", "0"])
+        self.assertIn("Never type a stock number in SiteGiant.", report["next"])
+        self.assertEqual(report["sections"][0]["intro"], "As of 8 Dec 2026. " + report["next"])
+        self.assertEqual(report["sections"][0]["rows"][1]["cells"][0], "+8 more not in a warehouse, in the next email")
+        self.assertIn("Add it there", html)
+
+    def test_a_wrong_link(self):
+        report, _, _ = self.mail(only(wrong_link=EVENT["wrong_link"], counts={**NO_COUNTS, "wrong_link": 1}), "1 shop link to check in SiteGiant")
+        self.assertIn("booked as the wrong item", report["headline"])
+        self.assertIn("If both are the same goods, leave it.", report["next"])
+        self.assertEqual(report["sections"][0]["rows"][0]["cells"][:2], ["Fake Gloves XL", "ADD-2"])
+
+    def test_no_email_asks_for_a_stock_number_in_sitegiant(self):
+        """INT-AUT546-13: the number comes from AutoCount."""
+        code = nodes_of(WORKFLOW)[CODE_NODE]["parameters"]["jsCode"]
+        self.assertEqual(re.findall(r"(?i)[^'.]*\b(?:type|enter|key in)\b[^'.]*", "".join(line for line in code.splitlines() if not line.startswith("//"))),
+                         [" Never type a stock number in SiteGiant"])
+
+    def test_order_lines_that_cannot_be_read_are_said(self):
+        report, _, _ = self.mail(only(orders_unread=[""]), "order lines could not be read")
+        self.assertEqual(report["sections"][0]["rows"][0]["cells"][0], "No order line could be read in the last days, so wrong links cannot be seen")
+        report, _, _ = self.mail(event(orders_unread=["Lazada", "Shopee"]), "3 items in stock not on auto-sync")
+        self.assertIn("No order line of Lazada could be read in the last days, so wrong links cannot be seen", [row["cells"][0] for row in report["sections"][5]["rows"]])
+
+    def test_a_change_in_how_consignment_stock_counts_is_said(self):
+        rows = [{"change": "table_empty", "code": ""}, {"change": "place_out", "code": "SHOP"}, {"change": "place_in", "code": "HQ"}]
+        report, _, _ = self.mail(only(goods=rows), "the places of the shops changed")
+        self.assertEqual([row["cells"][0] for row in report["sections"][0]["rows"]], [
+            "AutoCount has no consignment stock today: items with consignment stock only look sold out here",
+            "SHOP: consignment stock no longer counts there", "HQ: consignment stock counts there from now"])
+        self.assertEqual(report["next"], "If that cannot be true, look at the consignment stock in AutoCount.")
+
+    def test_a_number_without_a_tile_stands_in_the_small_print(self):
+        report, _, _ = self.mail(event(source={**FRESH, "fell": 1000000, "places_unknown": 1000000}, counts={**EVENT["counts"], "switched_off": 1000000, "wrong_link": 1000000}),
+                                 "3 items in stock not on auto-sync")
+        self.assertTrue(report["notes"][1].endswith("Open: 1000000 switched off, 1000000 wrong links, 1000000 without a known warehouse."))
 
     def test_a_changed_place_alone_is_an_email_and_says_nothing_about_missing_items(self):
         report, _, _ = self.mail(only(places_gone=EVENT["places_gone"], places_new=[{"code": "NEW", "name": ""}]), "the places of the shops changed")
@@ -210,10 +262,11 @@ class EmailTests(unittest.TestCase):
         for source, words in (
                 ({**FRESH, "state": "unknown", "reasons": ["no_write_time"], "written_at": None}, ["Nobody can tell when"]),
                 ({**FRESH, "state": "old", "reasons": ["older_than_limit"], "written_at": "2026-11-01T09:00"}, ["was last written on 1 Nov 2026"]),
-                ({**fell, "state": "unknown", "reasons": ["list_fell"]}, ["has 17 products fewer than in the last 7 days (now 900)"]),
+                ({**fell, "state": "unknown", "reasons": ["list_fell"]}, ["has 17 products fewer than before (now 900)"]),
                 ({**fell, "state": "unknown", "reasons": ["list_empty"], "linked": 0}, ["is empty today"]),
                 ({**FRESH, "state": "unknown", "reasons": ["products_missing"], "without_product": 40, "rose": 15},
-                 ["has no product for 15 more items than in the last 7 days (now 40)"]),
+                 ["has no product for 15 more items than before (now 40)"]),
+                ({**FRESH, "state": "unknown", "reasons": ["no_warehouses"], "places_unknown": 12}, ["For 12 items in stock nobody can tell which warehouses"]),
                 ({**fell, "state": "unknown", "reasons": ["older_than_newest_item", "list_fell"]}, ["17 products fewer", "before the newest item"])):
             with self.subTest(source["reasons"]):
                 report, _, _ = self.mail(only(source=source), "please refresh the SiteGiant products")
@@ -228,12 +281,12 @@ class EmailTests(unittest.TestCase):
     def test_the_list_is_said_to_be_short_of_something_in_every_email_of_such_a_day(self):
         (result,) = self.run_cases([event()])
         self.assertIn("may be missing", json.dumps(result["out"]))
-        (result,) = self.run_cases([event(source=FRESH, places_gone=[])])
+        (result,) = self.run_cases([event(source=FRESH, places_gone=[], goods=[])])
         self.assertNotIn("may be missing", json.dumps(result["out"]))
 
     def test_a_small_fall_is_a_line_in_the_small_print(self):
-        report, _, _ = self.mail(event(source={**FRESH, "fell": 1}, places_gone=[]), "3 items in stock not on auto-sync")
-        self.assertIn("has 1 product fewer than in the last 7 days (now 900).", report["notes"][1])
+        report, _, _ = self.mail(event(source={**FRESH, "fell": 1}, places_gone=[], goods=[]), "3 items in stock not on auto-sync")
+        self.assertIn("has 1 product fewer than before (now 900).", report["notes"][1])
         self.assertNotIn("may be missing", json.dumps(report))
 
     def test_full_tables_with_long_names_fit_the_sender(self):
@@ -241,18 +294,24 @@ class EmailTests(unittest.TestCase):
         full = {"code": code, "name": name, "pieces": 9999999.5, "consigned": 9999999, "where": name, "linked": False}
         body = event(in_stock=[full] * 20, in_stock_waiting=5, in_stock_told=75, switched_off=[{**full, "consigned": 9999999.5}] * 10, switched_off_waiting=80,
                      no_stock=[{"code": code, "name": name}] * 20, no_stock_more=80, no_item=[{"code": code, "name": name, "kit": True}] * 20, no_item_more=30,
-                     space_code=[{"code": " " + code[1:], "name": name, "kit": True, "item": code}] * 10, space_code_more=30,
+                     space_code=[{"code": " " + code[1:], "name": name, "kit": True, "item": code}] * 4, space_code_more=30,
+                     missing_place=[full] * 12, missing_place_waiting=88, wrong_link=[{"channel": name, "code": code, "name": name, "linked_code": code,
+                                                                                       "linked_name": name, "last_order": "2026-12-08"}] * 5, wrong_link_waiting=95,
+                     orders_unread=[name] * 3, goods=[{"change": "place_out", "code": code}] * 5, goods_more=30,
                      places_gone=[{"code": code, "name": name}] * 5, places_new=[{"code": code, "name": name}] * 5, places_more=30,
-                     source={"state": "unknown", "reasons": ["no_write_time", "list_fell", "products_missing"], "written_at": None, "linked": 900000,
-                             "fell": 1000000, "without_product": 1000000, "rose": 1000000},
-                     counts={"in_stock": 100, "no_stock": 100, "no_item": 100, "switched_off": 100, "pieces": 900})
+                     source={"state": "unknown", "reasons": ["no_write_time", "list_fell", "products_missing", "no_warehouses"], "written_at": None,
+                             "linked": 900000, "fell": 1000000, "without_product": 1000000, "rose": 1000000, "places_unknown": 1000000},
+                     counts={"in_stock": 100, "no_stock": 100, "no_item": 100, "switched_off": 100, "missing_place": 100, "wrong_link": 100, "pieces": 900})
         report, lines, _ = self.mail(body, "100 items in stock not on auto-sync")
-        self.assertEqual([len(section["rows"]) for section in report["sections"]], [22, 11, 21, 21, 11, 14])
+        self.assertEqual([len(section["rows"]) for section in report["sections"]], [22, 11, 21, 21, 24, 24])
         self.assertEqual(len(lines), 30)
         # What a full table leaves out is still said.
         self.assertEqual([section["rows"][-1]["cells"][0] for section in report["sections"][:5]],
-                         ["+75 told in the last days, still open", "+80 more, in the next email", "+80 more", "+30 more", "+30 more"])
-        self.assertEqual(report["sections"][5]["rows"][-1]["cells"][0], "30 more places changed")
+                         ["+75 told in the last days, still open", "+80 more, in the next email", "+80 more", "+30 more", "+30 more codes with a space"])
+        self.assertEqual([row["cells"][0] for row in report["sections"][4]["rows"][-3:-1]],
+                         ["+88 more not in a warehouse, in the next email", "+95 more wrong links, in the next email"])
+        self.assertEqual([row["cells"][0] for row in report["sections"][5]["rows"][17:24:6]],
+                         ["30 more places changed", "30 more places changed for consignment stock"])
 
     def test_names_from_autocount_cannot_stop_the_email(self):
         names = ["Caf\u00e9 \u201cJacket\u201d \u2013 \u96e8\u8863", "HEALTH Bar ENERGYGRID", "<b>Bold</b> & co", "\u96e8\u8863"]
@@ -261,6 +320,10 @@ class EmailTests(unittest.TestCase):
         report, _, html = self.mail(body, "4 items in stock not on auto-sync")
         self.assertEqual([row["cells"][0] for row in report["sections"][0]["rows"]], ['Cafe "Jacket" -', "Health Bar Energygrid", "<b>Bold</b> & co", "-"])
         self.assertNotIn("<b>Bold</b>", html)
+
+    def test_the_small_print_promises_a_repeat_only_for_what_is_repeated(self):
+        report, _, _ = self.mail(event(), "3 items in stock not on auto-sync")
+        self.assertIn("An item in stock that is still not on auto-sync is told again after a week.", report["notes"][0])
 
     def test_two_runs_of_one_day_are_two_emails(self):
         first, second = self.run_cases([event(), event(run_id="f" * 32)])
@@ -282,7 +345,8 @@ class EmailTests(unittest.TestCase):
                                  event(in_stock_told=1), event(in_stock_waiting=None), event(no_stock_more=5), event(no_item_more=5),
                                  event(switched_off_waiting=1), event(space_code_more=1), event(places_more=1), event(places_more=-1), event(counts={**counts, "switched_off": None}),
                                  event(counts={k: v for k, v in counts.items() if k != "switched_off"}),
-                                 event(counts={**counts, "pieces": "7"})],
+                                 event(counts={**counts, "pieces": "7"}), event(missing_place_waiting=1), event(wrong_link_waiting=1), event(goods_more=1),
+                                 event(counts={**counts, "missing_place": None}), event(counts={**counts, "wrong_link": 0})],
             "AUTO_SYNC_SOURCE": [event(source={**source, "state": "fresh"}), event(source={**source, "reasons": []}), event(source={**source, "reasons": ["x"]}),
                                  event(source={**source, "state": "stale"}), event(source={**source, "written_at": "yesterday"}),
                                  event(source={**source, "written_at": None}), event(source={**source, "path": "C:\\x"}),
@@ -291,13 +355,19 @@ class EmailTests(unittest.TestCase):
                                  event(source={**source, "state": "unknown", "reasons": ["list_fell"]}), event(source={**source, "state": "unknown", "reasons": ["list_empty"]}),
                                  event(source={**source, "state": "unknown", "reasons": ["products_missing"]}), event(source={**source, "rose": 1}),
                                  event(source={**source, "without_product": -1}), event(source={k: v for k, v in source.items() if k != "rose"}),
-                                 event(source={**source, "state": "unknown", "reasons": ["no_write_time"]})],
+                                 event(source={**source, "state": "unknown", "reasons": ["no_write_time"]}),
+                                 event(source={**source, "state": "unknown", "reasons": ["no_warehouses"]}), event(source={**source, "places_unknown": None})],
             "AUTO_SYNC_ROWS": [row("in_stock", pieces=0), row("in_stock", pieces="7"), row("in_stock", name=""), row("in_stock", where="W" * 201),
                                row("in_stock", price=5), row("in_stock", linked="yes"), row("no_stock", code=" "), row("no_item", kit="T"), row("no_item", name=None),
                                event(no_item=["GHOST-1"]), event(no_item="GHOST-1"), event(in_stock=[EVENT["in_stock"][0]] * 21),
                                row("in_stock", consigned=8), row("in_stock", consigned=None), row("switched_off", pieces=0), row("switched_off", price=5),
                                row("space_code", item=""), row("space_code", item=False), row("places_gone", name=None), row("places_gone", code=""),
-                               event(places_new=EVENT["places_gone"] * 6), event(space_code=EVENT["space_code"] * 11),
+                               event(places_new=EVENT["places_gone"] * 6), event(space_code=EVENT["space_code"] * 5),
+                               row("missing_place", pieces=0), row("missing_place", price=5), event(missing_place=EVENT["missing_place"] * 13),
+                               row("wrong_link", last_order="8 Dec"), row("wrong_link", linked_name=""), row("wrong_link", order="1"),
+                               event(wrong_link=EVENT["wrong_link"] * 6), event(orders_unread=[None]), event(orders_unread="Shopee"), event(orders_unread=["x"] * 4),
+                               event(goods=[{"change": "other", "code": ""}]), event(goods=[{"change": "place_out", "code": ""}]),
+                               event(goods=[{"change": "table_empty", "code": "HQ"}]), event(goods=EVENT["goods"] * 6),
                                event(switched_off=EVENT["switched_off"] * 11)],
             "AUTO_SYNC_NOTHING": [only()],
         }

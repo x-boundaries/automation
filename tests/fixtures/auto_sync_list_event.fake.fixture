@@ -3,8 +3,8 @@
   "event": "ac2_auto_sync_list",
   "run_id": "0123456789abcdef0123456789abcdef",
   "list_of": "2026-12-08",
-  "counts": {"in_stock": 3, "no_stock": 1, "no_item": 2, "switched_off": 1, "pieces": 10},
-  "source": {"state": "old", "reasons": ["older_than_newest_item"], "written_at": "2026-12-07T05:55", "linked": 7, "fell": 0, "without_product": 0, "rose": 0},
+  "counts": {"in_stock": 3, "no_stock": 1, "no_item": 2, "switched_off": 1, "missing_place": 1, "pieces": 10, "wrong_link": 1},
+  "source": {"state": "old", "reasons": ["older_than_newest_item"], "written_at": "2026-12-07T05:55", "linked": 9, "fell": 0, "without_product": 0, "rose": 0, "places_unknown": 0},
   "in_stock": [
     {"code": "JKT-1", "name": "Fake Rain Jacket Blue, L", "pieces": 7, "consigned": 1, "where": "HQ 5, SHOP 2", "linked": true},
     {"code": "CON-1", "name": "Fake Tent", "pieces": 2, "consigned": 2, "where": "HQ 2", "linked": true},
@@ -14,6 +14,11 @@
   "in_stock_told": 0,
   "switched_off": [{"code": "OFF-1", "name": "Fake Gift Card", "pieces": 4, "consigned": 0, "where": "HQ 4", "linked": true}],
   "switched_off_waiting": 0,
+  "missing_place": [{"code": "ADD-1", "name": "Fake Gloves", "pieces": 3, "consigned": 0, "where": "SHOP 3", "linked": true}],
+  "missing_place_waiting": 0,
+  "wrong_link": [{"channel": "Shopee", "code": "ADD-2", "name": "Fake Gloves XL", "linked_code": "ADD-1", "linked_name": "Fake Gloves", "last_order": "2026-12-08"}],
+  "wrong_link_waiting": 0,
+  "orders_unread": [],
   "no_stock": [{"code": "ZERO-1", "name": "Fake Cap"}],
   "no_stock_more": 0,
   "no_item": [{"code": "GHOST-1", "name": "Shop GHOST-1", "kit": false}],
@@ -22,5 +27,7 @@
   "space_code_more": 0,
   "places_gone": [{"code": "THIRD", "name": "THIRD store"}],
   "places_new": [],
-  "places_more": 0
+  "places_more": 0,
+  "goods": [{"change": "table_back", "code": ""}],
+  "goods_more": 0
 }

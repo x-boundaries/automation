@@ -1,4 +1,5 @@
-"""Offline tests of the daily list of items that need auto-sync (#546 rows 3, 82, 84, 85, 94 to 96, 98 and 99).
+"""Offline tests of the daily list of items that need auto-sync (#546 rows 3, 82, 84, 85, 86, 94 to 96, 98, 99, 103
+and 105 to 107).
 
 No SQL Server, AutoCount, n8n or network: a fake source answers the job's own query texts with rows shaped like
 the real tables, and a fake transport records the email POST. Every code, name and number is made up.
@@ -47,11 +48,12 @@ PINNED_QUERY_SHA256 = {
     "balances": "a61359d4a7bfd9951b0103278d4305bcbb48ce18dbab32d5c55e53343b3c95d2",
     "cards": "15f4cc21d72e89947e96ef76d5ffd0eab9d8445fa0bd00a386dbce50ff7e6868",
     "identity": "5429df38941a267a8ece8d3c8e3a6b4b9543974ee4e11d13d0386b1d17ba36f6",
-    "items": "9c51dee5933cdf2e7d4a5433baeb250c6ee85358c1dd286629ff9522c9004f01",
-    "links": "115bfddde5be4b94f022d733aff5817f44ec2ee588dbdd0459b504fd9b6c433c",
+    "items": "290f0ecf99a2b56f4933f3c48d70f678206b3a5d38dc24513e0f91c8b25fcc1c",
+    "links": "99f3ce0ec093c24823d40bd76d03fb7a6c1ab9207018531b14bc25964355035d",
     "links_written": "a6877af47f5866926df23abe5a2beed4db11f4d3b02023f8f1ff94379be00490",
     "multi_uom": "6009384a934acd182a0bf39218113836ba326c50eeecd1dfcabacd84df9e73ca",
-    "online_places": "7045c09ca07a049ad18b816910effadda873710ad15b9d4a33971ab30013a602",
+    "online_places": "f72f0a44d9b2fbd04a19108a529a54ebaea29be615b35126627efc5dbaea321c",
+    "order_lines": "d332c5efe8f835244320fa1f46a2723e6631a5535f9f86afbe0698e64ef2008a",
     "sql_time": "55ea2791766679fd010ed952b66c92c99af438d8d8b1f972a256b83a251217bd",
     "supplier_stock": "d9e17ab4f279a88f9be9902f2b9e2780bb7945f14ab949c4773d58ceff7eff11",
 }
@@ -67,13 +69,18 @@ class FakeBook:
         self.multi_uom, self.identity, self.opened, self.fail, self.queries = 0, dict(IDENTITY), 0, [], []
         self.now = None
         self.online, self.kits, self.written_refused = {"HQ": "T", "SHOP": "T"}, [], False  # place: supplier goods too
+        self.warehouse_ids = {"HQ": 71, "SHOP": 72}  # place: SiteGiant's id of it
+        self.set_up = {}  # product: the places that SiteGiant has it at; one that is not here is at every place. None: not said
+        self.orders = []  # order lines beside the healthy one that came in an hour ago
+        self.healthy_order = True
         self.refresh = None  # what the plugin writes between the reads of its list and of its write time
         self.item("OK-1", stock={"HQ": 9}, auto_sync=True)  # a healthy item is always there
 
     def item(self, code, stock=None, link=True, auto_sync=False, name=None, size="M", colour="BLUE", active="T", control="T",
-             card=("T",), created=datetime(2026, 11, 1, 10, 0)):
+             card=("T",), created=datetime(2026, 11, 1, 10, 0), style=None):
         self.items[code] = {"ItemCode": code, "Description": name or "Fake " + code, "StockColour": colour, "StockSize": size,
-                            "IsActive": active, "StockControl": control, "CreatedTimeStamp": created}
+                            "IsActive": active, "StockControl": control, "CreatedTimeStamp": created,
+                            "ItemBrand": "FAKE", "ItemClass": style or "ST-" + code, "Desc2": "Fake Style", "StockGender": ""}
         self.card(code, *card)
         if link:
             self.links.append(code)
@@ -96,6 +103,17 @@ class FakeBook:
 
     def tick(self, code):
         self.auto_sync.append({"ItemCode": code, "IsActive": "T"})
+
+    def order(self, sku, linked, day=1, channel="Shopee", hour=5, cancelled=False):
+        """An order line of that day: the shop's own SKU, and the product that SiteGiant linked it to."""
+        self.orders.append({"Channel": channel, "OrderedAt": DAY_1.replace(tzinfo=None, hour=hour, minute=0, second=0) + timedelta(days=day - 1),
+                            "ShopSku": sku, "LinkedSku": linked, "Cancelled": int(cancelled)})
+
+    def order_lines(self):
+        now = self.now.replace(tzinfo=None)
+        healthy = [{"Channel": "Shopify", "OrderedAt": now - timedelta(hours=1), "ShopSku": "OK-1", "LinkedSku": "OK-1", "Cancelled": 0}]
+        first = now - timedelta(days=job.ORDER_DAYS)
+        return [dict(row) for row in self.orders if first <= row["OrderedAt"] <= now] + healthy * self.healthy_order
 
     # The source and its session are one object here.
     def open_session(self):
@@ -132,14 +150,21 @@ class FakeBook:
             refresh()
         return rows
 
+    def warehouses(self, code):
+        places = self.set_up.get(code, tuple(self.warehouse_ids))
+        return places if places is None else ",".join(str(self.warehouse_ids[place]) for place in places)
+
     def _rows(self, sql):
         return {
             job.ITEM_QUERY: lambda: [dict(row) for row in self.items.values()],
-            job.LINK_QUERY: lambda: [{"iSKU": code, "IsKit": "T" if code in self.kits else "F", "ItemName": "Shop " + code} for code in self.links],
-            job.ONLINE_PLACE_QUERY: lambda: [{"Location": place, "SupplierGoods": goods, "LocationDescription": place + " store"}
+            job.LINK_QUERY: lambda: [{"iSKU": code, "IsKit": "T" if code in self.kits else "F", "ItemName": "Shop " + code,
+                                      "Warehouses": self.warehouses(code)} for code in self.links],
+            job.ONLINE_PLACE_QUERY: lambda: [{"Location": place, "SupplierGoods": goods, "LocationDescription": place + " store",
+                                              "WarehouseId": self.warehouse_ids.get(place)}
                                              for place, goods in self.online.items()],
             job.CARD_QUERY: lambda: [dict(row) for row in self.cards],
             job.SUPPLIER_STOCK_QUERY: lambda: [dict(row) for row in self.supplier],
+            job.ORDER_LINE_QUERY: self.order_lines,
             job.AUTO_SYNC_QUERY: lambda: [dict(row) for row in self.auto_sync],
             job.LINK_WRITTEN_QUERY: lambda: [{"LastWritten": self.links_written}],
         }[sql]()
@@ -205,7 +230,8 @@ class ListTests(JobCase):
             "places": [{"location": "HQ", "name": "HQ store", "pieces": 5, "consigned": 0},
                        {"location": "SHOP", "name": "SHOP store", "pieces": 2, "consigned": 0}]})
         self.assertEqual(self.file()["counts"], {"in_stock": 1, "no_stock": 0, "no_item": 0, "switched_off": 0, "pieces": 7, "linked": 2,
-                                                 "on_auto_sync": 1, "without_product": 0, "switched_off_still_listed": 0})
+                                                 "on_auto_sync": 1, "without_product": 0, "switched_off_still_listed": 0, "missing_place": 0,
+                                                 "places_unknown": 0, "wrong_link": 0, "link_to_same_item": 0})
         self.assertTrue(self.file()["complete"])
 
     def test_no_stock_and_negative_stock_go_to_the_second_part(self):
@@ -406,6 +432,20 @@ class ItemCardTests(JobCase):
         self.assertEqual(self.counts(), {"in_stock": 3, "no_stock": 0, "switched_off": 1, "switched_off_still_listed": 1})
         self.assertNotIn("OFF-IN", json.dumps([event, self.file()]))
 
+    def test_switched_off_still_listed_counts_live_stock_items_that_sitegiant_has(self):
+        """Row 107: each limit by itself."""
+        self.book.item("OFF-1", card=("F",), auto_sync=True)
+        for code, limit in (("DEAD-1", {"active": "F"}), ("KIT-1", {"control": "F"}), ("NOLINK-1", {"link": False})):
+            self.book.item(code, card=("F",), auto_sync=True, **limit)
+        self.run_day()
+        self.assertEqual(self.counts()["switched_off_still_listed"], 1)
+        for change in (lambda: self.book.items["DEAD-1"].update(IsActive="T"), lambda: self.book.items["KIT-1"].update(StockControl="T"),
+                       lambda: self.book.links.append("NOLINK-1")):
+            before = self.counts()["switched_off_still_listed"]
+            change()
+            self.run_day()
+            self.assertEqual(self.counts()["switched_off_still_listed"], before + 1)
+
     def test_the_file_keeps_it_apart_from_the_items_to_tick(self):
         """A later job must not take an item that is missing from ``items`` for one that is on auto-sync."""
         self.book.item("OFF-1", stock={"HQ": 1}, card=("F",))
@@ -524,6 +564,312 @@ class SupplierGoodsTests(JobCase):
         self.assertEqual((self.book.supplier, self.run_day()["code"], self.pieces()), ([], "ok", {"JKT-1": ("in_stock", 1, 0)}))
 
 
+class SupplierGoodsChangeTests(JobCase):
+    """Row 106: consignment stock that stops counting is told, as a place that is gone is."""
+
+    EMPTY, BACK = {"change": "table_empty", "code": ""}, {"change": "table_back", "code": ""}
+
+    def setUp(self):
+        super().setUp()
+        self.book.item("CON-1")
+        self.book.goods("CON-1", "SHOP", -2)
+        self.run_day(1)
+
+    def goods(self, *days):
+        return [event and event["goods"] for event in self.emails(*days)]
+
+    def test_an_empty_table_is_told_until_an_email_was_sent_and_its_return_too(self):
+        kept, self.book.supplier = self.book.supplier, []
+        self.answer = 502
+        self.run_day(2)
+        self.answer = 200
+        self.assertEqual(self.goods(3, 4), [[self.EMPTY], None])
+        self.assertEqual(self.codes("no_stock"), ["CON-1"])
+        self.book.supplier = kept
+        self.assertEqual(self.goods(5, 6), [[self.BACK], None])
+
+    def test_goods_that_all_went_back_to_the_supplier_are_the_same_as_an_empty_table(self):
+        self.book.supplier[0]["BalQty"] = Decimal(0)
+        self.assertEqual(self.goods(2), [[self.EMPTY]])
+
+    def test_a_place_that_no_longer_includes_it_is_told_and_back_again(self):
+        self.book.online["SHOP"] = "F"
+        self.assertEqual(self.goods(2, 3), [[{"change": "place_out", "code": "SHOP"}], None])
+        self.book.online["SHOP"] = "T"
+        self.assertEqual(self.goods(4, 5), [[{"change": "place_in", "code": "SHOP"}], None])
+
+    def test_a_change_that_is_undone_before_an_email_is_no_news(self):
+        self.book.online["SHOP"] = "F"
+        self.run_day(2, send=False)
+        self.book.online["SHOP"] = "T"
+        self.assertEqual(self.emails(3), [None])
+
+    def test_a_place_that_is_gone_or_new_is_told_once_not_twice(self):
+        self.book.online["THIRD"] = "F"
+        del self.book.online["HQ"]
+        self.book.item("OK-2", stock={"SHOP": 1}, auto_sync=True)
+        event = self.emails(2)[0]
+        self.assertEqual(([row["code"] for row in event["places_gone"]], [row["code"] for row in event["places_new"]], event["goods"]), (["HQ"], ["THIRD"], []))
+
+    def test_more_changes_than_fit_are_counted(self):
+        self.book.online.update({"P%d" % n: "T" for n in range(7)})
+        self.run_day(2)
+        self.book.online.update({"P%d" % n: "F" for n in range(7)})
+        event = self.emails(3)[0]
+        self.assertEqual(([row["code"] for row in event["goods"]], event["goods_more"]), (["P0", "P1", "P2", "P3", "P4"], 2))
+
+    def test_a_memory_from_before_it_was_kept_tells_none(self):
+        self.book.supplier = []
+        (self.archive / job.STATE_NAME).write_bytes(json.dumps({k: v for k, v in self.state().items() if k != "supplier_goods"}).encode())
+        self.assertEqual(self.emails(2), [None])
+        self.assertEqual(self.state()["supplier_goods"], {"some": False, "places": {"HQ": True, "SHOP": True}})
+
+
+class MissingPlaceTests(JobCase):
+    """Row 86: SiteGiant refuses the stock of an item at a place where it does not have the item."""
+
+    def named(self, *days):
+        return [event and [(row["code"], row["pieces"], row["where"]) for row in event["missing_place"]] for event in self.emails(*days)]
+
+    def item(self, code, stock, places, **kw):
+        self.book.item(code, stock=stock, auto_sync=kw.pop("auto_sync", True), **kw)
+        self.book.set_up[code] = places
+
+    def test_it_is_named_once_with_the_place_and_the_pieces_there(self):
+        self.item("JKT-1", {"HQ": 5, "SHOP": 2}, ("HQ",))
+        self.assertEqual(self.named(1, 2, 8, 30), [[("JKT-1", 2, "SHOP 2")], None, None, None])
+        row = self.file()["missing_place"][0]
+        self.assertEqual((row["todo"], row["pieces"], row["first_seen"], row["places"]),
+                         ("add_to_place", 2, "2026-12-07", [{"location": "SHOP", "name": "SHOP store", "pieces": 2, "consigned": 0}]))
+        self.assertEqual((self.file()["counts"]["missing_place"], self.file()["items"]), (1, []))
+
+    def test_only_what_the_plugin_sends_and_the_shops_would_sell(self):
+        self.item("FINE-1", {"HQ": 5, "WHOLESALE": 3}, ("HQ",))
+        self.item("TICK-1", {"SHOP": 2}, ("HQ",), auto_sync=False)
+        self.item("OFF-1", {"SHOP": 2}, ("HQ",), card=("F",))
+        self.item("DEAD-1", {"SHOP": 2}, ("HQ",), active="F")
+        self.item("KIT-1", {"SHOP": 2}, ("HQ",), control="F")
+        self.item("NONE-1", {"SHOP": 0}, ("HQ",))
+        event = self.emails(1)[0]
+        self.assertEqual((event["missing_place"], event["counts"]["missing_place"], self.codes("in_stock")), ([], 0, ["TICK-1"]))
+
+    def test_consignment_stock_counts_where_the_place_includes_it(self):
+        self.item("CON-1", {}, ("HQ",))
+        self.book.goods("CON-1", "SHOP", -3)
+        self.assertEqual(self.named(1), [[("CON-1", 3, "SHOP 3")]])
+
+    def test_it_is_solved_when_sitegiant_has_it_there_and_is_news_when_it_is_taken_out_again(self):
+        """A refusal that is long solved stands in the plugin's log for ever. The list of products says what is so now."""
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",))
+        self.run_day(1)
+        self.book.set_up["JKT-1"] = ("HQ", "SHOP")
+        self.assertEqual(self.named(2), [None])
+        self.assertEqual(self.file()["missing_place"], [])
+        self.book.set_up["JKT-1"] = ("HQ",)
+        self.assertEqual(self.named(3), [[("JKT-1", 2, "SHOP 2")]])
+
+    def test_sold_out_and_back_in_stock_is_no_news(self):
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",))
+        self.run_day(1)
+        self.book.stock("JKT-1", {})
+        self.assertEqual(self.named(2), [None])
+        self.assertEqual(self.file()["missing_place"], [])
+        self.book.stock("JKT-1", {"SHOP": 1})
+        self.assertEqual(self.named(3), [None])
+        self.assertEqual([row["first_seen"] for row in self.file()["missing_place"]], ["2026-12-07"])
+
+    def test_one_more_place_is_news(self):
+        self.book.online["THIRD"], self.book.warehouse_ids["THIRD"] = "T", 73
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",))
+        self.run_day(1)
+        self.book.stock("JKT-1", {"SHOP": 2, "THIRD": 4})
+        self.assertEqual(self.named(2, 3), [[("JKT-1", 6, "THIRD 4, SHOP 2")], None])
+
+    def test_a_lost_email_names_it_again(self):
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",))
+        self.answer = 502
+        self.run_day(1)
+        self.answer = 200
+        self.assertEqual(self.named(2, 3), [[("JKT-1", 2, "SHOP 2")], None])
+
+    def test_the_tick_and_then_the_place_are_two_cases(self):
+        """And a tick that is lost after that is asked for at once."""
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",), auto_sync=False)
+        self.run_day(1)
+        self.book.tick("JKT-1")
+        self.assertEqual(self.named(2), [[("JKT-1", 2, "SHOP 2")]])
+        self.book.auto_sync.pop()
+        event = self.emails(3)[0]
+        self.assertEqual(([row["code"] for row in event["in_stock"]], event["missing_place"]), (["JKT-1"], []))
+
+    def test_a_product_that_dropped_out_of_the_list_is_cannot_tell_and_no_news_when_it_is_back(self):
+        self.item("JKT-1", {"SHOP": 2}, ("HQ",))
+        self.run_day(1)
+        self.book.links.remove("JKT-1")
+        self.assertEqual(self.named(2), [None])
+        self.assertEqual(self.file()["counts"]["without_product"], 1)
+        self.book.links.append("JKT-1")
+        self.assertEqual(self.named(3), [None])
+        self.assertEqual([row["code"] for row in self.file()["missing_place"]], ["JKT-1"])
+
+    def test_more_than_fit_wait_for_the_next_email(self):
+        for n in range(15):
+            self.item("JKT-%02d" % n, {"SHOP": 100 - n}, ("HQ",))
+        first, second, third = self.emails(1, 2, 3)
+        self.assertEqual((len(first["missing_place"]), first["missing_place_waiting"], first["counts"]["missing_place"]), (12, 3, 15))
+        self.assertEqual(([row["code"] for row in second["missing_place"]], third), (["JKT-12", "JKT-13", "JKT-14"], None))
+
+    def test_warehouses_that_cannot_be_read_are_cannot_know_never_nothing_missing(self):
+        """For example after the plugin keeps them under another name: no product has any."""
+        for n in range(9):
+            self.item("JKT-%02d" % n, {"HQ": 1}, None)
+        self.book.set_up["OK-1"] = ("HQ", "SHOP")
+        self.run_day(1)
+        self.assertEqual((self.file()["counts"]["places_unknown"], self.file()["source"]["state"]), (9, "fresh"))
+        self.book.set_up["OK-1"] = None
+        event = self.emails(2)[0]
+        self.assertEqual((event["source"]["reasons"], event["source"]["places_unknown"], event["missing_place"]), (["no_warehouses"], 10, []))
+        self.assertFalse(self.file()["complete"])
+
+    def test_a_place_without_a_warehouse_of_sitegiant_is_cannot_tell_not_missing_everywhere(self):
+        for number in (None, 999):  # none, and one that no product at all is set up in
+            with self.subTest(number):
+                self.setUp()
+                for n in range(10):
+                    self.book.item("JKT-%02d" % n, stock={"SHOP": 1}, auto_sync=True)
+                self.book.set_up = {code: ("HQ",) for code in self.book.links}
+                self.book.warehouse_ids["SHOP"] = number
+                event = self.emails(1)[0]
+                self.assertEqual((event["source"]["reasons"], event["missing_place"]), (["no_warehouses"], []))
+
+    def test_a_memory_from_before_the_places_were_told_still_loads(self):
+        self.book.item("JKT-1", stock={"HQ": 1})
+        self.run_day(1)
+        old = self.state()
+        old["open"] = [{key: value for key, value in row.items() if key != "told_places"} for row in old["open"]]
+        (self.archive / job.STATE_NAME).write_bytes(json.dumps(old).encode())
+        self.assertEqual((self.run_day(2)["code"], len(self.posts)), ("ok", 1))
+
+
+class WrongLinkTests(JobCase):
+    """Row 103: an order of one item that SiteGiant takes for another one is booked as the wrong item."""
+
+    def setUp(self):
+        super().setUp()
+        for code, colour in (("BELL-BLUE", "BLUE"), ("BELL-GREEN", "GREEN")):
+            self.book.item(code, auto_sync=True, name="Fake Bell", colour=colour, style="ST-BELL")
+
+    def named(self, *days):
+        return [event and [(row["channel"], row["code"], row["linked_code"]) for row in event["wrong_link"]] for event in self.emails(*days)]
+
+    def test_it_is_named_once_with_both_items_and_the_day_of_the_order(self):
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=0)
+        event = self.emails(1)[0]
+        self.assertEqual(event["wrong_link"], [{"channel": "Shopee", "code": "BELL-BLUE", "name": "Fake Bell, BLUE, M", "linked_code": "BELL-GREEN",
+                                                "linked_name": "Fake Bell, GREEN, M", "last_order": "2026-12-06"}])
+        self.assertEqual(self.emails(2, 9, 20), [None, None, None])
+        self.assertEqual(self.file()["wrong_link"], [{
+            "channel": "Shopee", "code": "BELL-BLUE", "name": "Fake Bell", "size": "M", "colour": "BLUE", "todo": "check_link", "orders": 1,
+            "linked": {"code": "BELL-GREEN", "name": "Fake Bell", "size": "M", "colour": "GREEN"}, "last_order_at": "2026-12-06T05:00"}])
+        self.assertEqual(self.file()["counts"]["wrong_link"], 1)
+
+    def test_a_newer_code_of_the_same_item_is_no_wrong_link(self):
+        """INT-AUT546-17 and -18: vendors change codes, and nobody keeps a list. AutoCount's own fields say what is the same."""
+        self.book.item("OLD-1", name="FK_ST-9_Fake Cap_BOTH_M_RED", colour="RED", style="ST-9")
+        self.book.item("NEW-1", name="FK_ST-9_Fake cap_BOTH_M_RED", colour="red ", style="st-9")
+        self.book.item("OTHER-1", name="FK_ST-9_Fake Cap_BOTH_L_RED", colour="RED", style="ST-9", size="L")
+        self.book.order("NEW-1", "OLD-1")
+        self.assertEqual(self.emails(1), [None])
+        self.assertEqual((self.file()["counts"]["link_to_same_item"], self.file()["wrong_link"]), (1, []))
+        self.book.order("OTHER-1", "OLD-1")
+        self.assertEqual(self.named(2), [[("Shopee", "OTHER-1", "OLD-1")]])
+
+    def test_items_that_autocount_says_too_little_about_are_named(self):
+        for code in ("BARE-1", "BARE-2"):
+            self.book.item(code, auto_sync=True)
+            self.book.items[code].update(Description="", ItemBrand="", ItemClass="", Desc2="", StockColour="", StockSize="")
+        self.book.order("BARE-1", "BARE-2")
+        self.assertEqual(self.named(1), [[("Shopee", "BARE-1", "BARE-2")]])
+
+    def test_the_newest_order_of_an_option_says_how_it_is_linked(self):
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=-3)
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=-2, channel="Lazada")
+        self.book.order("BELL-BLUE", "BELL-BLUE", day=-1)
+        self.assertEqual(self.named(1), [[("Lazada", "BELL-BLUE", "BELL-GREEN")]])
+
+    def test_it_is_told_once_however_many_orders_come_in_that_way(self):
+        for day in (1, 3, 12, 50):  # day 50: more than ORDER_DAYS after the one before
+            self.book.order("BELL-BLUE", "BELL-GREEN", day=day)
+        self.assertEqual([event is not None for event in self.emails(1, 3, 12, 45, 50)], [True, False, False, False, False])
+        self.assertEqual(self.file()["wrong_link"][0]["orders"], 1)
+
+    def test_one_that_was_corrected_and_is_wrong_again_is_news(self):
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=1)
+        self.book.order("BELL-BLUE", "BELL-BLUE", day=3)
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=5)
+        self.assertEqual([event is not None for event in self.emails(1, 3, 5, 6)], [True, False, True, False])
+
+    def test_a_cancelled_order_says_nothing_about_a_link_but_shows_that_orders_are_read(self):
+        self.book.healthy_order = 0
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=1, cancelled=True)
+        self.assertEqual(self.emails(1), [None])
+        self.assertEqual((self.file()["wrong_link"], self.file()["orders"]["complete"]), ([], True))
+        # Nor does one hide a wrong link that an order before it shows.
+        self.book.order("BELL-BLUE", "BELL-GREEN", day=2)
+        self.book.order("BELL-BLUE", "BELL-BLUE", day=2, hour=6, cancelled=True)
+        self.assertEqual(self.named(2), [[("Shopee", "BELL-BLUE", "BELL-GREEN")]])
+        self.assertEqual(self.file()["wrong_link"][0]["orders"], 1)
+
+    def test_a_lost_email_names_it_again(self):
+        self.book.order("BELL-BLUE", "BELL-GREEN")
+        self.answer = 502
+        self.run_day(1)
+        self.answer = 200
+        self.assertEqual(self.named(2, 3), [[("Shopee", "BELL-BLUE", "BELL-GREEN")], None])
+
+    def test_codes_without_an_item_are_no_wrong_link(self):
+        for shop, linked in (("NOBODY-1", "BELL-GREEN"), ("BELL-BLUE", "NOBODY-1"), ("", "BELL-GREEN"), ("BELL-BLUE", None), ("bell-blue ", "BELL-BLUE")):
+            self.book.order(shop, linked, channel="Shop %s" % shop)
+        self.assertEqual(self.emails(1), [None])
+        self.assertTrue(self.file()["orders"]["complete"])
+
+    def test_more_than_fit_wait_for_the_next_email(self):
+        for n in range(7):
+            self.book.item("CAP-%d" % n, auto_sync=True)
+            self.book.order("CAP-%d" % n, "BELL-GREEN", hour=n % 6)
+        first, second, third = self.emails(1, 2, 3)
+        self.assertEqual((len(first["wrong_link"]), first["wrong_link_waiting"], first["counts"]["wrong_link"]), (5, 2, 7))
+        self.assertEqual((len(second["wrong_link"]), second["wrong_link_waiting"], third), (2, 0, None))
+
+    def test_no_order_lines_is_cannot_know_and_makes_nothing_news_again(self):
+        self.book.order("BELL-BLUE", "BELL-GREEN")
+        self.run_day(1)
+        kept, self.book.orders, self.book.healthy_order = self.book.orders, [], False
+        event = self.emails(2)[0]
+        self.assertEqual((event["orders_unread"], event["wrong_link"]), ([""], []))
+        self.assertEqual(self.file()["orders"], {"complete": False, "unread": [""], "last_line_at": None})
+        self.assertTrue(self.file()["complete"])  # that is about auto-sync
+        self.assertEqual([event is not None for event in self.emails(3, 8, 9)], [False, False, True])
+        self.book.orders, self.book.healthy_order = kept, True
+        self.assertEqual(self.emails(10), [None])
+        self.assertEqual(len(self.file()["wrong_link"]), 1)
+
+    def test_order_lines_that_stopped_days_ago_are_cannot_know(self):
+        self.book.healthy_order = False
+        self.book.order("OK-1", "OK-1", day=1)
+        self.assertEqual([event is not None for event in self.emails(1, 3, 4)], [False, False, True])
+        self.assertEqual(self.file()["orders"]["last_line_at"], "2026-12-07T05:00")
+
+    def test_one_shop_whose_lines_carry_no_code_is_named(self):
+        """For example after that shop keeps its SKU under another name: the other shops must not hide it."""
+        for hour in (1, 2):
+            self.book.order(None, "OK-1", channel="Lazada", hour=hour)
+        self.assertEqual(self.emails(1), [None])
+        self.book.order("", "OK-1", channel="Lazada", hour=3)
+        self.assertEqual(self.emails(1)[0]["orders_unread"], ["Lazada"])
+        self.assertEqual(self.file()["orders"]["unread"], ["Lazada"])
+
+
 class PlaceTests(JobCase):
     """Row 95: stock counts only at the plugin's places, so a place that is gone or new is told."""
 
@@ -587,7 +933,7 @@ class SpaceInFrontTests(JobCase):
         self.run_day(1)
         self.book.links += [" GHOST-%02d" % n for n in range(30)]
         event = self.emails(2)[0]
-        self.assertEqual((len(event["space_code"]), event["space_code_more"], event["no_item"], event["no_item_more"]), (10, 20, [], 0))
+        self.assertEqual((len(event["space_code"]), event["space_code_more"], event["no_item"], event["no_item_more"]), (4, 26, [], 0))
 
 
 class MissingProductTests(JobCase):
@@ -614,7 +960,7 @@ class MissingProductTests(JobCase):
         self.swap(15)
         event = self.emails(2)[0]
         self.assertEqual(event["source"], {"state": "unknown", "reasons": ["products_missing"], "written_at": "2026-12-08T05:55", "linked": 31,
-                                           "fell": 0, "without_product": 15, "rose": 15})
+                                           "fell": 0, "without_product": 15, "rose": 15, "places_unknown": 0})
         self.assertEqual((self.file()["complete"], self.file()["counts"]["without_product"]), (False, 15))
         self.assertEqual(self.emails(3), [None])
 
@@ -673,6 +1019,41 @@ class MissingProductTests(JobCase):
         self.assertEqual(self.state()["without_product_days"], {"2026-12-08": 15})
 
 
+class GapTests(JobCase):
+    """Row 105: after a week or more without a run, the newest counts there are still say what is missing."""
+
+    def setUp(self):
+        super().setUp()
+        for n in range(30):
+            self.book.item("ON-%02d" % n, auto_sync=True)
+        self.run_day(1)
+
+    def source(self):
+        return {key: self.file()["source"][key] for key in ("state", "reasons", "fell", "rose")}
+
+    def test_products_that_left_in_a_gap_are_cannot_know_for_a_week_from_then(self):
+        self.book.links = self.book.links[:-15] + ["GHOST-%02d" % n for n in range(15)]
+        told = self.emails(10)[0]
+        self.assertEqual((told["source"]["reasons"], self.file()["complete"]), (["products_missing"], False))
+        for day in (10, 11, 17):  # also a second run that day, and the days after it
+            self.run_day(day)
+            self.assertEqual((self.source(), self.file()["complete"]), ({"state": "unknown", "reasons": ["products_missing"], "fell": 0, "rose": 15}, False), day)
+        self.run_day(18)
+        self.assertEqual((self.source()["reasons"], self.file()["complete"]), ([], True))
+
+    def test_a_list_that_got_shorter_in_a_gap_is_cannot_know_too(self):
+        self.book.links = self.book.links[:-15]
+        for code in ["ON-%02d" % n for n in range(15, 30)]:
+            self.book.item(code, link=False, active="F")
+        for day in (40, 41):
+            self.run_day(day)
+            self.assertEqual((self.source()["state"], "list_fell" in self.source()["reasons"], self.source()["fell"]), ("unknown", True, 15), day)
+
+    def test_a_gap_in_which_nothing_left_is_complete(self):
+        self.assertEqual(self.emails(20), [None])
+        self.assertTrue(self.file()["complete"])
+
+
 class FallTests(JobCase):
     """The plugin's list is counted each day: an empty or clearly shorter one cannot say that nothing is missing."""
 
@@ -688,7 +1069,7 @@ class FallTests(JobCase):
         self.book.links = self.book.links[:-10]
         event = self.emails(2)[0]
         self.assertEqual(event["source"], {"state": "unknown", "reasons": ["list_fell"], "written_at": "2026-12-08T05:55", "linked": 21, "fell": 10,
-                                           "without_product": 0, "rose": 0})
+                                           "without_product": 0, "rose": 0, "places_unknown": 0})
         self.assertFalse(self.file()["complete"])
 
     def test_a_small_fall_sends_no_email_but_is_named_in_one(self):
@@ -847,7 +1228,7 @@ class SourceAgeTests(JobCase):
         self.book.links_written = None
         event = self.emails(2, fresh=False)[0]
         self.assertEqual(event["source"], {"state": "unknown", "reasons": ["no_write_time"], "written_at": None, "linked": 1, "fell": 0,
-                                           "without_product": 0, "rose": 0})
+                                           "without_product": 0, "rose": 0, "places_unknown": 0})
         self.assertFalse(self.file()["complete"])
         self.assertEqual(self.emails(3, 8, fresh=False), [None, None])
         self.assertIsNotNone(self.emails(9, fresh=False)[0])
@@ -882,7 +1263,7 @@ class EmailTests(JobCase):
         event = self.emails(1)[0]
         self.assertEqual([row["code"] for row in event["in_stock"]], ["JKT-1"])
         self.assertEqual((event["no_stock"], event["no_item"]), ([], []))
-        self.assertEqual(event["counts"], {"in_stock": 1, "no_stock": 1, "no_item": 1, "switched_off": 0, "pieces": 1})
+        self.assertEqual(event["counts"], {"in_stock": 1, "no_stock": 1, "no_item": 1, "switched_off": 0, "missing_place": 0, "pieces": 1, "wrong_link": 0})
 
     def test_no_stock_and_no_item_alone_on_the_first_run_send_nothing(self):
         self.book.item("ZERO-1")
@@ -998,6 +1379,10 @@ class EmailTests(JobCase):
         self.book.item("ZERO-1", name="Fake Cap", colour="", size="")
         self.book.links += ["GHOST-1", " JKT-1"]
         self.book.item("NEW-1", link=False, created=datetime(2026, 12, 8, 6, 0))
+        self.book.item("ADD-1", stock={"HQ": 1, "SHOP": 3}, auto_sync=True, name="Fake Gloves", colour="", size="")
+        self.book.set_up["ADD-1"] = ("HQ",)
+        self.book.item("ADD-2", auto_sync=True, name="Fake Gloves XL", colour="", size="")
+        self.book.order("ADD-2", "ADD-1", day=2)
         event = self.emails(2, fresh=False)[0]
         self.assertRegex(event.pop("run_id"), r"\A[0-9a-f]{32}\Z")
         expected = json.loads(EVENT_FIXTURE.read_text(encoding="utf-8"))
@@ -1074,6 +1459,9 @@ class FailureTests(JobCase):
                json.dumps(dict(good, written_at="yesterday")).encode(), json.dumps(dict(good, written_at=7)).encode(),
                json.dumps(dict(good, without_product_days={"2026-12-07": "2"})).encode(), json.dumps(dict(good, places=["HQ"])).encode(),
                json.dumps(dict(good, places={"HQ": 1})).encode(), json.dumps(dict(good, open=[dict(good["open"][0], off="no")])).encode(),
+               json.dumps(dict(good, open=[dict(good["open"][0], told_places="SHOP")])).encode(),
+               json.dumps(dict(good, supplier_goods={"some": "yes", "places": {}})).encode(), json.dumps(dict(good, supplier_goods={"some": True})).encode(),
+               json.dumps(dict(good, links_told=["2026-12-07"])).encode(), json.dumps(dict(good, links_told={"x": ""})).encode(),
                json.dumps({k: v for k, v in good.items() if k != "away"}).encode()]
         for data in bad:
             with self.subTest(data[:40]):
@@ -1178,11 +1566,31 @@ class SettingsAndSqlTests(unittest.TestCase):
                 self.assertNotIn(";", text)
                 self.assertIsNone(re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|EXEC(UTE)?|INTO|DROP|ALTER|CREATE|TRUNCATE|GRANT)\b", text, re.I))
 
-    def test_the_products_value_is_read_for_its_name_only(self):
-        """The same column holds a cost price."""
-        rest = job.LINK_QUERY.replace("ISJSON(s.Value) = 1", "").replace("JSON_VALUE(s.Value, '$.item_name')", "")
+    def test_the_products_value_is_read_for_its_name_and_its_warehouse_ids_only(self):
+        """The same column holds a cost price, and each warehouse its own stock figures."""
+        rest = job.LINK_QUERY
+        for known in ("JSON_VALUE(s.Value, '$.item_name')", "OPENJSON(CASE WHEN ISJSON(s.Value) = 1 THEN s.Value END, '$.warehouses') "
+                      "WITH (Id nvarchar(20) '$.warehouse_id')", "ISJSON(s.Value) = 1"):
+            self.assertIn(known, rest)
+            rest = rest.replace(known, "")
         self.assertNotIn("Value", rest)
+        self.assertNotIn("$", rest)
         self.assertNotIn("*", rest)
+
+    def test_the_orders_are_read_for_their_two_codes_only(self):
+        """The same column holds the customer and the prices."""
+        rest = job.ORDER_LINE_QUERY
+        for known in ("OPENJSON(CASE WHEN ISJSON(o.Value) = 1 THEN o.Value END, '$.Products') "
+                      "WITH (ShopSku nvarchar(300) '$.product_sku', LinkedSku nvarchar(300) '$.isku', LineCancelled nvarchar(10) '$.is_cancelled')",):
+            self.assertIn(known, rest)
+            rest = rest.replace(known, "")
+        for word in ("Value", "$", "*"):
+            self.assertNotIn(word, rest)
+        self.assertEqual(rest[:rest.index(" FROM ")], "SELECT RTRIM(c.ChannelName) AS Channel, o.OrderTime AS OrderedAt, p.ShopSku, p.LinkedSku, "
+                         "CASE WHEN o.OrderStatus = N'Cancelled' OR LOWER(p.LineCancelled) = N'true' THEN 1 ELSE 0 END AS Cancelled")
+        # An order that cannot be read must still give a row: an inner join would hide it, and that reads as "no wrong link".
+        self.assertIn("OUTER APPLY", rest)
+        self.assertIn("DATEADD(day, -%d, GETDATE())" % job.ORDER_DAYS, rest)
 
     def test_the_check_command_reads_no_data_and_a_bad_file_fails(self):
         for path, code in ((EXAMPLE, 0), (ROOT / "config" / "no_such_file.json", 1)):
@@ -1238,6 +1646,8 @@ class InstallerAndDocsTests(unittest.TestCase):
                      job.LIST_NAME, job.LIST_SCHEMA, job.STATE_NAME, job.STATUS_NAME, job.TODO_TICK, job.TODO_IMPORT, job.TODO_CODE, job.TODO_CARD,
                      INSTALLER.name, "`switched_off_still_listed`", "`without_product`", "`consigned`", "`item_without_space`", "`rose`",
                      "autocount_auto_sync_list.py", "auto_sync_list_email.workflow.json", "`complete`", "`without_item`", "`first_seen`", "`linked`", "clear_fall",
+                     "`places_unknown`", "`wrong_link`", "`link_to_same_item`", "`unread`", "`last_line_at`", job.TODO_PLACE, job.TODO_LINK,
+                     "Never type a stock number into SiteGiant", "`orders.complete` must be `true`",
                      "Complete up to `written_at`", "`true`: complete up to `source.written_at`",
                      "-DryRun", "--no-send", "check-settings", "Undo"):
             self.assertIn(word, runbook)
